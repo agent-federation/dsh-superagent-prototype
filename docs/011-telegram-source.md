@@ -1,6 +1,6 @@
 # 011 Telegram Source (RFC)
 
-Status: **Proposed RFC; Slice 1 (text-only Telegram Source) is implemented and merged in this repository, with its real-runtime credential gate still unverified. Slices 2–5 remain proposed.**
+Status: **Proposed RFC; Slice 1 (text-only Telegram Source) and the `/id`/`/start` bootstrap reply are implemented, with the real-runtime credential gate still unverified. The remaining Slice 2–5 work remains proposed.**
 
 This document designs Telegram as a first-class Source and Channel for dsh-superagent, and
 sets the boundary for using one deployment as the maintainer of an
@@ -57,7 +57,8 @@ Telegram message (DM, group mention, or forum topic)
 - **No payments or wallet keys.** AP2 is a future phase behind an isolated signer; nothing
   in the Telegram Source touches payment credentials.
 - **No rich Telegram UI framework.** No inline keyboards, command menus or admin console in
-  v1. A minimal `/start` or `/id` bootstrap reply is optional and does not create a Ticket.
+  v1. The bare `/id` and `/start` bootstrap replies are implemented; they are the only
+  commands and create no Trigger, Ticket or Decision.
 
 ## Why not reuse an existing Telegram plugin?
 
@@ -100,9 +101,11 @@ pollTimeoutSeconds: number       # advanced, default 25 (Bot API long-poll timeo
 
 - `chatId` is Telegram's numeric chat id, stored as a decimal string (groups are negative,
   forum supergroups are `-100…`). Unlike Feishu, the Bot API has no endpoint to list all
-  chats the bot is in, so the setup form cannot offer a full chooser; a small `/id`
-  bootstrap reply or a one-off operator probe can reveal ids. Chat labels can be refreshed
-  with `getChat`.
+  chats the bot is in, so the setup form cannot offer a full chooser; in a private chat
+  sending `/id` or `/start` replies with the chat id, topic id (`none` outside a topic) and
+  sender id, while a group or forum topic with Privacy Mode enabled needs the bot's
+  username: `/id@<bot username>` or `/start@<bot username>` (the Current bot fact shows
+  it). Chat labels can be refreshed with `getChat`.
 - **ID serialization:** all Telegram ids (chat id, message id, user id, topic id) are
   stored as decimal strings throughout the domain, matching `ActorRef.id: string`,
   `Channel.address: Record<string, string>`, `AllowedSchema`'s string `id`, and the shared
@@ -229,9 +232,21 @@ Mirror Feishu's scope shape:
 - `human: false` for bots; bot messages never become explicit requests or stops, matching
   the Policy model. Whether a bot allowlist is needed in v1 is optional; without it, bot
   messages are ignored/denied.
-- Minimal bootstrap command (optional): `/id` or `/whoami` returns chat id, topic id and
-  sender numeric id, so an operator can configure `chats` and `allowed` without guessing.
-  It is a static reply, creates no Trigger/Ticket, and is the only command in v1.
+- **Bootstrap command:** a human message whose text is exactly `/id` or `/start` for private
+  chats, or `/id@<bot username>` or `/start@<bot username>` for groups and forum topics
+  (trimmed; the username must be this bot's), is answered directly through Bot API
+  `sendMessage` with the numeric chat id, topic id (`none` when there is no forum topic)
+  and sender id. With Privacy Mode enabled, Telegram delivers group commands only when
+  addressed with the bot's username; the settings hint, deployment guide and RFC describe
+  the group forms and point to the resolved Current bot username. It is handled before
+  scope, Policy and Trigger translation, so it works in an unlisted chat or for an unlisted
+  sender and creates no Trigger, Ticket, Decision or Thread. The `getUpdates` offset
+  advances after the reply is sent; a transient send failure leaves it untouched for
+  retry, while a Telegram `gone` error (blocked chat or missing target) advances past the
+  update. Bot senders, commands with arguments (including `/start <payload>`) and
+  non-command text are not bootstrap commands. The Source settings form and Policy user
+  list carry a localized hint explaining the command, and the resolved bot identity
+  remains visible as a read-only fact.
 - Edits (`edited_message`) are ignored in v1; deleted messages produce no events from the
   Bot API. If edit handling is wanted later, the Trigger id must include an edit version.
 
@@ -406,6 +421,12 @@ Design constraints for any later phase:
   `meta` already carry this contract in the core.
 - Use numeric Telegram user/chat ids for authorization; usernames, display names and group
   admin status are mutable and not authority.
+- **Bootstrap command exposure (accepted risk):** `/id` and `/start` are answered before
+  scope and Policy admission, for unlisted chats and senders, with no rate limit in v1. The
+  reply only echoes the chat, topic and sender ids the requester can already see and creates
+  no domain records; it does not reveal the token, configuration or other chats. The
+  accepted cost is that anyone whose command reaches the bot can prompt a static Bot API
+  reply; a per-chat command rate limit can be added later if abuse appears.
 - In groups, enable BotFather privacy mode so the bot receives only commands/mentions/replies
   unless a chat deliberately uses `listen: 'all'`; `otherChats: 'mentions'` keeps unknown
   groups out of Ticket creation.
@@ -501,7 +522,8 @@ Acceptance criteria:
 
 ### Slice 2 — operator ergonomics and docs
 
-- `/id` bootstrap reply (if included), chat label refresh, deployment/SETUP docs, status
+- `/id` and `/start` bootstrap reply (with `@<bot username>` group forms) and its localized
+  settings hint (implemented), chat label refresh, deployment/SETUP docs, status
   troubleshooting entries, optional setup probe integration.
 - Verify with a real bot in a private group and a forum topic (manual checklist recorded
   in the PR; no secrets in test artifacts).
@@ -532,6 +554,10 @@ Acceptance criteria:
 - **Malformed updates:** valid `update_id` + unsupported/malformed content skips with a
   diagnostic and advances; unreadable `update_id`/response never guesses the offset and
   backs off with health error (see [Inbound polling and ingestion](#inbound-polling-and-ingestion)).
+- **Telegram commands:** bare `/id` and `/start` (private chats) and `/id@<bot username>`
+  and `/start@<bot username>` (groups and forum topics) are accepted as the only commands
+  and answered without creating domain records
+  (see [Scope and admission](#scope-and-admission)).
 - **AP2 approval:** human approval gates credentials/limits/mandates outside bounds;
   human-not-present closed mandates are signed within pre-authorized open mandates (see
   [Payment boundary](#payment-boundary-ap2-future-isolated)).
@@ -551,9 +577,7 @@ Acceptance criteria:
 5. **Org scope:** confirm Stage 1 notification/mention-driven org mode is enough for the
    PoC; proactive scanning across all `agent-federation` repositories is a separate
    design.
-6. **Telegram commands:** is the optional `/id` bootstrap reply acceptable, or should the
-   bot have no command handling at all in v1?
-7. **AP2:** keep payments as a separate RFC/capability behind an isolated signer, with
+6. **AP2:** keep payments as a separate RFC/capability behind an isolated signer, with
    testnet/x402 first? Confirm that no wallet/private key lands on the agent host and
    which AP2 flow (human-present or human-not-present/x402) is explored first.
 

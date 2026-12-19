@@ -10,9 +10,9 @@ import { SourceRegistry } from '../src/sources/registry.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import {
-  apply as applyTelegram, createTelegramKind, resolveTelegramBot, sendTelegram, splitTelegramText, telegramChannel, telegramGone,
-  telegramKind, telegramMentions, telegramParentTriggerId, telegramThreadForMessage, telegramTopicThreadId, telegramTrigger,
-  telegramTriggerId, TelegramConfigSchema, type TelegramMessage,
+  apply as applyTelegram, createTelegramKind, resolveTelegramBot, sendTelegram, splitTelegramText, telegramBootstrapCommand,
+  telegramBootstrapReply, telegramChannel, telegramGone, telegramKind, telegramMentions, telegramParentTriggerId,
+  telegramThreadForMessage, telegramTopicThreadId, telegramTrigger, telegramTriggerId, TelegramConfigSchema, type TelegramMessage,
 } from '../src/sources/telegram.ts'
 import {
   processTelegramUpdates, runTelegram, sweepTelegramThreads, telegramRetry, telegramThreadActive, TelegramMalformedError, THREAD_TTL_MS,
@@ -194,6 +194,110 @@ describe('telegram source', () => {
     await expect(sendTelegram(h.context, outbound('hello'), { config: () => TelegramConfigSchema.parse({ tokenEnv: 'MISSING_ENV' }), fetch: fetchImpl }))
       .rejects.toThrow('MISSING_ENV is not set')
     expect(redactTelegram(`bot${TEST_TOKEN} ${TEST_TOKEN}`, TEST_TOKEN)).toBe('bot<redacted> <redacted>')
+  })
+
+  it('recognizes bare /id and /start commands and formats chat, topic and sender ids', () => {
+    const topic = message({ chat: chat(-100123, 'supergroup'), from: user(777), message_id: 12, message_thread_id: 55, text: '/id' })
+    expect(telegramBootstrapCommand(topic, BOT)).toBe('id')
+    expect(telegramBootstrapReply(topic)).toBe('Chat id: -100123\nTopic id: 55\nSender id: 777')
+    expect(telegramBootstrapCommand(message({ text: '/start' }), BOT)).toBe('start')
+    expect(telegramBootstrapCommand(message({ text: '  /ID@dsh_bot  ' }), BOT)).toBe('id')
+    expect(telegramBootstrapCommand(message({ text: '/start@dsh_bot' }), BOT)).toBe('start')
+    expect(telegramBootstrapReply(message())).toBe('Chat id: 1001\nTopic id: none\nSender id: 100')
+    expect(telegramBootstrapCommand(message({ text: '/start payload' }), BOT)).toBeUndefined()
+    expect(telegramBootstrapCommand(message({ text: '/id extra' }), BOT)).toBeUndefined()
+    expect(telegramBootstrapCommand(message({ text: '/id@other_bot' }), BOT)).toBeUndefined()
+    expect(telegramBootstrapCommand(message({ text: 'hello /id' }), BOT)).toBeUndefined()
+    expect(telegramBootstrapCommand(message({ text: undefined, caption: '/id' }), BOT)).toBeUndefined()
+    expect(telegramBootstrapCommand(message({ text: '/id', from: user(999, { is_bot: true }) }), BOT)).toBeUndefined()
+    expect(telegramBootstrapCommand(message({ text: '/id', from: undefined }), BOT)).toBeUndefined()
+  })
+
+  it('answers bare /id and /start through the fake Bot API without creating records', async () => {
+    const h = makeHost()
+    const calls: { url: string; body: Record<string, unknown> }[] = []
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, body: JSON.parse(String(init?.body)) as Record<string, unknown> })
+      return json({ ok: true, result: { message_id: 500 + calls.length } })
+    })
+    const deps = { resolveToken: async () => TEST_TOKEN, fetch: fetchImpl }
+    const updates = [
+      { update_id: 120, message: message({ message_id: 21, chat: chat(-100999, 'supergroup'), from: user(777),
+        message_thread_id: 55, text: '/id' }) },
+      { update_id: 121, message: message({ message_id: 22, chat: chat(888, 'private'), from: user(777), text: '/start' }) },
+    ]
+    expect(await processTelegramUpdates(h.context, updates, BOT, deps)).toEqual({ received: 0, skipped: 0 })
+    expect(calls).toEqual([
+      { url: `https://api.telegram.org/bot${TEST_TOKEN}/sendMessage`,
+        body: { chat_id: '-100999', text: 'Chat id: -100999\nTopic id: 55\nSender id: 777',
+          link_preview_options: { is_disabled: true }, message_thread_id: 55 } },
+      { url: `https://api.telegram.org/bot${TEST_TOKEN}/sendMessage`,
+        body: { chat_id: '888', text: 'Chat id: 888\nTopic id: none\nSender id: 777',
+          link_preview_options: { is_disabled: true } } },
+    ])
+    expect(h.store.get('telegram-offset')).toBe(122)
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(h.store.read.recentTriggers()).toEqual([])
+    expect(h.store.read.recentDecisions()).toEqual([])
+    expect(h.store.tickets.open()).toEqual([])
+    expect(h.store.keys('telegram-thread:')).toEqual([])
+    expect(h.store.db.prepare('SELECT COUNT(*) AS n FROM thread').get()).toEqual({ n: 0 })
+    // A bare command is not a normal message, but /id with arguments is.
+    const ordinary = { update_id: 122, message: message({ message_id: 23, text: '/id extra' }) }
+    expect(await processTelegramUpdates(h.context, [ordinary], BOT, deps)).toEqual({ received: 1, skipped: 0 })
+    expect(h.store.read.recentTriggers()).toHaveLength(1)
+    expect(calls).toHaveLength(2)
+    // A transient reply failure leaves the offset untouched for retry and still creates no Trigger.
+    h.store.set('telegram-offset', 200)
+    const failing = vi.fn(async () => json({ ok: false, error_code: 500, description: 'temporary' }, 500))
+    await expect(processTelegramUpdates(h.context, [{ update_id: 200, message: message({ message_id: 24, text: '/id' }) }], BOT,
+      { resolveToken: async () => TEST_TOKEN, fetch: failing })).rejects.toThrow('temporary')
+    expect(h.store.get('telegram-offset')).toBe(200)
+    expect(h.store.read.recentTriggers()).toHaveLength(1)
+    expect(h.receive).toHaveBeenCalledTimes(1)
+    // A permanent gone error skips the reply and advances the offset so it cannot block the poller.
+    const blocked = vi.fn(async () => json({ ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }, 403))
+    expect(await processTelegramUpdates(h.context, [{ update_id: 201, message: message({ message_id: 25, text: '/id' }) }], BOT,
+      { resolveToken: async () => TEST_TOKEN, fetch: blocked })).toEqual({ received: 0, skipped: 0 })
+    expect(blocked).toHaveBeenCalledTimes(1)
+    expect(h.store.get('telegram-offset')).toBe(202)
+    expect(h.store.read.recentTriggers()).toHaveLength(1)
+    expect(h.receive).toHaveBeenCalledTimes(1)
+    // An unset credential fails without calling the Bot API or advancing the offset.
+    const tokenlessFetch = vi.fn()
+    await expect(processTelegramUpdates(h.context, [{ update_id: 202, message: message({ message_id: 26, text: '/start' }) }], BOT,
+      { resolveToken: async () => undefined, fetch: tokenlessFetch })).rejects.toThrow('TELEGRAM_BOT_TOKEN is not set')
+    expect(tokenlessFetch).not.toHaveBeenCalled()
+    expect(h.store.get('telegram-offset')).toBe(202)
+    expect(h.store.read.recentTriggers()).toHaveLength(1)
+    expect(h.receive).toHaveBeenCalledTimes(1)
+  })
+
+  it('localizes the settings hint that explains how to get Telegram ids', () => {
+    const chats = telegramKind.fields.find(field => field.key === 'chats')!
+    expect(chats.hint?.en).toContain('bare /id or /start')
+    expect(chats.hint?.en).toContain('group or forum topic')
+    expect(chats.hint?.en).toContain('/id@bot_username')
+    expect(chats.hint?.en).toContain('/start@bot_username')
+    expect(chats.hint?.en).toMatch(/chat id.*topic id.*sender id/i)
+    expect(chats.hint?.zh).toContain('单独的 /id 或 /start')
+    expect(chats.hint?.zh).toContain('群或话题')
+    expect(chats.hint?.zh).toContain('/id@bot_username')
+    expect(chats.hint?.zh).toContain('/start@bot_username')
+    expect(chats.hint?.zh).toMatch(/群 id.*话题 id.*发送者 id/)
+    expect(chats.hint?.zh).not.toBe(chats.hint?.en)
+    const allowed = telegramKind.policy!.fields.find(field => field.key === 'allowed')!
+    expect(allowed.hint).toEqual(chats.hint ? expect.objectContaining({ zh: expect.stringContaining('/id'), en: expect.stringContaining('/id') }) : undefined)
+    expect(telegramKind.fields.find(field => field.key === 'bot')?.type).toBe('fact')
+    expect(telegramKind.facts!(testDeployment({ telegram: { id: '999', username: 'dsh_bot' } }))).toEqual({ bot: '@dsh_bot (999)' })
+    // Once getMe resolves the bot, the hint shows the actual username for group commands.
+    const named = createTelegramKind({ botUsername: () => 'dsh_bot' })
+    for (const hint of [named.fields.find(field => field.key === 'chats')?.hint, named.policy?.fields.find(field => field.key === 'allowed')?.hint]) {
+      expect(hint?.en).toContain('/id@dsh_bot')
+      expect(hint?.en).toContain('/start@dsh_bot')
+      expect(hint?.zh).toContain('/id@dsh_bot')
+      expect(hint?.en).not.toContain('bot_username')
+    }
   })
 
   it('ingests updates, skips unsupported messages with valid ids, and never advances past unreadable updates', async () => {
