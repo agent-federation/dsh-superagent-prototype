@@ -701,3 +701,43 @@ it('rewrites a trigger id held only in a thread\'s pending list, whose key does 
   expect(store.threads.get('feishu:oc_2')).toMatchObject({ pending: [minted.id] })
   store.close()
 })
+
+it('renames a legacy GitHub trigger id inside a Feishu-thread decision, whose own thread does not move', () => {
+  const path = join(directory, 'db.sqlite')
+  schema11(path, {
+    kv: { 'settings-version:1': version11(1, { sources: { github: { enabled: true, config: { repository: 'acme/widgets' } } } }) },
+    thread: [{ key: 'github:9', ref: { source: 'github', id: '9' }, createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {} }],
+    decision: [{ id: 'd-feishu', threadKey: 'feishu:oc_1', evalId: 'e', triggerIds: [key('github-issue', '9')], policyVersion: '', at: '', kind: 'ignore' }],
+    trigger: [{ trigger: { id: key('github-issue', '9'), source: 'github', threads: [{ source: 'github', id: '9' }],
+      actor: { source: 'github', id: 'alice' }, human: true, at: '', text: 'Bug', meta: { number: 9, isPr: false, kind: 'issue' } }, at: '', thread: 'github:9' }],
+  })
+  const store = new Store(path)
+  const minted = issueTrigger({ number: 9, title: 'Bug', body: 'Bug', user: { login: 'alice' }, created_at: '', html_url: 'https://github.com/acme/widgets/issues/9' }, 'agent-bot', 'acme/widgets')
+  const decision = store.decisions.get('d-feishu')!
+  // The decision's own thread stays Feishu; its trigger id moves with the renamed trigger.
+  expect(decision).toMatchObject({ threadKey: 'feishu:oc_1', triggerIds: [minted.id] })
+  expect(store.db.prepare("SELECT thread FROM decision WHERE id = 'd-feishu'").get()).toEqual({ thread: 'feishu:oc_1' })
+  store.close()
+})
+
+it('fails closed when a Feishu thread still queues a legacy GitHub thread key, and rolls the upgrade back', () => {
+  const path = join(directory, 'db.sqlite')
+  schema11(path, {
+    kv: { 'settings-version:1': version11(1, { sources: { github: { enabled: true, config: { repository: 'acme/widgets' } } } }) },
+    thread: [{ key: 'feishu:oc_3', ref: { source: 'feishu', id: 'oc_3' }, createdAt: '', subscriptions: [], correlated: [], pending: ['github:99'], meta: {} }],
+  })
+  expect(() => new Store(path)).toThrow(/feishu:oc_3 still queues a legacy GitHub trigger id/)
+  const db = new DatabaseSync(path)
+  expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '11' })
+  expect(JSON.parse(String(db.prepare("SELECT value FROM thread WHERE key='feishu:oc_3'").get()!.value))).toMatchObject({ pending: ['github:99'] })
+  db.close()
+})
+
+it('fails closed when a Feishu thread queues a trigger id the database does not hold, and rolls the upgrade back', () => {
+  const path = join(directory, 'db.sqlite')
+  schema11(path, {
+    thread: [{ key: 'feishu:oc_4', ref: { source: 'feishu', id: 'oc_4' }, createdAt: '', subscriptions: [], correlated: [], pending: ['missing-trigger'], meta: {} }],
+  })
+  expect(() => new Store(path)).toThrow(/feishu:oc_4 queues trigger missing-trigger, which the database does not hold/)
+  expect(new DatabaseSync(path).prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '11' })
+})

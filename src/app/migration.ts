@@ -838,19 +838,23 @@ function qualifyTriggerThreadColumn(store: Store, resolved: Map<string, string>)
     if (qualified) store.db.prepare('UPDATE trigger_thread SET thread = ? WHERE thread = ?').run(qualified, String(row.thread))
   }
 }
-/** Qualifies decisions: the `thread` column, the value's `threadKey`, and the value's trigger ids. */
+/**
+ * Qualifies decisions: the `thread` column and the value's `threadKey` through the resolved thread keys, and the value's
+ * trigger ids through the renumbering. Every decision is inspected: a Feishu-thread decision can reference a renumbered
+ * GitHub trigger without its own thread moving.
+ */
 function qualifyDecisions(store: Store, resolved: Map<string, string>, renumbered: Map<string, string>): void {
   const remap = (id: unknown): unknown => {
     const qualified = typeof id === 'string' ? renumbered.get(id) : undefined
     return qualified ?? id
   }
-  for (const row of store.db.prepare("SELECT id, thread, value FROM decision WHERE GLOB('github:[0-9]*', thread)").all()) {
-    const qualified = resolved.get(String(row.thread))
-    if (!qualified) continue
+  for (const row of store.db.prepare('SELECT id, thread, value FROM decision').all()) {
     const decision = JSON.parse(String(row.value)) as Stored
-    const value = { ...decision, threadKey: qualified,
-      triggerIds: Array.isArray(decision.triggerIds) ? (decision.triggerIds as unknown[]).map(remap) : decision.triggerIds }
-    store.db.prepare('UPDATE decision SET thread = ?, value = ? WHERE id = ?').run(qualified, JSON.stringify(value), String(row.id))
+    const thread = resolved.get(String(row.thread)) ?? String(row.thread)
+    const triggerIds = Array.isArray(decision.triggerIds) ? (decision.triggerIds as unknown[]).map(remap) : decision.triggerIds
+    if (thread === String(row.thread) && !(Array.isArray(decision.triggerIds) && moved(decision.triggerIds, triggerIds as unknown[]))) continue
+    const value = { ...decision, threadKey: thread, triggerIds }
+    store.db.prepare('UPDATE decision SET thread = ?, value = ? WHERE id = ?').run(thread, JSON.stringify(value), String(row.id))
   }
 }
 /** Qualifies tickets: follows, channels, the origin's trigger ids, and the trigger ids of trigger inputs. */
@@ -932,8 +936,8 @@ function assertNoLegacyRows(store: Store): void {
 /** Throws when a GitHub Thread still holds a bare-number reference, a legacy correlated key, or a pending id without a row. */
 function assertQualifiedThreads(store: Store): void {
   for (const thread of store.threads.list()) {
-    if (thread.ref.source !== 'github' || thread.ref.id.startsWith('ci:')) continue
-    if (!parseGithubThread(thread.ref.id)) throw new Error(`thread ${thread.key} still holds a bare-number GitHub reference`)
+    // The nested-reference invariants hold for every Thread, whatever its source: a Feishu thread can hold the same legacy
+    // references a GitHub thread can. The ref-id format is the GitHub-specific check.
     if (thread.correlated.some(ref => LEGACY_REF.test(ref))) throw new Error(`thread ${thread.key} still correlates a legacy GitHub thread`)
     if (thread.pending.some(ref => LEGACY_REF.test(ref))) throw new Error(`thread ${thread.key} still queues a legacy GitHub trigger id`)
     // A pending id the trigger table does not hold means a renamed id was missed; triggers are never pruned, so every
@@ -941,6 +945,8 @@ function assertQualifiedThreads(store: Store): void {
     for (const id of thread.pending)
       if (!store.db.prepare('SELECT id FROM trigger WHERE id=?').get(id))
         throw new Error(`thread ${thread.key} queues trigger ${id}, which the database does not hold`)
+    if (thread.ref.source !== 'github' || thread.ref.id.startsWith('ci:')) continue
+    if (!parseGithubThread(thread.ref.id)) throw new Error(`thread ${thread.key} still holds a bare-number GitHub reference`)
   }
 }
 /** Throws when a GitHub trigger still carries the id its bare-number reference hashes to. */
