@@ -283,7 +283,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 - Executor tools bind reported pull requests with `readPull` and `claimPull`, using the GitHub context exposed by Runtime.
 - MasterAssessor reads repository files with `readRepositoryPath`.
 - Sessions and Prompts register built-in skills only for GitHub and Feishu. Migration converts their schema-10 records.
-- Setup probes only GitHub and Feishu account fields (`SETUP_FIELDS`). Only those Sources receive account setup problems through `SourceContext.problem`.
+- Setup probes GitHub and Feishu account fields, and resolves Telegram bot identity when a Telegram credential resolves. Only GitHub and Feishu receive account setup problems through `SourceContext.problem`; a failed Telegram probe is logged without the token, and a missing credential or unresolved identity is reported through Source health.
 
 
 ## Modules

@@ -4,7 +4,7 @@
 >
 > We have adapted it for publication, so it is not identical to our internal version or the implementation described in *Exploring Super-agent Design: Towards a More Autonomous Agent System*. Some designs discussed in the article are directions for future development and are not implemented in this prototype.
 
-dsh-superagent is a proactive coding agent for one GitHub repository, packaged as a bundle for [DeepSeek Harness](https://www.deepseek.com/en/harness/). It listens to GitHub and, optionally, Feishu. When someone allowed asks the agent for work, it opens a work item, works on it in its own agent session and directory, and answers in the original conversation, for example with a pull request. A web panel shows what needs a person.
+dsh-superagent is a proactive coding agent for one GitHub repository, packaged as a bundle for [DeepSeek Harness](https://www.deepseek.com/en/harness/). It listens to GitHub and, optionally, Feishu; the bundle also includes a text-only Telegram Source (Slice 1), disabled by default. When someone allowed asks the agent for work, it opens a work item, works on it in its own agent session and directory, and answers in the original conversation, for example with a pull request. A web panel shows what needs a person.
 
 It is also a way of working with an agent: **take as little human attention as possible, and give as much value as possible.** An agent that can act for a whole team can also waste a whole team's attention, so it acts only when asked or when a rule the team wrote allows it, and speaks only when someone must act or can use a result. [docs/000-philosophy.md](docs/000-philosophy.md) explains the principle and what it asks of the operator.
 
@@ -31,7 +31,8 @@ Read the numbered documents in order; each builds only on the ones before it.
 - [008 Cookbook](docs/008-cookbook.md): adding a Source
 - [009 Organization scope](docs/009-organization-scope.md): watching an organization instead of one repository
 - [010 Management API](docs/010-management-api.md): the loopback management API boundary
-- [011 Telegram Source](docs/011-telegram-source.md): proposed RFC for Telegram intake and the agent-federation maintainer flow
+- [011 Telegram Source](docs/011-telegram-source.md): proposed RFC for Telegram intake and the agent-federation maintainer flow; text-only Slice 1 implemented, runtime credential gate unverified
+- [012 Federation boundary baseline](docs/012-federation-boundary.md): current DSH mapping, enforcement limits, credential/isolation gaps and the constrained pilot baseline
 
 ## Development
 
