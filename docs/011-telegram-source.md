@@ -98,10 +98,17 @@ directMessages: boolean          # default true
 pollTimeoutSeconds: number       # advanced, default 25 (Bot API long-poll timeout)
 ```
 
-- `chatId` is Telegram's numeric chat id (groups are negative, forum supergroups are
-  `-100…`). Unlike Feishu, the Bot API has no endpoint to list all chats the bot is in, so
-  the setup form cannot offer a full chooser; a small `/id` bootstrap reply or a one-off
-  operator probe can reveal ids. Chat labels can be refreshed with `getChat`.
+- `chatId` is Telegram's numeric chat id, stored as a decimal string (groups are negative,
+  forum supergroups are `-100…`). Unlike Feishu, the Bot API has no endpoint to list all
+  chats the bot is in, so the setup form cannot offer a full chooser; a small `/id`
+  bootstrap reply or a one-off operator probe can reveal ids. Chat labels can be refreshed
+  with `getChat`.
+- **ID serialization:** all Telegram ids (chat id, message id, user id, topic id) are
+  stored as decimal strings throughout the domain, matching `ActorRef.id: string`,
+  `Channel.address: Record<string, string>`, `AllowedSchema`'s string `id`, and the shared
+  policy/authorization gates. Only the Bot API boundary parses them to/from JSON numbers
+  (or passes `chat_id` as a string, which the Bot API accepts). Negative group chat ids
+  keep their leading `-`.
 - **Credentials:** settings store only the reference name, never the token. The host
   resolves the secret; worker shells never receive it. The exact credential seam is an open
   question below.
@@ -129,8 +136,8 @@ Telegram message ids are unique only within a chat, so all ids include `chatId`.
   Thread root (and Trigger id when one exists), so replies to bot messages resolve to the
   right Thread. Bounds/retention are specified before implementation.
 - `Trigger.meta` carries `chatId`, `messageId`, `direct`, `mentioned`, optional
-  `threadId`/`topicId`, and `replyToMessageId`. `Channel.address` carries `chatId`,
-  `messageId` and optional `topicId`.
+  `threadId`/`topicId`, and `replyToMessageId`, with all ids serialized as decimal strings.
+  `Channel.address` carries `chatId`, `messageId` and optional `topicId`, also as strings.
 - Replies use `reply_parameters.message_id` with `allow_sending_without_reply` where
   appropriate, and `message_thread_id` for forum topics. If the originating message was
   deleted, the reply still goes to the chat/topic instead of failing permanently.
@@ -158,8 +165,9 @@ Mirror Feishu's scope shape:
 | Unlisted chat, `otherChats: 'mentions'` | listened for addressed messages, `observed: false` | `other` |
 | Unlisted chat, `otherChats: 'none'` | filtered `chat_not_allowed` | — |
 
-- Policy `allowed` lists numeric Telegram user ids (immutable) plus optional display names.
-  Usernames are mutable and never used for authorization.
+- Policy `allowed` lists Telegram numeric user ids as decimal strings (immutable) plus
+  optional display names; `ActorRef.id` is the same decimal string. Usernames are mutable
+  and never used for authorization.
 - A message from an allowed user is `addressed: 'direct'` in a DM, or `'mention'` in a group
   when it contains a Telegram `mention`/`text_mention` entity for the bot, or replies to a
   message sent by the bot. That makes an explicit request and can stop a Ticket under the
@@ -184,9 +192,12 @@ Mirror Feishu's scope shape:
 - Updates are serialized in order within the poller. Invalid updates are logged/reported
   without wedging the offset forever unless they are structurally unreadable; bounded
   diagnostics avoid leaking message text.
-- Health entries: `telegram` (tokens/probe, poller ready/error, 409, getMe identity) and
-  optional `history`/poller details consistent with existing Source conventions. No error
-  entry for routine `getUpdates` timeouts.
+- Health entries: `telegram` only (tokens/probe, poller ready/error, 409, getMe identity,
+  poller details). Do **not** declare a bare `history` entry: health names are globally
+  unique across registered Sources and Feishu already claims `history`. Slice 1 has no
+  history backfill; if a later local-cache health entry is added, use a unique
+  kind-prefixed name such as `telegram:history`. No error entry for routine `getUpdates`
+  timeouts.
 - No `getUpdates` call from any other plugin/profile with the same token.
 
 ### Outbound Channel
@@ -338,8 +349,10 @@ Design constraints for any later phase:
   - `telegram:offset` — next `update_id`;
   - `telegram:message-thread` (bounded) — `chatId:messageId -> thread root / trigger id`
     for received and sent messages;
-  - `telegram:chat-labels` — refreshed chat names (if enabled);
   - optional bounded thread-message cache only if `threadContext` is added later.
+- Chat display names reuse the existing shared `KV.sources.labels('telegram')` family
+  (`source-labels:telegram` in `src/kv.ts`), the same mechanism Feishu uses; do not add a
+  separate `telegram:chat-labels` family.
 - `Trigger.meta` and `Channel.address` are JSON fields; no SQL schema migration is
   expected for the text-only slice.
 - Outbound attachments later may add an optional typed field to stored `OutboundMessage`
@@ -374,7 +387,8 @@ Each slice should be independently reviewable and merged only with tests.
 Acceptance criteria:
 
 - Allowed DM, listed group mention/topic message and `otherChats: mentions` produce a
-  Trigger with stable id, numeric actor id, correct Thread key and Channel address.
+  Trigger with stable id, decimal-string actor id, correct Thread key and Channel address
+  (all address values strings).
 - Out-of-scope chats/direct messages are filtered with a recorded reason; no Thread is
   created.
 - Policy: allowed sender mention/DM is explicit; unlisted sender cannot originate work
@@ -441,8 +455,8 @@ Acceptance criteria:
 
 - Does every new concept map to the existing domain (`Trigger`, `Thread`, `Channel`,
   `Policy`, `Outbox`) without adding a parallel authorization path?
-- Are numeric Telegram ids used for identity, and are group/forwarded/bot messages treated
-  as untrusted data?
+- Are Telegram numeric ids serialized as decimal strings everywhere the core types require
+  strings, and are group/forwarded/bot messages treated as untrusted data?
 - Does the design preserve `accept / attach / ignore / stop` and Worker-owned work, without
   letting the orchestrator become a direct chat agent?
 - Are crash/redelivery, 409 polling conflicts, missing reply targets, rate limits, 4096
