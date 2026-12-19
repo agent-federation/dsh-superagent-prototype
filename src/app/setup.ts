@@ -1,7 +1,10 @@
 /** Probes repository and account CLIs, configures the worker execution environment and command shims, and tracks setup readiness. */
 import type { Context } from '@deepseek-ai/cordis'
+import { credentialRef, resolveCredentialRef } from '@deepseek-ai/dsh-credentials'
 import { UserError } from '../core/index.ts'
 import { SETUP_FIELDS, resolveDeployment, resolveFeishuBot, workerProbe, type Deployment, type Machine } from '../deployment.ts'
+import { resolveTelegramBot } from '../sources/telegram-api.ts'
+import { TelegramConfigSchema, type TelegramBot } from '../sources/telegram-config.ts'
 import { agentVariables, applyEnvironment, verifyEnvironment, withoutDirectory, workerBin, writeEnvironment } from '../infra/environment.ts'
 import type { Settings, SettingsBlock } from '../policy.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
@@ -61,6 +64,7 @@ export class Setup {
   async checkAccounts(block: SettingsBlock, settings: Settings): Promise<void> {
     const { machine } = this.host
     const check = block === 'source:feishu' ? resolveFeishuBot(machine, settings.sources.feishu?.config, this.probe())
+      : block === 'source:telegram' ? Promise.resolve()
       : resolveDeployment(machine, settings.sources.github?.config, this.probe())
     await check.catch((error: unknown) => { if (!(error instanceof SetupError) || error.place === block.slice(7)) throw error })
   }
@@ -83,7 +87,21 @@ export class Setup {
       context.logger.warn('dsh-superagent leaves Feishu out: %s', error.message)
       return undefined
     })
-    const resolved = { ...deployment, ...(feishu ? { feishu } : {}) }
+    const storedTelegram = settings.sources.telegram
+    let telegram: TelegramBot | undefined
+    if (storedTelegram?.enabled) {
+      const config = TelegramConfigSchema.safeParse(storedTelegram.config)
+      if (config.success) {
+        telegram = await resolveTelegramBot(config.data,
+          ref => resolveCredentialRef(context, credentialRef(ref)),
+          { fetch: (input, init) => fetch(input, init), signal: lifetime, timeoutMs: 10_000 })
+          .catch((error: unknown) => {
+            context.logger.warn('dsh-superagent leaves Telegram bot identity unresolved: %s', error instanceof Error ? error.message : String(error))
+            return undefined
+          })
+      }
+    }
+    const resolved = { ...deployment, ...(feishu ? { feishu } : {}), ...(telegram ? { telegram } : {}) }
     const machineProblem = (error: unknown): never => {
       if (error instanceof SetupError) throw error
       throw new SetupError('environmentFailed', { output: error instanceof Error ? error.message : String(error) })

@@ -13,6 +13,7 @@ export const HEALTH_TEXT = {
   sourceOff: 'Off',
   feishuCliUnset: 'The Source is on, and its bot lark-cli is not set',
   feishuBotMissing: 'Waiting for the Feishu bot',
+  telegramCredentialUnset: 'The Telegram Source is on, and its bot credential {ref} is not set',
   pollFailures: '{count} consecutive failed polls; last: {error}',
   rateLimit: 'GitHub rate limit exceeded: {error}',
 } as const

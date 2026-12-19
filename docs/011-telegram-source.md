@@ -1,6 +1,6 @@
 # 011 Telegram Source (RFC)
 
-Status: **Proposed — design only; no implementation in this change.**
+Status: **Proposed design; Slice 1 (text-only Telegram Source) is implemented in this repository pending review. Slices 2–5 remain proposed.**
 
 This document designs Telegram as a first-class Source and Channel for dsh-superagent, and
 sets the boundary for using one deployment as the maintainer of an
@@ -163,18 +163,19 @@ Telegram message ids are unique only within a chat, so all ids include `chatId`.
     to every earlier Ticket.
   - **Group without topics:** same reply-chain rule, resolved through the stored
     `message_id -> root` map. A reply to the bot's result stays on that Ticket's Thread.
-- The Source keeps a bounded KV map, `chatId:messageId -> { root, threadKey, triggerId? }`,
-  for received and sent Telegram messages, so replies to bot messages resolve to the right
-  Thread. Retention and eviction are **binding**:
+- The Source keeps a bounded KV **family** (one row per message, not one large JSON map),
+  `telegram-thread:<chatId>:<messageId> -> { threadId, triggerId?, at }`, for received
+  and sent Telegram messages, so replies to bot messages resolve to the right Thread without
+  rewriting all mappings on every message. Retention and eviction are **binding**:
   - **Protected entries:** an entry is never evicted while its derived Thread has any
     non-ended Ticket subscribed to or following it (checked through
     `ctx.threads.get(threadKey)` plus `ctx.tickets.get(ticketId)`), or while that Thread has
     pending or evaluating Triggers. Protected entries also ignore the TTL.
   - **Inactive entries:** retain for a default TTL of 30 days, and cap the family at a
     default of 50,000 entries per Source (advanced config/constants). A sweep at startup
-    and periodically in bounded batches removes expired entries and then the oldest inactive
-    entries over the cap, in a transaction; if every entry is protected, it evicts nothing
-    and reports the growth in the poller/health detail rather than breaking active Threads.
+    and hourly removes expired rows and then the oldest inactive rows over the cap, deleting
+    individual rows in a transaction; if every entry is protected, it evicts nothing and
+    reports the growth in the poller/health detail rather than breaking active Threads.
   - **After Ticket end:** entries stay until the normal TTL/cap sweep, so a follow-up
     within retention still reaches the ended Ticket and can resume it. Once evicted, a reply
     to the old bot message is a miss.
@@ -420,8 +421,8 @@ Design constraints for any later phase:
   like Feishu.
 - New `KV` families (must be registered in `src/kv.ts`; tests enforce no bare key literals):
   - `telegram:offset` — next `update_id`;
-  - `telegram:message-thread` (bounded) — `chatId:messageId -> thread root / trigger id`
-    for received and sent messages;
+  - `telegram-thread:<chatId>:<messageId>` family (bounded) — one row per received or sent
+    message with its `threadId`, optional `triggerId` and timestamp;
   - optional bounded thread-message cache only if `threadContext` is added later.
 - Chat display names reuse the existing shared `KV.sources.labels('telegram')` family
   (`source-labels:telegram` in `src/kv.ts`), the same mechanism Feishu uses; do not add a

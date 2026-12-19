@@ -64,8 +64,14 @@ export class Commands {
    * @param scope - the repository this view targets; present on views built by `at`.
    */
   constructor(private readonly resolved: () => Deployment, private readonly environment: Record<string, string | undefined>,
-    private readonly signal: AbortSignal, scope?: string) {
+    private readonly signal: AbortSignal, scope?: string,
+    private readonly resolveCredential: (ref: string) => Promise<string | undefined> = async () => undefined) {
     this.scope = scope
+  }
+  /** Resolves a credential reference through the host's credential seam (DSH credentials or its launch fallback). */
+  async credential(ref: string): Promise<string | undefined> {
+    const value = await this.resolveCredential(ref)
+    return value && value.length > 0 ? value : undefined
   }
   get deployment(): Deployment { return this.resolved() }
   /** The repository this view targets: a scoped view's repository, or the deployment's own. */
@@ -88,10 +94,10 @@ export class Commands {
     if (!this.watched(repository)) throw new Error(`GitHub ${repository} is outside this deployment's scope`)
     if (!this.scope && !this.deployment.organization) return this
     if (this.scope?.toLowerCase() === repository.toLowerCase()) return this
-    return new Commands(this.resolved, this.environment, this.signal, repository)
+    return new Commands(this.resolved, this.environment, this.signal, repository, this.resolveCredential)
   }
   withSignal(signal?: AbortSignal): Commands {
-    return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal]), this.scope) : this
+    return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal]), this.scope, this.resolveCredential) : this
   }
   async run(program: string, args: string[], cwd?: string): Promise<string> {
     try {
