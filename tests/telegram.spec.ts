@@ -263,6 +263,25 @@ describe('telegram source', () => {
       .toBe('1001:10')
   })
 
+  it('sweeps many mappings with one Ticket snapshot and one Thread lookup per distinct Thread', () => {
+    const h = makeHost()
+    const now = Date.parse('2026-12-19T00:00:00.000Z')
+    const fresh = new Date(now - 1000).toISOString()
+    const activeThread = '1001:topic:55'
+    h.store.threads.save({ key: 'telegram:1001:topic:55', ref: { source: 'telegram', id: activeThread }, createdAt: fresh,
+      subscriptions: [], correlated: [], pending: ['trigger-pending'], meta: {} })
+    for (let i = 0; i < 200; i++) {
+      const threadId = i < 50 ? activeThread : i % 2 === 0 ? '1001:inactive-a' : '1001:inactive-b'
+      h.store.set(`telegram-thread:1001:${i}`, { threadId, at: fresh })
+    }
+    const openSpy = vi.spyOn(h.context.tickets, 'open')
+    const threadSpy = vi.spyOn(h.context.threads, 'get')
+    const result = sweepTelegramThreads(h.context, now, 1000)
+    expect(result).toEqual({ removed: 0, kept: 200, protected: 50 })
+    expect(openSpy).toHaveBeenCalledTimes(1)
+    expect(threadSpy).toHaveBeenCalledTimes(3)
+  })
+
   it('polls Telegram, reports health, persists the offset and avoids leaking the token in health', async () => {
     const h = makeHost()
     const controller = new AbortController()

@@ -49,13 +49,36 @@ export function telegramThreadActive(ctx: SourceContext, threadId: string): bool
 export function sweepTelegramThreads(ctx: SourceContext, now = Date.now(), cap = THREAD_CAP): { removed: number; kept: number; protected: number } {
   const keys = ctx.state.keys(KV.telegram.thread)
   if (!keys.length) return { removed: 0, kept: 0, protected: 0 }
-  const candidates: { key: typeof keys[number]; entry: TelegramThreadEntry }[] = []
-  const expired: typeof keys = []
-  let protectedCount = 0
+  // One snapshot of open Tickets and one state read per distinct Thread keeps the sweep O(rows + Threads), not O(rows × Tickets).
+  const entries: { key: typeof keys[number]; entry: TelegramThreadEntry }[] = []
+  const threadIds = new Set<string>()
   for (const key of keys) {
     const entry = ctx.state.get(key)
     if (!entry) continue
-    if (telegramThreadActive(ctx, entry.threadId)) { protectedCount += 1; continue }
+    entries.push({ key, entry })
+    threadIds.add(entry.threadId)
+  }
+  const openTickets = ctx.tickets.open()
+  const openIds = new Set(openTickets.map(ticket => ticket.id))
+  const protectedThreads = new Set<string>()
+  const protectKey = (thread: string) => {
+    if (thread.startsWith(`${SOURCE}:`)) protectedThreads.add(thread.slice(SOURCE.length + 1))
+  }
+  for (const ticket of openTickets) {
+    for (const channel of ticket.channels) protectKey(channel.thread)
+    for (const follow of ticket.follows ?? []) protectKey(follow.thread)
+  }
+  for (const threadId of threadIds) {
+    if (protectedThreads.has(threadId)) continue
+    const thread = ctx.threads.get(telegramThreadKey(threadId))
+    if (thread && (thread.pending.length > 0 || thread.evaluating !== undefined
+      || thread.subscriptions.some(id => openIds.has(id)))) protectedThreads.add(threadId)
+  }
+  const candidates: { key: typeof keys[number]; entry: TelegramThreadEntry }[] = []
+  const expired: typeof keys = []
+  let protectedCount = 0
+  for (const { key, entry } of entries) {
+    if (protectedThreads.has(entry.threadId)) { protectedCount += 1; continue }
     const at = Date.parse(entry.at)
     if (!Number.isFinite(at) || now - at > THREAD_TTL_MS) { expired.push(key); continue }
     candidates.push({ key, entry })
