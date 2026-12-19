@@ -112,10 +112,25 @@ async function sourcePage(read: Read, source: string, fetch: () => Promise<unkno
 const THREAD_DECISIONS = 5
 const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trigger.actor.id, human: trigger.human, at: trigger.at,
   preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}` })
+/** Read the whole Session history, paging back from the newest page at one fixed cut so later events cannot shift it. */
 async function transcript(host: ResourceHost, ticketId: string, signal?: AbortSignal) {
+  const address = { kind: 'session', sessionId: workerSessionId(ticketId) as SessionId } as const
   const abort = signal ?? new AbortController().signal
-  const page = await host.context.sessionController.events({ address: { kind: 'session', sessionId: workerSessionId(ticketId) as SessionId } }, abort)
-  return (page?.records ?? []).map(record => record.event) as unknown as SessionEvent[]
+  const pages = []
+  let page = await host.context.sessionController.events({ address }, abort)
+  // The first page's cursor is the inclusive history cut every older page is read at.
+  const throughSeq = page.cursor
+  pages.push(page)
+  while (page.hasMore) {
+    const oldest = page.records[0]?.event.seq
+    if (oldest === undefined) break
+    const older = await host.context.sessionController.events({ address, throughSeq, beforeSeq: oldest }, abort)
+    // A page that claims more without returning anything would loop forever.
+    if (older.records.length === 0 && older.hasMore) break
+    pages.push(older)
+    page = older
+  }
+  return pages.reverse().flatMap(item => item.records).map(record => record.event) as unknown as SessionEvent[]
 }
 
 const ROUTES: readonly Route[] = [

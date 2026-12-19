@@ -231,6 +231,9 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const port = ctx.webServer.port
   if (port === undefined) throw new Error('Orchestrator management requires a TCP Web server port')
+  // DSH 0.3.0 requires authentication on WebServer routes by default. This route keeps its own origin
+  // boundary instead (loopback bind, Host, orchestrator header and Origin in sameOrigin); that boundary is
+  // not authentication: see docs/010-management-api.md for the accepted local-process threat model.
   const table = routes(runtime)
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', auth: 'anonymous', handler: async (req, res) => {

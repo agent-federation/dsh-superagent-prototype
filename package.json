@@ -51,7 +51,7 @@
     "check": "pnpm typecheck && pnpm test && pnpm build"
   },
   "engines": {
-    "node": "^22.19.0 || >=24.0.0",
+    "node": "^24.22.3 || >=26.13.1",
     "dsh": "^0.3.0-rc.4"
   },
   "packageManager": "pnpm@11.7.0",
