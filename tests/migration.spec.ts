@@ -662,3 +662,42 @@ it('renames legacy-format trigger ids so a re-delivered Issue deduplicates again
   expect(store.db.prepare("SELECT id FROM trigger_thread WHERE thread = 'github:acme/widgets#9'").get()).toEqual({ id: minted.id })
   store.close()
 })
+
+it('rewrites a legacy GitHub reference held only in a Feishu thread\'s correlated list, whose key does not change', () => {
+  const path = join(directory, 'db.sqlite')
+  schema11(path, {
+    kv: { 'settings-version:1': version11(1, { sources: { github: { enabled: true, config: { repository: 'acme/widgets' } } } }) },
+    thread: [
+      // The GitHub thread itself: no URL evidence, so it resolves through the configured repository.
+      { key: 'github:99', ref: { source: 'github', id: '99' }, createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {} },
+      // The parent Feishu thread keeps its key; only its correlated list moves.
+      { key: 'feishu:oc_1', ref: { source: 'feishu', id: 'oc_1' }, createdAt: '', subscriptions: [], correlated: ['github:99'], pending: [], meta: {} },
+    ],
+  })
+  const store = new Store(path)
+  expect(store.threads.get('github:acme/widgets#99')).toBeDefined()
+  expect(store.threads.get('github:99')).toBeUndefined()
+  expect(store.threads.get('feishu:oc_1')).toMatchObject({ correlated: ['github:acme/widgets#99'] })
+  store.close()
+})
+
+it('rewrites a trigger id held only in a thread\'s pending list, whose key does not change', () => {
+  const path = join(directory, 'db.sqlite')
+  schema11(path, {
+    kv: { 'settings-version:1': version11(1, { sources: { github: { enabled: true, config: { repository: 'acme/widgets' } } } }) },
+    thread: [
+      { key: 'github:9', ref: { source: 'github', id: '9' }, createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {} },
+      // The parent Feishu thread queues the GitHub trigger; its key stays, its pending list moves.
+      { key: 'feishu:oc_2', ref: { source: 'feishu', id: 'oc_2' }, createdAt: '', subscriptions: [], correlated: [],
+        pending: [key('github-issue', '9')], meta: {} },
+    ],
+    trigger: [{ trigger: { id: key('github-issue', '9'), source: 'github', threads: [{ source: 'github', id: '9' }],
+      actor: { source: 'github', id: 'alice' }, human: true, at: '2026-09-01T00:00:00Z', text: 'Bug', meta: { number: 9, isPr: false, kind: 'issue' } },
+      at: '2026-09-01T00:00:00Z', thread: 'github:9' }],
+  })
+  const store = new Store(path)
+  const minted = issueTrigger({ number: 9, title: 'Bug', body: 'Bug', user: { login: 'alice' }, created_at: '2026-09-01T00:00:00Z',
+    html_url: 'https://github.com/acme/widgets/issues/9' }, 'agent-bot', 'acme/widgets')
+  expect(store.threads.get('feishu:oc_2')).toMatchObject({ pending: [minted.id] })
+  store.close()
+})

@@ -623,23 +623,27 @@ const urlRepository = (url: unknown): string | undefined => {
   const match = typeof url === 'string' && /^https:\/\/github\.com\/([^/]+)\/([^/]+)\//i.exec(url)
   return match ? `${match[1]}/${match[2]}` : undefined
 }
-/**
- * Qualifies every legacy bare-number GitHub thread reference (`github:12`) with its repository (`github:owner/name#12`):
- * before schema 12, thread identity was scoped by the deployment's single repository, and Issue/PR numbers are only unique
- * within one repository. Provenance comes from stored `github.com` URLs (thread and trigger pages, channel addresses); when a
- * reference carries no URL evidence, it resolves only if exactly one repository was ever configured (the settings history
- * plus the repository configured now). References with conflicting evidence, none, or several historical repositories fail
- * the migration: nothing is silently assigned. The rewrite and its invariant check run in the migration's transaction, so
- * any leftover reference aborts the whole upgrade and the database stays at its previous schema, unchanged.
- */
-export function migrateTo12(store: Store): void {
-  const legacyRefs = new Map<string, string[]>()
-  const evidence = new Map<string, Map<string, Set<string>>>()
+/** Everything the provenance resolution works from: what was seen where, and what it resolved to. */
+interface Provenance {
+  /** Legacy thread keys (`github:<n>`) and where each was seen, for the failure message. */
+  refs: Map<string, string[]>
+  /** Legacy thread key -> the repositories stored URLs claim for it, each with where the claim was found. */
+  evidence: Map<string, Map<string, Set<string>>>
+  /** Repositories the settings history and the current configuration name; the only fallback candidates. */
+  candidates: Set<string>
+  /** Legacy thread key -> qualified thread key. */
+  resolved: Map<string, string>
+  /** Legacy trigger id -> the id the qualified format computes for the same trigger. */
+  renumbered: Map<string, string>
+}
+/** Collects every legacy reference and each stored URL that claims a repository for it, across the full inventory. */
+function collectReferences(store: Store, provenance: Provenance): void {
+  const { refs, evidence } = provenance
   const notice = (ref: unknown, where: string): void => {
     if (typeof ref !== 'string' || !LEGACY_REF.test(ref)) return
-    const seen = legacyRefs.get(ref) ?? []
+    const seen = refs.get(ref) ?? []
     seen.push(where)
-    legacyRefs.set(ref, seen)
+    refs.set(ref, seen)
   }
   const see = (ref: unknown, url: unknown, where: string): void => {
     notice(ref, where)
@@ -651,9 +655,7 @@ export function migrateTo12(store: Store): void {
     per.set(repository, found)
     evidence.set(ref, per)
   }
-  // Evidence and references, from every record the inventory in docs/009 names.
   for (const thread of store.threads.list()) {
-    notice(thread.key, `thread ${thread.key}`)
     if (LEGACY_REF.test(thread.key)) see(thread.key, thread.meta.url, `thread ${thread.key}`)
     for (const correlated of thread.correlated) notice(correlated, `thread ${thread.key} (correlated)`)
   }
@@ -680,72 +682,88 @@ export function migrateTo12(store: Store): void {
   for (const name of store.keys(KV.github.cursor.prefix)) notice(`github:${name.slice(KV.github.cursor.prefix.length)}`, `cursor ${name}`)
   for (const name of store.keys(KV.github.ci.prefix)) notice(`github:${name.slice(KV.github.ci.prefix.length)}`, `ci state ${name}`)
   for (const ref of Object.keys(store.get(KV.github.retries) ?? {})) notice(`github:${ref}`, 'the notification retry map')
-  // Provenance: resolve each reference, or fail closed listing every unresolvable one.
-  const history = new Set<string>()
+}
+/**
+ * Resolves every legacy reference, or throws listing each unresolvable one: stored URLs must agree, and a reference without
+ * evidence resolves only when exactly one repository was ever configured. Nothing is silently assigned.
+ */
+function resolveProvenance(store: Store, provenance: Provenance): void {
+  const { refs, evidence, candidates, resolved } = provenance
   for (const name of store.keys('settings-version:')) {
     const settings = store.get<{ settings?: { sources?: { github?: { config?: { repository?: unknown } } } } }>(name)?.settings
-    const config = settings?.sources?.github?.config
-    if (typeof config?.repository === 'string' && config.repository) history.add(config.repository)
+    const repository = settings?.sources?.github?.config?.repository
+    if (typeof repository === 'string' && repository) candidates.add(repository)
   }
   const now = (store.settings().sources.github?.config as Stored | undefined)?.repository
-  if (typeof now === 'string' && now) history.add(now)
-  const resolved = new Map<string, string>()
+  if (typeof now === 'string' && now) candidates.add(now)
   const failures: string[] = []
-  for (const [ref, where] of legacyRefs) {
-    const repos = [...(evidence.get(ref) ?? new Map<string, Set<string>>()).keys()].sort()
+  for (const [ref, where] of refs) {
+    const repos = [...(evidence.get(ref) ?? new Map<string, Set<string>>()).keys()].sort((a, b) => a.localeCompare(b))
     const number = ref.slice('github:'.length)
     if (repos.length === 1) { resolved.set(ref, `github:${repos[0]}#${number}`); continue }
     if (repos.length > 1) { failures.push(`${where.join(', ')}: ${ref} is claimed by ${repos.join(' and ')}`); continue }
-    if (history.size === 1) { resolved.set(ref, `github:${[...history][0]}#${number}`); continue }
-    failures.push(history.size === 0
-      ? `${where.join(', ')}: ${ref} has no repository evidence and no repository was configured`
-      : `${where.join(', ')}: ${ref} has no repository evidence and ${history.size} repositories were configured (${[...history].sort().join(', ')})`)
+    if (candidates.size === 1) { resolved.set(ref, `github:${[...candidates][0]}#${number}`); continue }
+    failures.push(`${where.join(', ')}: ${ref} has no repository evidence and ${
+      candidates.size === 0 ? 'no repository was configured' : `${candidates.size} repositories were configured (${[...candidates].sort((a, b) => a.localeCompare(b)).join(', ')})`}`)
   }
-  if (failures.length) throw new Error(`legacy GitHub thread references cannot be resolved to a repository; resolve them or start a new state directory: ${failures.join('; ')}`)
-  // Trigger primary keys that hash a bare-number reference are recomputed so a re-delivered event deduplicates against its
-  // legacy trigger (docs/009); every reference to the old id moves with it. Comment triggers keep their URL-derived ids,
-  // which the migration never changes, and branch-CI ids name no Issue number.
-  const renumber = new Map<string, string>()
+  if (failures.length)
+    throw new Error(`legacy GitHub thread references cannot be resolved to a repository; resolve them or start a new state directory: ${failures.join('; ')}`)
+}
+/** True when mapping changed at least one element of the list. */
+const moved = (list: readonly unknown[], mapped: readonly unknown[]): boolean => list.some((item, index) => mapped[index] !== item)
+/**
+ * Renames the primary keys of triggers whose id hashes a bare-number reference, moving every reference to the old id with
+ * them. A trigger is renamed only when its stored id equals the id the old format computes from its own value, so ids of
+ * unknown provenance are left alone. Comment triggers keep their URL-derived ids, and branch-CI ids name no Issue number.
+ */
+function renumberTriggerIds(store: Store, resolved: Map<string, string>, renumbered: Map<string, string>): void {
   for (const row of store.db.prepare('SELECT id, value FROM trigger').all()) {
     const trigger = JSON.parse(String(row.value)) as Trigger
     const ref = trigger.threads[0]
     // Values still hold their bare numbers here: the identity rewrite below qualifies them.
     if (ref?.source !== 'github' || !/^\d+$/.test(ref.id)) continue
-    const number = ref.id
-    const qualified = resolved.get(`github:${number}`)
+    const qualified = resolved.get(`github:${ref.id}`)
     if (!qualified) continue
     const refId = qualified.slice('github:'.length)
     const named = trigger.meta.kind === 'issue' || trigger.meta.kind === 'pull'
     const numberedCi = trigger.meta.ci === true && typeof trigger.meta.revision === 'number'
     if (!named && !numberedCi) continue
-    const legacyId = named ? key('github-issue', number) : key('github-ci', number, String(trigger.meta.revision))
+    const legacyId = named ? key('github-issue', ref.id) : key('github-ci', ref.id, String(trigger.meta.revision))
     const newId = named ? key('github-issue', refId) : key('github-ci', refId, String(trigger.meta.revision))
-    if (String(row.id) === legacyId && legacyId !== newId) renumber.set(String(row.id), newId)
+    if (String(row.id) === legacyId && legacyId !== newId) renumbered.set(String(row.id), newId)
   }
+  for (const [legacy, qualified] of renumbered) {
+    store.db.prepare('UPDATE trigger SET id = ? WHERE id = ?').run(qualified, legacy)
+    store.db.prepare('UPDATE trigger_thread SET id = ? WHERE id = ?').run(qualified, legacy)
+    store.db.prepare('UPDATE disposition SET id = ? WHERE id = ?').run(qualified, legacy)
+    store.db.prepare("UPDATE effect SET value = json_set(value, '$.triggerId', ?) WHERE kind = 'assessment' AND json_extract(value, '$.triggerId') = ?").run(qualified, legacy)
+  }
+}
+/** Qualifies each Thread's key, ref id, correlated keys, pending trigger ids, and evaluating trigger ids. */
+function qualifyThreads(store: Store, resolved: Map<string, string>, renumbered: Map<string, string>): void {
   const remap = (id: unknown): unknown => {
-    const updated = typeof id === 'string' ? renumber.get(id) : undefined
-    return updated ?? id
+    const qualified = typeof id === 'string' ? renumbered.get(id) : undefined
+    return qualified ?? id
   }
-  for (const [old, updated] of renumber) {
-    store.db.prepare('UPDATE trigger SET id = ? WHERE id = ?').run(updated, old)
-    store.db.prepare('UPDATE trigger_thread SET id = ? WHERE id = ?').run(updated, old)
-    store.db.prepare('UPDATE disposition SET id = ? WHERE id = ?').run(updated, old)
-    store.db.prepare("UPDATE effect SET value = json_set(value, '$.triggerId', ?) WHERE kind = 'assessment' AND json_extract(value, '$.triggerId') = ?").run(updated, old)
-  }
-  // Threads: key, ref id, correlated.
   for (const thread of store.threads.list()) {
     const qualified = resolved.get(thread.key)
     const correlated = thread.correlated.map(ref => resolved.get(ref) ?? ref)
     const pending = thread.pending.map(remap)
-    const evaluating = thread.evaluating ? { ...thread.evaluating, triggerIds: thread.evaluating.triggerIds.map(remap) } : thread.evaluating
-    if (!qualified && correlated.length === thread.correlated.length && pending.length === thread.pending.length
-      && evaluating === thread.evaluating) continue
+    const evaluating = thread.evaluating
+      ? { ...thread.evaluating, triggerIds: thread.evaluating.triggerIds.map(remap) }
+      : thread.evaluating
+    // A Thread whose key stays writes its value whenever any nested reference moved; map() preserves lengths, so the
+    // comparison inspects the elements themselves (docs/009 F4).
+    const evaluatingMoved = !!thread.evaluating && moved(thread.evaluating.triggerIds, evaluating!.triggerIds)
+    if (!qualified && !moved(thread.correlated, correlated) && !moved(thread.pending, pending) && !evaluatingMoved) continue
     const value = { ...thread, ...(qualified ? { key: qualified, ref: { ...thread.ref, id: qualified.slice('github:'.length) } } : {}), correlated, pending,
       ...(thread.evaluating ? { evaluating } : {}) }
     if (qualified) store.db.prepare('UPDATE thread SET key = ?, value = ? WHERE key = ?').run(qualified, JSON.stringify(value), thread.key)
     else store.db.prepare('UPDATE thread SET value = ? WHERE key = ?').run(JSON.stringify(value), thread.key)
   }
-  // Triggers: body refs; primary keys that hash a bare-number reference move to the qualified one below.
+}
+/** Qualifies the thread references inside trigger bodies; primary keys are hash ids, renamed separately. */
+function qualifyTriggerBodies(store: Store, resolved: Map<string, string>): void {
   for (const row of store.db.prepare('SELECT id, value FROM trigger').all()) {
     const trigger = JSON.parse(String(row.value)) as Trigger
     let touched = false
@@ -760,11 +778,20 @@ export function migrateTo12(store: Store): void {
     if (!touched && channel === trigger.channel) continue
     store.db.prepare('UPDATE trigger SET value = ? WHERE id = ?').run(JSON.stringify({ ...trigger, threads, channel }), String(row.id))
   }
+}
+/** Qualifies the join index between triggers and threads. */
+function qualifyTriggerThreadColumn(store: Store, resolved: Map<string, string>): void {
   for (const row of store.db.prepare("SELECT thread FROM trigger_thread WHERE GLOB('github:[0-9]*', thread)").all()) {
     const qualified = resolved.get(String(row.thread))
     if (qualified) store.db.prepare('UPDATE trigger_thread SET thread = ? WHERE thread = ?').run(qualified, String(row.thread))
   }
-  // Decisions: thread column and value.threadKey.
+}
+/** Qualifies decisions: the `thread` column, the value's `threadKey`, and the value's trigger ids. */
+function qualifyDecisions(store: Store, resolved: Map<string, string>, renumbered: Map<string, string>): void {
+  const remap = (id: unknown): unknown => {
+    const qualified = typeof id === 'string' ? renumbered.get(id) : undefined
+    return qualified ?? id
+  }
   for (const row of store.db.prepare("SELECT id, thread, value FROM decision WHERE GLOB('github:[0-9]*', thread)").all()) {
     const qualified = resolved.get(String(row.thread))
     if (!qualified) continue
@@ -773,7 +800,13 @@ export function migrateTo12(store: Store): void {
       triggerIds: Array.isArray(decision.triggerIds) ? (decision.triggerIds as unknown[]).map(remap) : decision.triggerIds }
     store.db.prepare('UPDATE decision SET thread = ?, value = ? WHERE id = ?').run(qualified, JSON.stringify(value), String(row.id))
   }
-  // Tickets: follows and channels.
+}
+/** Qualifies tickets: follows, channels, the origin's trigger ids, and the trigger ids of trigger inputs. */
+function qualifyTickets(store: Store, resolved: Map<string, string>, renumbered: Map<string, string>): void {
+  const remap = (id: unknown): unknown => {
+    const qualified = typeof id === 'string' ? renumbered.get(id) : undefined
+    return qualified ?? id
+  }
   for (const row of store.db.prepare('SELECT id, value FROM ticket').all()) {
     const ticket = JSON.parse(String(row.value)) as Stored
     let touched = false
@@ -786,16 +819,17 @@ export function migrateTo12(store: Store): void {
     const channels = Array.isArray(ticket.channels) ? (ticket.channels as Stored[]).map(channel => ({ ...channel, thread: map(channel.thread) })) : ticket.channels
     const inputs = Array.isArray(ticket.inputs) ? (ticket.inputs as Stored[]).map(input => ({ ...input, triggerId: remap(input.triggerId) })) : ticket.inputs
     const origin = ticket.origin as Stored | undefined
-    const originRenamed = !!origin && (renumber.has(String(origin.triggerId))
-      || (Array.isArray(origin.triggerIds) && (origin.triggerIds as unknown[]).some(id => renumber.has(String(id)))))
-    const inputsRenamed = Array.isArray(ticket.inputs) && (ticket.inputs as Stored[]).some(input => typeof input.triggerId === 'string' && renumber.has(input.triggerId))
-    if (touched || originRenamed || inputsRenamed) {
-      const mappedOrigin = origin ? { ...origin, triggerId: remap(origin.triggerId),
-        triggerIds: Array.isArray(origin.triggerIds) ? (origin.triggerIds as unknown[]).map(remap) : origin.triggerIds } : origin
-      store.db.prepare('UPDATE ticket SET value = ? WHERE id = ?').run(JSON.stringify({ ...ticket, follows, channels, inputs, origin: mappedOrigin }), String(row.id))
-    }
+    const movedOrigin = !!origin && (renumbered.has(String(origin.triggerId))
+      || (Array.isArray(origin.triggerIds) && (origin.triggerIds as unknown[]).some(id => renumbered.has(String(id)))))
+    const movedInputs = Array.isArray(ticket.inputs) && (ticket.inputs as Stored[]).some(input => typeof input.triggerId === 'string' && renumbered.has(input.triggerId))
+    if (!touched && !movedOrigin && !movedInputs) continue
+    const mappedOrigin = origin ? { ...origin, triggerId: remap(origin.triggerId),
+      triggerIds: Array.isArray(origin.triggerIds) ? (origin.triggerIds as unknown[]).map(remap) : origin.triggerIds } : origin
+    store.db.prepare('UPDATE ticket SET value = ? WHERE id = ?').run(JSON.stringify({ ...ticket, follows, channels, inputs, origin: mappedOrigin }), String(row.id))
   }
-  // Queued messages.
+}
+/** Qualifies queued messages' reply targets. */
+function qualifyOutbox(store: Store, resolved: Map<string, string>): void {
   for (const row of store.db.prepare('SELECT id, value FROM outbox').all()) {
     const message = JSON.parse(String(row.value)) as Stored
     const channel = message.channel as Stored | undefined
@@ -803,7 +837,9 @@ export function migrateTo12(store: Store): void {
     if (!qualified) continue
     store.db.prepare('UPDATE outbox SET value = ? WHERE id = ?').run(JSON.stringify({ ...message, channel: { ...channel, thread: qualified } }), String(row.id))
   }
-  // Read cursors, CI fingerprints, and the notification retry map.
+}
+/** Rekeys the per-thread read cursors and CI fingerprints. */
+function rekeyCursors(store: Store, resolved: Map<string, string>): void {
   const rekey = <V,>(family: (ref: string) => Key<V>, prefix: string): void => {
     for (const name of store.keys(prefix)) {
       const qualified = resolved.get(`github:${name.slice(prefix.length)}`)
@@ -821,7 +857,10 @@ export function migrateTo12(store: Store): void {
     const qualified = resolved.get(`github:${ref}`)
     return [qualified ? qualified.slice('github:'.length) : ref, retry]
   })))
-  // Invariant check: nothing legacy remains anywhere the inventory names; a leftover aborts the whole migration transaction.
+}
+/** Throws when anything the inventory names still holds a legacy reference; the check runs inside the migration's
+ * transaction, so any leftover aborts the whole upgrade and the database stays at its previous schema, unchanged. */
+function assertNothingLegacy(store: Store, renumbered: Map<string, string>): void {
   const check = (statement: string, message: string): void => {
     if (Number(store.db.prepare(statement).get()?.count)) throw new Error(message)
   }
@@ -835,6 +874,12 @@ export function migrateTo12(store: Store): void {
   for (const thread of store.threads.list()) {
     if (thread.ref.source !== 'github' || thread.ref.id.startsWith('ci:')) continue
     if (!parseGithubThread(thread.ref.id)) throw new Error(`thread ${thread.key} still holds a bare-number GitHub reference`)
+    if (thread.correlated.some(ref => LEGACY_REF.test(ref))) throw new Error(`thread ${thread.key} still correlates a legacy GitHub thread`)
+    if (thread.pending.some(ref => LEGACY_REF.test(ref))) throw new Error(`thread ${thread.key} still queues a legacy GitHub trigger id`)
+    // A pending id the trigger table does not hold means a renamed id was missed; triggers are never pruned, so every
+    // pending id has a row.
+    for (const id of thread.pending)
+      if (!store.db.prepare('SELECT id FROM trigger WHERE id=?').get(id)) throw new Error(`thread ${thread.key} queues trigger ${id}, which the database does not hold`)
   }
   for (const row of store.db.prepare("SELECT id, value FROM trigger WHERE json_extract(value, '$.threads[0].source') = 'github'").all()) {
     const trigger = JSON.parse(String(row.value)) as Trigger
@@ -845,4 +890,27 @@ export function migrateTo12(store: Store): void {
       : trigger.meta.ci === true && typeof trigger.meta.revision === 'number' ? key('github-ci', String(parsed.number), String(trigger.meta.revision)) : undefined
     if (legacyId && String(row.id) === legacyId) throw new Error(`trigger ${String(row.id)} still carries its legacy-format id`)
   }
+}
+/**
+ * Qualifies every legacy bare-number GitHub thread reference (`github:12`) with its repository (`github:owner/name#12`):
+ * before schema 12, thread identity was scoped by the deployment's single repository, and Issue/PR numbers are only unique
+ * within one repository. Provenance comes from stored `github.com` URLs (thread and trigger pages, channel addresses); when a
+ * reference carries no URL evidence, it resolves only if exactly one repository was ever configured (the settings history
+ * plus the repository configured now). References with conflicting evidence, none, or several historical repositories fail
+ * the migration: nothing is silently assigned. The rewrite and its invariant check run in the migration's transaction, so
+ * any leftover reference aborts the whole upgrade and the database stays at its previous schema, unchanged.
+ */
+export function migrateTo12(store: Store): void {
+  const provenance: Provenance = { refs: new Map(), evidence: new Map(), candidates: new Set(), resolved: new Map(), renumbered: new Map() }
+  collectReferences(store, provenance)
+  resolveProvenance(store, provenance)
+  renumberTriggerIds(store, provenance.resolved, provenance.renumbered)
+  qualifyThreads(store, provenance.resolved, provenance.renumbered)
+  qualifyTriggerBodies(store, provenance.resolved)
+  qualifyTriggerThreadColumn(store, provenance.resolved)
+  qualifyDecisions(store, provenance.resolved, provenance.renumbered)
+  qualifyTickets(store, provenance.resolved, provenance.renumbered)
+  qualifyOutbox(store, provenance.resolved)
+  rekeyCursors(store, provenance.resolved)
+  assertNothingLegacy(store, provenance.renumbered)
 }
