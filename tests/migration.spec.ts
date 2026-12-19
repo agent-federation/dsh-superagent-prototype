@@ -741,3 +741,20 @@ it('fails closed when a Feishu thread queues a trigger id the database does not 
   expect(() => new Store(path)).toThrow(/feishu:oc_4 queues trigger missing-trigger, which the database does not hold/)
   expect(new DatabaseSync(path).prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '11' })
 })
+
+it('persists a renamed trigger id in a ticket\'s origin when nothing else of the ticket moved', () => {
+  const path = join(directory, 'db.sqlite')
+  schema11(path, {
+    kv: { 'settings-version:1': version11(1, { sources: { github: { enabled: true, config: { repository: 'acme/widgets' } } } }) },
+    thread: [{ key: 'github:9', ref: { source: 'github', id: '9' }, createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {} }],
+    ticket: [{ id: 't-origin', title: 'Fix', decisionId: 'd1', mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor, scope: '' },
+      channels: [], assignments: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '',
+      origin: { triggerId: key('github-issue', '9'), triggerIds: [] } }],
+    trigger: [{ trigger: { id: key('github-issue', '9'), source: 'github', threads: [{ source: 'github', id: '9' }],
+      actor: { source: 'github', id: 'alice' }, human: true, at: '', text: 'Bug', meta: { number: 9, isPr: false, kind: 'issue' } }, at: '', thread: 'github:9' }],
+  })
+  const store = new Store(path)
+  const minted = issueTrigger({ number: 9, title: 'Bug', body: 'Bug', user: { login: 'alice' }, created_at: '', html_url: 'https://github.com/acme/widgets/issues/9' }, 'agent-bot', 'acme/widgets')
+  expect(store.tickets.get('t-origin')).toMatchObject({ origin: { triggerId: minted.id, triggerIds: [] } })
+  store.close()
+})
