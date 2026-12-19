@@ -1,31 +1,41 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Writable } from 'node:stream'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { registerHttp } from '../src/app/http.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
 import type { HttpHost } from '../src/app/http.ts'
 import { Store } from '../src/app/store.ts'
+import { ManagementToken } from '../src/app/token.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
+type MountedRoute = { kind: string; path: string; auth?: unknown; handler: Handler }
+const TEST_TOKEN = Buffer.alloc(32, 7).toString('base64url')
 /** Mount management HTTP routes on a fake web server and return a request helper that records status, headers and written chunks. */
 function mount(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
-  let handler: Handler = async () => {}
-  const ctx = { webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
-  registerHttp(ctx as never, { ready: Promise.resolve(), ...runtime } as unknown as HttpHost)
-  return async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
+  const routes: MountedRoute[] = []
+  const ctx = { webServer: { host, port: 3082, register: (route: MountedRoute) => { routes.push(route); return () => {} } } }
+  const fakeToken = { read: () => TEST_TOKEN, verify: (presented: string | undefined) => presented === TEST_TOKEN }
+  registerHttp(ctx as never, { ready: Promise.resolve(), managementToken: fakeToken, ...runtime } as unknown as HttpHost)
+  const call = async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
+    const url = path.startsWith('/') ? path : `/orchestrator/api/${path}`
+    const pathname = url.split('?')[0]!
+    const route = routes.find(item => item.kind === 'exact' && item.path === pathname)
+      ?? routes.filter(item => item.kind === 'prefix' && (pathname === item.path || pathname.startsWith(`${item.path}/`)))
+        .sort((left, right) => right.path.length - left.path.length)[0]
+    if (!route) throw new Error(`No registered route matches ${url}`)
     let status = 0, sentHeaders: Record<string, string> = {}
     const chunks: string[] = []
     const chunksIn = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
-    const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([,
-      value]) => value !== undefined))
-    const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunksIn } }
+    const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1',
+      authorization: `Bearer ${TEST_TOKEN}`, ...headers }).filter(([, value]) => value !== undefined))
+    const req = { method, url, headers: sent, async *[Symbol.asyncIterator]() { yield* chunksIn } }
     const res = Object.assign(new Writable({
       write(chunk: string | Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
         chunks.push(String(chunk)); callback()
@@ -33,9 +43,10 @@ function mount(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
     }), {
       writeHead: (code: number, headers: Record<string, string> = {}) => { status = code; sentHeaders = headers },
     })
-    await handler(req, res)
+    await route.handler(req, res)
     return { status, headers: sentHeaders, chunks, text: chunks.join('') }
   }
+  return Object.assign(call, { routes })
 }
 /** Return a request helper that also parses the JSON response body for ordinary routes. */
 function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
@@ -92,6 +103,7 @@ it('answers only a same-origin request from the panel on the loopback address', 
   const calls: string[] = []
   const call = serve({ sessions: { delivery: async () => 'injected' }, engine: { unsubscribe: (key: string) => { calls.push(key); return true } } })
   const post = (headers: Headers) => call('POST', 'threads/github%3A1/unsubscribe', undefined, headers)
+  // Every request below carries the valid capability token by default, so these rejections prove the origin checks stay defense in depth.
   for (const headers of [{ 'x-orchestrator-request': undefined }, { host: 'evil.example:3082' }, { host: '127.0.0.1:9999' },
     { origin: 'http://evil.example' }, { host: 'localhost:3082', origin: 'http://127.0.0.1:3082' }]) {
     expect(await post(headers), JSON.stringify(headers)).toEqual({ status: 403,
@@ -103,6 +115,138 @@ it('answers only a same-origin request from the panel on the loopback address', 
   expect(calls).toEqual(['github:1'])
   // Management routes require a loopback Web server.
   expect(() => serve({}, '0.0.0.0')).toThrow('Orchestrator management requires a loopback Web server')
+})
+
+it('refuses every management request without the valid capability token before dispatch, with the same 401 body', async () => {
+  const calls: string[] = []
+  const send = mount({
+    store: { settings: () => SettingsSchema.parse({}),
+      read: { decisions: () => { calls.push('read'); return { items: [], more: false } } } },
+    links: () => () => ({ url: '', label: { zh: '', en: '' } }),
+    engine: { unsubscribe: (key: string) => { calls.push(key); return true } },
+    sessions: { delivery: async () => 'injected' },
+  })
+  const missing = await send('GET', 'decisions', undefined, { authorization: undefined })
+  expect(missing.status).toBe(401)
+  expect(missing.headers).toMatchObject({ 'cache-control': 'no-store' })
+  expect(JSON.parse(missing.text)).toEqual({ error: 'Unauthorized' })
+  const wrong = await send('GET', 'decisions', undefined, { authorization: `Bearer ${Buffer.alloc(32, 8).toString('base64url')}` })
+  expect(wrong.status).toBe(401)
+  expect(wrong.text).toBe(missing.text)
+  // Reads, writes and unknown routes all fail identically before route lookup, and never invoke the operation.
+  for (const [method, path] of [['GET', 'decisions'], ['POST', 'threads/github%3A1/unsubscribe'], ['GET', 'unknown/path']] as const) {
+    for (const authorization of [undefined, 'Bearer wrong']) {
+      const refused = await send(method, path, undefined, { authorization })
+      expect(refused.status).toBe(401)
+      expect(refused.text).toBe(missing.text)
+    }
+  }
+  expect(calls).toEqual([])
+  const read = await send('GET', 'decisions')
+  expect(read).toMatchObject({ status: 200 })
+  expect(read.text).not.toContain(TEST_TOKEN)
+  expect(await send('POST', 'threads/github%3A1/unsubscribe')).toMatchObject({ status: 200 })
+  expect(calls).toEqual(['read', 'github:1'])
+  // The auth scheme is case-insensitive; only the presented token must match.
+  for (const scheme of ['bearer', 'BEARER']) {
+    expect(await send('GET', 'decisions', undefined, { authorization: `${scheme} ${TEST_TOKEN}` })).toMatchObject({ status: 200 })
+  }
+})
+
+it('delivers the capability token only through the Peer-authenticated bootstrap route with no-store', async () => {
+  const send = mount({})
+  expect(send.routes.find(route => route.path === '/orchestrator/capability')).toMatchObject({ kind: 'exact', auth: 'required' })
+  expect(send.routes.find(route => route.path === '/orchestrator')).toMatchObject({ kind: 'prefix', auth: 'anonymous' })
+  const capability = await send('GET', '/orchestrator/capability', undefined, { authorization: undefined })
+  expect(capability.status).toBe(200)
+  expect(capability.headers).toMatchObject({ 'cache-control': 'no-store' })
+  expect(JSON.parse(capability.text)).toEqual({ token: TEST_TOKEN })
+  const wrongMethod = await send('POST', '/orchestrator/capability')
+  expect(wrongMethod.status).toBe(405)
+  expect(wrongMethod.headers).toMatchObject({ allow: 'GET', 'cache-control': 'no-store' })
+  // The anonymous management prefix never serves the token on a non-API path.
+  expect(await send('GET', '/orchestrator/other')).toMatchObject({ status: 404, text: '' })
+})
+
+it('creates the management token atomically with mode 0600, never overwrites it, and rejects malformed or insecure files', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-token-'))
+  try {
+    const token = new ManagementToken(directory)
+    token.initialize()
+    const file = join(directory, 'management-token')
+    const stats = statSync(file)
+    expect(stats.mode & 0o777).toBe(0o600)
+    expect(stats.uid).toBe(process.getuid!())
+    const value = readFileSync(file, 'utf8')
+    expect(value).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(Buffer.from(value, 'base64url')).toHaveLength(32)
+    expect(token.verify(value)).toBe(true)
+    expect(token.verify(`${value.slice(0, -1)}${value.endsWith('A') ? 'B' : 'A'}`)).toBe(false)
+    expect(token.verify(undefined)).toBe(false)
+    // An ordinary startup validates and keeps the existing token.
+    const again = new ManagementToken(directory)
+    again.initialize()
+    expect(readFileSync(file, 'utf8')).toBe(value)
+    // Delete-and-restart rotation: a recreated file is read again and the old token is refused.
+    rmSync(file)
+    const rotated = Buffer.alloc(32, 9).toString('base64url')
+    writeFileSync(file, rotated, { mode: 0o600 })
+    chmodSync(file, 0o600)
+    expect(again.read()).toBe(rotated)
+    expect(again.verify(rotated)).toBe(true)
+    expect(again.verify(value)).toBe(false)
+    // A malformed token file is a startup failure.
+    writeFileSync(file, 'not-a-token', { mode: 0o600 })
+    chmodSync(file, 0o600)
+    expect(() => new ManagementToken(directory).initialize()).toThrow(/malformed/i)
+    // A 43-character value that is not canonical base64url of 32 bytes is malformed too.
+    writeFileSync(file, `${'A'.repeat(42)}B`, { mode: 0o600 })
+    chmodSync(file, 0o600)
+    expect(() => new ManagementToken(directory).initialize()).toThrow(/malformed/i)
+    // Group- or world-readable token files are refused.
+    writeFileSync(file, value, { mode: 0o600 })
+    chmodSync(file, 0o644)
+    expect(() => new ManagementToken(directory).initialize()).toThrow(/insecure permissions/i)
+    // A token file owned by another user is refused.
+    chmodSync(file, 0o600)
+    const uid = vi.spyOn(process, 'getuid').mockReturnValue(process.getuid!() + 1)
+    try { expect(() => new ManagementToken(directory).initialize()).toThrow(/not owned by this user/i) }
+    finally { uid.mockRestore() }
+    // A pre-existing state directory with group/other permission bits fails closed rather than being trusted implicitly.
+    for (const mode of [0o755, 0o770]) {
+      chmodSync(directory, mode)
+      expect(() => new ManagementToken(directory).initialize()).toThrow(/State directory .* has insecure permissions/i)
+      chmodSync(directory, 0o700)
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }) }
+})
+
+it('fails closed when the token file becomes malformed or insecurely permissioned while the server runs', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-token-runtime-'))
+  try {
+    const token = new ManagementToken(directory)
+    token.initialize()
+    const file = join(directory, 'management-token')
+    const value = readFileSync(file, 'utf8')
+    const send = mount({
+      managementToken: token,
+      store: { settings: () => SettingsSchema.parse({}), read: { decisions: () => ({ items: [], more: false }) } },
+      links: () => () => ({ url: '', label: { zh: '', en: '' } }),
+    })
+    const authorization = `Bearer ${value}`
+    expect((await send('GET', 'decisions', undefined, { authorization })).status).toBe(200)
+    chmodSync(file, 0o644)
+    const insecure = await send('GET', 'decisions', undefined, { authorization })
+    expect(insecure.status).toBe(500)
+    expect(insecure.headers).toMatchObject({ 'cache-control': 'no-store' })
+    expect(JSON.parse(insecure.text)).toEqual({ error: 'Management authentication unavailable' })
+    chmodSync(file, 0o600)
+    writeFileSync(file, 'short', { mode: 0o600 })
+    const malformed = await send('GET', 'decisions', undefined, { authorization })
+    expect(malformed.status).toBe(500)
+    expect(JSON.parse(malformed.text)).toEqual({ error: 'Management authentication unavailable' })
+    expect(malformed.text).not.toContain(value)
+  } finally { rmSync(directory, { recursive: true, force: true }) }
 })
 
 it('answers a prompt save that lost a race with 409, and a settings body over 128 KiB with 400', async () => {

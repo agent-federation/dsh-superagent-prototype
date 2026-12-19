@@ -26,6 +26,8 @@ import type { SourceKind } from '../../src/sources/kind.ts'
 import { testDeployment } from './deployment.ts'
 
 export const MEMBER = 'ou_alice'
+/** Deterministic capability token the fake host returns from `/orchestrator/capability` and expects on every management call. */
+export const CAPABILITY_TOKEN = 'd'.repeat(43)
 const ALLOWED: Record<string, { id: string; name?: string }[]> = { feishu: [{ id: MEMBER, name: 'Alice' }], github: [{ id: 'alice' }] }
 type Actor = TriggerRow['actor']
 /** Resolve an actor display label using the fixture policy's allowed list or the source kind's unnamed fallback. */
@@ -106,6 +108,12 @@ export interface PanelServer {
   down: boolean
   /** Count of responses not yet consumed by the client. */
   pending: number
+  /** Token the fake capability route hands to the panel; tests may rotate it to exercise a 401 retry. */
+  capabilityToken: string
+  /** How often the panel fetched `/orchestrator/capability`. */
+  capabilityRequests: number
+  /** Authorization header seen on each management API request, in request order. */
+  apiAuthorizations: (string | null)[]
   form?: ConfigForm<Record<string, unknown>> | undefined
   opened: string[]
   dropped: DroppedReply[]
@@ -249,7 +257,8 @@ function initial(): PanelServer {
     en: 'Feishu message' } }
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
-    health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
+    health: {}, down: false, pending: 0, capabilityToken: CAPABILITY_TOKEN, capabilityRequests: 0, apiAuthorizations: [],
+    opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', organization: undefined, agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
         name: 'Widgets Bot' } } },
@@ -439,8 +448,15 @@ export function usePanelServer(cleanup: () => void) {
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit): Promise<Response> => {
       if (server.down) return new Response(null, { status: 404 })
       const address = new URL(url, 'http://127.0.0.1:3082')
+      if (address.pathname === '/orchestrator/capability') {
+        server.capabilityRequests++
+        return new Reply({ token: server.capabilityToken }, 200)
+      }
       const path = address.pathname.replace('/orchestrator/api/', '')
       const method = init?.method ?? 'GET'
+      const authorization = new Headers(init?.headers).get('authorization')
+      server.apiAuthorizations.push(authorization)
+      if (authorization !== `Bearer ${server.capabilityToken}`) return new Reply({ error: 'Unauthorized' }, 401)
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined
       server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...body === undefined ? {} : { body } })
       const route = match(method, path.split('/'))

@@ -35,13 +35,19 @@ async function render(entry: Entry, props: Record<string, unknown>) {
   for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   return { container, dispose: () => { act(() => { root.unmount() }); container.remove() } }
 }
+const testsMessages = { offline: 'offline', notRunning: 'not running', serverError: (status: number) => `server ${status}`,
+  requestFailed: (status: number) => `request ${status}`, setup: () => 'setup', user: ({ code }: { code: string }) => `user ${code}` }
 const openMaster = async (container: HTMLElement) => {
   const button = [...container.querySelectorAll('button')].find(item => item.textContent === zh.openMaster)!
   await act(async () => { button.click() })
   for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 }
-const serve = () => vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-  const path = new URL(url, 'http://127.0.0.1').pathname.replace('/orchestrator/api/', '')
+const TOKEN = 'fixture-token'
+const serve = () => vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+  const pathname = new URL(url, 'http://127.0.0.1').pathname
+  if (pathname === '/orchestrator/capability') return Response.json({ token: TOKEN })
+  if (new Headers(init?.headers).get('authorization') !== `Bearer ${TOKEN}`) return Response.json({ error: 'Unauthorized' }, { status: 401 })
+  const path = pathname.replace('/orchestrator/api/', '')
   if (path === 'overview') return Response.json({ problems: [], person: [], executor: { running: 0, queued: 0, maxWorkers: 3, idle: 0 }, flow: { triggers: 0, filtered: 0, judged: 0, accepted: 0, evaluating: 0 }, policyVersion: 'v' })
   if (path === 'state') return Response.json({ masterId: 'master', settings: SettingsSchema.parse({}), revisions: { policy: 0, eval: 0, executor: 0 }, sources: [], policy_version: 'v', health: {}, outgoing: [], load: { running: 0, queued: 0 },
     setup: { machine: { stateDir: '/srv/state', worktreeRoot: '/srv/state/worktrees', blockedCommands: [], promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 }, problem: null, feishuProblem: null, accounts: null } })
@@ -121,11 +127,11 @@ it('polls one request at a time, keeps the data while new dependencies load, and
 })
 
 it('tells a dsh-superagent that does not answer from a record it does not have, and words each failure by what failed', async () => {
-  const messages = { offline: 'offline', notRunning: 'not running', serverError: (status: number) => `server ${status}`,
-    requestFailed: (status: number) => `request ${status}`, setup: () => 'setup', user: ({ code }: { code: string }) => `user ${code}` }
+  const messages = testsMessages
   const call = caller(() => messages)
   const failure = async (answer: () => Promise<Response>) => {
-    vi.stubGlobal('fetch', vi.fn(answer))
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => new URL(url, 'http://127.0.0.1').pathname === '/orchestrator/capability'
+      ? Response.json({ token: 'fixture-token' }) : answer()))
     const error = await call('GET tickets/:id', { id: 't1' }).then(() => undefined, (thrown: unknown) => thrown)
     expect(error).toBeInstanceOf(ApiError)
     const { message, status, missing, details } = error as ApiError
@@ -142,4 +148,50 @@ it('tells a dsh-superagent that does not answer from a record it does not have, 
     status: 400, missing: false, unreachable: false })
   expect(await failure(async () => Response.json({ error: 'Unknown ticket', code: 'unknownTicket' }, { status: 404 }))).toEqual({
     message: 'user unknownTicket', status: 404, missing: true, unreachable: false })
+})
+
+it('fetches the capability token from the authenticated route, keeps it in memory, and sends it on every management call', async () => {
+  sessionStorage.clear()
+  const calls: { url: string; init?: RequestInit }[] = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    calls.push({ url, init })
+    if (url === '/orchestrator/capability') return Response.json({ token: 'memory-token' })
+    return Response.json({ ok: true })
+  }))
+  const call = caller(() => testsMessages)
+  expect(await call('GET state')).toEqual({ ok: true })
+  expect(await call('GET overview')).toEqual({ ok: true })
+  expect(calls.map(call => call.url)).toEqual(['/orchestrator/capability', '/orchestrator/api/state', '/orchestrator/api/overview'])
+  expect(calls.slice(1).map(call => new Headers(call.init?.headers).get('authorization')))
+    .toEqual(['Bearer memory-token', 'Bearer memory-token'])
+  expect(calls[0]!.init).toMatchObject({ method: 'GET', cache: 'no-store' })
+  expect(sessionStorage.length).toBe(0)
+  expect(JSON.stringify(sessionStorage)).not.toContain('memory-token')
+})
+
+it('re-fetches the capability token once after a 401 and retries the call, so a rotation keeps the panel working', async () => {
+  let token = 'old-token'
+  let capabilityFetches = 0
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/orchestrator/capability') { capabilityFetches++; return Response.json({ token }) }
+    if (new Headers(init?.headers).get('authorization') !== `Bearer ${token}`) return Response.json({ error: 'Unauthorized' }, { status: 401 })
+    return Response.json({ ok: true })
+  }))
+  const call = caller(() => testsMessages)
+  expect(await call('GET state')).toEqual({ ok: true })
+  token = 'new-token'
+  expect(await call('GET state')).toEqual({ ok: true })
+  expect(capabilityFetches).toBe(2)
+})
+
+it('reports an unavailable capability route as not running instead of calling the management API', async () => {
+  const calls: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    calls.push(url)
+    return new Response(null, { status: 404 })
+  }))
+  const error = await caller(() => testsMessages)('GET state').then(() => undefined, (thrown: unknown) => thrown)
+  expect(error).toBeInstanceOf(ApiError)
+  expect(error).toMatchObject({ status: 404, message: testsMessages.notRunning, details: { unreachable: true } })
+  expect(calls).toEqual(['/orchestrator/capability'])
 })
