@@ -2,7 +2,7 @@
 
 This document designs organization-scope watching: one dsh-superagent deployment receives requests from any repository of one GitHub organization. It builds on [001 Domain model](001-domain.md), [002 Authorization](002-authorization.md) and [007 Architecture](007-architecture.md), and follows the Source recipe in [008 Cookbook](008-cookbook.md).
 
-Status: stages 0 and 1 below are the committed design for implementation. Stage 2 is sketched, not committed. Everything listed under Out of scope stays out.
+Status: stages 0 and 1 below are the committed design for implementation. Stage 2 is sketched, not committed. Everything listed under Out of scope stays out. The migration contract was revised after an architecture and migration audit; it is normative for the stage 0 implementation.
 
 ## Motivation
 
@@ -27,7 +27,7 @@ Thread ref ids are repository-qualified in **both** modes; the codebase keeps on
 - `owner/name` is the canonical `full_name` as returned by the API, matching the existing `repository` resolution rule in `deployment.ts`.
 - Trigger ids gain the repository in the number slot: `key('github-issue', 'owner/name#12')`, `key('github-ci', refId, revision)`; the comment id stays `key('github-comment', comment.html_url ?? fallback, …)`, and its fallback becomes the qualified ref. Comment ids were already URL-derived, so they already carried the repository.
 - KV families follow: `github-cursor:<owner/name#n>`, `github-ci:<owner/name#n>`, and the `github-retry` map keys by the qualified ref.
-- A repository rename changes thread ids of its org-mode threads (new Thread, subscriptions lost). Accepted for stage 1; URL-derived comment ids already behave this way today.
+- A repository rename changes thread ids of its org-mode threads (new Thread, subscriptions lost). Accepted for stage 1; URL-derived comment ids already behave this way today. Historical renames are recovered by migration provenance (below); only renames after a thread was created break its identity.
 
 ### Two Source modes
 
@@ -36,13 +36,24 @@ Thread ref ids are repository-qualified in **both** modes; the codebase keeps on
 - The two keys are mutually exclusive; both join `SETUP_FIELDS` so a change restarts the deployment.
 - Stage 2 (sketched): the `issues` stream reads `GET /orgs/{org}/issues` instead and keeps the label filter and the `mentions()` check as admission; `comments` streams and default-branch CI remain repository-mode-only. Per-stream cursors and ETags carry over unchanged.
 
+### Branch CI identity
+
+`branchCiTrigger` uses the thread ref `ci:<branch>`, not an Issue/PR number, and the baseline lives in one KV record (`github-branch-ci`). This is deliberate and stays:
+
+- Branch CI is repository-mode-only (above), so the `deployment` itself scopes the identity: there is exactly one configured repository, and `ci:<branch>` cannot collide. Organization mode never creates branch-CI threads. The qualified scheme therefore does not apply to `ci:` refs.
+- The unqualified identity is not fully safe across a **repository change** today: when the new repository has a default branch of the same name, `pollBranchCi` reuses the stored failure baseline and would silently swallow an identical failure set. The fix rides with stage 0: `KV.github.branchCi` gains a `repository` field, and a record whose `repository` differs from the configured one re-establishes the baseline on the first poll. Legacy records without the field are treated as unknown, which re-establishes the baseline — safe without a data rewrite.
+- Migration touches no `ci:` thread key: it contains no bare number, so the number rewrite cannot reach it.
+
 ### Repository-scoped Commands
 
-`Commands.path()` restricts calls to the configured repository today. Organization mode must not weaken this into "anything":
+`Commands.path()` restricts calls to the configured repository today. Organization mode must not weaken this into "anything". The invariant:
 
-- `Commands.at(repository)` returns a scoped view that validates `repository` against the deployment — exact match in repository mode, or owner match in organization mode — and targets it; relative API paths inside resolve against that repository.
-- Every read or write in organization mode goes through a scoped view: pollers pass the repository carried by the notification or trigger, `githubThreadContext` and `readGithub` take it from the trigger's thread ref, `sendGithub` derives it from the channel's thread key.
-- The deployment-wide boundary is preserved: one instance can never touch a repository outside its scope.
+> Every GitHub API call the host initiates — Sources, Channels, thread context, assessment reads, CI polling, delivery — resolves its repository through a scope-validated view. No host component holds an unscoped GitHub client in organization mode.
+
+- `Commands.at(repository)` returns a scoped view. Validation parses `owner/name` and matches the owner segment case-insensitively (`sameName`) against the deployment's scope — never a string prefix — and the existing per-call rejection of absolute paths and traversal stays. The repository is canonicalized on first use from the API's `full_name` where a response supplies it.
+- **Fail closed by construction**: in organization mode the deployment has no default repository, so the unscoped Commands cannot resolve any relative path — a call that forgot `at()` throws instead of reaching GitHub. In repository mode the unscoped form keeps today's exact behavior.
+- **Honesty about workers**: this invariant binds host-initiated calls. Workers run `gh` in bash with the agent account and can read repositories beyond the deployment today (`prompts/cli.md`: subscription controls push, not read); writes are governed by prompts and Mandates, not by Commands. Organization mode does not change worker authority; it changes only which repositories the host itself addresses.
+- Required tests: cross-owner rejection, case-difference equivalence, traversal and absolute-path rejection in both modes, the unscoped-call failure in organization mode, and unchanged repository-mode behavior.
 
 ### Addressing, search, reads, environment
 
@@ -56,26 +67,83 @@ Thread ref ids are repository-qualified in **both** modes; the codebase keeps on
 
 Organization mode startup checks: the CLI can read `orgs/<org>` and is signed in as the agent account. Per-repository push access is a documented precondition (org membership with write, as the collaborator rule today) and a missing push surfaces on first PR attempt rather than as a startup error.
 
-## Migration (schema 12)
+## Migration contract (schema 12)
 
-`SCHEMA_VERSION` moves 11 → 12; `OLDEST_SCHEMA` stays 10 and `migrateTo11` is unchanged. A new `migrateTo12` runs after it, so a schema-10 database converts 10 → 11 → 12 in one open.
+`SCHEMA_VERSION` moves 11 → 12; `OLDEST_SCHEMA` stays 10 and the `migrateTo11` implementation is unchanged. A database opens only inside one transaction; the migration contract below is binding for the stage 0 implementation.
 
-Input: the `repository` of the GitHub Source settings (`owner/name` as configured). When unset, the instance has no GitHub threads and the migration is a no-op. The rewrite runs in the same transaction the store opens on migration, in place:
+### Dispatcher (two-step, explicit)
 
-| Table | Rewrite |
-| --- | --- |
-| `thread` | key and value: ref id and any embedded `github:<n>` refs become `github:<repo>#<n>`; subscriptions and meta move with the record |
-| `ticket` | `follows[].thread`, `channels[].thread` |
-| `decision` | `thread` column |
-| `trigger_thread` | `thread` column |
-| `trigger` | bodies: `threads[].id`, `channel.thread`; **primary keys (hash ids) are not recomputed** |
-| `outbox` | bodies: `channel.thread` |
-| `effect` | keys that embed a `github:` thread key; the exact kind list is verified against the live table during implementation |
-| `kv` | `github-cursor:<n>` → `github-cursor:<repo>#<n>`, `github-ci:<n>` likewise, and the `github-retry` map keys |
+The store's migration dispatch is hardcoded to `migrateTo11` today (`if (migrating) migrateTo11(this)` followed by an unconditional version stamp). Raising `SCHEMA_VERSION` alone would run migration 11 on a schema-10 database and stamp it 12 without ever running migration 12 — and would wrongly re-run migration 11 on a schema-11 database. The dispatcher must sequence explicitly:
 
-Not rewritten: trigger and disposition primary keys. Consequence: after the upgrade, re-reads dedupe reliably only for URL-derived ids (comments). A `rewind` beyond the upgrade instant may re-mint an issue or CI candidate under the new id; the helper's normal minutes-wide window stays safe, and operators should not rewind across the upgrade.
+```ts
+if (version < 11) migrateTo11(this)
+if (version < 12) migrateTo12(this)
+```
 
-Order per instance: upgrade the binary → restart (the migration runs against the still-configured `repository`) → then switch the Source to organization mode. An `organization` config cannot be saved while the database is at schema 11; `validate` rejects it, so no org-mode record can precede its keys.
+Both steps run inside the same `atomic` transaction, and the version stamp follows them. A failure of either step leaves the database at its old version, unchanged, as the existing error handling requires.
+
+### Provenance of legacy threads
+
+Legacy `github:<n>` keys carry no repository, and a deployment may have changed its repository over time. Migration therefore establishes provenance per thread before rewriting; it never assumes the currently configured repository.
+
+Evidence, per legacy thread `github:<n>`, gathered from rows reachable through that key:
+
+1. The Thread's own `meta.url` (the Issue/PR page URL `pollThread` and binding write there).
+2. The `url` of every Trigger joined through `trigger_thread` on that thread — Issue, PR, comment, and CI triggers all carry a canonical `github.com/<owner>/<name>/…` URL, and branch-CI triggers carry the commit page URL of their repository.
+3. The `address.url` of every `ChannelRef` on tickets following the thread.
+
+Each URL is parsed with the generic `github.com/<owner>/<name>/…` shape (no deployment restriction); the owner/name pairs found must agree (`sameName`). Resolution:
+
+- Evidence agrees → rewrite to that repository.
+- No evidence at all, and the settings history (`KV.settings.version`, snapshots of the GitHub Source block) contains exactly **one** distinct `repository` ever configured → rewrite to it.
+- No evidence, and more than one repository appears in the settings history → **fail migration**. The store refuses to open, listing the unresolvable keys; the operator either restores the original repository configuration, resolves the keys manually, or starts a new state directory. Nothing is silently assigned.
+
+Worth stating plainly: the unqualified format is already broken across repository switches today — switching to a second repository reuses and re-patches the same `github:<n>` keys, so pre-switch identity is partially destroyed before migration runs. Provenance repairs what evidence survives; the qualified format prevents recurrence.
+
+### Complete inventory
+
+Every persisted location that can hold a GitHub thread reference, and its transformation:
+
+| Location | Contents | Transformation |
+| --- | --- | --- |
+| `thread.key` | thread key `github:<n>` | rewrite to `github:<repo>#<n>` |
+| `thread.value.ref.id` | bare `<n>` | rewrite to `<repo>#<n>` |
+| `thread.value.correlated[]` | thread keys | rewrite |
+| `thread.value.meta.url` | page URL | keep (provenance evidence) |
+| `thread.value.subscriptions[]`, `context[]`, `pending[]`, `evaluating.triggerIds` | ticket ids, trigger hash ids | keep |
+| `ticket.value.channels[].thread` | thread keys | rewrite |
+| `ticket.value.follows[].thread` | thread keys | rewrite |
+| `ticket.value.origin` | trigger hash ids | keep |
+| `decision.thread` column and `decision.value.threadKey` | thread key | rewrite |
+| `trigger_thread.thread` | thread key | rewrite |
+| `trigger.value.threads[].id` | ref id `<n>` | rewrite to `<repo>#<n>` |
+| `trigger.value.channel.thread` | thread key | rewrite |
+| `trigger.value.channel.address`, `trigger.value.url`, `meta.number` | address number/url, page URL, number | keep (URLs are provenance evidence) |
+| `trigger.id`, `disposition.id` | hash ids | keep — never recomputed |
+| `disposition.value` | evalId, decisionId, fanout ticket ids | keep — no thread references |
+| `outbox.value.channel.thread` | thread key | rewrite (queued reply bodies) |
+| `outbox.id` | message hash id | keep |
+| `effect` rows (`assessment`, `launch`, `delivery`, `relay`, `notice`, `reply`) | keys are eval/assignment/ticket/request/message hash ids; payloads carry only those ids; `reply` bodies live in `outbox`, its payload is empty | no rewrite |
+| `kv` `github-cursor:<n>` | per-thread read cursor | rekey |
+| `kv` `github-ci:<n>` | per-PR CI fingerprint | rekey |
+| `kv` `github-retry` | map keyed by bare number | rekey map keys |
+| `kv` `github-since` | notification cursor timestamp | keep |
+| `kv` `github-stream:<id>` | repository stream cursors | keep — repository-mode streams only; organization mode starts them fresh by design |
+| `kv` `github-branch-ci` | branch-CI baseline | keep; gains `repository` going forward (Branch CI identity) |
+| `kv` `source-labels:github` | empty for GitHub | keep |
+| `kv` `github-ended:<n>` | schema 10 only | absent at schema 11; folded into `follows` by migration 11 |
+
+### Invariant check
+
+After the rewrites, in the same transaction, migration asserts: no `thread.key` matches `^github:\d+$`; no GitHub thread ref id is a bare number; no `github-cursor:<digits>` or `github-ci:<digits>` KV keys remain; no `ticket`/`decision`/`outbox`/`trigger_thread` row still references a legacy key. Any leftover aborts the migration, leaving the database at schema 11, and names the offending records.
+
+### Consequences kept
+
+Trigger and disposition primary keys are hash ids and are **not** recomputed. Consequence: after the upgrade, re-reads dedupe reliably only for URL-derived ids (comments). A `rewind` beyond the upgrade instant may re-mint an issue or CI candidate under the new id; the helper's normal minutes-wide window stays safe, and operators should not rewind across the upgrade.
+
+### Order per instance
+
+Upgrade the binary → restart (the migration runs against the still-configured `repository`, which is also the provenance fallback input) → then switch the Source to organization mode. An `organization` config cannot be saved while the database is at schema 11; `validate` rejects it, so no org-mode record can precede its keys.
 
 ## Affected code
 
@@ -84,17 +152,18 @@ Stage 0 (thread keys and migration, no behavior change) and stage 1 (organizatio
 | File | Change |
 | --- | --- |
 | `src/sources/github-trigger.ts` | `githubRefId`/`parseGithubThread` helpers; `githubAddress` parses any repository and leaves scope validation to the caller; `githubChannel`/`githubPage` carry the repository; trigger builders mint qualified ids; `PullRef` gains `repository` |
-| `src/sources/github.ts` | notification filter by org owner; repository from the notification payload into every read; `Round.read` and `pulls` keyed by ref id; `pollTicketPulls`/`pollThread` parse ref ids; `nameThread` labels; `environment.values` per-trigger repository; stage 2: org issues stream |
+| `src/sources/github.ts` | notification filter by org owner; repository from the notification payload into every read; `Round.read` and `pulls` keyed by ref id; `pollTicketPulls`/`pollThread` parse ref ids; `nameThread` labels; `environment.values` per-trigger repository; branch-CI baseline record gains `repository`; stage 2: org issues stream |
 | `src/sources/github-pull.ts` | `pullNumber` parses `owner/name#n`; `agentPull` compares the ticket's repository; binding refs qualified |
 | `src/sources/github-read.ts` | `githubThreadContext` and `readGithub` read through `Commands.at`; org-form resources |
 | `src/sources/github-channel.ts` | `sendGithub` derives the repository from the thread key; `githubLink` falls back over `address.repository` |
 | `src/deployment.ts` | `organization` in `GithubAccountsSchema`; org verification in `resolveDeployment`; `SETUP_FIELDS`; `Deployment.organization`; the panel's `accounts` reports the scope |
-| `src/infra/commands.ts` | `path()` org boundary; `Commands.at(repository)` |
-| `src/app/migration.ts` | `migrateTo12` |
+| `src/infra/commands.ts` | `path()` org boundary; `Commands.at(repository)`; unscoped relative calls fail in organization mode |
+| `src/app/store.ts` | sequenced migration dispatcher (`< 11` → 11, `< 12` → 12), one transaction |
+| `src/app/migration.ts` | `migrateTo12`: provenance, inventory rewrites, invariant check |
 | `src/app/runtime.ts` | `pullEndNotices` takes the repository per ticket |
 | `src/app/prompts.ts`, `prompts/*.md` | watcher-scope wording (`cli.md`), admission scope (`admission.md`), find hints |
 | `SETUP.md`, `README.md` | the repository question gains the organization option; the doc list gains this file |
-| `tests/` | `sources.spec`, `commands.spec`, `migration.spec` (schema-11 fixtures), `github-read.spec`, `environment.spec`, `deployment.spec`, `registry.spec` |
+| `tests/` | `sources.spec`, `commands.spec`, `migration.spec` (schema-10 and schema-11 fixtures, multi-repository history, unresolvable-provenance failure), `github-read.spec`, `environment.spec`, `deployment.spec`, `registry.spec` |
 
 `core/` is untouched: thread keys are opaque strings to the Engine, Tickets and Policy.
 
@@ -104,6 +173,5 @@ Organization-wide comment streams and default-branch CI (polling cost grows per 
 
 ## Open questions
 
-1. Which `effect` kinds embed thread keys in their `key` — verified against the live table during the migration implementation, not assumed.
-2. Whether stage 2 should keep one org-issues stream or split label-admission per repository; the endpoint covers the org, but per-repository label policies may be wanted later.
-3. Repository renames in organization mode: subscribe-by-repository-id is lossy; a webhook-based design could key threads by node id instead.
+1. Whether stage 2 should keep one org-issues stream or split label-admission per repository; the endpoint covers the org, but per-repository label policies may be wanted later.
+2. Whether a webhook-based redesign should key threads by node id instead of `owner/name#n`, which would also absorb repository renames; considered with the App/webhooks phase.
