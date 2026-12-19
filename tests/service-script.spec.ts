@@ -1,7 +1,7 @@
 /** Tests for scripts/dsh-superagent using a temporary checkout path with spaces and stubbed ps, tmux, and dsh binaries. */
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync }
-  from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync,
+  writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -12,6 +12,22 @@ let root: string
 let server: Server | undefined
 let sleepers: ChildProcess[] = []
 const control = (profile: string) => join(root, '.artifacts', 'control', 'profiles', profile)
+const TOKEN = Buffer.alloc(32, 13).toString('base64url')
+const dshHome = () => join(root, 'dsh-home')
+const stateDir = (profile: string) => join(root, 'state', profile)
+const tokenPath = (profile = 'superagent') => join(stateDir(profile), 'management-token')
+/** Write the profile's cordis.patch.yml with a quoted stateDir (the temporary checkout path contains a space). */
+const writeProfile = (profile: string, state = stateDir(profile)) => {
+  const directory = join(dshHome(), 'profiles', profile)
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, 'cordis.patch.yml'), `# profile patch\n- id: webserver\n  config:\n    host: 127.0.0.1\n    port: 3082\n`
+    + `- id: dsh-superagent\n  config:\n    stateDir: "${state}"\n`)
+}
+const writeToken = (profile = 'superagent', value = TOKEN) => {
+  mkdirSync(stateDir(profile), { recursive: true, mode: 0o700 })
+  writeFileSync(tokenPath(profile), value, { mode: 0o600 })
+  chmodSync(tokenPath(profile), 0o600)
+}
 const program = (name: string, body: string) => writeFileSync(join(root, 'bin', name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
 /** Spawn a dummy process whose PID can be listed by the fake ps binary; ignoreInterrupt simulates a hung graceful stop. */
 function sleeper(ignoreInterrupt = false): number {
@@ -28,6 +44,7 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'service script '))
   mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'bin'))
   copyFileSync(join(import.meta.dirname, '..', 'scripts', 'dsh-superagent'), join(root, 'scripts', 'dsh-superagent'))
+  for (const profile of ['superagent', 'one', 'two']) { writeProfile(profile); writeToken(profile) }
   processes()
   program('ps', `list='${root}/ps.txt'; [ -f '${root}/launched' ] && [ -f '${root}/ps-started.txt' ] && list='${root}/ps-started.txt'
 want=; while [ $# -gt 0 ]; do [ "$1" = -p ] && want=$2; shift; done
@@ -49,14 +66,18 @@ afterEach(() => {
 })
 function run(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise(resolve => execFile('python3', [join(root, 'scripts', 'dsh-superagent'), ...args],
-    { env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, DSH_SUPERAGENT_PROFILE: '', DSH_SUPERAGENT_URL: '' },
-      timeout: 20_000 },
+    { env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, DSH_HOME: dshHome(),
+      DSH_SUPERAGENT_PROFILE: '', DSH_SUPERAGENT_URL: '' }, timeout: 20_000 },
     (error, stdout, stderr) => resolve({ code: typeof error?.code === 'number' ? error.code : 0, stdout, stderr })))
 }
 const READY = { health: { runtime: { state: 'ready', detail: '' } }, setup: { problem: null, feishuProblem: null } }
 /** Start a mock HTTP server that returns 503 until tmux launches the service (unless always is true). */
 async function answering(state: unknown = READY, always = false): Promise<string> {
-  server = createServer((_request, response) => {
+  server = createServer((request, response) => {
+    if (request.headers.authorization !== `Bearer ${TOKEN}`) {
+      response.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Unauthorized' }))
+      return
+    }
     if (!always && !existsSync(join(root, 'launched'))) { response.writeHead(503).end(); return }
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(state))
   })
@@ -265,3 +286,60 @@ it('does not signal a process that took the recorded service PID, and keeps a st
   expect(await run('stop', '--stop-timeout', '1')).toMatchObject({ code: 1, stderr: expect.stringContaining('Graceful stop timed out') })
   expect(existsSync(join(control('superagent'), 'manually-stopped'))).toBe(true)
 }, 20_000)
+it('resolves stateDir from the profile patch through state-dir and reports missing profiles clearly', async () => {
+  expect(await run('state-dir', '--profile', 'superagent')).toMatchObject({ code: 0, stdout: `${stateDir('superagent')}\n`, stderr: '' })
+  const missing = await run('state-dir', '--profile', 'missing')
+  expect(missing.code).toBe(1)
+  expect(missing.stderr).toContain('Cannot read profile configuration')
+  // Quoted values, paths with spaces and comments parse as the configured path.
+  const quoted = join(dshHome(), 'profiles', 'quoted')
+  mkdirSync(quoted, { recursive: true })
+  writeFileSync(join(quoted, 'cordis.patch.yml'), `- id: dsh-superagent\n  config:\n    stateDir: '${join(root, 'spaced state')}' # comment\n`)
+  expect(await run('state-dir', '--profile', 'quoted')).toMatchObject({ code: 0, stdout: `${join(root, 'spaced state')}\n` })
+})
+it('reads the management token from the state directory and sends it as a Bearer header', async () => {
+  processes(service(sleeper()))
+  const seen: (string | undefined)[] = []
+  server = createServer((request, response) => {
+    seen.push(request.headers.authorization)
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(READY))
+  })
+  await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+  const url = `http://127.0.0.1:${(server!.address() as AddressInfo).port}`
+  expect(await run('status', '--url', url)).toMatchObject({ code: 0 })
+  expect(seen).toEqual([`Bearer ${TOKEN}`])
+  // Rotation is delete-and-restart: the next launcher call reads the new file.
+  const rotated = Buffer.alloc(32, 21).toString('base64url')
+  writeToken('superagent', rotated)
+  expect(await run('status', '--url', url)).toMatchObject({ code: 0 })
+  expect(seen).toEqual([`Bearer ${TOKEN}`, `Bearer ${rotated}`])
+})
+it('retries while the management token is missing during startup, then starts once it appears', async () => {
+  rmSync(tokenPath('superagent'))
+  const url = await answering()
+  const pid = sleeper()
+  writeFileSync(join(root, 'pane'), `${pid}\n`)
+  started(service(pid))
+  const pending = run('start', '--url', url, '--timeout', '10')
+  setTimeout(() => { writeToken('superagent') }, 400)
+  expect(await pending).toMatchObject({ code: 0 })
+}, 20_000)
+it('reports a clear error when the management token is unreadable, malformed or insecurely permissioned', async () => {
+  processes(service(sleeper()))
+  chmodSync(tokenPath('superagent'), 0o000)
+  const unreadable = await run('status', '--url', 'http://127.0.0.1:9')
+  expect(unreadable.code).toBe(1)
+  expect(unreadable.stderr).toMatch(/management token/i)
+  expect(unreadable.stderr).toMatch(/Cannot read|Permission denied/i)
+  chmodSync(tokenPath('superagent'), 0o600)
+  writeFileSync(tokenPath('superagent'), 'short', { mode: 0o600 })
+  const malformed = await run('status', '--url', 'http://127.0.0.1:9')
+  expect(malformed.code).toBe(1)
+  expect(malformed.stderr).toContain('malformed')
+  writeFileSync(tokenPath('superagent'), TOKEN, { mode: 0o600 })
+  chmodSync(tokenPath('superagent'), 0o644)
+  const insecure = await run('status', '--url', 'http://127.0.0.1:9')
+  expect(insecure.code).toBe(1)
+  expect(insecure.stderr).toContain('insecure permissions')
+  chmodSync(tokenPath('superagent'), 0o600)
+})

@@ -1,4 +1,4 @@
-/** Loopback-only management HTTP routes with same-origin enforcement for the web panel. */
+/** Loopback-only management HTTP routes with same-origin enforcement and capability-token authentication for the web panel. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -6,6 +6,7 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type JsonLines, type RouteParams } from './api.ts'
+import { bearerToken, type ManagementToken } from './token.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
@@ -42,6 +43,7 @@ export interface HttpHost {
   readonly executor: Pick<DshExecutor, 'activeCount'>
   readonly health: Record<string, Health>
   readonly machine: Machine
+  readonly managementToken: ManagementToken
   readonly masterId: string
   /** Resolves once startup finishes or setup determines what is still missing. */
   readonly ready: Promise<void>
@@ -249,15 +251,35 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const port = ctx.webServer.port
   if (port === undefined) throw new Error('Orchestrator management requires a TCP Web server port')
-  // DSH 0.3.0 requires authentication on WebServer routes by default. This route keeps its own origin
-  // boundary instead (loopback bind, Host, orchestrator header and Origin in sameOrigin); that boundary is
-  // not authentication: see docs/010-management-api.md for the accepted local-process threat model.
+  // The capability route uses DSH's authenticated Browser Peer (cookie) to deliver the bearer token to the panel.
+  // The management API stays anonymous at DSH's layer because the launcher and other non-browser callers present the
+  // capability token directly; registerHttp verifies that token before dispatch. The loopback bind, Host, Origin and
+  // x-orchestrator-request checks remain defense in depth (docs/010-management-api.md).
   const table = routes(runtime)
   const disposers = [
+    ctx.webServer.register({ kind: 'exact', path: '/orchestrator/capability', auth: 'required', handler: async (req, res) => {
+      if ((req.method ?? 'GET') !== 'GET') {
+        res.writeHead(405, { allow: 'GET', 'cache-control': 'no-store' })
+        res.end()
+        return
+      }
+      try { json(res, 200, { token: runtime.managementToken.read() }) }
+      catch { json(res, 500, { error: 'Management authentication unavailable' }) }
+    } }),
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', auth: 'anonymous', handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      try {
+        if (!runtime.managementToken.verify(bearerToken(req.headers.authorization))) {
+          // Missing and wrong tokens receive the same generic answer without route details.
+          json(res, 401, { error: 'Unauthorized' })
+          return
+        }
+      } catch {
+        json(res, 500, { error: 'Management authentication unavailable' })
+        return
+      }
       let streaming = false
       try {
         await runtime.ready
