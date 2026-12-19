@@ -120,7 +120,9 @@ describe('Channels', () => {
     const review = `https://github.com/${REPOSITORY}/pull/8#discussion_r7`
     expect(githubKind.channel!.link(githubChannel(REPOSITORY, 8, review).address, links))
       .toEqual({ url: review, label: { zh: 'GitHub #8 的 review 讨论', en: 'Review discussion on GitHub #8' } })
-    expect(githubKind.channel!.link(githubChannel(REPOSITORY, 8).address, {}).url).toBe('')
+    // The address carries its repository since stage 1, so the link resolves without deployment links.
+    expect(githubKind.channel!.link(githubChannel(REPOSITORY, 8).address, {}))
+      .toEqual({ url: `https://github.com/${REPOSITORY}/issues/8`, label: { zh: 'GitHub #8', en: 'GitHub #8' } })
     const message = feishuChannel('oc_1', 'om_1').address
     expect(feishuKind.channel!.link(message, links)).toEqual({ url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_1',
       label: { zh: '飞书消息', en: 'Feishu message' }, triggerId: key('feishu', 'om_1') })
@@ -136,7 +138,7 @@ describe('GitHub calls', () => {
     expect(run).toHaveBeenLastCalledWith('/path/agent-gh', ['api', `repos/${REPOSITORY}/issues/12`])
     await expect(value.api(z.looseObject({ number: z.string() }), 'issues/12')).rejects.toThrow()
     for (const path of ['../other/repo/issues', 'issues/../../x', '/repos/x/y', 'https://api.github.com/x']) {
-      await expect(value.api(z.unknown(), path)).rejects.toThrow('restricted to the configured repository')
+      await expect(value.api(z.unknown(), path)).rejects.toThrow('restricted to the deployment')
     }
     expect(run).toHaveBeenCalledTimes(2)
     // An empty path targets the repository root.
@@ -212,4 +214,27 @@ it('stops a running command when the signal of its work aborts, or the lifetime,
   lifetime.abort()
   await expect(other).rejects.toThrow()
   expect(Date.now() - started).toBeLessThan(4000)
+})
+
+describe('scoped views', () => {
+  const orgDeployment = testDeployment({ repository: '', organization: 'acme' } as never)
+  it('returns the deployment view for its own repository, and refuses foreign repositories', () => {
+    const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
+    expect(commands.at('acme/widgets')).toBe(commands)
+    expect(() => commands.at('acme/other')).toThrow(/outside this deployment's scope/)
+  })
+  it('scopes organization-mode calls per repository and fails closed on an unscoped relative call', async () => {
+    const commands = new Commands(() => orgDeployment, {}, new AbortController().signal)
+    expect(commands.at('acme/widgets')).not.toBe(commands)
+    expect(() => commands.at('other-org/widgets')).toThrow(/outside this deployment's scope/)
+    await expect(commands.api('issues/9')).rejects.toThrow('GitHub calls are scoped per repository in organization mode')
+    expect(() => commands.at('issues')).toThrow(/outside this deployment's scope/)
+    await expect(commands.at('acme/widgets').api('issues/9')).rejects.toThrow()
+  })
+  it('keeps the scope across withSignal', async () => {
+    const commands = new Commands(() => orgDeployment, {}, new AbortController().signal)
+    const scoped = commands.at('acme/widgets').withSignal(new AbortController().signal)
+    // The scope is kept: the call passes the scope check and only fails at the fake CLI binary.
+    await expect(scoped.api('issues/9')).rejects.toThrow(/exited with code 1/)
+  })
 })

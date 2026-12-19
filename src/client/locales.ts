@@ -725,7 +725,10 @@ const TEXT = {
   'userError.noLabels': ['这个来源没有可以刷新的名称。', USER_ERRORS.noLabels[1]],
   'userError.nothingToSync': ['{source} 来源上的策略没有指定从哪里同步，或者这个来源已关闭或在等待部署检查。', USER_ERRORS.nothingToSync[1]],
   // Setup problems and health codes; English reuses the host's own text read by the log and main Session
-  'setup.repositoryUnset': ['GitHub 来源没有设置监听的仓库。', SETUP_PROBLEMS.repositoryUnset[1]],
+  'setup.scopeUnset': ['GitHub 来源没有设置监听的仓库或组织。', SETUP_PROBLEMS.scopeUnset[1]],
+  'setup.scopeAmbiguous': ['GitHub 来源同时设置了仓库和组织；请选择其一。', SETUP_PROBLEMS.scopeAmbiguous[1]],
+  'setup.organizationUnreadable': ['@{account} 读不到组织 {organization}。', SETUP_PROBLEMS.organizationUnreadable[1]],
+  'setup.organizationUnreported': ['智能体 GitHub CLI 没有返回组织 {organization}。', SETUP_PROBLEMS.organizationUnreported[1]],
   'setup.foreignFile': ['{file} 不是 dsh-superagent 写入的文件；移走它，或换一个状态目录。', SETUP_PROBLEMS.foreignFile[1]],
   'setup.gitTooOld': ['git 没有读取 dsh-superagent 为 github.com 写的凭据配置；需要 git 2.32 或更新版本。', SETUP_PROBLEMS.gitTooOld[1]],
   'setup.environmentFailed': ['准备智能体的运行环境失败。', SETUP_PROBLEMS.environmentFailed[1]],
