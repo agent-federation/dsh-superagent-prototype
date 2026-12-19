@@ -69,7 +69,7 @@ describe('setup', () => {
     const needs = (place: string, code: string, values: Record<string, unknown>, github: unknown) =>
       expect(resolveDeployment(machine(), github, probe, path)).rejects.toEqual(setupError(place, code, values))
     const repository = 'acme/widgets'
-    await needs('github', 'repositoryUnset', {}, { cli: 'gh' })
+    await needs('github', 'scopeUnset', {}, { cli: 'gh' })
     await needs('github', 'agentCliUnset', {}, { repository })
     await needs('github', 'agentCliMissing', { output: `${join(dir, 'missing')} is not an executable file` }, { repository, cli: join(dir, 'missing') })
     await needs('github', 'agentCliMissing', { output: 'bin/gh must be a command name or an absolute path' }, { repository, cli: 'bin/gh' })
@@ -98,4 +98,21 @@ describe('setup', () => {
     program(join(dir, 'bin', 'lark-cli'), 'echo "not configured" >&2; exit 1')
     await refuses('feishuCliFailed', { output: expect.stringContaining('not configured') })
   })
+})
+
+it('resolves organization mode: reads the organization and reports no repository', async () => {
+  const probe = async (argv: string[]) => argv[2] === 'user' ? '{"login":"agent-bot","id":7}'
+    : argv[2] === 'orgs/acme' ? '{"login":"acme"}' : (() => { throw new Error(`unexpected ${argv[2]}`) })()
+  const deployment = await resolveDeployment(machine(), { organization: 'acme', cli: 'gh' }, probe)
+  expect(deployment).toMatchObject({ repository: '', organization: 'acme', github: { login: 'agent-bot' } })
+})
+
+it('refuses ambiguous scope and an organization the agent cannot read', async () => {
+  const probe = async (argv: string[]) => argv[2] === 'user' ? '{"login":"agent-bot","id":7}' : (() => { throw new Error('HTTP 404') })()
+  await expect(resolveDeployment(machine(), { repository: 'acme/widgets', organization: 'acme', cli: 'gh' }, probe))
+    .rejects.toThrow()
+  await expect(resolveDeployment(machine(), { organization: 'acme', cli: 'gh' }, probe)).rejects.toThrow()
+  const repoProbe = async (argv: string[]) => argv[2] === 'user' ? '{"login":"agent-bot","id":7}'
+    : argv[2] === 'repos/acme/widgets' ? '{"name":"acme/widgets","push":true}' : (() => { throw new Error(`unexpected ${argv[2]}`) })()
+  await expect(resolveDeployment(machine(), { repository: 'acme/widgets', cli: 'gh' }, repoProbe)).resolves.toBeDefined()
 })

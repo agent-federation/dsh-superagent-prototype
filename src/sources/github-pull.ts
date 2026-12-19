@@ -13,9 +13,9 @@ const PullSchema = z.looseObject({
   head: z.looseObject({ sha: z.string(), ref: z.string(), repo: z.looseObject({ full_name: z.string() }).nullish() }),
 })
 export type Pull = z.infer<typeof PullSchema> & { repository: string; number: number }
-/** Reads a PR of the deployment's repository and stamps it with the canonical repository it was read from. */
-export const readPull = async (ctx: SourceContext, number: number, signal?: AbortSignal): Promise<Pull> =>
-  ({ ...await ctx.commands.withSignal(signal).api(PullSchema, `pulls/${number}`), repository: ctx.deployment.repository, number })
+/** Reads one PR through a repository-scoped view and stamps it with the repository it was read from. */
+export const readPull = async (ctx: SourceContext, ref: { repository: string; number: number }, signal?: AbortSignal): Promise<Pull> =>
+  ({ ...await ctx.commands.at(ref.repository).withSignal(signal).api(PullSchema, `pulls/${ref.number}`), repository: ref.repository, number: ref.number })
 /** Parses a GitHub thread key of an Issue or PR; CI thread keys are not PRs. */
 export const pullRef = (thread: string): { repository: string; number: number } | undefined =>
   thread.startsWith(`${SOURCE}:`) ? parseGithubThread(thread.slice(SOURCE.length + 1)) : undefined
@@ -23,10 +23,15 @@ export const pullsOf = (ticket: Pick<Ticket, 'follows'>, open = false): { reposi
   (ticket.follows ?? []).filter(item => !open || !item.closed).flatMap(item => pullRef(item.thread) ?? [])
 export const pullOf = (ticket: Pick<Ticket, 'follows'>): { repository: string; number: number } | undefined =>
   pullsOf(ticket, true).at(-1) ?? pullsOf(ticket).at(-1)
-/** True when the PR was opened by the agent account from a branch in the configured repository (not a fork). */
+/** True when the PR was opened by the agent account from a branch in the watched repository (not a fork): the exact
+ * repository in repository mode, or any repository of the organization in organization mode. */
 export const agentPull = (pr: { user: { login: string }; head?: { repo?: { full_name: string } | null } | null },
-  deployment: Pick<Deployment, 'github' | 'repository'>): boolean =>
-  sameName(pr.user.login, deployment.github.login) && sameName(pr.head?.repo?.full_name ?? '', deployment.repository)
+  deployment: Pick<Deployment, 'github' | 'repository' | 'organization'>): boolean => {
+  if (!sameName(pr.user.login, deployment.github.login)) return false
+  const head = pr.head?.repo?.full_name ?? ''
+  if (deployment.organization && !deployment.repository) return head.split('/')[0]!.toLowerCase() === deployment.organization.toLowerCase()
+  return sameName(head, deployment.repository)
+}
 /** True when a branch belongs to the ticket: its last path segment is the ticket's short name, such as `agent/<name>`. */
 export const ticketBranch = (ticket: Pick<Ticket, 'execution'>, ref: string): boolean =>
   !!ticket.execution?.name && ref.split('/').at(-1) === ticket.execution.name

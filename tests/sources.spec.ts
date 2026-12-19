@@ -30,7 +30,8 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
   store.saveSettings(settings)
   const board = new HealthBoard()
   const sources = new SourceRegistry(() => store.settings(), board)
-  const deployment = testDeployment()
+  // The deployment resolves before the Commands do, so an override reaches every scope check.
+  const deployment = overrides.deployment ?? testDeployment()
   sources.register(feishuKind); sources.register(githubKind)
   const assessor: Assessor = { request: vi.fn(async () => {}) }
   const executor: Executor = { start: vi.fn(async () => {}), deliver: vi.fn(async () => {}), stop: vi.fn(async () => {}) }
@@ -495,6 +496,69 @@ describe('github source', () => {
     expect(frontend.id).not.toBe(backend.id)
     h.store.close()
   })
+
+it('in organization mode reads account-wide notifications with pagination and scopes every repository read', async () => {
+  const h = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })
+  const notificationFor = (full: string, number: number, kind: 'issues' | 'pulls' = 'issues') => ({ ...notification(number, kind),
+    id: `n${full}-${number}-${kind}`, repository: { full_name: full },
+    subject: { ...notification(number, kind).subject, url: `https://api.github.com/repos/${full}/${kind}/${number}` } })
+  const pages = [
+    [notificationFor('acme/widgets', 12)],
+    [notificationFor('acme/other', 55), notificationFor('acme/other', 66, 'pulls'),
+      { ...notificationFor('elsewhere/x', 77), reason: 'mention' }],
+  ]
+  let page = 0
+  const paths: string[] = []
+  // The since cursor predates the fixture timestamps, so the notified Issues mint triggers.
+  h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+  vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+    const path = String(args[1])
+    paths.push(path)
+    if (path.startsWith('notifications')) {
+      // The --include call reads page 1 and sees rel="next"; the paginated slurp reads every page at once.
+      if (args.includes('--include')) {
+        page += 1
+        return 'HTTP/2.0 200 OK\r\nLink: <https://api.github.com/notifications?page=2>; rel="next"\r\n\r\n' + JSON.stringify(pages[0])
+      }
+      return JSON.stringify(pages)
+    }
+    const repo = /repos\/([^/]+\/[^/]+)\//.exec(path)?.[1] ?? ''
+    const rest = path.slice(`repos/${repo}/`.length)
+    const number = Number(/(?:issues|pulls)\/(\d+)/.exec(rest)?.[1])
+    const conversation = rest.includes('/comments') || rest.includes('/reviews')
+    if (conversation) return JSON.stringify([])
+    if (rest.startsWith(`pulls/${number}`))
+      return JSON.stringify({ number, state: 'open', html_url: `https://github.com/${repo}/pull/${number}`, user: { login: 'carol' },
+        created_at: '2026-09-09T00:00:00Z', title: 'Fix', body: '@agent-bot please review',
+        head: { sha: 'abc', ref: 'fix', repo: { full_name: repo } } })
+    return JSON.stringify({ id: 100 + number, number, state: 'open', html_url: `https://github.com/${repo}/issues/${number}`,
+      user: { login: 'carol' }, created_at: '2026-09-09T00:00:00Z', title: 'Issue', body: '@agent-bot please fix' })
+  })
+  await pollRound(h)
+  // The account-wide stream: no repository prefix, both pages read.
+  const notificationPaths = paths.filter(path => path.startsWith('notifications'))
+  expect(notificationPaths).toHaveLength(2)
+  expect(notificationPaths.every(path => !path.startsWith('repos/'))).toBe(true)
+  // Same-numbered Issues of two watched repositories each read from their own repository, fully qualified.
+  expect(paths).toContain('repos/acme/widgets/issues/12')
+  expect(paths).toContain('repos/acme/other/issues/55')
+  expect(paths).toContain('repos/acme/other/pulls/66')
+  // The comment intake names the qualified repository; `since` is the round cursor. A PR conversation reads its
+  // conversation comments, its inline review comments, and its reviews (docs/009 F1).
+  expect(paths.some(path => path.startsWith('repos/acme/widgets/issues/12/comments?per_page=100&since='))).toBe(true)
+  expect(paths.some(path => path.startsWith('repos/acme/other/issues/55/comments?per_page=100&since='))).toBe(true)
+  // A PR conversation's comments go through the Issues API endpoint, distinct from the same-numbered Issue's conversation
+  // above and from the inline review-comment endpoint below.
+  expect(paths.some(path => path.startsWith('repos/acme/other/issues/66/comments?per_page=100&since='))).toBe(true)
+  expect(paths.some(path => path.startsWith('repos/acme/other/pulls/66/comments?per_page=100&since='))).toBe(true)
+  expect(paths.some(path => path.startsWith('repos/acme/other/pulls/66/reviews?per_page=100'))).toBe(true)
+  // The second page\'s notification, from another repository of the same organization, was processed; a foreign owner was dropped.
+  const received = h.receive.mock.calls.map(([trigger]) => trigger)
+  console.log('RECEIVED', JSON.stringify(received.map(t => t.threads[0]?.id)))
+  expect(received.map(trigger => trigger.threads[0]!.id).sort()).toEqual(['acme/other#55', 'acme/other#66', 'acme/widgets#12'])
+  expect(received.every(trigger => trigger.threads[0]!.id !== 'elsewhere/x#77')).toBe(true)
+  h.store.close()
+})
   it('never reads a same-numbered pull request of a repository it does not watch, and says so loudly', async () => {
     const h = host()
     const ticket = (id: string, thread: string) => h.store.tickets.save({ id, title: id, decisionId: `d-${id}`, mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'github', id: 'alice' }, scope: '' }, channels: [], assignments: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '', follows: [{ thread, own: true }], origin: { triggerId: 'x', triggerIds: [] } })
@@ -1085,7 +1149,7 @@ it('reports GitHub as failing only after the configured number of consecutive fa
   expect(pollFailure(2, 3, eof)).toBeUndefined()
   expect(pollFailure(3, 3, eof)).toEqual({ state: 'error', detail: '3 consecutive failed polls; last: Error: Get "https://api.github.com/x": EOF', code: 'pollFailures', values: { count: '3', error: 'Error: Get "https://api.github.com/x": EOF' } })
   expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', pollSeconds: 60, failuresBeforeError: 3, observeIssues: false,
-    observePulls: false, observeComments: false, observeCi: false, labels: [{ label: 'ready-for-agent' }, { label: 'agent-ready' }] })
+    observePulls: false, observeComments: false, observeCi: false, organization: '', labels: [{ label: 'ready-for-agent' }, { label: 'agent-ready' }] })
 })
 it('reports a rate-limit poll failure loudly on the first hit, not after the threshold', () => {
   const limited = commandError({ stderr: 'gh: API rate limit exceeded for user ID 199481349 (HTTP 403)', code: 1 })
