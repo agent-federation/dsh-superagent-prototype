@@ -7,6 +7,8 @@ import { parseGithubThread } from '../../sources/github-trigger.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
+import type { Trigger } from '../../core/index.ts'
+import type { Deployment } from '../../deployment.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
@@ -21,6 +23,13 @@ export interface ExecutorToolsHost {
   sendReplies(): Promise<void>
 }
 
+/** The qualified repository a PR report targets, from authoritative context only: the GitHub-origin trigger's thread, or
+ * the repository the execution environment names. A bare PR number never infers one in organization mode (docs/009). */
+export function pullRepository(origin: Trigger | undefined, args: { repository?: string | null },
+  deployment: Pick<Deployment, 'repository'> & { organization?: string }): string | undefined {
+  const ref = origin?.threads[0] ? parseGithubThread(origin.threads[0].id) : undefined
+  return ref?.repository ?? args.repository ?? (deployment.organization ? undefined : deployment.repository)
+}
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const ticketId = ticket.id
   return [
@@ -88,10 +97,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
         const origin = current.origin.triggerId ? host.store.triggers.get(current.origin.triggerId) : undefined
-        const ref = origin?.threads[0] ? parseGithubThread(origin.threads[0].id) : undefined
-        // The qualified repository comes from authoritative context only: the GitHub-origin trigger, or the repository the
-        // execution environment names. A bare PR number never infers one in organization mode.
-        const repository = ref?.repository ?? args.repository ?? (host.github.deployment.organization ? undefined : host.github.deployment.repository)
+        const repository = args.pr_number != null ? pullRepository(origin, args, host.github.deployment) : undefined
         if (args.pr_number != null && !repository)
           throw new Error('The ticket\'s origin does not name a repository and the deployment watches an organization: pass repository (owner/name, as DSH_SUPERAGENT_GITHUB_REPOSITORY names it) with pr_number')
         const pull = args.pr_number != null ? await readPull(host.github, { repository: repository!, number: args.pr_number }, signal) : undefined
