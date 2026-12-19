@@ -1,7 +1,7 @@
 /** Read-only GitHub repository, conversation, and CI check inspection for assessments and workers. */
 import { z } from 'zod'
 import type { ThreadFact } from '../core/index.ts'
-import { validItems, type Commands, type Tally } from '../infra/commands.ts'
+import { CliError, validItems, type Commands, type Tally } from '../infra/commands.ts'
 import { CommentSchema, IssueSchema, isHumanLogin, parseGithubThread, reviewPlace, type GithubComment } from './github-trigger.ts'
 import type { ContextMessage, ThreadContext } from './kind.ts'
 
@@ -56,17 +56,148 @@ export async function readRepositoryPath(commands: Commands, path: string, kind:
   return entries.map(entry => entry.name).filter(name => !name.startsWith('.') && name !== 'node_modules').sort().join('\n')
 }
 
+/** ETags and snapshot of the last conditional CI read, reused when GitHub answers 304. */
+export interface CiCache {
+  checksEtag?: string
+  statusesEtag?: string
+  snapshot?: CiSnapshot
+}
+/** Result of reading one commit's CI snapshot conditionally. */
+export interface CiSnapshotRead {
+  snapshot: CiSnapshot
+  cache: CiCache
+  /** True when both check-runs and statuses answered HTTP 304 (nothing changed since the cached snapshot). */
+  unchanged: boolean
+  /** The latest `X-RateLimit-Remaining` observed on a non-304 response, when present. */
+  remaining?: number
+}
+/** Splits `gh api --include` output into response headers and body. */
+export function includedResponse(raw: string): { headers: string; body: string } {
+  const split = raw.search(/\r?\n\r?\n/)
+  if (split < 0) throw new Error('GitHub returned no HTTP headers')
+  return { headers: raw.slice(0, split), body: raw.slice(split).trim() }
+}
+/** Reads one response header value by case-insensitive name. */
+export function headerValue(headers: string, name: string): string | undefined {
+  return new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:\\s*(.+)$`, 'im').exec(headers)?.[1]?.trim()
+}
+/** Reads GitHub's `X-RateLimit-Remaining` header as a non-negative integer. */
+export function remainingRateLimit(headers: string): number | undefined {
+  const raw = headerValue(headers, 'x-ratelimit-remaining')
+  return raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : undefined
+}
+/** Canonicalizes check runs and commit statuses: checks sorted by content, the latest status per context sorted by context. */
+function canonicalSnapshot(head: string, checks: Check[], statuses: Status[]): CiSnapshot {
+  const latest = new Map<string, string>()
+  for (const status of statuses) if (!latest.has(status.context)) latest.set(status.context, status.state)
+  return { head,
+    checks: checks.map(({ name, status, conclusion }) => ({ name, status, conclusion }))
+      .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+    statuses: [...latest].map(([context, state]) => ({ context, state })).sort((a, b) => a.context.localeCompare(b.context)) }
+}
 /** Reads check runs and commit statuses for a commit without emitting a trigger. */
 export async function pullChecks(commands: Commands, head: string, tally?: Tally): Promise<CiSnapshot> {
   const page = z.looseObject({ check_runs: z.array(z.unknown()) })
   const pages = await commands.api(z.array(page), `commits/${head}/check-runs?per_page=100`, '--paginate', '--slurp')
   const runs = validItems(CheckSchema, pages.flatMap(page => page.check_runs), tally)
   const statuses = await commands.pages(StatusSchema, `commits/${head}/statuses?per_page=100`, tally)
-  const latest = new Map<string, string>()
-  for (const status of statuses) if (!latest.has(status.context)) latest.set(status.context, status.state)
-  const checks = runs.map(({ name, status, conclusion }) => ({ name, status, conclusion }))
-  return { head, checks: checks.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
-    statuses: [...latest].map(([context, state]) => ({ context, state })).sort((a, b) => a.context.localeCompare(b.context)) }
+  return canonicalSnapshot(head, runs, statuses)
+}
+/** Reads one response with headers, extracting its ETag and rate-limit remaining. */
+async function readPage(commands: Commands, path: string, conditional: string[]): Promise<{ headers: string; body: string; etag?: string; remaining?: number }> {
+  const raw = await commands.api(path, '--include', ...conditional)
+  const { headers, body } = includedResponse(raw)
+  return { headers, body, etag: headerValue(headers, 'etag'), remaining: remainingRateLimit(headers) }
+}
+/** Builds the scoped relative path of GitHub's Link next page, refusing a link that leaves the requested commit endpoint. */
+function nextPage(headers: string, head: string, endpoint: 'check-runs' | 'statuses'): string | undefined {
+  const link = /<([^>]+)>;\s*rel="next"/i.exec(headers)?.[1]
+  if (!link) return undefined
+  let url: URL
+  try { url = new URL(link) } catch { throw new Error(`GitHub returned an invalid next-page link for ${endpoint}`) }
+  if (!url.pathname.toLowerCase().endsWith(`/commits/${head}/${endpoint}`.toLowerCase()))
+    throw new Error(`GitHub returned an unexpected next page for ${endpoint}`)
+  return `commits/${head}/${endpoint}${url.search}`
+}
+/** Reads check runs page by page, sending the cached ETag so an unchanged list answers 304. */
+async function readCheckRuns(commands: Commands, head: string, cache: CiCache | undefined, tally?: Tally):
+Promise<{ checks: Check[]; etag?: string; unchanged: boolean; remaining?: number }> {
+  const conditional = cache?.checksEtag && cache.snapshot ? ['-H', `If-None-Match: ${cache.checksEtag}`] : []
+  let first: Awaited<ReturnType<typeof readPage>>
+  try { first = await readPage(commands, `commits/${head}/check-runs?per_page=100`, conditional) }
+  catch (error) {
+    if (error instanceof CliError && error.code === 304 && cache?.snapshot)
+      return { checks: cache.snapshot.checks, etag: cache.checksEtag, unchanged: true }
+    throw error
+  }
+  const page = z.looseObject({ check_runs: z.array(z.unknown()) })
+  const rawChecks: unknown[] = []
+  const collect = (body: string) => {
+    const parsed: unknown = JSON.parse(body)
+    for (const item of z.array(page).parse(Array.isArray(parsed) ? parsed : [parsed])) rawChecks.push(...item.check_runs)
+  }
+  collect(first.body)
+  const etag = first.etag
+  let remaining = first.remaining
+  let headers = first.headers
+  for (let next = nextPage(headers, head, 'check-runs'); next;) {
+    const more = await readPage(commands, next, [])
+    collect(more.body)
+    if (more.remaining !== undefined) remaining = more.remaining
+    headers = more.headers
+    next = nextPage(headers, head, 'check-runs')
+  }
+  return { checks: validItems(CheckSchema, rawChecks, tally), etag, unchanged: false,
+    ...remaining !== undefined ? { remaining } : {} }
+}
+/** Reads commit statuses page by page, sending the cached ETag so an unchanged list answers 304. */
+async function readStatuses(commands: Commands, head: string, cache: CiCache | undefined, tally?: Tally):
+Promise<{ statuses: Status[]; etag?: string; unchanged: boolean; remaining?: number }> {
+  const conditional = cache?.statusesEtag && cache.snapshot ? ['-H', `If-None-Match: ${cache.statusesEtag}`] : []
+  let first: Awaited<ReturnType<typeof readPage>>
+  try { first = await readPage(commands, `commits/${head}/statuses?per_page=100`, conditional) }
+  catch (error) {
+    if (error instanceof CliError && error.code === 304 && cache?.snapshot)
+      return { statuses: cache.snapshot.statuses, etag: cache.statusesEtag, unchanged: true }
+    throw error
+  }
+  const rawStatuses: unknown[] = []
+  const collect = (body: string) => {
+    const parsed = z.array(z.unknown()).parse(JSON.parse(body))
+    rawStatuses.push(...parsed.every(item => Array.isArray(item)) ? parsed.flat() : parsed)
+  }
+  collect(first.body)
+  const etag = first.etag
+  let remaining = first.remaining
+  let headers = first.headers
+  for (let next = nextPage(headers, head, 'statuses'); next;) {
+    const more = await readPage(commands, next, [])
+    collect(more.body)
+    if (more.remaining !== undefined) remaining = more.remaining
+    headers = more.headers
+    next = nextPage(headers, head, 'statuses')
+  }
+  return { statuses: validItems(StatusSchema, rawStatuses, tally), etag, unchanged: false,
+    ...remaining !== undefined ? { remaining } : {} }
+}
+/**
+ * Reads a commit's CI snapshot conditionally: sends each endpoint's cached ETag with `If-None-Match` and treats 304 as
+ * no change (reusing the cached endpoint data) without spending rate-limit budget. The cached snapshot is only used
+ * when it belongs to the same commit; a changed head is read unconditionally.
+ */
+export async function pullChecksConditional(commands: Commands, head: string, cache?: CiCache, tally?: Tally): Promise<CiSnapshotRead> {
+  const known = cache?.snapshot?.head === head ? cache : undefined
+  const checks = await readCheckRuns(commands, head, known, tally)
+  const statuses = await readStatuses(commands, head, known, tally)
+  const snapshot = canonicalSnapshot(head, checks.checks, statuses.statuses)
+  const nextCache: CiCache = {
+    ...checks.etag ? { checksEtag: checks.etag } : {},
+    ...statuses.etag ? { statusesEtag: statuses.etag } : {},
+    snapshot,
+  }
+  const remaining = statuses.remaining ?? checks.remaining
+  return { snapshot, cache: nextCache, unchanged: checks.unchanged && statuses.unchanged,
+    ...remaining !== undefined ? { remaining } : {} }
 }
 
 /** Formats a GitHub comment, review, or issue as a model-facing ContextMessage, marking bots and GitHub Apps because bot messages never authorize work. */

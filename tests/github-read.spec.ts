@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { Commands } from '../src/infra/commands.ts'
+import { Commands, commandError } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
-import { readGithub, pullChecks } from '../src/sources/github-read.ts'
+import { readGithub, pullChecks, pullChecksConditional } from '../src/sources/github-read.ts'
 
 const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
 afterEach(() => vi.restoreAllMocks())
@@ -28,6 +28,38 @@ it('reads checks across pages and canonicalizes the latest status per context', 
   expect(result.statuses).toEqual([{ context: 'build', state: 'success' }])
 })
 
+it('reads a CI snapshot conditionally page by page, reuses cached data on 304 and reports rate-limit headroom', async () => {
+  let respond304 = false
+  const calls: string[][] = []
+  const checkTag = '"c1"', statusTag = '"s1"'
+  vi.spyOn(commands, 'run').mockImplementation(async (_program, args) => {
+    calls.push(args)
+    const path = args[1]!
+    const conditional = args.find(arg => arg.startsWith('If-None-Match:'))
+    if (path.includes('/check-runs') && !path.includes('page=2')) {
+      if (respond304 && conditional === `If-None-Match: ${checkTag}`) throw commandError({ stderr: 'gh: HTTP 304', code: 1 })
+      return `HTTP/2.0 200 OK\r\nETag: ${checkTag}\r\nLink: <https://api.github.com/repos/acme/widgets/commits/abc/check-runs?per_page=100&page=2>; rel="next"\r\nX-RateLimit-Remaining: 800\r\n\r\n${JSON.stringify({ check_runs: [{ name: 'b', status: 'completed', conclusion: 'success' }] })}`
+    }
+    if (path.includes('/check-runs')) return `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify({ check_runs: [{ name: 'a', status: 'completed', conclusion: 'failure' }] })}`
+    if (path.includes('/statuses')) {
+      if (respond304 && conditional === `If-None-Match: ${statusTag}`) throw commandError({ stderr: 'gh: HTTP 304', code: 1 })
+      return `HTTP/2.0 200 OK\r\nETag: ${statusTag}\r\nX-RateLimit-Remaining: 799\r\n\r\n[]`
+    }
+    throw new Error(path)
+  })
+  const first = await pullChecksConditional(commands, 'abc')
+  expect(first.snapshot).toEqual({ head: 'abc', checks: [
+    { name: 'a', status: 'completed', conclusion: 'failure' }, { name: 'b', status: 'completed', conclusion: 'success' }], statuses: [] })
+  expect(first).toMatchObject({ unchanged: false, remaining: 799, cache: { checksEtag: checkTag, statusesEtag: statusTag } })
+  expect(calls.find(args => args[1]!.includes('page=2'))).toEqual(expect.arrayContaining(['--include']))
+  respond304 = true
+  calls.length = 0
+  const second = await pullChecksConditional(commands, 'abc', first.cache)
+  expect(second).toMatchObject({ unchanged: true, snapshot: first.snapshot, cache: { checksEtag: checkTag, statusesEtag: statusTag } })
+  expect(second.remaining).toBeUndefined()
+  expect(calls.find(args => args[1]!.includes('/check-runs?'))).toEqual(expect.arrayContaining(['-H', `If-None-Match: ${checkTag}`]))
+  expect(calls.find(args => args[1]!.includes('/statuses'))).toEqual(expect.arrayContaining(['-H', `If-None-Match: ${statusTag}`]))
+})
 it('reads any requested PR’s CI on demand without restricting the author', async () => {
   const gh = vi.spyOn(commands, 'gh').mockResolvedValueOnce({ head: { sha: 'abc' }, user: { login: 'another-author' } }).mockResolvedValueOnce([{ check_runs: [] }])
   vi.spyOn(commands, 'pages').mockResolvedValue([])

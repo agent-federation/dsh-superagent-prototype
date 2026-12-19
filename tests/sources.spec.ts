@@ -829,6 +829,58 @@ it('in organization mode reads account-wide notifications with pagination and sc
     expect(h.store.tickets.get('t9')).toMatchObject({ ended: { outcome: 'merged' } })
     h.store.close()
   })
+  it('polls a PR CI snapshot conditionally, treats 304 as unchanged, and reports a changed check', async () => {
+    const h = host()
+    h.store.tickets.save({ ...openTicket('t9'), ...pulled(9) })
+    const pr = openPull(9)
+    let checkRuns: unknown[] = [{ name: 'test', status: 'in_progress', conclusion: null }]
+    let checkTag = '"checks-1"'
+    const statuses: unknown[] = []
+    const statusTag = '"statuses-1"'
+    const reads: string[][] = []
+    vi.spyOn(h.commands, 'run').mockImplementation(async (_program, args) => {
+      reads.push(args)
+      const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
+      const conditional = args.find(flag => flag.startsWith('If-None-Match:'))
+      const reply = (value: unknown, tag?: string) => {
+        if (tag && conditional === `If-None-Match: ${tag}`) throw commandError({ stderr: 'gh: HTTP 304', code: 1 })
+        return `HTTP/2.0 200 OK\r\n${tag ? `ETag: ${tag}\r\n` : ''}X-Poll-Interval: 60\r\nX-RateLimit-Remaining: 4000\r\n\r\n${JSON.stringify(value)}`
+      }
+      if (path === 'notifications') return reply([])
+      if (path === 'pulls/9') return JSON.stringify(pr)
+      if (path === 'commits/abc/check-runs') return reply({ check_runs: checkRuns }, checkTag)
+      if (path === 'commits/abc/statuses') return reply(statuses, statusTag)
+      return JSON.stringify([])
+    })
+    await pollRound(h)
+    expect(h.receive).not.toHaveBeenCalled()
+    const stored = h.store.get<{ fingerprint: string; revision: number; checksEtag?: string; statusesEtag?: string; snapshot?: { head: string } }>('github-ci:acme/widgets#9')!
+    expect(stored).toMatchObject({ revision: 0, checksEtag: '"checks-1"', statusesEtag: '"statuses-1"', snapshot: { head: 'abc' } })
+    expect(reads.filter(args => args[1]!.includes('/check-runs')).every(args => !args.includes('-H'))).toBe(true)
+    // The next round asks for both endpoints with their stored ETags; both answer 304 and nothing changes.
+    reads.length = 0
+    await pollRound(h)
+    expect(reads.find(args => args[1]!.includes('/check-runs'))).toEqual(expect.arrayContaining(['-H', 'If-None-Match: "checks-1"']))
+    expect(reads.find(args => args[1]!.includes('/statuses'))).toEqual(expect.arrayContaining(['-H', 'If-None-Match: "statuses-1"']))
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(h.store.get('github-ci:acme/widgets#9')).toEqual(stored)
+    // One changed endpoint (statuses 304) still builds the changed snapshot and emits one Trigger.
+    checkRuns = [{ name: 'test', status: 'completed', conclusion: 'failure' }]
+    checkTag = '"checks-2"'
+    reads.length = 0
+    await pollRound(h)
+    expect(h.receive).toHaveBeenCalledTimes(1)
+    expect(h.receive.mock.calls[0]![0]).toMatchObject({ meta: { ci: true, number: 9, isPr: true, revision: 1 } })
+    expect(h.receive.mock.calls[0]![0].text).toContain('CI failed 1/1 on PR #9 at abc: test')
+    expect(h.store.get('github-ci:acme/widgets#9')).toMatchObject({ revision: 1, checksEtag: '"checks-2"', statusesEtag: '"statuses-1"' })
+    expect(reads.find(args => args[1]!.includes('/statuses'))).toEqual(expect.arrayContaining(['-H', 'If-None-Match: "statuses-1"']))
+    // The refreshed ETag is used on the next idle round, which emits nothing.
+    reads.length = 0
+    await pollRound(h)
+    expect(reads.find(args => args[1]!.includes('/check-runs'))).toEqual(expect.arrayContaining(['-H', 'If-None-Match: "checks-2"']))
+    expect(h.receive).toHaveBeenCalledTimes(1)
+    h.store.close()
+  })
   it('reads each notified Issue alone and reads a failed one again next round, from where it was', async () => {
     const h = host()
     h.store.set('github-since', '2026-09-08T00:00:00.000Z')
@@ -1057,6 +1109,62 @@ it('in organization mode reads account-wide notifications with pagination and sc
       await vi.waitFor(() => expect(flaky.value.health.github).toMatchObject({ state: 'error', code: 'pollFailures', values: { count: '2' } }))
       await flaky.stop()
       run.mockRestore()
+    } finally { vi.useRealTimers() }
+  })
+  it('doubles the round interval on low rate-limit headroom, reports a health note, and recovers when headroom returns', async () => {
+    const h = host()
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    let remaining = 120
+    vi.spyOn(h.commands, 'run').mockImplementation(async (_program, args) => {
+      if (String(args[1]).includes('/notifications'))
+        return `HTTP/2.0 200 OK\r\nX-Poll-Interval: 120\r\nX-RateLimit-Remaining: ${remaining}\r\n\r\n[]`
+      return JSON.stringify([])
+    })
+    expect(await pollRound(h)).toBe(240)
+    expect(h.store.get(KV.github.budget)).toBe(120)
+    expect(h.health.github).toEqual({ state: 'paused', code: 'budgetGuard', values: { remaining: '120', interval: '240' },
+      detail: 'GitHub rate-limit headroom is low (120 remaining); polling every 240s', at: expect.any(String) })
+    remaining = 4200
+    expect(await pollRound(h)).toBe(120)
+    expect(h.store.get(KV.github.budget)).toBe(4200)
+    expect(h.health.github).toMatchObject({ state: 'ready', detail: '0 notifications; next poll ≥ 120s' })
+    expect(h.health.github).not.toHaveProperty('code')
+    h.store.close()
+  })
+  it('waits twice as long between watcher rounds while guarded and resumes normal pacing once headroom returns', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const board = new HealthBoard()
+      const settings = SettingsSchema.parse({ sources: { github: { enabled: true, config: {} } } })
+      const sources = new SourceRegistry(() => settings, board)
+      healthOf.set(sources, board)
+      const value = host({ sources })
+      let rounds = 0
+      vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+        if (String(args[1]).includes('/notifications')) {
+          rounds += 1
+          const remaining = rounds === 1 ? 100 : 4000
+          return `HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\nX-RateLimit-Remaining: ${remaining}\r\n\r\n[]`
+        }
+        return 'HTTP/2.0 200 OK\r\n\r\n[]'
+      })
+      const disposers: (() => unknown)[] = []
+      applyGithub({ orchestrator: value, effect: (effect: () => () => unknown) => { disposers.push(effect()) } } as never)
+      await vi.waitFor(() => expect(rounds).toBe(1))
+      await vi.waitFor(() => expect(value.health.github).toMatchObject({ state: 'paused', code: 'budgetGuard' }))
+      await vi.advanceTimersByTimeAsync(0)
+      // Guard active: one normal 60s interval is not enough; the doubled 120s interval fires the second round.
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(rounds).toBe(1)
+      await vi.advanceTimersByTimeAsync(60_000)
+      await vi.waitFor(() => expect(rounds).toBe(2))
+      await vi.waitFor(() => expect(value.health.github).toMatchObject({ state: 'ready' }))
+      await vi.advanceTimersByTimeAsync(0)
+      // Headroom returned: the next round is due after the normal 60s interval.
+      await vi.advanceTimersByTimeAsync(60_000)
+      await vi.waitFor(() => expect(rounds).toBe(3))
+      for (const dispose of disposers) await dispose()
+      value.store.close()
     } finally { vi.useRealTimers() }
   })
   it('reports a failure that escapes the polling loop as its health instead of an unhandled rejection', async () => {
@@ -1685,18 +1793,26 @@ describe('observing the GitHub repository', () => {
   function repository(h: ReturnType<typeof host>, answers: { issues?: unknown[]; comments?: unknown[]; reviewComments?: unknown[];
     branch?: { sha: string; checks: unknown[] } }) {
     const calls: string[][] = []
+    const tag = (value: unknown) => `"ci-${JSON.stringify(value).replace(/"/g, "'")}"`
     vi.spyOn(h.commands, 'run').mockImplementation(async (_program, args) => {
       calls.push(args)
       const bare = args[1]!.replace(/^repos\/acme\/widgets\/?/, '').split('?')[0]!
-      const listed = (list: unknown[] | undefined) => `HTTP/2.0 200 OK\r\nETag: "same"\r\n\r\n${JSON.stringify(list ?? [])}`
+      const ifNone = args.find(flag => flag.startsWith('If-None-Match:'))
+      const reply = (value: unknown, etag = '"same"') => {
+        if (ifNone === `If-None-Match: ${etag}`) throw commandError({ stderr: 'gh: HTTP 304', code: 1 })
+        return `HTTP/2.0 200 OK\r\nETag: ${etag}\r\n\r\n${JSON.stringify(value)}`
+      }
       if (bare === 'notifications') return 'HTTP/2.0 200 OK\r\n\r\n[]'
-      if (args.includes('If-None-Match: "same"')) throw commandError({ stderr: 'gh: HTTP 304', code: 1 })
-      if (bare === 'issues') return listed(answers.issues)
-      if (bare === 'issues/comments') return listed(answers.comments)
-      if (bare === 'pulls/comments') return listed(answers.reviewComments)
+      if (bare === 'issues') return reply(answers.issues ?? [])
+      if (bare === 'issues/comments') return reply(answers.comments ?? [])
+      if (bare === 'pulls/comments') return reply(answers.reviewComments ?? [])
       if (bare === '') return JSON.stringify({ default_branch: 'main' })
       if (bare === 'commits/main') return JSON.stringify({ sha: answers.branch!.sha })
-      if (bare.endsWith('/check-runs')) return JSON.stringify([{ check_runs: answers.branch!.checks }])
+      if (bare.endsWith('/check-runs')) {
+        const value = [{ check_runs: answers.branch!.checks }]
+        return reply(value, tag(value))
+      }
+      if (bare.endsWith('/statuses')) return reply([], tag([]))
       return JSON.stringify(args.includes('--slurp') ? [[]] : [])
     })
     return calls
@@ -1831,7 +1947,7 @@ describe('observing the GitHub repository', () => {
     repository(h, answers)
     await pollRound(h)
     expect(h.receive).not.toHaveBeenCalled()
-    expect(h.store.get('github-branch-ci')).toEqual({ repository: 'acme/widgets', branch: 'main', failures: ['lint'], revision: 2 })
+    expect(h.store.get('github-branch-ci')).toMatchObject({ repository: 'acme/widgets', branch: 'main', failures: ['lint'], revision: 2 })
     h.store.close()
   })
   it('takes in new PRs only from when their switch turned on, apart from when new Issues were', async () => {
@@ -1922,6 +2038,29 @@ describe('observing the GitHub repository', () => {
     h.store.close()
   })
 
+  it('asks for the default branch CI snapshot conditionally and reuses it on 304', async () => {
+    const h = host()
+    observe(h, { observeCi: true })
+    h.store.set('github-since', at(-24))
+    const answers = { branch: { sha: 'abc1234', checks: [{ name: 'lint', status: 'completed', conclusion: 'success' }] } }
+    const calls = repository(h, answers)
+    await pollRound(h)
+    const stored = h.store.get<{ checksEtag: string; statusesEtag: string; snapshot: { head: string; checks: unknown[] } }>('github-branch-ci')!
+    expect(stored).toMatchObject({ repository: 'acme/widgets', branch: 'main', failures: [], revision: 0 })
+    expect(stored.snapshot).toMatchObject({ head: 'abc1234', checks: [{ name: 'lint', status: 'completed', conclusion: 'success' }] })
+    expect(calls.filter(args => args[1]!.includes('/commits/abc1234/')).every(args => !args.includes('-H'))).toBe(true)
+    const start = calls.length
+    await pollRound(h)
+    const second = calls.slice(start).filter(args => args[1]!.includes('/commits/abc1234/'))
+    expect(second.find(args => args[1]!.includes('/check-runs'))).toEqual(expect.arrayContaining(['-H', `If-None-Match: ${stored.checksEtag}`]))
+    expect(second.find(args => args[1]!.includes('/statuses'))).toEqual(expect.arrayContaining(['-H', `If-None-Match: ${stored.statusesEtag}`]))
+    expect(h.receive).not.toHaveBeenCalled()
+    // A changed check at the same head still reaches the Source through the conditional read.
+    answers.branch.checks = [{ name: 'lint', status: 'completed', conclusion: 'failure' }]
+    await pollRound(h)
+    expect(h.receive.mock.calls.map(([trigger]) => trigger.text.split('\n')[0])).toEqual(['CI failed 1/1 on main at abc1234: lint'])
+    h.store.close()
+  })
   it('seeds a fresh notification cursor with a bounded catch-up, and clamps a rewind below the migration watermark', async () => {
     // A fresh cursor reaches one hour back: the requests made just before the Source went live are still read. The round
     // advances the stored cursor past itself, so the catch-up is asserted on the request the wire saw.
