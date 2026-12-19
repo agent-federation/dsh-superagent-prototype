@@ -1,0 +1,32 @@
+# The project's CI gate is `pnpm check`: typecheck, the test suite, and the build — the same command every change was
+# verified with locally. The DeepSeek Harness packages the project depends on publish to the public npm registry, so the
+# job needs no credentials; pnpm reads its own version from `packageManager`.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Check (typecheck, tests, build)
+        run: pnpm check
