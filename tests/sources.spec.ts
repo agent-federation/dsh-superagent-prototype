@@ -32,6 +32,9 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
   const sources = new SourceRegistry(() => store.settings(), board)
   // The deployment resolves before the Commands do, so an override reaches every scope check.
   const deployment = overrides.deployment ?? testDeployment()
+  // The harness simulates a long-running deployment: its watermark predates every fixture timestamp, so seeded cursors
+  // and fixture dates inside the simulated past are never clamped by the creation watermark.
+  store.set(KV.migration.watermark, '2026-09-01T00:00:00.000Z')
   sources.register(feishuKind); sources.register(githubKind)
   const assessor: Assessor = { request: vi.fn(async () => {}) }
   const executor: Executor = { start: vi.fn(async () => {}), deliver: vi.fn(async () => {}), stop: vi.fn(async () => {}) }
@@ -1564,5 +1567,50 @@ describe('observing the GitHub repository', () => {
       meta: { ci: true, branch: 'main', sha: 'bbb2222' }, url: 'https://github.com/acme/widgets/commit/bbb2222' })
     expect(h.receive.mock.calls[0]![0].text).toContain('Read github/commits/bbb2222/checks for every check.')
     h.store.close()
+  })
+
+  it('seeds a fresh notification cursor with a bounded catch-up, and clamps a rewind below the migration watermark', async () => {
+    // A fresh cursor reaches one hour back: the requests made just before the Source went live are still read. The round
+    // advances the stored cursor past itself, so the catch-up is asserted on the request the wire saw.
+    const h = host()
+    const reads = github(h, { notifications: [] })
+    await pollRound(h)
+    const notificationsPath = reads.find(path => path.includes('since='))!
+    const wire = decodeURIComponent(/since=([^&\r]+)/.exec(notificationsPath)![1]!)
+    expect(Date.parse(wire)).toBeLessThanOrEqual(Date.now() - 55 * 60_000)
+    expect(Date.parse(wire)).toBeGreaterThan(Date.now() - 65 * 60_000)
+    h.store.close()
+    // A rewind that wrote a cursor below the migration watermark is clamped to the watermark.
+    const rewound = host()
+    rewound.store.set(KV.migration.watermark, '2026-09-01T00:00:00.000Z')
+    rewound.store.set(KV.github.since, '2026-08-01T00:00:00.000Z')
+    const rewoundReads = github(rewound, { notifications: [] })
+    await pollRound(rewound)
+    const rewoundSince = decodeURIComponent(/since=([^&\r]+)/.exec(rewoundReads.find(path => path.includes('since='))!)![1]!)
+    expect(rewoundSince).toBe('2026-09-01T00:00:00.000Z')
+    // After the round the cursor advances past itself, never back below the watermark.
+    expect(Date.parse(rewound.store.get(KV.github.since)!)).toBeGreaterThanOrEqual(Date.parse('2026-09-01T00:00:00.000Z'))
+    rewound.store.close()
+    // A garbage cursor with a valid watermark falls back to the catch-up seed, clamped to the watermark: no crossing.
+    const garbageCursor = host()
+    garbageCursor.store.set(KV.migration.watermark, new Date(Date.now() - 30 * 60_000).toISOString())
+    garbageCursor.store.set(KV.github.since, 'also-not-a-date')
+    const garbageReads = github(garbageCursor, { notifications: [] })
+    await pollRound(garbageCursor)
+    const garbageSince = decodeURIComponent(/since=([^&\r]+)/.exec(garbageReads.find(path => path.includes('since='))!)![1]!)
+    expect(Date.parse(garbageSince)).toBeGreaterThanOrEqual(Date.now() - 31 * 60_000)
+    expect(Date.parse(garbageSince)).toBeLessThanOrEqual(Date.now() - 29 * 60_000)
+    garbageCursor.store.close()
+    // A missing or malformed watermark is corruption in a migrated database: the round fails loudly, reading nothing.
+    for (const watermark of [undefined, 'not-a-date']) {
+      const corrupt = host()
+      if (watermark === undefined) corrupt.store.delete(KV.migration.watermark)
+      else corrupt.store.set(KV.migration.watermark, watermark)
+      const corruptPaths: string[] = []
+      vi.spyOn(corrupt.commands, 'run').mockImplementation(async (_program, args) => { corruptPaths.push(String(args[1])); return 'HTTP/2.0 200 OK\r\n\r\n[]' })
+      await expect(pollRound(corrupt)).rejects.toThrow(/migration watermark is missing or unreadable/)
+      expect(corruptPaths).toEqual([])
+      corrupt.store.close()
+    }
   })
 })

@@ -16,6 +16,7 @@ import { githubKind } from '../../src/sources/github.ts'
 import { Commands } from '../../src/infra/commands.ts'
 import { credentialHelper, workerGitConfig } from '../../src/infra/environment.ts'
 import type { Trigger } from '../../src/core/index.ts'
+import { KV } from '../../src/kv.ts'
 import { testMachine } from './deployment.ts'
 
 export const MEMBER = 'ou_alice'
@@ -245,11 +246,17 @@ export async function startRuntime(seed?: (store: Store) => void) {
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT, BOT]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
-  const seeded = new Store(join(directory, 'orchestrator.sqlite'))
+  const seededPath = join(directory, 'orchestrator.sqlite')
+  const seeded = new Store(seededPath)
+  // The runtime fixture simulates a long-running deployment: its watermark predates the fixture timestamps.
+  seeded.set(KV.migration.watermark, '2026-09-01T00:00:00.000Z')
+  // The fixture's notification fixtures live in the simulated past: the cursor starts before them.
+  seeded.set(KV.github.since, '2026-09-08T00:00:00.000Z')
   const sources = { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT } }, feishu: { enabled: true, config: { cli: BOT } } }
   seeded.saveSettings(SettingsSchema.parse({ ...seeded.settings(), sources }))
   seed?.(seeded)
   seeded.close()
+  console.log('MACHINE-STATEDIR', directory)
   const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)

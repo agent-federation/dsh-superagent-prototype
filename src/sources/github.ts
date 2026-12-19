@@ -11,7 +11,7 @@ import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, PullRef } from './github-trigger.ts'
 import { observePull, pullsOf, readPull, type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
-import { KV } from '../kv.ts'
+import { KV, type Key } from '../kv.ts'
 import { cursorAt, pause, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import { z } from 'zod'
@@ -332,11 +332,38 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
   return interval
 }
 /** Reads notifications since the cursor and each Issue or PR they name, advancing the cursor atomically with the retry map for failed reads; deleted (410) Issues are dropped once their error is recorded. */
+/** How far back a fresh notification cursor reaches: requests made shortly before the Source went live are still read,
+ * so the onboarding smoke and restart gaps need no rewind (ownima-workspace#16). */
+const BOOT_CATCH_UP_MS = 60 * 60_000
+/** Parses a stored instant, or undefined when the value is not a valid date: the cursor is written by the watcher and by
+ * external helpers (a rewind takes operator input), so garbage must fall back to safe defaults instead of NaN. */
+const parseInstant = (value: string | undefined): number | undefined => {
+  if (!value) return undefined
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+/** Resolves the effective notification cursor: the stored one, clamped to the migration watermark (a rewind below the
+ * upgrade cannot re-read references in their legacy identity), or a bounded catch-up seed on a fresh or invalid cursor.
+ * The window is measured from the round's own start, so the catch-up stays deterministic within the round's timeline.
+ * Every database at the current schema carries a valid watermark — a fresh one at creation, a migrated one at the
+ * migration — so a missing or malformed watermark is corruption and fails the round loudly. */
+function notificationSince(state: StoreLike, round: Round): string {
+  const floor = parseInstant(state.get(KV.migration.watermark))
+  if (floor === undefined)
+    throw new Error('The migration watermark is missing or unreadable; the notification cursor cannot be resolved safely')
+  const stored = parseInstant(state.get(KV.github.since))
+  const candidate = stored ?? Math.max(Date.parse(round.started) - BOOT_CATCH_UP_MS, floor)
+  return new Date(Math.max(candidate, floor)).toISOString()
+}
+/** The store shape the cursor resolution reads; the SourceContext state and tests provide it. */
+interface StoreLike {
+  get<V>(name: Key<V>): V | undefined
+  set<V>(name: Key<V>, value: V): void
+}
 async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ count: number; interval: number }> {
   const { state } = ctx
   const commands = ctx.commands.withSignal(round.signal)
-  const since = state.get(KV.github.since) ?? round.started
-  if (state.get(KV.github.since) === undefined) state.set(KV.github.since, since)
+  const since = notificationSince(state, round)
   const { repository, organization } = ctx.deployment
   const watched = (full: string): boolean => organization
     ? full.split('/')[0]!.toLowerCase() === organization.toLowerCase() : sameName(full, repository)
