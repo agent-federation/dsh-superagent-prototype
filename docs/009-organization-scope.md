@@ -29,6 +29,17 @@ Thread ref ids are repository-qualified in **both** modes; the codebase keeps on
 - KV families follow: `github-cursor:<owner/name#n>`, `github-ci:<owner/name#n>`, and the `github-retry` map keys by the qualified ref.
 - A repository rename changes thread ids of its org-mode threads (new Thread, subscriptions lost). Accepted for stage 1; URL-derived comment ids already behave this way today. Historical renames are recovered by migration provenance (below); only renames after a thread was created break its identity.
 
+### The qualified ref end-to-end in the watcher
+
+Stage 0 changes identity without changing behavior, so every consumer of a thread identity in the polling pipeline carries the qualified ref instead of re-deriving a bare number:
+
+- **Notification retries**: the retry map's keys pass through `Number(key)` today and flow as a bare number into `readNotified`, `failed`, and the cursor access; they become qualified refs end-to-end.
+- **Ticket PR aggregation**: `pollTicketPulls` aggregates open PRs across tickets by bare number and reads them against the deployment repository; aggregation happens per qualified ref, and each PR is read through a scoped `Commands` for its own repository — two repositories can legally hold the same PR number.
+- **Round health detail**: `dropped`, `abandoned`, and per-item failure lines format bare numbers today (`sort((a, b) => a - b)`, `#${number}`); they carry refs through a dedicated formatter so no `##owner/name#12` artifacts or numeric sorts appear.
+- **Thread-key construction**: `failed`, `nameThread`, and the CI describe call patch and label threads by building `github:${number}`; they take the ref instead.
+
+The rule for stage 0 review: no `src/` code converts a GitHub thread ref id or retry-map key with `Number()`, and no code builds a `github:` thread key from a bare number.
+
 ### Two Source modes
 
 - **repository mode** (unchanged): `repository: owner/name`; behavior and setup checks are as today.
@@ -114,7 +125,7 @@ Every persisted location that can hold a GitHub thread reference, and its transf
 | `ticket.value.channels[].thread` | thread keys | rewrite |
 | `ticket.value.follows[].thread` | thread keys | rewrite |
 | `ticket.value.origin` | trigger hash ids | keep |
-| `decision.thread` column and `decision.value.threadKey` | thread key | rewrite |
+| `decision.thread` column and `decision.value.threadKey` | thread key (`threadKey` is the only thread reference in the decision value) | rewrite |
 | `trigger_thread.thread` | thread key | rewrite |
 | `trigger.value.threads[].id` | ref id `<n>` | rewrite to `<repo>#<n>` |
 | `trigger.value.channel.thread` | thread key | rewrite |
@@ -135,7 +146,7 @@ Every persisted location that can hold a GitHub thread reference, and its transf
 
 ### Invariant check
 
-After the rewrites, in the same transaction, migration asserts: no `thread.key` matches `^github:\d+$`; no GitHub thread ref id is a bare number; no `github-cursor:<digits>` or `github-ci:<digits>` KV keys remain; no `ticket`/`decision`/`outbox`/`trigger_thread` row still references a legacy key. Any leftover aborts the migration, leaving the database at schema 11, and names the offending records.
+After the rewrites, in the same transaction, migration asserts: no `thread.key` matches `^github:\d+$`; no GitHub thread ref id is a bare number; no `github-cursor:<digits>` or `github-ci:<digits>` KV keys remain; no `ticket`/`decision`/`outbox`/`trigger_thread` row still references a legacy key. Any leftover aborts the entire migration transaction. The database remains at the schema version it had before opening (10 or 11), with no partial migration committed, and the error names the offending records.
 
 ### Consequences kept
 
@@ -153,6 +164,7 @@ Stage 0 (thread keys and migration, no behavior change) and stage 1 (organizatio
 | --- | --- |
 | `src/sources/github-trigger.ts` | `githubRefId`/`parseGithubThread` helpers; `githubAddress` parses any repository and leaves scope validation to the caller; `githubChannel`/`githubPage` carry the repository; trigger builders mint qualified ids; `PullRef` gains `repository` |
 | `src/sources/github.ts` | notification filter by org owner; repository from the notification payload into every read; `Round.read` and `pulls` keyed by ref id; `pollTicketPulls`/`pollThread` parse ref ids; `nameThread` labels; `environment.values` per-trigger repository; branch-CI baseline record gains `repository`; stage 2: org issues stream |
+| `src/sources/github.ts` (watcher consumers) | retry map keyed and passed as qualified refs (no `Number(key)`); ticket-PR aggregation per ref with per-repository scoped reads; `dropped`/`abandoned`/failure lines through a ref formatter; `failed`/`nameThread`/CI describe build keys from the ref |
 | `src/sources/github-pull.ts` | `pullNumber` parses `owner/name#n`; `agentPull` compares the ticket's repository; binding refs qualified |
 | `src/sources/github-read.ts` | `githubThreadContext` and `readGithub` read through `Commands.at`; org-form resources |
 | `src/sources/github-channel.ts` | `sendGithub` derives the repository from the thread key; `githubLink` falls back over `address.repository` |
@@ -166,6 +178,12 @@ Stage 0 (thread keys and migration, no behavior change) and stage 1 (organizatio
 | `tests/` | `sources.spec`, `commands.spec`, `migration.spec` (schema-10 and schema-11 fixtures, multi-repository history, unresolvable-provenance failure), `github-read.spec`, `environment.spec`, `deployment.spec`, `registry.spec` |
 
 `core/` is untouched: thread keys are opaque strings to the Engine, Tickets and Policy.
+
+Stage 0 checklist, verified by review and tests before merge:
+
+- No code in `src/` converts a GitHub thread ref id or retry-map key with `Number()`, and no code builds a `github:` key from a bare number.
+- Every Issue/PR read reached from a Ticket, a retry, or a health detail carries its repository through a scoped `Commands`.
+- Required tests: a notification-retry round trip with qualified refs; `pollTicketPulls` across two repositories holding the same PR number; health-detail formatting of dropped and abandoned refs; `failed`/`nameThread` writing qualified keys; and the unchanged repository-mode behavior throughout.
 
 ## Out of scope
 
