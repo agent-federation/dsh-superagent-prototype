@@ -123,10 +123,10 @@ async function transcript(host: ResourceHost, ticketId: string, signal?: AbortSi
   pages.push(page)
   while (page.hasMore) {
     const oldest = page.records[0]?.event.seq
-    if (oldest === undefined) break
+    if (oldest === undefined) throw new Error('Transcript pagination could not complete: the page reports more history but has no oldest record')
     const older = await host.context.sessionController.events({ address, throughSeq, beforeSeq: oldest }, abort)
-    // A page that claims more without returning anything would loop forever.
-    if (older.records.length === 0 && older.hasMore) break
+    // A page that claims more without returning anything cannot be paged past: never pass off a partial history as complete.
+    if (older.records.length === 0 && older.hasMore) throw new Error('Transcript pagination could not complete: an empty page still reports more history')
     pages.push(older)
     page = older
   }

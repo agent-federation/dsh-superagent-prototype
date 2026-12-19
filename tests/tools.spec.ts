@@ -370,6 +370,18 @@ it('reads a ticket with the ids it is tied to, its reports by assignment, and it
   expect(JSON.parse((await read(`ticket/${ticket.id}/message/1`) as { text: string }).text)).toMatchObject({ type: 'assistant/message' })
 })
 
+it('refuses a partial transcript when pagination cannot make progress', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  // A page that reports more history but carries no record has no oldest seq to ask below.
+  vi.mocked(h.controller.events).mockResolvedValueOnce({ records: [], hasMore: true, cursor: 9 } as never)
+  await expect(read(`ticket/${ticket.id}/transcript`)).rejects.toThrow(/Transcript pagination could not complete/)
+  // A next page that is empty while still claiming more history cannot be paged past either.
+  vi.mocked(h.controller.events)
+    .mockResolvedValueOnce({ records: [{ type: 'event', event: { type: 'assistant/message', seq: 7, data: { message: { role: 'assistant', content: [] } } } }], hasMore: true, cursor: 9 } as never)
+    .mockResolvedValueOnce({ records: [], hasMore: true, cursor: 9 } as never)
+  await expect(read(`ticket/${ticket.id}/transcript`)).rejects.toThrow(/Transcript pagination could not complete/)
+})
+
 it('reads a trigger once with the message it replies to and the messages around it on its thread, without the CI runs', async () => {
   const at = (minute: number) => `2026-10-06T00:0${minute}:00.000Z`
   const message = (id: string, minute: number, overrides: Record<string, unknown> = {}) => ({ ...feishu(id, `message ${id}`, { root_id: 'om_root', ...overrides }), at: at(minute) })
