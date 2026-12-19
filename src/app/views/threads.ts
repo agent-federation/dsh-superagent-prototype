@@ -109,11 +109,9 @@ export function decisionExport(store: Pick<Store, 'read' | 'triggers' | 'decisio
     for (const entry of read.exportEntries(range)) {
       if (entry.record === 'decision') {
         const decision = JSON.parse(entry.value) as Decision
-        const references = decision.triggerIds.map(id => {
-          const trigger = triggers.get(id)
-          return trigger ? triggerReference(trigger) : { id }
-        })
-        const first = decision.triggerIds.map(id => triggers.get(id)).find(Boolean)
+        const stored = decision.triggerIds.map(id => ({ id, trigger: triggers.get(id) }))
+        const references = stored.map(({ id, trigger }) => trigger ? triggerReference(trigger) : { id })
+        const first = stored.find(item => item.trigger)?.trigger
         yield {
           type: 'decision', id: decision.id, evalId: decision.evalId, at: decision.at, thread: decision.threadKey,
           kind: decision.kind, outcome: decisionOutcome(decision), strength: decision.strength, policyVersion: decision.policyVersion,
@@ -131,11 +129,11 @@ export function decisionExport(store: Pick<Store, 'read' | 'triggers' | 'decisio
       const decision = disposition.decisionId ? decisions.get(disposition.decisionId) : undefined
       const outcome = decision ? decisionOutcome(decision) : disposition.filtered ? 'filtered' : undefined
       yield {
+        ...disposition,
         type: 'disposition', triggerId: entry.id,
         ...trigger ? { actor: trigger.actor, trigger: triggerReference(trigger) } : {},
         ...outcome ? { outcome } : {},
         ...decision ? { strength: decision.strength, policyVersion: decision.policyVersion } : {},
-        ...disposition,
       }
     }
   }
