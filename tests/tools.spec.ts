@@ -48,7 +48,7 @@ it('reads the lists, a ticket, a decision, the settings, the prompts and the mod
   expect(await read('prompts')).toMatchObject({ revision: 0, read: 'prompts/0', skills, items: [expect.objectContaining({ revision: 0 })], next_offset: null })
   const models = [{ id: 'm1', name: 'One' }, { id: 'm2', name: 'Two' }]
   const catalog = { default: { provider: 'p', model: 'm1' }, groups: [{ id: 'p', name: 'Provider', models }], failures: [] }
-  Object.assign(h.controller, { modelCatalog: vi.fn(async () => catalog) })
+  Object.assign(h.modelController, { catalog: vi.fn(async () => catalog) })
   expect(await read('models')).toMatchObject({ providers: [{ id: 'p', count: 2, read: 'models/p' }], roles: expect.any(Object) })
   expect(await read('models/p', { limit: 1 })).toEqual({ items: [models[0]], next_offset: 1 })
   await expect(read('ticket')).rejects.toThrow('Unknown context resource')
@@ -347,11 +347,44 @@ it('reads a ticket with the ids it is tied to, its reports by assignment, and it
   expect(await read(`ticket/${ticket.id}/input/text:long`)).toMatchObject({ text: page.text })
   expect(await read(`ticket/${ticket.id}/inputs`, { offset: 20 })).toMatchObject({ items: expect.objectContaining({ length: 4 }), next_offset: null })
   expect(await read(details.assignments.items[0]!.report.read)).toMatchObject({ text: report(7).summary.slice(0, 4000) })
-  vi.mocked(h.controller.inspect).mockResolvedValueOnce({ events: [{ type: 'assistant/message', data: { message: { role: 'assistant',
-    content: [{ type: 'text', text: `I fixed the margin. ${'Details. '.repeat(20)}` }] } } }] } as never)
-  const transcript = JSON.parse((await read(`ticket/${ticket.id}/transcript`) as { text: string }).text) as { preview: string; read: string }
-  expect(transcript).toMatchObject({ preview: expect.stringMatching(/^I fixed the margin\./), read: `ticket/${ticket.id}/message/0` })
-  expect(transcript.preview.length).toBeLessThanOrEqual(80)
+  const event = (seq: number, type: 'user/message' | 'assistant/message', text: string) => ({ type: 'event', event: { type, seq, time: seq,
+    data: type === 'assistant/message' ? { message: { role: 'assistant', content: [{ type: 'text', text }] } } : { role: 'user', content: [{ type: 'text', text }] } } })
+  const pages = () => vi.mocked(h.controller.events)
+    .mockResolvedValueOnce({ records: [event(7, 'assistant/message', `I fixed the margin. ${'Details. '.repeat(20)}`)], hasMore: true, cursor: 9 } as never)
+    .mockResolvedValueOnce({ records: [event(3, 'user/message', 'Please check the margin.')], hasMore: false, cursor: 9 } as never)
+  // A transcript spans pages: the newest page first, then the older one, at one fixed history cut.
+  pages()
+  const lines = (await read(`ticket/${ticket.id}/transcript`) as { text: string }).text.split('\n').map(line => JSON.parse(line) as { preview: string; read: string })
+  expect(lines.map(line => line.preview)).toEqual([expect.stringMatching(/^I fixed the margin\./), 'Please check the margin.'])
+  expect(lines.map(line => line.read)).toEqual([`ticket/${ticket.id}/message/1`, `ticket/${ticket.id}/message/0`])
+  expect(lines[0]!.preview.length).toBeLessThanOrEqual(80)
+  // The older page is read below the first page's oldest record, at the first page's cut.
+  const calls = vi.mocked(h.controller.events).mock.calls as unknown as [{ throughSeq?: number; beforeSeq?: number }, AbortSignal][]
+  expect(calls.slice(-2).map(([request]) => ({ throughSeq: request.throughSeq, beforeSeq: request.beforeSeq })))
+    .toEqual([{ throughSeq: undefined, beforeSeq: undefined }, { throughSeq: 9, beforeSeq: 7 }])
+  // Indexed reads assemble the same transcript, so message/<n> names the same event.
+  pages()
+  expect(JSON.parse((await read(`ticket/${ticket.id}/message/0`) as { text: string }).text))
+    .toMatchObject({ type: 'user/message', message: { content: [{ text: 'Please check the margin.' }] } })
+  pages()
+  expect(JSON.parse((await read(`ticket/${ticket.id}/message/1`) as { text: string }).text)).toMatchObject({ type: 'assistant/message' })
+})
+
+it('refuses a partial transcript when pagination cannot make progress', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  // A page that reports more history but carries no record has no oldest seq to ask below.
+  vi.mocked(h.controller.events).mockResolvedValueOnce({ records: [], hasMore: true, cursor: 9 } as never)
+  await expect(read(`ticket/${ticket.id}/transcript`)).rejects.toThrow(/Transcript pagination could not complete/)
+  // A next page that is empty while still claiming more history cannot be paged past either.
+  vi.mocked(h.controller.events)
+    .mockResolvedValueOnce({ records: [{ type: 'event', event: { type: 'assistant/message', seq: 7, data: { message: { role: 'assistant', content: [] } } } }], hasMore: true, cursor: 9 } as never)
+    .mockResolvedValueOnce({ records: [], hasMore: true, cursor: 9 } as never)
+  await expect(read(`ticket/${ticket.id}/transcript`)).rejects.toThrow(/Transcript pagination could not complete/)
+  // A non-empty page at the same oldest seq does not move the exclusive bound, so it would repeat forever.
+  vi.mocked(h.controller.events)
+    .mockResolvedValueOnce({ records: [{ type: 'event', event: { type: 'assistant/message', seq: 7, data: { message: { role: 'assistant', content: [] } } } }], hasMore: true, cursor: 9 } as never)
+    .mockResolvedValueOnce({ records: [{ type: 'event', event: { type: 'assistant/message', seq: 7, data: { message: { role: 'assistant', content: [] } } } }], hasMore: true, cursor: 9 } as never)
+  await expect(read(`ticket/${ticket.id}/transcript`)).rejects.toThrow(/Transcript pagination could not complete/)
 })
 
 it('reads a trigger once with the message it replies to and the messages around it on its thread, without the CI runs', async () => {
