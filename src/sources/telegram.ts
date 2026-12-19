@@ -20,7 +20,7 @@ export {
 } from './telegram-api.ts'
 export {
   TelegramMessageSchema, telegramTrigger, telegramTriggerId, telegramThreadForMessage, telegramThreadKey,
-  telegramChannel, telegramMentions, telegramMessageMapKey, telegramRootThreadId, telegramTopicThreadId, telegramAddressIds,
+  telegramChannel, telegramMentions, telegramRootThreadId, telegramTopicThreadId, telegramAddressIds,
   rememberTelegramMessage, telegramParentTriggerId,
 } from './telegram-trigger.ts'
 export type { TelegramMessage, TelegramThreadEntry, TelegramThreadMap } from './telegram-trigger.ts'

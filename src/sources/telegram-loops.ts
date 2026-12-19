@@ -6,8 +6,7 @@ import { health, type SourceContext } from './host.ts'
 import { getChatLabel, getMe, getUpdates, type FetchLike } from './telegram-api.ts'
 import { SOURCE, type TelegramBot, type TelegramConfig } from './telegram-config.ts'
 import {
-  TelegramMessageSchema, telegramMessageMapKey, telegramThreadForMessage, telegramThreadKey, telegramTrigger,
-  type TelegramThreadEntry, type TelegramThreadMap,
+  TelegramMessageSchema, telegramThreadForMessage, telegramThreadKey, telegramTrigger, type TelegramThreadEntry,
 } from './telegram-trigger.ts'
 
 export const THREAD_TTL_MS = 30 * 24 * 3600_000
@@ -46,34 +45,32 @@ export function telegramThreadActive(ctx: SourceContext, threadId: string): bool
     || ticket.follows?.some(follow => follow.thread === threadKey) === true)
 }
 
-/** Evicts expired/capped inactive message mappings; active/pending Thread mappings are never evicted. */
+/** Evicts expired/capped inactive message mappings row by row; active/pending Thread mappings are never evicted. */
 export function sweepTelegramThreads(ctx: SourceContext, now = Date.now(), cap = THREAD_CAP): { removed: number; kept: number; protected: number } {
-  const map = ctx.state.get(KV.telegram.threads) ?? {}
-  const entries = Object.entries(map)
-  if (!entries.length) return { removed: 0, kept: 0, protected: 0 }
-  const protectedEntries = new Map<string, TelegramThreadEntry>()
-  const candidates: [string, TelegramThreadEntry][] = []
-  let removed = 0
-  for (const [key, entry] of entries) {
-    if (telegramThreadActive(ctx, entry.threadId)) { protectedEntries.set(key, entry); continue }
+  const keys = ctx.state.keys(KV.telegram.thread)
+  if (!keys.length) return { removed: 0, kept: 0, protected: 0 }
+  const candidates: { key: typeof keys[number]; entry: TelegramThreadEntry }[] = []
+  const expired: typeof keys = []
+  let protectedCount = 0
+  for (const key of keys) {
+    const entry = ctx.state.get(key)
+    if (!entry) continue
+    if (telegramThreadActive(ctx, entry.threadId)) { protectedCount += 1; continue }
     const at = Date.parse(entry.at)
-    if (!Number.isFinite(at) || now - at > THREAD_TTL_MS) { removed += 1; continue }
-    candidates.push([key, entry])
+    if (!Number.isFinite(at) || now - at > THREAD_TTL_MS) { expired.push(key); continue }
+    candidates.push({ key, entry })
   }
-  const allowed = Math.max(0, cap - protectedEntries.size)
+  const allowed = Math.max(0, cap - protectedCount)
+  const toRemove: typeof keys = [...expired]
   let keptCandidates = candidates
   if (candidates.length > allowed) {
-    candidates.sort((a, b) => Date.parse(a[1].at) - Date.parse(b[1].at))
+    candidates.sort((a, b) => Date.parse(a.entry.at) - Date.parse(b.entry.at))
     const drop = candidates.length - allowed
-    removed += drop
+    toRemove.push(...candidates.slice(0, drop).map(item => item.key))
     keptCandidates = candidates.slice(drop)
   }
-  const kept = protectedEntries.size + keptCandidates.length
-  if (removed > 0) {
-    const next = Object.fromEntries([...protectedEntries, ...keptCandidates])
-    ctx.atomic(() => { ctx.state.set(KV.telegram.threads, Object.keys(next).length ? next : undefined) })
-  }
-  return { removed, kept, protected: protectedEntries.size }
+  if (toRemove.length) ctx.atomic(() => { for (const key of toRemove) ctx.state.set(key, undefined) })
+  return { removed: toRemove.length, kept: protectedCount + keptCandidates.length, protected: protectedCount }
 }
 
 /** Processes a getUpdates result sequentially, persisting `update_id + 1` only after receive or a documented skip. */
@@ -92,8 +89,7 @@ export async function processTelegramUpdates(ctx: SourceContext, updates: unknow
     const parsed = TelegramMessageSchema.safeParse(update.message)
     if (!parsed.success) { advance(); skipped += 1; continue }
     const message = parsed.data
-    const map: TelegramThreadMap = ctx.state.get(KV.telegram.threads) ?? {}
-    const threadId = telegramThreadForMessage(message, map)
+    const threadId = telegramThreadForMessage(message, (chatId, messageId) => ctx.state.get(KV.telegram.thread(chatId, messageId)))
     const trigger: Trigger | undefined = telegramTrigger(message, bot, threadId)
     if (!trigger) { advance(); skipped += 1; continue }
     // A transient receive failure must leave the offset untouched so the same update is retried.
@@ -101,11 +97,7 @@ export async function processTelegramUpdates(ctx: SourceContext, updates: unknow
     const chatId = String(message.chat.id)
     const messageId = String(message.message_id)
     ctx.atomic(() => {
-      const current = ctx.state.get(KV.telegram.threads) ?? {}
-      ctx.state.set(KV.telegram.threads, {
-        ...current,
-        [telegramMessageMapKey(chatId, messageId)]: { threadId, triggerId: trigger.id, at: new Date(now()).toISOString() },
-      })
+      ctx.state.set(KV.telegram.thread(chatId, messageId), { threadId, triggerId: trigger.id, at: new Date(now()).toISOString() })
       ctx.state.set(KV.telegram.offset, update.update_id + 1)
     })
     received += 1
@@ -120,13 +112,17 @@ export async function refreshTelegramLabels(ctx: SourceContext,
   if (!config || !config.chats.length) return {}
   const token = await ctx.commands.credential(config.tokenEnv)
   if (!token) throw new Error(`Telegram bot credential ${config.tokenEnv} is not set`)
-  const names: Record<string, string> = {}
+  const names: Record<string, string> = { ...ctx.state.get(KV.sources.labels(SOURCE)) }
   for (const chat of config.chats) {
-    names[chat.chatId] = await getChatLabel(token, chat.chatId, {
-      ...(options.fetch ? { fetch: options.fetch } : {}),
-      ...(options.apiBase ? { apiBase: options.apiBase } : {}),
-      ...(options.signal ? { signal: options.signal } : {}),
-    })
+    try {
+      names[chat.chatId] = await getChatLabel(token, chat.chatId, {
+        ...(options.fetch ? { fetch: options.fetch } : {}),
+        ...(options.apiBase ? { apiBase: options.apiBase } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+    } catch {
+      names[chat.chatId] = names[chat.chatId] ?? chat.name ?? chat.chatId
+    }
   }
   ctx.state.set(KV.sources.labels(SOURCE), names)
   return names
@@ -174,8 +170,7 @@ export async function runTelegram(ctx: SourceContext, deps: TelegramDeps, signal
       })
       const result = await processTelegramUpdates(ctx, updates, bot, deps)
       failures = 0; retry = undefined
-      const map = ctx.state.get(KV.telegram.threads) ?? {}
-      const count = Object.keys(map).length
+      const count = ctx.state.keys(KV.telegram.thread).length
       const skipped = result.skipped ? `; skipped ${result.skipped} unsupported updates` : ''
       const cap = count > THREAD_CAP ? `; message map has ${count} entries (cap ${THREAD_CAP})` : ''
       ctx.report('telegram', { state: 'ready', detail: `Listening as @${bot.username}${skipped}${cap}`, at: new Date(now()).toISOString() })

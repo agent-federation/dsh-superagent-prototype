@@ -18,7 +18,6 @@ import {
   processTelegramUpdates, runTelegram, sweepTelegramThreads, telegramRetry, telegramThreadActive, TelegramMalformedError, THREAD_TTL_MS,
 } from '../src/sources/telegram-loops.ts'
 import { TelegramError, redactTelegram } from '../src/sources/telegram-api.ts'
-import { telegramMessageMapKey } from '../src/sources/telegram-trigger.ts'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -74,7 +73,7 @@ const openTicket = (id: string, thread?: string): Ticket => ({
 
 describe('telegram source', () => {
   it('translates direct messages, group mentions/replies, captions and forum topics with string ids and stable threads', () => {
-    const direct = telegramTrigger(message(), BOT, telegramThreadForMessage(message(), {}))!
+    const direct = telegramTrigger(message(), BOT, telegramThreadForMessage(message()))!
     expect(direct).toMatchObject({
       id: key('telegram', '1001', '10'), source: 'telegram', threads: [{ source: 'telegram', id: '1001:10' }],
       actor: { source: 'telegram', id: '100' }, human: true, addressed: 'direct', text: 'hello', at: '2023-11-14T22:13:20.000Z',
@@ -96,6 +95,7 @@ describe('telegram source', () => {
     expect(telegramTrigger(message({ chat: group, text: 'no mention' }), BOT, 'x')).not.toHaveProperty('addressed')
     expect(telegramTrigger(message({ from: user(999, { is_bot: true }) }), BOT, 'x')).toBeUndefined()
     expect(telegramTrigger(message({ text: '' }), BOT, 'x')).toBeUndefined()
+    expect(telegramTrigger(message({ date: 9e18 }), BOT, 'x')).toBeUndefined()
     const topic = message({ chat: group, message_id: 11, message_thread_id: 55, text: '@dsh_bot topic' })
     const topicId = telegramThreadForMessage(topic)
     expect(topicId).toBe(telegramTopicThreadId('-100123', '55'))
@@ -105,9 +105,10 @@ describe('telegram source', () => {
       meta: { topicId: '55', threadId: '-100123:topic:55' },
     })
     // A reply to a known message reuses its Thread; an unknown reply's own id is the deterministic root fallback.
-    const map = { [telegramMessageMapKey('-100123', '10')]: { threadId: '-100123:5', at: '2023-11-14T22:13:20.000Z' } }
-    expect(telegramThreadForMessage(message({ chat: group, message_id: 12, reply_to_message: { message_id: 10 } }), map)).toBe('-100123:5')
-    expect(telegramThreadForMessage(message({ chat: group, message_id: 12, reply_to_message: { message_id: 77 } }), map)).toBe('-100123:77')
+    const lookup = (chatId: string, messageId: string) => chatId === '-100123' && messageId === '10'
+      ? { threadId: '-100123:5', at: '2023-11-14T22:13:20.000Z' } : undefined
+    expect(telegramThreadForMessage(message({ chat: group, message_id: 12, reply_to_message: { message_id: 10 } }), lookup)).toBe('-100123:5')
+    expect(telegramThreadForMessage(message({ chat: group, message_id: 12, reply_to_message: { message_id: 77 } }), lookup)).toBe('-100123:77')
     expect(telegramParentTriggerId(direct)).toBeUndefined()
     expect(telegramParentTriggerId(telegramTrigger(replyToBot, BOT, 'x')!)).toBe(key('telegram', '-100123', '5'))
   })
@@ -164,7 +165,7 @@ describe('telegram source', () => {
     })).toBe('sent')
     expect(sentBodies[0]).toMatchObject({ chat_id: '1001', text: 'hello', reply_parameters: { message_id: 10, allow_sending_without_reply: true },
       link_preview_options: { is_disabled: true } })
-    expect(h.store.get('telegram-message-thread')).toEqual({ '1001:71': { threadId: '1001:10', at: '1970-01-01T00:00:00.000Z' } })
+    expect(h.store.get('telegram-thread:1001:71')).toEqual({ threadId: '1001:10', at: '1970-01-01T00:00:00.000Z' })
     // A long message uses multiple sends and chains the later chunks to the previous sent id.
     sentBodies.length = 0
     const long = 'x'.repeat(4096) + 'tail'
@@ -174,7 +175,7 @@ describe('telegram source', () => {
     expect(sentBodies).toHaveLength(2)
     expect(sentBodies[0]!.reply_parameters).toEqual({ message_id: 10, allow_sending_without_reply: true })
     expect(sentBodies[1]!.reply_parameters).toEqual({ message_id: 71, allow_sending_without_reply: true })
-    expect(h.store.get<Record<string, { threadId: string }>>('telegram-message-thread')!['1001:72']).toMatchObject({ threadId: '1001:10' })
+    expect(h.store.get<{ threadId: string }>('telegram-thread:1001:72')).toMatchObject({ threadId: '1001:10' })
     // A forum topic includes message_thread_id.
     sentBodies.length = 0
     const topicTrigger = telegramTrigger(message({ chat: chat(-100123, 'supergroup'), message_id: 11, message_thread_id: 55, text: '@dsh_bot hi' }), BOT, '-100123:topic:55')!
@@ -205,7 +206,7 @@ describe('telegram source', () => {
     const result = await processTelegramUpdates(h.context, [good, unsupported], bot, deps)
     expect(result).toEqual({ received: 1, skipped: 1 })
     expect(h.store.get('telegram-offset')).toBe(42)
-    expect(h.store.get<Record<string, { threadId: string; triggerId: string }>>('telegram-message-thread')!['1001:10'])
+    expect(h.store.get<{ threadId: string; triggerId: string }>('telegram-thread:1001:10'))
       .toMatchObject({ threadId: '1001:10', triggerId: key('telegram', '1001', '10') })
     expect(h.receive).toHaveBeenCalledTimes(1)
     expect(h.store.read.recentTriggers(0, 10)).toHaveLength(1)
@@ -225,7 +226,7 @@ describe('telegram source', () => {
     failing.store.set('telegram-offset', 7)
     await expect(processTelegramUpdates(failing.context, [{ update_id: 70, message: message() }], bot, deps)).rejects.toThrow('database unavailable')
     expect(failing.store.get('telegram-offset')).toBe(7)
-    expect(failing.store.get('telegram-message-thread')).toBeUndefined()
+    expect(failing.store.keys('telegram-thread:')).toEqual([])
     expect(verify.store.get('telegram-offset')).toBeUndefined()
   })
 
@@ -238,30 +239,27 @@ describe('telegram source', () => {
     h.store.threads.save({ key: activeKey, ref: { source: 'telegram', id: '1001:topic:55' }, createdAt: old, subscriptions: [], correlated: [],
       pending: ['trigger-pending'], meta: {} })
     h.store.tickets.save(openTicket('t1', 'telegram:1001:20'))
-    h.store.set('telegram-message-thread', {
-      '1001:1': { threadId: '1001:1', at: old },
-      '1001:2': { threadId: '1001:topic:55', at: old },
-      '1001:3': { threadId: '1001:20', at: old },
-      '1001:4': { threadId: '1001:4', at: fresh },
-    })
+    h.store.set('telegram-thread:1001:1', { threadId: '1001:1', at: old })
+    h.store.set('telegram-thread:1001:2', { threadId: '1001:topic:55', at: old })
+    h.store.set('telegram-thread:1001:3', { threadId: '1001:20', at: old })
+    h.store.set('telegram-thread:1001:4', { threadId: '1001:4', at: fresh })
     expect(telegramThreadActive(h.context, '1001:topic:55')).toBe(true)
     expect(telegramThreadActive(h.context, '1001:20')).toBe(true)
     expect(telegramThreadActive(h.context, '1001:1')).toBe(false)
     const result = sweepTelegramThreads(h.context, now)
     expect(result).toEqual({ removed: 1, kept: 3, protected: 2 })
-    expect(Object.keys(h.store.get<Record<string, unknown>>('telegram-message-thread')!).sort()).toEqual(['1001:2', '1001:3', '1001:4'])
+    expect(h.store.keys('telegram-thread:').sort()).toEqual(['telegram-thread:1001:2', 'telegram-thread:1001:3', 'telegram-thread:1001:4'])
     // Cap eviction removes oldest inactive entries only, never protected ones.
-    h.store.set('telegram-message-thread', {
-      '1001:10': { threadId: '1001:10', at: new Date(now - 3000).toISOString() },
-      '1001:11': { threadId: '1001:11', at: new Date(now - 2000).toISOString() },
-      '1001:12': { threadId: '1001:12', at: new Date(now - 1000).toISOString() },
-      '1001:2': { threadId: '1001:topic:55', at: old },
-    })
+    for (const key of h.store.keys('telegram-thread:')) h.store.delete(key)
+    h.store.set('telegram-thread:1001:10', { threadId: '1001:10', at: new Date(now - 3000).toISOString() })
+    h.store.set('telegram-thread:1001:11', { threadId: '1001:11', at: new Date(now - 2000).toISOString() })
+    h.store.set('telegram-thread:1001:12', { threadId: '1001:12', at: new Date(now - 1000).toISOString() })
+    h.store.set('telegram-thread:1001:2', { threadId: '1001:topic:55', at: old })
     const capped = sweepTelegramThreads(h.context, now, 2)
     expect(capped.protected).toBe(1)
-    expect(Object.keys(h.store.get<Record<string, unknown>>('telegram-message-thread')!).sort()).toEqual(['1001:12', '1001:2'])
+    expect(h.store.keys('telegram-thread:').sort()).toEqual(['telegram-thread:1001:12', 'telegram-thread:1001:2'])
     // A miss after eviction resolves deterministically from the replied-to message id.
-    expect(telegramThreadForMessage(message({ chat: chat(1001, 'supergroup'), message_id: 30, reply_to_message: { message_id: 10 } }), {}))
+    expect(telegramThreadForMessage(message({ chat: chat(1001, 'supergroup'), message_id: 30, reply_to_message: { message_id: 10 } })))
       .toBe('1001:10')
   })
 
@@ -348,20 +346,29 @@ describe('telegram source', () => {
 
   it('sends through SourceRegistry and refreshes chat labels through the kind', async () => {
     const h = makeHost()
-    const config = TelegramConfigSchema.parse({ chats: [{ chatId: '-100123', listen: 'mentions' }] })
-    const fetchImpl = vi.fn(async (url: string) => url.endsWith('/getChat')
-      ? json({ ok: true, result: { id: -100123, type: 'supergroup', title: 'Team' } })
-      : json({ ok: true, result: { message_id: 81 } }))
+    const config = TelegramConfigSchema.parse({ chats: [{ chatId: '-100123', listen: 'mentions' }, { chatId: '-100200', listen: 'mentions' }] })
+    h.store.saveSettings(SettingsSchema.parse({ ...h.store.settings(), sources: { telegram: { enabled: true, config } } }))
+    h.store.set('source-labels:telegram', { '-100200': 'Old name', '-100999': 'Keep me' })
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/getChat')) {
+        const body = JSON.parse(String(init?.body)) as { chat_id: string }
+        if (body.chat_id === '-100200') return json({ ok: false, error_code: 400, description: 'Bad Request: chat not found' }, 400)
+        return json({ ok: true, result: { id: -100123, type: 'supergroup', title: 'Team' } })
+      }
+      return json({ ok: true, result: { message_id: 81 } })
+    })
     const kind = createTelegramKind({ state: () => h.context.state, config: () => config, fetch: fetchImpl })
     const registry = new SourceRegistry(() => h.store.settings(), new HealthBoard())
     registry.register(kind)
     const outbound: OutboundMessage = { id: 'r1', text: 'hi', kind: 'reply',
       channel: { source: 'telegram', thread: 'telegram:-100123:topic:55', address: { chatId: '-100123', messageId: '12', topicId: '55' } } }
     expect(await registry.send(outbound, h.commands)).toBe('sent')
-    expect(h.store.get<Record<string, { threadId: string }>>('telegram-message-thread')!['-100123:81']).toMatchObject({ threadId: '-100123:topic:55' })
-    expect(await kind.refreshLabels!(h.orchestrator as never, new AbortController().signal)).toEqual({ '-100123': 'Team' })
-    expect(h.store.get('source-labels:telegram')).toEqual({ '-100123': 'Team' })
-    expect(fetchImpl.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual(['sendMessage', 'getChat'])
+    expect(h.store.get<{ threadId: string }>('telegram-thread:-100123:81')).toMatchObject({ threadId: '-100123:topic:55' })
+    expect(await kind.refreshLabels!(h.orchestrator as never, new AbortController().signal)).toEqual({
+      '-100123': 'Team', '-100200': 'Old name', '-100999': 'Keep me',
+    })
+    expect(h.store.get('source-labels:telegram')).toEqual({ '-100123': 'Team', '-100200': 'Old name', '-100999': 'Keep me' })
+    expect(fetchImpl.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual(['sendMessage', 'getChat', 'getChat'])
   })
 
   it('registers its kind and health entry without colliding with Feishu, and reports setup pending', async () => {

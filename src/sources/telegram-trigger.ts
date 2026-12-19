@@ -59,7 +59,6 @@ export interface TelegramState {
 
 export const telegramTriggerId = (chatId: string, messageId: string): string => key('telegram', chatId, messageId)
 export const telegramThreadKey = (threadId: string): string => `${SOURCE}:${threadId}`
-export const telegramMessageMapKey = (chatId: string, messageId: string): string => `${chatId}:${messageId}`
 export const telegramTopicThreadId = (chatId: string, topicId: string): string => `${chatId}:topic:${topicId}`
 export const telegramRootThreadId = (chatId: string, rootMessageId: string): string => `${chatId}:${rootMessageId}`
 
@@ -71,12 +70,13 @@ export const telegramChannel = (threadId: string, chatId: string, messageId: str
 })
 
 /** Resolves the Thread ref id for a message: its forum topic, its replied-to message's Thread when known, or itself. */
-export function telegramThreadForMessage(message: TelegramMessage, map: TelegramThreadMap = {}): string {
+export function telegramThreadForMessage(message: TelegramMessage,
+  lookup: (chatId: string, messageId: string) => TelegramThreadEntry | undefined = () => undefined): string {
   const chatId = String(message.chat.id)
   if (message.message_thread_id !== undefined) return telegramTopicThreadId(chatId, String(message.message_thread_id))
   const reply = message.reply_to_message
   if (reply) {
-    const known = map[telegramMessageMapKey(chatId, String(reply.message_id))]
+    const known = lookup(chatId, String(reply.message_id))
     if (known) return known.threadId
     return telegramRootThreadId(chatId, String(reply.message_id))
   }
@@ -112,8 +112,9 @@ export function telegramTrigger(message: TelegramMessage, bot: TelegramBot, thre
   const mentioned = direct ? false : telegramMentions(message, bot)
   const topicId = message.message_thread_id === undefined ? undefined : String(message.message_thread_id)
   const replyTo = message.reply_to_message === undefined ? undefined : String(message.reply_to_message.message_id)
-  const at = new Date(message.date * 1000).toISOString()
-  if (!Number.isFinite(Date.parse(at))) return undefined
+  const ms = message.date * 1000
+  if (!Number.isFinite(ms) || ms < -8.64e15 || ms > 8.64e15) return undefined
+  const at = new Date(ms).toISOString()
   return {
     id: telegramTriggerId(chatId, messageId),
     source: SOURCE,
@@ -132,10 +133,9 @@ export function telegramTrigger(message: TelegramMessage, bot: TelegramBot, thre
   }
 }
 
-/** Adds one message to the bounded Thread map; callers merge under the Source's transaction/serial loop. */
+/** Stores one message-to-Thread row in the bounded family; each mapping is one KV row, not one large JSON document. */
 export function rememberTelegramMessage(state: TelegramState, chatId: string, messageId: string, entry: TelegramThreadEntry): void {
-  const map = state.get(KV.telegram.threads) ?? {}
-  state.set(KV.telegram.threads, { ...map, [telegramMessageMapKey(chatId, messageId)]: entry })
+  state.set(KV.telegram.thread(chatId, messageId), entry)
 }
 
 /** The Trigger id of the message this Trigger replies to, when Telegram supplied a reply. */
