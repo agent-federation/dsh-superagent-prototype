@@ -17,8 +17,8 @@ async function fixture() {
   // The rc.4 SystemPrompt plugin injects sessionProjections and stays pending without it.
   ctx.reflect.provide('sessionProjections', { register: () => () => {} })
   await ctx.plugin(SystemPrompt)
-  const resolve = vi.fn(async value => value)
-  const flush = vi.fn(async () => {})
+  const resolve = vi.fn(value => Promise.resolve(value))
+  const flush = vi.fn(() => Promise.resolve())
   ctx.reflect.provide('llm', { resolveCallConfig: resolve })
   ctx.reflect.provide('sessionPersistence', { flush })
   const events: Event[] = []
