@@ -527,6 +527,7 @@ export class DshExecutor implements Executor {
   resume(): Promise<void> {
     const cold: { ticketId: string; assignmentId: string }[] = []
     for (const ticket of this.host.store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+      // Only the latest Assignment can be pending or running: the Engine closes the current one before adding the next.
       const latest = latestAssignment(ticket)
       const running = latest?.state === 'running' ? latest : undefined
       if (running) {
