@@ -380,6 +380,11 @@ it('refuses a partial transcript when pagination cannot make progress', async ()
     .mockResolvedValueOnce({ records: [{ type: 'event', event: { type: 'assistant/message', seq: 7, data: { message: { role: 'assistant', content: [] } } } }], hasMore: true, cursor: 9 } as never)
     .mockResolvedValueOnce({ records: [], hasMore: true, cursor: 9 } as never)
   await expect(read(`ticket/${ticket.id}/transcript`)).rejects.toThrow(/Transcript pagination could not complete/)
+  // A non-empty page at the same oldest seq does not move the exclusive bound, so it would repeat forever.
+  vi.mocked(h.controller.events)
+    .mockResolvedValueOnce({ records: [{ type: 'event', event: { type: 'assistant/message', seq: 7, data: { message: { role: 'assistant', content: [] } } } }], hasMore: true, cursor: 9 } as never)
+    .mockResolvedValueOnce({ records: [{ type: 'event', event: { type: 'assistant/message', seq: 7, data: { message: { role: 'assistant', content: [] } } } }], hasMore: true, cursor: 9 } as never)
+  await expect(read(`ticket/${ticket.id}/transcript`)).rejects.toThrow(/Transcript pagination could not complete/)
 })
 
 it('reads a trigger once with the message it replies to and the messages around it on its thread, without the CI runs', async () => {
