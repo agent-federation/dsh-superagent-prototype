@@ -195,6 +195,17 @@ it('gives a Ticket a bot\'s message started its basis, marks a Thread it follows
   expect(text()).toContain('Handed back for an Eval: Asks for a new page')
 })
 
+it('shows the ending reason of a single Assignment that startup reconciliation ended', async () => {
+  const t1 = server.ticketDetails.t1!
+  server.ticketDetails.t1 = { ...t1, assignments: [{ id: 'a1', state: 'ended', createdAt: '2026-11-06T00:00:00Z',
+    startedAt: '2026-11-06T00:00:00Z', endedAt: '2026-11-07T00:00:00Z', endedReason: 'threadMerged' }] }
+  at({ page: 'execution', id: 't1' })
+  await mount()
+  expect(text()).toContain(zh['reason.threadMerged'])
+  expect(text()).toContain(zh['term.assignment'])
+  await remount(en)
+  expect(text()).toContain(en['reason.threadMerged'])
+})
 it('words an ended Ticket by its outcome, on its row and its page, with a person\'s reason after it', async () => {
   const fields = { id: 't3', title: '已合并的工单', state: 'ended' as const, actions: { retry: false, stop: false },
     ended: { at: '2026-09-21T00:00:00Z', by: 'executor' as const, outcome: 'merged' as const } }

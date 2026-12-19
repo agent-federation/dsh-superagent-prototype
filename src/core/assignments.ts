@@ -91,6 +91,13 @@ export class Assignments extends EnginePart {
     else if (ticket.undelivered.length) this.options.executor.deliver(ticket, running)
   }
   /**
+   * Ends a running Assignment that startup reconciliation found stale, recording `reason` on it and leaving the open
+   * Ticket idle; ignored unless that Assignment still runs the Ticket.
+   */
+  reconciled(ticketId: string, assignmentId: string, reason: string): boolean {
+    return this.tickets.reconciled(ticketId, assignmentId, reason)
+  }
+  /**
    * Records a worker status report on an open ticket's current assignment, updating `attention`, `answers`, held automated
    * inputs, and ending the ticket when `dropped` or when `ready` and not waiting on followed threads (`followsDone`).
    * @throws UserError for an unknown or ended ticket, an ended assignment, a question combined with a ready result or answer,

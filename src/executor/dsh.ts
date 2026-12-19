@@ -4,7 +4,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
+import { key, latestAssignment, latestReport, liveTicket, reasonText, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
@@ -61,7 +61,7 @@ export interface ExecutorHost {
   readonly context: Context
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
-    | 'assignmentInterrupted'>
+    | 'assignmentInterrupted' | 'closedThreadReason' | 'assignmentReconciled'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
@@ -70,7 +70,7 @@ export interface ExecutorHost {
   readonly machine: Pick<Machine, 'stateDir'>
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
-  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
+  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds' | 'exists'>
   closing(): boolean
   /** Whether processing is paused, which holds launches and input deliveries. */
   paused(): boolean
@@ -517,23 +517,53 @@ export class DshExecutor implements Executor {
     this.timers.clear()
   }
   /**
-   * Reconciles running and pending assignments across open tickets after a host restart: notifies Engine of interrupted
-   * running assignments and re-queues pending launches (which earlier versions may have kept outside the effect queue),
-   * while failed launches (`waitsForPerson`) wait for a person's message or a retry.
+   * Reconciles running and pending assignments across open tickets after a host restart, oldest Ticket first: ends a stale
+   * running Assignment whose followed Thread is closed or whose worker Session no longer exists, notifies Engine of every
+   * other interrupted running Assignment, and re-queues pending launches (which earlier versions may have kept outside
+   * the effect queue), while failed launches (`waitsForPerson`) wait for a person's message or a retry. Each stale
+   * Assignment ended logs one line for its Ticket. Returns a promise only when it must check cold Sessions' existence;
+   * loaded Sessions and closed followed Threads are handled synchronously.
    */
-  resume(): void {
-    // Launch pending tickets oldest first (in acceptance order).
+  resume(): Promise<void> {
+    const cold: { ticketId: string; assignmentId: string }[] = []
     for (const ticket of this.host.store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
-      const running = runningAssignment(ticket), latest = latestAssignment(ticket)
+      // Only the latest Assignment can be pending or running: the Engine closes the current one before adding the next.
+      const latest = latestAssignment(ticket)
+      const running = latest?.state === 'running' ? latest : undefined
       if (running) {
-        // A restart within this process left DSH's Sessions, jobs and subagents running: they stop first. The inbox keeps an
-        // Input that was handed over but not yet taken.
-        this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
-        this.stopWork(ticket.id, 'dsh-superagent restarted', true)
-        this.host.engine.assignmentInterrupted(ticket.id, running.id)
+        const closed = this.host.engine.closedThreadReason(ticket.id, running.id)
+        if (closed) { this.reconcile(ticket, running, closed); continue }
+        // A restart within this process may have left DSH's Sessions, jobs and subagents running: live assignments are
+        // reported interrupted, while cold Sessions are checked for existence before deciding.
+        if (this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)) this.interrupted(ticket, running)
+        else cold.push({ ticketId: ticket.id, assignmentId: running.id })
       }
       else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, latest)
     }
+    if (!cold.length) return Promise.resolve()
+    return (async () => {
+      for (const { ticketId, assignmentId } of cold) {
+        const existing = await this.host.sessions.exists(workerSessionId(ticketId))
+        const ticket = this.host.store.tickets.get(ticketId)
+        const latest = ticket && liveTicket(ticket) ? latestAssignment(ticket) : undefined
+        const running = latest?.state === 'running' && latest.id === assignmentId ? latest : undefined
+        if (!ticket || !running) continue
+        if (existing) this.interrupted(ticket, running)
+        else this.reconcile(ticket, running, 'sessionMissing')
+      }
+    })()
+  }
+  /** Reports a live running Assignment interrupted by the restart, cancelling a loaded Session's turn while keeping its inbox. */
+  private interrupted(ticket: Ticket, running: Assignment): void {
+    this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
+    this.stopWork(ticket.id, 'dsh-superagent restarted', true)
+    this.host.engine.assignmentInterrupted(ticket.id, running.id)
+  }
+  /** Ends a stale running Assignment with `reason`, logging one line per reconciled Ticket. */
+  private reconcile(ticket: Ticket, running: Assignment, reason: string): void {
+    if (!this.host.engine.assignmentReconciled(ticket.id, running.id, reason)) return
+    this.host.context.logger.info('dsh-superagent reconciled Ticket %s: ended Assignment %s (%s)', ticket.id, running.id,
+      `${reason}: ${reasonText({ code: reason })}`)
   }
   /** Runs background worker event handling and updates the `worker` health entry on failure or recovery. */
   private background(work: Promise<void>): Promise<void> {
