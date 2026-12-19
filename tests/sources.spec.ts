@@ -623,11 +623,43 @@ it('in organization mode reads account-wide notifications with pagination and sc
     expect(h.receive.mock.calls.map(([trigger]) => trigger.threads[0]!.id)).toEqual(['acme/widgets#12'])
     h.store.close()
   })
-  it('drops pending notification retries for repositories filtered out', async () => {
+  it('discards a notification from an excluded repository without replaying it after the repository is admitted again', async () => {
     const h = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })
     orgConfig(h, { excludedRepositories: [{ repository: 'acme/other' }] })
+    const initialSince = '2026-09-08T00:00:00.000Z'
+    h.store.set('github-since', initialSince)
+    const notifications = [orgNotification('acme/other', 55)]
+    const reads: string[] = []
+    // Like GitHub, return the notification only while the requested `since` cursor precedes it.
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      const path = String(args[1])
+      reads.push(path)
+      if (path.startsWith('notifications')) {
+        const since = new URLSearchParams(path.split('?')[1] ?? '').get('since') ?? ''
+        const visible = Date.parse(since) < Date.parse('2026-09-09T00:00:00Z') ? notifications : []
+        return args.includes('--include') ? `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(visible)}` : JSON.stringify(visible)
+      }
+      return '[]'
+    })
+    await pollRound(h)
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(h.store.tickets.list()).toEqual([])
+    const excludedCursor = h.store.get<string>('github-since')
+    expect(Date.parse(excludedCursor!)).toBeGreaterThan(Date.parse(initialSince))
+    // Re-admitting the repository resumes from the current global cursor: the discarded notification is not replayed.
+    orgConfig(h, { repositories: [{ repository: 'acme/other' }] })
+    await pollRound(h)
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(reads.filter(path => path.startsWith('repos/'))).toEqual([])
+    expect(Date.parse(h.store.get<string>('github-since')!)).toBeGreaterThanOrEqual(Date.parse(excludedCursor!))
+    h.store.close()
+  })
+  it('drops pending notification retries for a repository that becomes excluded', async () => {
+    const h = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })
+    orgConfig(h, { repositories: [{ repository: 'acme/other' }] })
     h.store.set('github-since', '2026-09-08T00:00:00.000Z')
     h.store.set('github-retry', { 'acme/other#55': { since: '2026-09-08T00:00:00.000Z', pr: false } })
+    orgConfig(h, { excludedRepositories: [{ repository: 'acme/other' }] })
     const reads = orgGithub(h, [])
     await pollRound(h)
     expect(reads.filter(path => path.startsWith('repos/'))).toEqual([])

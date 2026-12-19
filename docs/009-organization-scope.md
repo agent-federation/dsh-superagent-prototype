@@ -55,7 +55,16 @@ Organization mode watches every repository of the owner by default. Two optional
 - `repositories`: allow-list; empty means the whole organization (the current behavior).
 - `excludedRepositories`: deny-list; a repository on it is not admitted even when it is also on the allow-list.
 
-The filter applies at notification admission in `pollNotifications`: the account-wide notifications stream is still read (and retried), but a notification whose repository is not admitted creates no Trigger, reads no Issue or PR, and creates no Ticket. Pending retries for repositories that are no longer admitted are dropped. It does not change `DSH_SUPERAGENT_GITHUB_REPOSITORY`, which still resolves per Ticket from the Trigger's thread ref.
+The filter affects notification admission, not notification-stream consumption:
+
+- The account-wide notification stream continues to be polled.
+- Notifications from repositories outside the filter are discarded.
+- The global notification cursor advances regardless of repository admission.
+- Re-enabling a previously excluded repository does not automatically replay notifications received during the exclusion period.
+- Pending retries for repositories excluded by the current filter are discarded as well.
+- Re-enabling a repository resumes normal admission from the current cursor.
+
+Repository filtering is therefore not a pause/resume mechanism and does not guarantee recovery of missed notifications. The filter applies in `pollNotifications` before any Issue or PR is read or Trigger is created: a notification whose repository is not admitted creates no Trigger and no Ticket. It does not change `DSH_SUPERAGENT_GITHUB_REPOSITORY`, which still resolves per Ticket from the Trigger's thread ref.
 
 The filter deliberately does not hide threads the agent already takes part in. Subscribed Threads (`pollThread`) and the pull requests of open Tickets (`pollTicketPulls`) are still polled through `assertWatched`'s owner check when their repository is later filtered out, so ongoing work and follow-up comments are not silently cut off; stopping that work is a Ticket decision. The filter also does not narrow the host's scoped read boundary: `Commands.at` still validates only the owner segment, not the filter lists.
 
