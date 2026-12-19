@@ -182,9 +182,10 @@ def start(args):
         def launch(kind, target):
             return subprocess.run(['tmux', kind, *target, '-d', '-P', '-F', '#{pane_pid}', '-n', 'server', '-c', str(ROOT), command],
                                   capture_output=True, text=True)
+        launched = None
         if exists:
             launched = launch('new-window', ['-t', '=' + session + ':'])
-        if not exists or launched.returncode != 0:
+        if launched is None or launched.returncode != 0:
             launched = launch('new-session', ['-s', session])
         if launched.returncode != 0:
             raise subprocess.CalledProcessError(launched.returncode, launched.args, output=launched.stdout, stderr=launched.stderr)
