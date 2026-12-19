@@ -547,6 +547,9 @@ it('in organization mode reads account-wide notifications with pagination and sc
   // conversation comments, its inline review comments, and its reviews (docs/009 F1).
   expect(paths.some(path => path.startsWith('repos/acme/widgets/issues/12/comments?per_page=100&since='))).toBe(true)
   expect(paths.some(path => path.startsWith('repos/acme/other/issues/55/comments?per_page=100&since='))).toBe(true)
+  // A PR conversation's comments go through the Issues API endpoint, distinct from the same-numbered Issue's conversation
+  // above and from the inline review-comment endpoint below.
+  expect(paths.some(path => path.startsWith('repos/acme/other/issues/66/comments?per_page=100&since='))).toBe(true)
   expect(paths.some(path => path.startsWith('repos/acme/other/pulls/66/comments?per_page=100&since='))).toBe(true)
   expect(paths.some(path => path.startsWith('repos/acme/other/pulls/66/reviews?per_page=100'))).toBe(true)
   // The second page\'s notification, from another repository of the same organization, was processed; a foreign owner was dropped.
