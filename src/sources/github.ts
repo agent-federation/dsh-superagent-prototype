@@ -354,7 +354,7 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
     if (!address || address.discussion) continue
     const ref = githubRefId(repo, address.number)
     if (items.has(ref)) continue
-    items.set(ref, { since: [state.get(KV.github.cursor(ref)) ?? since, since].sort().at(-1)!, pr: address.pr })
+    items.set(ref, { since: [state.get(KV.github.cursor(ref)) ?? since, since].sort((a, b) => a.localeCompare(b)).at(-1)!, pr: address.pr })
   }
   for (const [ref, item] of items) {
     if (stopped(ctx, round)) return { count: notifications.length, interval }
