@@ -109,9 +109,40 @@ pollTimeoutSeconds: number       # advanced, default 25 (Bot API long-poll timeo
   policy/authorization gates. Only the Bot API boundary parses them to/from JSON numbers
   (or passes `chat_id` as a string, which the Bot API accepts). Negative group chat ids
   keep their leading `-`.
-- **Credentials:** settings store only the reference name, never the token. The host
-  resolves the secret; worker shells never receive it. The exact credential seam is an open
-  question below.
+- **Credentials (resolved seam):** `tokenEnv` is a DSH `CredentialRef` (a POSIX
+  environment-variable-shaped name, default `TELEGRAM_BOT_TOKEN`), not a literal secret.
+  The host Source/Channel imports `credentialRef`, `resolveCredentialRef` and
+  `credentialRefConfigured` from `@deepseek-ai/dsh-credentials` (0.3.0-rc.4). Per Bot API
+  operation it resolves through the mounted `ctx.credentials` provider — in the default
+  composition `@deepseek-ai/dsh-credentials-local`, backed by
+  `$DSH_HOME/.credentials.yaml` (owner-only `0600`) — and falls back to the frozen launch
+  environment only when no provider is mounted. Settings and the panel read
+  `describe`/`credentialRefConfigured` for the configured flag, never the value. Rotating
+  the credential applies to the next operation (re-resolve per call; optionally reconnect
+  the poller on `credentials/reference-updated`).
+- **Credential boundary to Workers:** the resolved token exists only in host Source/Channel
+  memory and in the Bot API request. It is never put in `SourceKind.environment.variables`,
+  execution-environment settings, settings JSON, `Trigger.meta`, `Channel.address`, Worker
+  prompts, logs, health details, panel responses or error text. `dsh-credentials-local`
+  never materializes secrets into `process.env`, and DSH's subprocess runtime strips
+  credential-shaped environment variables (`KEY|PASSWORD|SECRET|TOKEN`) from child
+  processes; the launch-environment fallback is therefore acceptable only because the
+  variable is not added to the execution environment and is stripped from worker children.
+  Bot API errors are reduced to an error code/description with the token-bearing URL and
+  headers redacted.
+- **Honest isolation limit:** `dsh-credentials-local` is a same-UID file. Workers run with
+  full shell access as the operator's OS user and could read `$DSH_HOME/.credentials.yaml` if
+  they deliberately look for it. This seam guarantees non-disclosure through normal config,
+  environment and diagnostics paths, not OS-level isolation from a compromised Worker; hard
+  isolation requires a dedicated OS/container boundary or an external credential provider
+  (consistent with the dedicated-account note in [006 Deployment](006-deployment.md)).
+- **Implementation gate:** before credential/Bot API code is merged, verify on the real DSH
+  0.3.0-rc.4 launcher/runtime that the superagent profile mounts a credentials provider, a
+  stored ref resolves through `ctx.credentials`, a missing/empty ref reports setup/health
+  without echoing a value, `env` inside a Worker contains no token (and no variable matching
+  the token name), and rotating the ref takes effect on the next Bot API operation without a
+  restart. If the profile cannot mount the provider, stop and choose an external provider;
+  do not fall back to putting the token in worker-visible config.
 - Setup probes `getMe` to resolve the bot's numeric id and username, and fails closed if
   the token is missing/invalid. The bot identity is a read-only fact in the form.
 - Saving `tokenEnv`/bot identity restarts the deployment like other deployment fields, or
@@ -132,9 +163,25 @@ Telegram message ids are unique only within a chat, so all ids include `chatId`.
     to every earlier Ticket.
   - **Group without topics:** same reply-chain rule, resolved through the stored
     `message_id -> root` map. A reply to the bot's result stays on that Ticket's Thread.
-- The Source keeps a bounded KV map of received and sent Telegram message ids to their
-  Thread root (and Trigger id when one exists), so replies to bot messages resolve to the
-  right Thread. Bounds/retention are specified before implementation.
+- The Source keeps a bounded KV map, `chatId:messageId -> { root, threadKey, triggerId? }`,
+  for received and sent Telegram messages, so replies to bot messages resolve to the right
+  Thread. Retention and eviction are **binding**:
+  - **Protected entries:** an entry is never evicted while its derived Thread has any
+    non-ended Ticket subscribed to or following it (checked through
+    `ctx.threads.get(threadKey)` plus `ctx.tickets.get(ticketId)`), or while that Thread has
+    pending or evaluating Triggers. Protected entries also ignore the TTL.
+  - **Inactive entries:** retain for a default TTL of 30 days, and cap the family at a
+    default of 50,000 entries per Source (advanced config/constants). A sweep at startup
+    and periodically in bounded batches removes expired entries and then the oldest inactive
+    entries over the cap, in a transaction; if every entry is protected, it evicts nothing
+    and reports the growth in the poller/health detail rather than breaking active Threads.
+  - **After Ticket end:** entries stay until the normal TTL/cap sweep, so a follow-up
+    within retention still reaches the ended Ticket and can resume it. Once evicted, a reply
+    to the old bot message is a miss.
+  - **Miss fallback:** on any lookup miss, derive the Thread root deterministically from
+    `reply_to_message.message_id` (or the incoming `message_id` when not a reply) and start/
+    use that Thread. Never guess or attach to an unrelated Ticket. Eviction therefore can
+    turn an old reply into a new Thread, but never into the wrong one.
 - `Trigger.meta` carries `chatId`, `messageId`, `direct`, `mentioned`, optional
   `threadId`/`topicId`, and `replyToMessageId`, with all ids serialized as decimal strings.
   `Channel.address` carries `chatId`, `messageId` and optional `topicId`, also as strings.
@@ -186,12 +233,26 @@ Mirror Feishu's scope shape:
 - Long-poll `getUpdates` with `allowed_updates: ['message']` (plus edits only if enabled),
   timeout from config. One poller per token; a `409 Conflict` is a health error explaining
   that another process or webhook owns the bot token.
-- Advance and persist `update_id + 1` **after** `ctx.receive(trigger)` for each update. If
-  the process crashes between receive and offset save, redelivery deduplicates by
-  deterministic Trigger id; if offset were saved first, an update could be lost.
-- Updates are serialized in order within the poller. Invalid updates are logged/reported
-  without wedging the offset forever unless they are structurally unreadable; bounded
-  diagnostics avoid leaking message text.
+- Updates are serialized in order within the poller. Offset advancement is per update:
+  - **Valid `update_id`, unsupported or malformed message** (e.g. `edited_message`,
+    `channel_post`, `callback_query`, no text/caption, schema/translation failure): record a
+    bounded diagnostic (update kind/error code only; never message text or token), skip
+    domain handling, persist `offset = update_id + 1`, and continue. One unsupported update
+    must not block the queue.
+  - **Supported message, `ctx.receive(trigger)` succeeds** (including duplicate/filtered
+    results): persist `offset = update_id + 1` **after** `receive` resolves. If the process
+    crashes between receive and offset save, redelivery deduplicates by deterministic Trigger
+    id; if offset were saved first, an update could be lost.
+  - **Supported message, transient infrastructure failure** (store error, not deterministic
+    validation): do not advance; report the error on the `telegram` health entry and retry
+    after backoff. Never persist the offset before a successful receive or a documented skip
+    with a valid `update_id`.
+  - **Unreadable update/response:** if the HTTP/JSON response is malformed or not an array,
+    or an update has no readable integer `update_id`, the poller cannot compute a safe next
+    offset. Do not guess or advance; report a health error and back off exponentially
+    (1 s → 60 s), and after repeated identical malformed batches enter a 60 s cooldown with
+    the error visible instead of spinning on the same response. Operator/restart recovery is
+    then required; valid updates are not skipped silently.
 - Health entries: `telegram` only (tokens/probe, poller ready/error, 409, getMe identity,
   poller details). Do **not** declare a bare `history` entry: health names are globally
   unique across registered Sources and Feishu already claims `history`. Slice 1 has no
@@ -203,9 +264,11 @@ Mirror Feishu's scope shape:
 ### Outbound Channel
 
 - `sendMessage` with `chat_id`, text and optional `reply_parameters`/`message_thread_id`.
-- Telegram limits text to 4096 UTF-16 code units per message. Split long replies on safe
-  boundaries, re-balancing markup if rich formatting is added; never split inside a code
-  fence or entity without closing/reopening it.
+- Telegram limits text to 4096 **UTF-16 code units** per message (the same unit Bot API
+  entity offsets use). Split long replies on safe boundaries using UTF-16 lengths, never
+  splitting a surrogate pair or (where avoidable) a grapheme/emoji sequence such as ZWJ
+  clusters; add tests for emoji/surrogate pairs. Re-balance markup if rich formatting is
+  added; never split inside a code fence or entity without closing/reopening it.
 - v1 formatting decision: **plain text** is the safe default (MarkdownV2 escaping is easy to
   get wrong and model output is untrusted). HTML/Markdown rendering can be a later opt-in
   with strict escaping; never pass raw model output as Telegram markup.
@@ -306,11 +369,18 @@ Design constraints for any later phase:
   prompt injection away from theft. Use a separate signer service/wallet (hardware,
   remote signer, smart account with session keys and spending limits) behind a narrow
   API/MCP; the superagent only creates proposals.
-- **Human approval and limits.** Start on testnet or an x402 sandbox, with capped budgets,
-  allowlisted recipients/assets and an explicit human confirmation for closed mandates.
-  An AP2 mandate is a payment credential, not a superagent `Mandate` (the existing
-  authorization type); name these distinctly in code and docs to avoid conflating
-  payment authority with work authorization.
+- **Approval model (AP2 split).** In **human-present** flows the user confirms the
+  specific checkout/payment. In **human-not-present / autonomous** flows the human
+  pre-authorizes constraints in open mandates (budget, allowed instruments, merchants,
+  categories, expiry); the agent may then sign closed mandates for specific transactions
+  within those constraints, and verifiers check each closed mandate against the open one —
+  per-transaction human approval is the human-present model, not a requirement for every
+  autonomous payment. Human approval gates issuing or changing credentials, limits,
+  allowlists, and any mandate outside the pre-authorized bounds. Start on testnet or an
+  x402 sandbox with capped budgets and allowlisted recipients/assets. An AP2 mandate is a
+  payment credential, not a superagent `Mandate` (the existing authorization type); name
+  these distinctly in code and docs to avoid conflating payment authority with work
+  authorization.
 - **Auditability.** Store payment intents, mandate/credential references, receipts and
   resulting artifacts as an auditable trail; never put secrets or full payment credentials
   in Telegram or logs.
@@ -366,6 +436,7 @@ Expected files for the text-only slice:
 | Area | Files |
 | --- | --- |
 | Source kind/plugin | `src/sources/telegram.ts` (config, fields, scope, policy, channel, plugin entry) |
+| Credentials/deps | `package.json` peer/dev dependency `@deepseek-ai/dsh-credentials` 0.3.0-rc.4; resolution only in host Source/Channel code |
 | Trigger/translation | `src/sources/telegram-trigger.ts` |
 | Poller/loops | `src/sources/telegram-loops.ts` |
 | Channel | `src/sources/telegram-channel.ts` |
@@ -400,10 +471,21 @@ Acceptance criteria:
   settle permanent errors as `gone`, and never leak the token.
 - `getUpdates` offset persists after receive; restart/re-delivery creates at most one
   Ticket per message; 409 conflict is a visible health error.
+- Credentials: settings store only the `CredentialRef` name; stored/missing/empty refs
+  resolve through the DSH credentials seam; no token appears in settings, panel responses,
+  logs, health details, Worker env/execution env or test diagnostics; rotation applies on
+  the next operation; the real-runtime implementation gate above is recorded in the PR.
+- Thread mapping: active-Ticket and pending-Thread entries are never evicted; TTL/cap sweep
+  only removes inactive entries; a miss falls back to the replied-to/own message id and
+  never attaches to the wrong Ticket.
+- Malformed updates: a valid `update_id` with unsupported/malformed content is skipped and
+  advances the offset; a response without a readable `update_id` reports health, backs off
+  and does not spin; transient receive failures do not advance.
 - Settings form works (without storing token in settings), bot identity fact appears,
   health reports ready/error, panel shows Source/Trigger/Tickets.
 - `pnpm check` passes; tests use a local fake Bot API and cover malformed updates,
-  duplicate delivery, long text, filtered scope and policy transitions.
+  duplicate delivery, long text (including emoji/surrogate pairs), filtered scope, policy
+  transitions, credential resolution/redaction and eviction protection.
 
 ### Slice 2 — operator ergonomics and docs
 
@@ -427,29 +509,41 @@ Acceptance criteria:
 - Separate RFC for isolated signer, AP2 human-not-present/x402 testnet flow, limits,
   audit trail and human approval. No production funds or keys in the superagent host.
 
+## Resolved from audit
+
+- **Credential seam:** DSH `ctx.credentials` via `@deepseek-ai/dsh-credentials`, with the
+  boundary and real-runtime implementation gate defined under
+  [Configuration](#configuration). No raw `process.env` fallback in worker-visible code.
+- **Thread mapping retention:** protected while active/pending; bounded TTL/cap sweep for
+  inactive entries; deterministic miss fallback (see
+  [Thread and message identity](#thread-and-message-identity)).
+- **Malformed updates:** valid `update_id` + unsupported/malformed content skips with a
+  diagnostic and advances; unreadable `update_id`/response never guesses the offset and
+  backs off with health error (see [Inbound polling and ingestion](#inbound-polling-and-ingestion)).
+- **AP2 approval:** human approval gates credentials/limits/mandates outside bounds;
+  human-not-present closed mandates are signed within pre-authorized open mandates (see
+  [Payment boundary](#payment-boundary-ap2-future-isolated)).
+
 ## Open questions for audit
 
-1. **Credential seam:** should `tokenEnv` resolve from the DSH process environment, the DSH
-   credential store, or a `0600` token file? The requirement is fixed (never in settings,
-   panel or worker env), but the implementation seam should match DSH 0.3.0-rc.4 public
-   APIs and `scripts/dsh-superagent` launcher behavior.
-2. **Thread policy in DMs:** confirm that each new DM message (or reply chain) is a new
+1. **Thread policy in DMs:** confirm that each new DM message (or reply chain) is a new
    Thread, not one persistent DM Thread. This mirrors Feishu and avoids every new request
    fanning out to old Tickets, but means plain follow-ups in a DM must reply to the prior
    message to reach its Ticket.
-3. **Formatting:** plain text v1 vs safe HTML rendering; confirm acceptable UX.
-4. **History/thread context:** is a bounded local message cache needed for assessments in
+2. **Formatting:** plain text v1 vs safe HTML rendering; confirm acceptable UX.
+3. **History/thread context:** is a bounded local message cache needed for assessments in
    slice 1, or can we defer `threadContext` until real usage shows a gap? Telegram has no
    server-side history API.
-5. **Artifacts:** which Worker report/tool contract should carry typed file references, and
+4. **Artifacts:** which Worker report/tool contract should carry typed file references, and
    what size/type/workspace policy is acceptable for Telegram uploads?
-6. **Org scope:** confirm Stage 1 notification/mention-driven org mode is enough for the
+5. **Org scope:** confirm Stage 1 notification/mention-driven org mode is enough for the
    PoC; proactive scanning across all `agent-federation` repositories is a separate
    design.
-7. **Telegram commands:** is the optional `/id` bootstrap reply acceptable, or should the
+6. **Telegram commands:** is the optional `/id` bootstrap reply acceptable, or should the
    bot have no command handling at all in v1?
-8. **AP2:** keep payments as a separate RFC/capability behind an isolated signer, with
-   testnet/x402 first? Confirm that no wallet/private key lands on the agent host.
+7. **AP2:** keep payments as a separate RFC/capability behind an isolated signer, with
+   testnet/x402 first? Confirm that no wallet/private key lands on the agent host and
+   which AP2 flow (human-present or human-not-present/x402) is explored first.
 
 ## Review checklist for an AI colleague
 
@@ -459,8 +553,12 @@ Acceptance criteria:
   strings, and are group/forwarded/bot messages treated as untrusted data?
 - Does the design preserve `accept / attach / ignore / stop` and Worker-owned work, without
   letting the orchestrator become a direct chat agent?
-- Are crash/redelivery, 409 polling conflicts, missing reply targets, rate limits, 4096
-  splitting and duplicate-send limitations explicit?
+- Are crash/redelivery, 409 polling conflicts, malformed updates, missing reply targets,
+  rate limits, 4096 UTF-16 splitting and duplicate-send limitations explicit?
+- Is the credential resolved only through the DSH credentials seam in the host, redacted from
+  diagnostics, excluded from Worker env, and is the same-UID limitation stated honestly?
+- Does the message-thread mapping protect active/pending Threads and define a safe miss
+  fallback after eviction?
 - Is the no-history API constraint of Telegram handled honestly?
 - Are artifacts and payments fail-closed, contained, and outside slice 1?
 - Are organization-mode limitations documented rather than assumed?
