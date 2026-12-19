@@ -75,6 +75,21 @@ async function pollAfterChange(mutate: (fixtures: CiFixtures) => void) {
   const next = await pullChecksConditional(commands, 'abc', first.cache)
   return { next, calls }
 }
+const twoPageCalls = (endpoint: 'check-runs' | 'statuses', first: string, second: string) => [
+  { endpoint, page: 1, ifNone: first },
+  { endpoint, page: 2, ifNone: second },
+]
+/** Re-polls after a second-page fixture change and checks the combined snapshot and per-page ETags. */
+async function changeSecondPage(mutate: (fixtures: CiFixtures) => void,
+  expected: { checks: unknown[]; statuses: unknown[]; checkTags: string[]; statusTags: string[] }) {
+  const result = await pollAfterChange(mutate)
+  expect(result.next.unchanged).toBe(false)
+  expect(result.next.snapshot.checks).toEqual(expected.checks)
+  expect(result.next.snapshot.statuses).toEqual(expected.statuses)
+  expect(pageEtags(result.next.cache.checksPages)).toEqual(expected.checkTags)
+  expect(pageEtags(result.next.cache.statusPages)).toEqual(expected.statusTags)
+  return result
+}
 
 it('caches every CI page with its own ETag and only treats an endpoint as unchanged after all pages answer 304', async () => {
   const calls = serveCi(initialCi())
@@ -107,34 +122,22 @@ it('caches every CI page with its own ETag and only treats an endpoint as unchan
 })
 
 it('reports a page-2 check-run change when page 1 answers 304, while statuses stay unchanged', async () => {
-  const { next, calls } = await pollAfterChange(fixtures =>
-    fixtures.checks.set(2, { etag: '"c2b"', items: [{ name: 'a', status: 'completed', conclusion: 'success' }] }))
-  expect(next.unchanged).toBe(false)
-  expect(next.snapshot.checks).toEqual([
-    { name: 'a', status: 'completed', conclusion: 'success' }, { name: 'b', status: 'completed', conclusion: 'success' }])
-  expect(next.snapshot.statuses).toEqual([{ context: 'build', state: 'success' }, { context: 'deploy', state: 'success' }])
-  expect(pageEtags(next.cache.checksPages)).toEqual(['"c1"', '"c2b"'])
-  expect(pageEtags(next.cache.statusPages)).toEqual(['"s1"', '"s2"'])
-  expect(ciCalls(calls, 'check-runs')).toEqual([
-    { endpoint: 'check-runs', page: 1, ifNone: '"c1"' },
-    { endpoint: 'check-runs', page: 2, ifNone: '"c2"' },
-  ])
+  const { calls } = await changeSecondPage(
+    fixtures => fixtures.checks.set(2, { etag: '"c2b"', items: [{ name: 'a', status: 'completed', conclusion: 'success' }] }),
+    { checks: [{ name: 'a', status: 'completed', conclusion: 'success' }, { name: 'b', status: 'completed', conclusion: 'success' }],
+      statuses: [{ context: 'build', state: 'success' }, { context: 'deploy', state: 'success' }],
+      checkTags: ['"c1"', '"c2b"'], statusTags: ['"s1"', '"s2"'] })
+  expect(ciCalls(calls, 'check-runs')).toEqual(twoPageCalls('check-runs', '"c1"', '"c2"'))
   expect(ciCalls(calls, 'statuses')).toHaveLength(2)
 })
 
 it('reports a page-2 status change when page 1 answers 304, while check-runs stay unchanged', async () => {
-  const { next, calls } = await pollAfterChange(fixtures =>
-    fixtures.statuses.set(2, { etag: '"s2b"', items: [{ context: 'deploy', state: 'failure' }] }))
-  expect(next.unchanged).toBe(false)
-  expect(next.snapshot.checks).toEqual([
-    { name: 'a', status: 'completed', conclusion: 'failure' }, { name: 'b', status: 'completed', conclusion: 'success' }])
-  expect(next.snapshot.statuses).toEqual([{ context: 'build', state: 'success' }, { context: 'deploy', state: 'failure' }])
-  expect(pageEtags(next.cache.checksPages)).toEqual(['"c1"', '"c2"'])
-  expect(pageEtags(next.cache.statusPages)).toEqual(['"s1"', '"s2b"'])
-  expect(ciCalls(calls, 'statuses')).toEqual([
-    { endpoint: 'statuses', page: 1, ifNone: '"s1"' },
-    { endpoint: 'statuses', page: 2, ifNone: '"s2"' },
-  ])
+  const { calls } = await changeSecondPage(
+    fixtures => fixtures.statuses.set(2, { etag: '"s2b"', items: [{ context: 'deploy', state: 'failure' }] }),
+    { checks: [{ name: 'a', status: 'completed', conclusion: 'failure' }, { name: 'b', status: 'completed', conclusion: 'success' }],
+      statuses: [{ context: 'build', state: 'success' }, { context: 'deploy', state: 'failure' }],
+      checkTags: ['"c1"', '"c2"'], statusTags: ['"s1"', '"s2b"'] })
+  expect(ciCalls(calls, 'statuses')).toEqual(twoPageCalls('statuses', '"s1"', '"s2"'))
   expect(ciCalls(calls, 'check-runs')).toHaveLength(2)
 })
 
@@ -145,10 +148,7 @@ it('reuses page 2 when page 1 returns 200 with a new ETag', async () => {
   expect(next.snapshot.checks).toEqual([
     { name: 'a', status: 'completed', conclusion: 'failure' }, { name: 'b', status: 'in_progress', conclusion: null }])
   expect(pageEtags(next.cache.checksPages)).toEqual(['"c1b"', '"c2"'])
-  expect(ciCalls(calls, 'check-runs')).toEqual([
-    { endpoint: 'check-runs', page: 1, ifNone: '"c1"' },
-    { endpoint: 'check-runs', page: 2, ifNone: '"c2"' },
-  ])
+  expect(ciCalls(calls, 'check-runs')).toEqual(twoPageCalls('check-runs', '"c1"', '"c2"'))
 })
 
 it('reconciles changed page counts, dropping stale cached pages and fetching newly linked pages', async () => {
