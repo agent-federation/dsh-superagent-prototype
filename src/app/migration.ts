@@ -877,26 +877,27 @@ function threadOf(ref: unknown, resolved: Map<string, string>, touched: { value:
   if (qualified) touched.value = true
   return qualified ?? String(ref)
 }
-/** Maps the list, reporting whether any element changed. */
-function remapped(list: unknown, map: (item: unknown) => unknown): { mapped?: unknown[]; moved: boolean } {
-  if (!Array.isArray(list)) return { moved: false }
-  const mapped = list.map(map)
-  return { mapped, moved: moved(list, mapped) }
-}
-/** Qualifies one ticket, persisting it when a thread reference qualified or a trigger id was renamed. */
+/** True when the stored trigger id is renamed by the renumbering. */
+const renamedTriggerId = (id: unknown, renumbered: Map<string, string>): boolean =>
+  typeof id === 'string' && renumbered.has(id)
+/** Qualifies one ticket, persisting it when a thread reference qualified or any trigger id was renamed. */
 function qualifyOneTicket(store: Store, ticket: Stored, id: string, resolved: Map<string, string>,
   renumbered: Map<string, string>, remap: (id: unknown) => unknown): void {
   const touched = { value: false }
   const follows = threadListOf(ticket.follows, resolved, touched)
   const channels = threadListOf(ticket.channels, resolved, touched)
   const origin = ticket.origin as Stored | undefined
-  const originTriggerIds = remapped(origin?.triggerIds, remap)
-  const inputs = remapped(ticket.inputs, input => ({ ...(input as Stored), triggerId: remap((input as Stored).triggerId) }))
+  const inputs = Array.isArray(ticket.inputs) ? (ticket.inputs as Stored[]) : undefined
+  // Detection inspects the stored trigger ids; the mapped objects above are new every time, so their identity signals nothing.
+  const movedOrigin = !!origin && (renamedTriggerId(origin.triggerId, renumbered)
+    || (Array.isArray(origin.triggerIds) && (origin.triggerIds as unknown[]).some(renamed => renamedTriggerId(renamed, renumbered))))
+  const movedInputs = !!inputs && inputs.some(input => renamedTriggerId(input.triggerId, renumbered))
+  if (!touched.value && !movedOrigin && !movedInputs) return
+  const mappedInputs = inputs?.map(input => ({ ...input, triggerId: remap(input.triggerId) }))
   const mappedOrigin = origin ? { ...origin, triggerId: remap(origin.triggerId),
-    ...(originTriggerIds.mapped ? { triggerIds: originTriggerIds.mapped } : {}) } : origin
-  if (!touched.value && !originTriggerIds.moved && !inputs.moved) return
+    triggerIds: Array.isArray(origin.triggerIds) ? (origin.triggerIds as unknown[]).map(remap) : origin.triggerIds } : origin
   store.db.prepare('UPDATE ticket SET value = ? WHERE id = ?')
-    .run(JSON.stringify({ ...ticket, follows, channels, inputs: inputs.mapped ?? ticket.inputs, origin: mappedOrigin }), id)
+    .run(JSON.stringify({ ...ticket, follows, channels, ...(mappedInputs ? { inputs: mappedInputs } : {}), origin: mappedOrigin }), id)
 }
 /** Qualifies queued messages' reply targets. */
 function qualifyOutbox(store: Store, resolved: Map<string, string>): void {
