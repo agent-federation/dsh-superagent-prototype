@@ -264,11 +264,14 @@ Mirror Feishu's scope shape:
 ### Outbound Channel
 
 - `sendMessage` with `chat_id`, text and optional `reply_parameters`/`message_thread_id`.
-- Telegram limits text to 4096 **UTF-16 code units** per message (the same unit Bot API
-  entity offsets use). Split long replies on safe boundaries using UTF-16 lengths, never
-  splitting a surrogate pair or (where avoidable) a grapheme/emoji sequence such as ZWJ
-  clusters; add tests for emoji/surrogate pairs. Re-balance markup if rich formatting is
-  added; never split inside a code fence or entity without closing/reopening it.
+- Telegram documents the `sendMessage` limit as **4096 characters after entities
+  parsing**; `MessageEntity.offset`/`length` are measured in **UTF-16 code units**. For the
+  plain-text v1 implementation, use a **conservative UTF-16 budget below the 4096-character
+  limit** as an explicit implementation choice (safe for emoji/surrogate pairs), split on
+  safe boundaries without splitting a surrogate pair or (where avoidable) a grapheme/ZWJ
+  cluster, and add tests for emoji/surrogate pairs. If rich formatting is added, account for
+  entity offsets in UTF-16 and re-balance markup at entity boundaries; never split inside a
+  code fence or entity without closing/reopening it.
 - v1 formatting decision: **plain text** is the safe default (MarkdownV2 escaping is easy to
   get wrong and model output is untrusted). HTML/Markdown rendering can be a later opt-in
   with strict escaping; never pass raw model output as Telegram markup.
@@ -467,8 +470,9 @@ Acceptance criteria:
   scope.
 - Forum topic messages share one Thread; replies to a bot result resolve to the original
   Thread root; new DM/group messages create separate Threads.
-- Outbox replies reach the same chat/topic, split at 4096 units, retry transient errors,
-  settle permanent errors as `gone`, and never leak the token.
+- Outbox replies reach the same chat/topic, split within the conservative UTF-16 budget
+  for the 4096-character limit, retry transient errors, settle permanent errors as `gone`,
+  and never leak the token.
 - `getUpdates` offset persists after receive; restart/re-delivery creates at most one
   Ticket per message; 409 conflict is a visible health error.
 - Credentials: settings store only the `CredentialRef` name; stored/missing/empty refs
@@ -554,7 +558,8 @@ Acceptance criteria:
 - Does the design preserve `accept / attach / ignore / stop` and Worker-owned work, without
   letting the orchestrator become a direct chat agent?
 - Are crash/redelivery, 409 polling conflicts, malformed updates, missing reply targets,
-  rate limits, 4096 UTF-16 splitting and duplicate-send limitations explicit?
+  rate limits, the 4096-character limit / UTF-16 entity-offset handling, conservative
+  splitting and duplicate-send limitations explicit?
 - Is the credential resolved only through the DSH credentials seam in the host, redacted from
   diagnostics, excluded from Worker env, and is the same-UID limitation stated honestly?
 - Does the message-thread mapping protect active/pending Threads and define a safe miss
