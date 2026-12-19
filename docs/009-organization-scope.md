@@ -103,11 +103,13 @@ Evidence, per legacy thread `github:<n>`, gathered from rows reachable through t
 2. The `url` of every Trigger joined through `trigger_thread` on that thread — Issue, PR, comment, and CI triggers all carry a canonical `github.com/<owner>/<name>/…` URL, and branch-CI triggers carry the commit page URL of their repository.
 3. The `address.url` of every `ChannelRef` on tickets following the thread.
 
-Each URL is parsed with the generic `github.com/<owner>/<name>/…` shape (no deployment restriction); the owner/name pairs found must agree (`sameName`). Resolution:
+Each URL is parsed with the generic `github.com/<owner>/<name>/…` shape (no deployment restriction). Resolution per legacy thread:
 
-- Evidence agrees → rewrite to that repository.
-- No evidence at all, and the settings history (`KV.settings.version`, snapshots of the GitHub Source block) contains exactly **one** distinct `repository` ever configured → rewrite to it.
-- No evidence, and more than one repository appears in the settings history → **fail migration**. The store refuses to open, listing the unresolvable keys; the operator either restores the original repository configuration, resolves the keys manually, or starts a new state directory. Nothing is silently assigned.
+- **Evidence agrees** — every owner/name pair found is the same (`sameName`) → rewrite to that repository.
+- **Evidence conflicts** — the pairs disagree, for example the Thread's `meta.url` names `acme/backend` while a joined trigger's URL names `acme/frontend` → **fail migration**, naming the thread key and the conflicting repositories. The migration never breaks a tie by majority, by the newest URL, or by the currently configured repository: identity is being rewritten, and a wrong assignment attaches historical context and subscriptions to an unrelated issue.
+- **No evidence** — no URL anywhere on the thread: the candidates are `distinct(settings-history repositories ∪ the currently configured repository)` — the `repository` of every GitHub Source block in the `KV.settings.version` snapshots, plus the `repository` the migration runs against. Exactly one candidate → rewrite to it. None, or more than one → **fail migration**, naming the unresolvable keys and which case failed; the operator either restores the original repository configuration, resolves the keys manually, or starts a new state directory. The currently configured repository is a fallback candidate only and never overrides evidence found on the thread.
+
+Nothing is ever silently assigned.
 
 Worth stating plainly: the unqualified format is already broken across repository switches today — switching to a second repository reuses and re-patches the same `github:<n>` keys, so pre-switch identity is partially destroyed before migration runs. Provenance repairs what evidence survives; the qualified format prevents recurrence.
 
