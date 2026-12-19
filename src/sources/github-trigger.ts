@@ -14,7 +14,7 @@ export function parseGithubThread(ref: string): { repository: string; number: nu
 /** GitHub reply address: issue/PR conversation, or a review thread when `url` points at a discussion comment. */
 export const githubChannel = (repository: string, number: number, url?: string): ChannelRef =>
   ({ source: SOURCE, thread: threadKey({ source: SOURCE, id: githubRefId(repository, number) }),
-    address: { number: String(number), ...(url ? { url } : {}) } })
+    address: { number: String(number), repository, ...(url ? { url } : {}) } })
 export const githubPage = (repository: string, number: number, pr = false): string =>
   `https://github.com/${repository}/${pr ? 'pull' : 'issues'}/${number}`
 /** Parses a web or API URL for an Issue, PR, or review comment in `repository`; returns undefined for other URLs or repositories. */

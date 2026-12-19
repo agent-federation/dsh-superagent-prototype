@@ -1085,7 +1085,7 @@ it('reports GitHub as failing only after the configured number of consecutive fa
   expect(pollFailure(2, 3, eof)).toBeUndefined()
   expect(pollFailure(3, 3, eof)).toEqual({ state: 'error', detail: '3 consecutive failed polls; last: Error: Get "https://api.github.com/x": EOF', code: 'pollFailures', values: { count: '3', error: 'Error: Get "https://api.github.com/x": EOF' } })
   expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', pollSeconds: 60, failuresBeforeError: 3, observeIssues: false,
-    observePulls: false, observeComments: false, observeCi: false, labels: [{ label: 'ready-for-agent' }, { label: 'agent-ready' }] })
+    observePulls: false, observeComments: false, observeCi: false, organization: '', labels: [{ label: 'ready-for-agent' }, { label: 'agent-ready' }] })
 })
 it('reports a rate-limit poll failure loudly on the first hit, not after the threshold', () => {
   const limited = commandError({ stderr: 'gh: API rate limit exceeded for user ID 199481349 (HTTP 403)', code: 1 })

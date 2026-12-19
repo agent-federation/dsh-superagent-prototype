@@ -45,7 +45,9 @@ export const githubKind: SourceKind<GithubConfig> = {
   schema: GithubConfigSchema,
   fields: [
     { key: 'repository', type: 'text', pattern: '[A-Za-z0-9_.\\-]+/[A-Za-z0-9_.\\-]+', label: { zh: '监听的仓库', en: 'Repository' },
-      hint: { zh: '写作 owner/name。这个来源接收这个仓库的通知和讨论；保存时检查智能体账号能否推送到它，然后重启 dsh-superagent。', en: 'Written owner/name. This Source receives the repository\'s notifications and discussion; saving checks that the agent account can push to it, then restarts dsh-superagent.' } },
+      hint: { zh: '写作 owner/name。与组织互斥；仓库模式接收这个仓库的通知和讨论；保存时检查智能体账号能否推送到它，然后重启 dsh-superagent。', en: 'Written owner/name. Mutually exclusive with Organization; repository mode receives this repository\'s notifications and discussion; saving checks that the agent account can push to it, then restarts dsh-superagent.' } },
+    { key: 'organization', type: 'text', pattern: '[A-Za-z0-9_.\\-]+', label: { zh: '监听的组织', en: 'Organization' },
+      hint: { zh: '写作 owner。组织模式接收这个组织任何仓库里发给智能体的通知（仅 @），并跟随它参与的讨论；保存时检查智能体账号能读到组织，然后重启 dsh-superagent。', en: 'Written owner. Organization mode receives the agent\'s notifications in every repository of this owner (mentions only) and follows the discussions it takes part in; saving checks that the agent account can read the organization, then restarts dsh-superagent.' } },
     { key: 'cli', type: 'text', label: { zh: '智能体的 GitHub CLI', en: 'Agent GitHub CLI' },
       hint: { zh: '命令名或绝对路径，通常是用 GH_CONFIG_DIR 登录智能体账号的 gh 包装脚本。智能体以它登录的账号行事，执行器以 gh 调用它。保存时检查它登录的账号能否推送到仓库，然后重启 dsh-superagent。', en: 'A command name or absolute path, usually a gh wrapper signed in to the agent account through GH_CONFIG_DIR. The agent acts as the account it is signed in to, and the Executor calls it as gh. Saving checks that this account can push to the repository, then restarts dsh-superagent.' } },
     { key: 'pollSeconds', type: 'number', advanced: true, min: 60, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' }, hint: { zh: 'GitHub 要求更长间隔时以 GitHub 为准。', en: 'A longer interval requested by GitHub wins.' } },
@@ -69,12 +71,14 @@ export const githubKind: SourceKind<GithubConfig> = {
   health: ['github'],
   channel: { send: sendGithub, link: githubLink },
   threadContext: githubThreadContext,
-  // A page URL names its Issue or PR in any repository; `#12` or `12` names Thread 12 of the configured repository only.
+  // A page URL or a qualified `owner/name#12` names its Issue or PR in any repository; a bare `#12` or `12` names Thread 12
+  // of the configured repository only.
   find: (query, settings) => {
     const url = /github\.com\/([^/]+)\/([^/]+)\/(?:pull|issues)\/(\d+)/.exec(query.trim())
-    const number = url?.[3] ?? /^#?(\d+)$/.exec(query.trim())?.[1]
-    const repository = url ? `${url[1]}/${url[2]}`
-      : GithubConfigSchema.partial().parse(settings.sources[SOURCE]?.config ?? {}).repository || undefined
+    const qualified = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/.exec(query.trim())
+    const number = url?.[3] ?? qualified?.[2] ?? /^#?(\d+)$/.exec(query.trim())?.[1]
+    const repository = url ? `${url[1]}/${url[2]}` : (qualified?.[1]
+      ?? GithubConfigSchema.partial().parse(settings.sources[SOURCE]?.config ?? {}).repository) || undefined
     return { threads: number && repository ? [threadKey({ source: SOURCE, id: githubRefId(repository, Number(number)) })] : [], terms: [] }
   },
   policy: {
@@ -107,8 +111,9 @@ export const githubKind: SourceKind<GithubConfig> = {
       { key: 'DSH_SUPERAGENT_GITHUB_PR_HEAD', description: { zh: '接下工单的 PR 的 head 引用 refs/pull/<编号>/head；不是 PR 时为空', en: 'Head ref refs/pull/<number>/head of the PR that started the ticket; empty when it was not a PR' } },
     ],
     values: ({ deployment, trigger }) => {
-      const number = trigger?.threads[0]?.source === SOURCE ? Number(trigger.meta.number) || 0 : 0
-      return { DSH_SUPERAGENT_GITHUB_REPOSITORY: deployment.repository, DSH_SUPERAGENT_GITHUB_ACCOUNT: deployment.github.login, DSH_SUPERAGENT_GITHUB_COMMIT_EMAIL: deployment.github.noreply, DSH_SUPERAGENT_GITHUB_NUMBER: number ? String(number) : '',
+      const ref = trigger?.threads[0]?.source === SOURCE ? parseGithubThread(trigger.threads[0].id) : undefined
+      const number = ref?.number ?? 0
+      return { DSH_SUPERAGENT_GITHUB_REPOSITORY: ref?.repository ?? deployment.repository, DSH_SUPERAGENT_GITHUB_ACCOUNT: deployment.github.login, DSH_SUPERAGENT_GITHUB_COMMIT_EMAIL: deployment.github.noreply, DSH_SUPERAGENT_GITHUB_NUMBER: number ? String(number) : '',
         DSH_SUPERAGENT_GITHUB_PR_HEAD: number && trigger?.meta.isPr === true ? `refs/pull/${number}/head` : '' }
     },
   },
@@ -199,8 +204,9 @@ const STREAMS = [
   { id: 'comments', observed: (config: GithubConfig) => config.observeComments, path: 'issues/comments?' },
   { id: 'review-comments', observed: (config: GithubConfig) => config.observeComments, path: 'pulls/comments?' },
 ] as const
-/** Polls repository-wide streams (new Issues/PRs, comments, default-branch CI); each stream reads from when it was switched on, resets when switched off, and fails independently. */
+/** Polls repository-wide streams (new Issues/PRs, comments, default-branch CI); each stream reads from when it was switched on, resets when switched off, and fails independently. Organization mode observes no streams: mentions arrive through notifications (docs/009). */
 async function pollRepository(ctx: SourceContext, round: Round): Promise<void> {
+  if (ctx.deployment.organization) return
   const config = ctx.config<GithubConfig>(SOURCE)
   if (!config) return
   for (const stream of STREAMS) {
@@ -331,9 +337,13 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
   const commands = ctx.commands.withSignal(round.signal)
   const since = state.get(KV.github.since) ?? round.started
   if (state.get(KV.github.since) === undefined) state.set(KV.github.since, since)
-  const { repository } = ctx.deployment
+  const { repository, organization } = ctx.deployment
+  const watched = (full: string): boolean => organization
+    ? full.split('/')[0]!.toLowerCase() === organization.toLowerCase() : sameName(full, repository)
+  // Repository mode reads the repository's notifications; organization mode reads the account-wide stream, which mentions
+  // in every watched repository reach (docs/009), and matches the owner segment.
   const path = `notifications?all=true&per_page=50&since=${encodeURIComponent(since)}`
-  const raw = await commands.api(path, '--include')
+  const raw = await (organization ? commands.apiAccount(path, '--include') : commands.api(path, '--include'))
   const split = raw.search(/\r?\n\r?\n/)
   if (split < 0) throw new Error('GitHub returned no HTTP headers')
   const headers = raw.slice(0, split)
@@ -348,7 +358,7 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
   // Retry-map keys and cursors are repository-qualified refs (`owner/name#n`), so each read names its repository.
   const items = new Map(Object.entries(retries))
   for (const notification of notifications.reverse()) {
-    if (!sameName(notification.repository.full_name, repository)) continue
+    if (!watched(notification.repository.full_name)) continue
     const repo = notification.repository.full_name
     const address = githubAddress(notification.subject.url ?? '', repo)
     if (!address || address.discussion) continue
@@ -413,16 +423,19 @@ async function readNotified(ctx: SourceContext, round: Round, ref: string, item:
 function assertWatched(ctx: SourceContext, ref: string): { repository: string; number: number } {
   const parsed = parseGithubThread(ref)
   if (!parsed) throw new Error(`GitHub thread ${ref} has no repository-qualified reference`)
-  if (!sameName(parsed.repository, ctx.deployment.repository))
-    throw new Error(`GitHub ${ref} belongs to ${parsed.repository}, which this deployment does not watch`)
+  const { repository, organization } = ctx.deployment
+  const watched = organization && !repository
+    ? parsed.repository.split('/')[0]!.toLowerCase() === organization.toLowerCase()
+    : sameName(parsed.repository, repository)
+  if (!watched) throw new Error(`GitHub ${ref} belongs to ${parsed.repository}, which this deployment does not watch`)
   return parsed
 }
 /** Reads and observes a PR at most once per polling round, cached by its qualified ref. */
 function pull(ctx: SourceContext, round: Round, ref: string): Promise<Pull> {
-  assertWatched(ctx, ref)
+  const parsed = assertWatched(ctx, ref)
   let read = round.pulls.get(ref)
   if (!read) {
-    read = readPull(ctx, parseGithubThread(ref)!.number, round.signal).then(async pr => { await observePull(ctx, pr); return pr })
+    read = readPull(ctx, parsed, round.signal).then(async pr => { await observePull(ctx, pr); return pr })
     round.pulls.set(ref, read)
   }
   return read
