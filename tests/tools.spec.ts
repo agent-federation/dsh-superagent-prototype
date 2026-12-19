@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
+import type { Trigger } from '../src/core/index.ts'
 import { pullRepository } from '../src/app/tools/executor.ts'
 import { UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
