@@ -130,7 +130,7 @@ async function transcript(host: ResourceHost, ticketId: string, signal?: AbortSi
     pages.push(older)
     page = older
   }
-  return pages.reverse().flatMap(item => item.records).map(record => record.event) as unknown as SessionEvent[]
+  return pages.toReversed().flatMap(item => item.records).map(record => record.event) as unknown as SessionEvent[]
 }
 
 const ROUTES: readonly Route[] = [
