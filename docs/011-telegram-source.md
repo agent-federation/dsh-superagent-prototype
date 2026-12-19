@@ -1,6 +1,6 @@
 # 011 Telegram Source (RFC)
 
-Status: **Proposed design; Slice 1 (text-only Telegram Source) is implemented in this repository pending review. Slices 2–5 remain proposed.**
+Status: **Proposed RFC; Slice 1 (text-only Telegram Source) is implemented and merged in this repository, with its real-runtime credential gate still unverified. Slices 2–5 remain proposed.**
 
 This document designs Telegram as a first-class Source and Channel for dsh-superagent, and
 sets the boundary for using one deployment as the maintainer of an
@@ -134,17 +134,23 @@ pollTimeoutSeconds: number       # advanced, default 25 (Bot API long-poll timeo
   full shell access as the operator's OS user and could read `$DSH_HOME/.credentials.yaml` if
   they deliberately look for it. This seam guarantees non-disclosure through normal config,
   environment and diagnostics paths, not OS-level isolation from a compromised Worker; hard
-  isolation requires a dedicated OS/container boundary or an external credential provider
-  (consistent with the dedicated-account note in [006 Deployment](006-deployment.md)).
-- **Implementation gate:** before credential/Bot API code is merged, verify on the real DSH
-  0.3.0-rc.4 launcher/runtime that the superagent profile mounts a credentials provider, a
-  stored ref resolves through `ctx.credentials`, a missing/empty ref reports setup/health
-  without echoing a value, `env` inside a Worker contains no token (and no variable matching
-  the token name), and rotating the ref takes effect on the next Bot API operation without a
-  restart. If the profile cannot mount the provider, stop and choose an external provider;
-  do not fall back to putting the token in worker-visible config.
-- Setup probes `getMe` to resolve the bot's numeric id and username, and fails closed if
-  the token is missing/invalid. The bot identity is a read-only fact in the form.
+  isolation requires a distinct OS/container boundary for Workers or an external credential
+  provider (consistent with the dedicated-account note in [006 Deployment](006-deployment.md)).
+  A dedicated Unix account used for the whole DSH deployment does not isolate Workers from the
+  DSH host or plugin when both run under that same account.
+- **Implementation gate (unverified):** credential/Bot API code was merged in PR #22, but the
+  real DSH 0.3.0-rc.4 launcher/runtime gate was not verified because that environment had no
+  runnable `dsh`; unit tests cover the credential seam and redaction with fakes. Before relying
+  on the gate, verify on the real launcher/runtime that the superagent profile mounts a
+  credentials provider, a stored ref resolves through `ctx.credentials`, a missing/empty ref
+  reports setup/health without echoing a value, `env` inside a Worker contains no token (and no
+  variable matching the token name), and rotating the ref takes effect on the next Bot API
+  operation without a restart. If the profile cannot mount the provider, stop and choose an
+  external provider; do not fall back to putting the token in worker-visible config.
+- Setup probes `getMe` to resolve the bot's numeric id and username when the token resolves.
+  A missing token leaves the bot identity unresolved; a failed probe is logged without the
+  token, and the Source reports credential or polling health rather than echoing the secret.
+  The bot identity is a read-only fact in the form.
 - Saving `tokenEnv`/bot identity restarts the deployment like other deployment fields, or
   the Source reconnects its poller after a settings save.
 
@@ -479,7 +485,8 @@ Acceptance criteria:
 - Credentials: settings store only the `CredentialRef` name; stored/missing/empty refs
   resolve through the DSH credentials seam; no token appears in settings, panel responses,
   logs, health details, Worker env/execution env or test diagnostics; rotation applies on
-  the next operation; the real-runtime implementation gate above is recorded in the PR.
+  the next operation; the real-runtime implementation gate above is recorded in the PR
+  (PR #22 records that gate as unverified; see Status).
 - Thread mapping: active-Ticket and pending-Thread entries are never evicted; TTL/cap sweep
   only removes inactive entries; a miss falls back to the replied-to/own message id and
   never attaches to the wrong Ticket.
