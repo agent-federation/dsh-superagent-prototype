@@ -2,7 +2,7 @@
 // The Source status and settings.
 import { act } from 'react'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { zh } from '../src/client/locales.ts'
+import { en, zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field, at } from './fixtures/panel.tsx'
 import { server, problemOf, droppedReply } from './fixtures/panel-server.ts'
 
@@ -263,6 +263,33 @@ it('takes no space for messages that were all sent', async () => {
   await mount()
   await click(zh['tab.source'])
   expect(text()).not.toContain(zh.sourceDroppedTitle)
+})
+
+it('shows the GitHub repository filter fields with hints in both locales and saves them', async () => {
+  await mount()
+  await click(tab(zh['tab.settings']))
+  const github = () => all('.dt-card')[1]!
+  const group = (label: string) => [...github().querySelectorAll('.dt-field')]
+    .find(item => item.querySelector('.dt-field-head')?.textContent?.includes(label))!
+  expect(github().textContent).toContain('只接收这些仓库')
+  expect(github().textContent).toContain('不接收这些仓库')
+  expect([...github().querySelectorAll('.dt-info')].map(button => button.getAttribute('aria-label'))).toEqual(expect.arrayContaining([
+    '组织模式下只接收名单里仓库的通知；留空表示整个组织。只过滤新通知，不影响智能体已参与的讨论和工单。仓库模式忽略此项。',
+    '组织模式下不接收名单里仓库的通知，优先于上面的名单。只过滤新通知，不影响智能体已参与的讨论和工单。仓库模式忽略此项。']))
+  await click([...group('只接收这些仓库').querySelectorAll('button')].find(button => button.textContent === '添加')!)
+  await type(group('只接收这些仓库').querySelector<HTMLInputElement>('input[aria-label="仓库"]')!, 'acme/other')
+  await click([...group('不接收这些仓库').querySelectorAll('button')].find(button => button.textContent === '添加')!)
+  await type(group('不接收这些仓库').querySelector<HTMLInputElement>('input[aria-label="仓库"]')!, 'acme/legacy')
+  await act(async () => { github().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
+  expect(server.settings.sources.github!.config).toMatchObject({ repositories: [{ repository: 'acme/other' }],
+    excludedRepositories: [{ repository: 'acme/legacy' }] })
+  await remount(en)
+  await click(tab(en['tab.settings']))
+  expect(github().textContent).toContain('Only receive these repositories')
+  expect(github().textContent).toContain('Exclude these repositories')
+  expect([...github().querySelectorAll('.dt-info')].map(button => button.getAttribute('aria-label'))).toEqual(expect.arrayContaining([
+    'In organization mode, only receive notifications from repositories on this list; empty means the whole organization. Filters new notifications only and does not affect discussions or tickets the agent already takes part in. Ignored in repository mode.',
+    'In organization mode, do not receive notifications from repositories on this list; takes precedence over the list above. Filters new notifications only and does not affect discussions or tickets the agent already takes part in. Ignored in repository mode.']))
 })
 
 it('reads the settings again as soon as dsh-superagent answers after a save restarted it', async () => {

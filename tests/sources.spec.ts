@@ -93,6 +93,27 @@ function github(h: ReturnType<typeof host>, routes: Record<string, unknown>): st
   return reads
 }
 const bare = (reads: string[]) => reads.map(path => path.split('?')[0])
+const orgNotification = (full: string, number: number) => ({ ...notification(number), id: `n-${full}-${number}`,
+  repository: { full_name: full }, subject: { ...notification(number).subject, url: `https://api.github.com/repos/${full}/issues/${number}` } })
+const orgConfig = (h: ReturnType<typeof host>, config: Record<string, unknown>) =>
+  h.store.saveSettings({ ...h.store.settings(), sources: { ...h.store.settings().sources, github: { enabled: true, config } } })
+/** Stubs `gh api` for organization-mode notification admission against any repository; returns the requested paths. */
+function orgGithub(h: ReturnType<typeof host>, notifications: unknown[]): string[] {
+  const reads: string[] = []
+  vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+    const path = String(args[1])
+    reads.push(path)
+    if (path.startsWith('notifications'))
+      return args.includes('--include') ? `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(notifications)}` : JSON.stringify(notifications)
+    if (path.includes('/comments?') || path.endsWith('/comments')) return '[]'
+    const match = /^repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(path)
+    if (!match) return '[]'
+    const [, repo, number] = match
+    return JSON.stringify({ id: 1000 + Number(number), number: Number(number), title: 'Issue', body: 'details', state: 'open',
+      created_at: '2026-09-09T00:00:00Z', html_url: `https://github.com/${repo}/issues/${number}`, user: { login: 'alice', type: 'User' } })
+  })
+  return reads
+}
 describe('feishu source', () => {
   it('registers its kind without a bot, and names on its health what setup still needs', async () => {
     const run = async (overrides: Partial<SourceContextDeps>) => {
@@ -562,6 +583,80 @@ it('in organization mode reads account-wide notifications with pagination and sc
   expect(received.every(trigger => trigger.threads[0]!.id !== 'elsewhere/x#77')).toBe(true)
   h.store.close()
 })
+  it('filters organization-mode notifications by repository allow-list and deny-list before reading a repository', async () => {
+    const h = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })
+    orgConfig(h, { repositories: [{ repository: 'ACME/Widgets' }, { repository: 'acme/other' }],
+      excludedRepositories: [{ repository: 'acme/other' }] })
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    const reads = orgGithub(h, [orgNotification('acme/widgets', 12), orgNotification('acme/other', 55),
+      orgNotification('acme/frontend', 77), orgNotification('elsewhere/x', 88)])
+    await pollRound(h)
+    // Only the listed repository outside the deny-list is admitted; matching is case-insensitive.
+    expect(h.receive.mock.calls.map(([trigger]) => trigger.threads[0]!.id)).toEqual(['acme/widgets#12'])
+    // Filtered notifications cause no reads of their repositories.
+    expect(reads.filter(path => path.startsWith('repos/')).every(path => path.startsWith('repos/acme/widgets/'))).toBe(true)
+    expect(reads.some(path => path.startsWith('repos/acme/widgets/issues/12'))).toBe(true)
+    h.store.close()
+  })
+  it('keeps organization-wide admission when the repository lists are empty, and applies a deny-list alone', async () => {
+    const empty = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })
+    empty.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    orgGithub(empty, [orgNotification('acme/widgets', 12), orgNotification('acme/other', 55)])
+    await pollRound(empty)
+    expect(empty.receive.mock.calls.map(([trigger]) => trigger.threads[0]!.id).sort()).toEqual(['acme/other#55', 'acme/widgets#12'])
+    empty.store.close()
+    const denied = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })
+    orgConfig(denied, { excludedRepositories: [{ repository: 'acme/other' }] })
+    denied.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    orgGithub(denied, [orgNotification('acme/widgets', 12), orgNotification('acme/other', 55)])
+    await pollRound(denied)
+    expect(denied.receive.mock.calls.map(([trigger]) => trigger.threads[0]!.id)).toEqual(['acme/widgets#12'])
+    denied.store.close()
+  })
+  it('ignores the repository lists in repository mode', async () => {
+    const h = host()
+    orgConfig(h, { repositories: [{ repository: 'acme/other' }], excludedRepositories: [{ repository: 'acme/widgets' }] })
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    github(h, { notifications: [notification(12)], 'issues/12': { id: 1012, number: 12, title: 'Issue', body: 'details', state: 'open',
+      created_at: '2026-09-09T00:00:00Z', html_url: 'https://github.com/acme/widgets/issues/12', user: { login: 'alice', type: 'User' } } })
+    await pollRound(h)
+    expect(h.receive.mock.calls.map(([trigger]) => trigger.threads[0]!.id)).toEqual(['acme/widgets#12'])
+    h.store.close()
+  })
+  it('drops pending notification retries for repositories filtered out', async () => {
+    const h = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })
+    orgConfig(h, { excludedRepositories: [{ repository: 'acme/other' }] })
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    h.store.set('github-retry', { 'acme/other#55': { since: '2026-09-08T00:00:00.000Z', pr: false } })
+    const reads = orgGithub(h, [])
+    await pollRound(h)
+    expect(reads.filter(path => path.startsWith('repos/'))).toEqual([])
+    expect(h.store.get('github-retry')).toEqual({})
+    h.store.close()
+  })
+  it('keeps polling a subscribed thread whose repository is filtered out of notifications', async () => {
+    const h = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })
+    orgConfig(h, { repositories: [{ repository: 'acme/widgets' }] })
+    const thread: Thread = { key: 'github:acme/other#7', ref: { source: 'github', id: 'acme/other#7' }, createdAt: '2026-09-01T00:00:00Z',
+      lastAt: new Date().toISOString(), subscriptions: ['t'], correlated: [], pending: [], meta: { number: 7, isPr: false, title: 'Other issue' } }
+    h.store.threads.save(thread)
+    const reads: string[] = []
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      const path = String(args[1])
+      reads.push(path)
+      if (path.startsWith('notifications')) return 'HTTP/2.0 200 OK\r\n\r\n[]'
+      if (path.startsWith('repos/acme/other/issues/7/comments')) {
+        const comments = [{ id: 5, body: '@agent-bot please look', user: { login: 'alice', type: 'User' },
+          html_url: 'https://github.com/acme/other/issues/7#issuecomment-5', created_at: '2026-09-09T00:00:00Z', updated_at: '2026-09-09T00:00:00Z' }]
+        return JSON.stringify(args.includes('--slurp') ? [comments] : comments)
+      }
+      return '[]'
+    })
+    await pollGithubThreads(h)
+    expect(h.receive.mock.calls.map(([trigger]) => trigger.threads[0]!.id)).toEqual(['acme/other#7'])
+    expect(reads.some(path => path.startsWith('repos/acme/other/issues/7/comments'))).toBe(true)
+    h.store.close()
+  })
   it('never reads a same-numbered pull request of a repository it does not watch, and says so loudly', async () => {
     const h = host()
     const ticket = (id: string, thread: string) => h.store.tickets.save({ id, title: id, decisionId: `d-${id}`, mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'github', id: 'alice' }, scope: '' }, channels: [], assignments: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '', follows: [{ thread, own: true }], origin: { triggerId: 'x', triggerIds: [] } })
@@ -1152,7 +1247,8 @@ it('reports GitHub as failing only after the configured number of consecutive fa
   expect(pollFailure(2, 3, eof)).toBeUndefined()
   expect(pollFailure(3, 3, eof)).toEqual({ state: 'error', detail: '3 consecutive failed polls; last: Error: Get "https://api.github.com/x": EOF', code: 'pollFailures', values: { count: '3', error: 'Error: Get "https://api.github.com/x": EOF' } })
   expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', pollSeconds: 60, failuresBeforeError: 3, observeIssues: false,
-    observePulls: false, observeComments: false, observeCi: false, organization: '', labels: [{ label: 'ready-for-agent' }, { label: 'agent-ready' }] })
+    observePulls: false, observeComments: false, observeCi: false, organization: '', labels: [{ label: 'ready-for-agent' }, { label: 'agent-ready' }],
+    repositories: [], excludedRepositories: [] })
 })
 it('reports a rate-limit poll failure loudly on the first hit, not after the threshold', () => {
   const limited = commandError({ stderr: 'gh: API rate limit exceeded for user ID 199481349 (HTTP 403)', code: 1 })

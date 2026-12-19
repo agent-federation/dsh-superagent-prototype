@@ -48,6 +48,19 @@ The rule for stage 0 review: no `src/` code converts a GitHub thread ref id or r
 - The two keys are mutually exclusive; both join `SETUP_FIELDS` so a change restarts the deployment.
 - Stage 2 (sketched): the `issues` stream reads `GET /orgs/{org}/issues` instead and keeps the label filter and the `mentions()` check as admission; `comments` streams and default-branch CI remain repository-mode-only. Per-stream cursors and ETags carry over unchanged.
 
+### Repository filter
+
+Organization mode watches every repository of the owner by default. Two optional list fields narrow which repositories' notifications are admitted; both are written `owner/name` and match case-insensitively:
+
+- `repositories`: allow-list; empty means the whole organization (the current behavior).
+- `excludedRepositories`: deny-list; a repository on it is not admitted even when it is also on the allow-list.
+
+The filter applies at notification admission in `pollNotifications`: the account-wide notifications stream is still read (and retried), but a notification whose repository is not admitted creates no Trigger, reads no Issue or PR, and creates no Ticket. Pending retries for repositories that are no longer admitted are dropped. It does not change `DSH_SUPERAGENT_GITHUB_REPOSITORY`, which still resolves per Ticket from the Trigger's thread ref.
+
+The filter deliberately does not hide threads the agent already takes part in. Subscribed Threads (`pollThread`) and the pull requests of open Tickets (`pollTicketPulls`) are still polled through `assertWatched`'s owner check when their repository is later filtered out, so ongoing work and follow-up comments are not silently cut off; stopping that work is a Ticket decision. The filter also does not narrow the host's scoped read boundary: `Commands.at` still validates only the owner segment, not the filter lists.
+
+Repository mode ignores both fields; its configured repository remains the only watched scope. Neither field joins `SETUP_FIELDS`, so saving the filter takes effect on the next poll without restarting dsh-superagent.
+
 ### Branch CI identity
 
 `branchCiTrigger` uses the thread ref `ci:<branch>`, not an Issue/PR number, and the baseline lives in one KV record (`github-branch-ci`). This is deliberate and stays:
