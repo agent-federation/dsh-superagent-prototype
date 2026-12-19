@@ -40,9 +40,8 @@ const OBSERVED = { issues: 'observeIssues', pulls: 'observePulls', comments: 'ob
 type Scope = keyof typeof OBSERVED
 /** True when a repository passes the organization-mode allow/deny filters; deny-list entries win over allow-list entries. */
 export function repositoryAdmitted(full: string, config: Pick<GithubConfig, 'repositories' | 'excludedRepositories'>): boolean {
-  const listed = config.repositories.map(row => row.repository)
-  const excluded = config.excludedRepositories.map(row => row.repository)
-  return (!listed.length || listed.some(item => sameName(item, full))) && !excluded.some(item => sameName(item, full))
+  if (config.excludedRepositories.some(row => sameName(row.repository, full))) return false
+  return !config.repositories.length || config.repositories.some(row => sameName(row.repository, full))
 }
 function scopeOf(meta: Record<string, unknown>): Scope | undefined {
   if (meta.ci === true) return typeof meta.branch === 'string' ? 'ci' : undefined
