@@ -223,7 +223,8 @@ function observeRemaining(round: Round, headers: string): void {
 function cacheFields(cache: CiCache): Partial<CiCache> {
   const hasEtag = (cache.checksPages ?? []).some(page => page.etag) || (cache.statusPages ?? []).some(page => page.etag)
   if (!cache.head || !hasEtag) return {}
-  return { head: cache.head, ...cache.checksPages ? { checksPages: cache.checksPages } : {}, ...cache.statusPages ? { statusPages: cache.statusPages } : {} }
+  return { head: cache.head, ...cache.validatedAt !== undefined ? { validatedAt: cache.validatedAt } : {},
+    ...cache.checksPages ? { checksPages: cache.checksPages } : {}, ...cache.statusPages ? { statusPages: cache.statusPages } : {} }
 }
 const ListedSchema = CommentSchema.extend({ issue_url: z.string().nullish(), pull_request_url: z.string().nullish(),
   labels: z.array(z.looseObject({ name: z.string() })).nullish() })
@@ -323,7 +324,8 @@ async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
   // The first observation after switching on, renaming the default branch, or changing the repository establishes the baseline.
   const current = previous?.branch === branch && previous.repository === ctx.deployment.repository ? previous : undefined
   const cache: CiCache | undefined = current?.head === head.sha
-    ? { head: current.head, ...current.checksPages ? { checksPages: current.checksPages } : {}, ...current.statusPages ? { statusPages: current.statusPages } : {} }
+    ? { head: current.head, ...current.validatedAt !== undefined ? { validatedAt: current.validatedAt } : {},
+      ...current.checksPages ? { checksPages: current.checksPages } : {}, ...current.statusPages ? { statusPages: current.statusPages } : {} }
     : undefined
   const read = await pullChecksConditional(commands, head.sha, cache, round.tally)
   if (read.remaining !== undefined) round.remaining = read.remaining
@@ -564,7 +566,8 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
 async function pollChecks(ctx: SourceContext, round: Round, ref: string, pr: Pull): Promise<void> {
   const previous = ctx.state.get(KV.github.ci(ref))
   const cache: CiCache | undefined = previous?.head === pr.head.sha
-    ? { head: previous.head, ...previous.checksPages ? { checksPages: previous.checksPages } : {}, ...previous.statusPages ? { statusPages: previous.statusPages } : {} }
+    ? { head: previous.head, ...previous.validatedAt !== undefined ? { validatedAt: previous.validatedAt } : {},
+      ...previous.checksPages ? { checksPages: previous.checksPages } : {}, ...previous.statusPages ? { statusPages: previous.statusPages } : {} }
     : undefined
   const read = await pullChecksConditional(ctx.commands.at(pr.repository).withSignal(round.signal), pr.head.sha, cache, round.tally)
   if (read.remaining !== undefined) round.remaining = read.remaining

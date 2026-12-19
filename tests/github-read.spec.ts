@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { Commands, commandError } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
-import { readGithub, pullChecks, pullChecksConditional } from '../src/sources/github-read.ts'
+import { CI_TOPOLOGY_REVALIDATE_MS, readGithub, pullChecks, pullChecksConditional } from '../src/sources/github-read.ts'
 
 const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
 afterEach(() => vi.restoreAllMocks())
@@ -191,6 +191,70 @@ it('reconciles changed page counts, dropping stale cached pages and fetching new
     { endpoint: 'check-runs', page: 2 },
     { endpoint: 'statuses', page: 1, ifNone: '"s1"' },
     { endpoint: 'statuses', page: 2 },
+  ])
+})
+it('revalidates cached pages on the topology interval and discovers a new page behind an unchanged first page', async () => {
+  const checks = [{ name: 'lint', status: 'completed', conclusion: 'success' }]
+  const statuses = [{ context: 'build', state: 'success' }]
+  const fixtures: CiFixtures = {
+    checks: new Map([[1, { etag: '"c1"', items: checks }]]),
+    statuses: new Map([[1, { etag: '"s1"', items: statuses }]]),
+  }
+  const calls = serveCi(fixtures)
+  const t0 = 1_000_000
+  const first = await pullChecksConditional(commands, 'abc', undefined, undefined, t0)
+  expect(first.cache.validatedAt).toBe(t0)
+  calls.length = 0
+  const idle = await pullChecksConditional(commands, 'abc', first.cache, undefined, t0 + CI_TOPOLOGY_REVALIDATE_MS - 1)
+  expect(idle.unchanged).toBe(true)
+  expect(calls).toEqual([
+    { endpoint: 'check-runs', page: 1, ifNone: '"c1"' },
+    { endpoint: 'statuses', page: 1, ifNone: '"s1"' },
+  ])
+  // Page 1 keeps its items and ETag but gains a Link to a new page 2.
+  fixtures.checks.set(1, { etag: '"c1"', items: checks, next: 2 })
+  fixtures.checks.set(2, { etag: '"c2"', items: [{ name: 'e2e', status: 'completed', conclusion: 'failure' }] })
+  fixtures.statuses.set(1, { etag: '"s1"', items: statuses, next: 2 })
+  fixtures.statuses.set(2, { etag: '"s2"', items: [{ context: 'deploy', state: 'failure' }] })
+  calls.length = 0
+  const changedAt = t0 + CI_TOPOLOGY_REVALIDATE_MS
+  const next = await pullChecksConditional(commands, 'abc', idle.cache, undefined, changedAt)
+  expect(next).toMatchObject({ unchanged: false, cache: { validatedAt: changedAt } })
+  expect(next.snapshot.checks).toEqual([
+    { name: 'e2e', status: 'completed', conclusion: 'failure' }, { name: 'lint', status: 'completed', conclusion: 'success' }])
+  expect(next.snapshot.statuses).toEqual([{ context: 'build', state: 'success' }, { context: 'deploy', state: 'failure' }])
+  expect(next.cache.checksPages).toHaveLength(2)
+  expect(next.cache.statusPages).toHaveLength(2)
+  expect(calls).toEqual([
+    { endpoint: 'check-runs', page: 1 },
+    { endpoint: 'check-runs', page: 2 },
+    { endpoint: 'statuses', page: 1 },
+    { endpoint: 'statuses', page: 2 },
+  ])
+})
+it('reconciles a changed or shortened Link chain on revalidation and removes stale cached pages', async () => {
+  const fixtures = initialCi()
+  const calls = serveCi(fixtures)
+  const t0 = 2_000_000
+  const first = await pullChecksConditional(commands, 'abc', undefined, undefined, t0)
+  fixtures.checks.set(1, { etag: '"c1"', items: [{ name: 'b', status: 'completed', conclusion: 'success' }], next: 3 })
+  fixtures.checks.set(3, { etag: '"c3"', items: [{ name: 'c', status: 'completed', conclusion: 'failure' }] })
+  fixtures.statuses.set(1, { etag: '"s1"', items: [{ context: 'build', state: 'success' }] })
+  calls.length = 0
+  const next = await pullChecksConditional(commands, 'abc', first.cache, undefined, t0 + CI_TOPOLOGY_REVALIDATE_MS)
+  expect(next.unchanged).toBe(false)
+  expect(next.snapshot.checks).toEqual([
+    { name: 'b', status: 'completed', conclusion: 'success' }, { name: 'c', status: 'completed', conclusion: 'failure' }])
+  expect(next.snapshot.statuses).toEqual([{ context: 'build', state: 'success' }])
+  expect(next.cache.checksPages?.map(page => page.path)).toEqual([
+    'commits/abc/check-runs?per_page=100',
+    'commits/abc/check-runs?per_page=100&page=3',
+  ])
+  expect(next.cache.statusPages?.map(page => page.path)).toEqual(['commits/abc/statuses?per_page=100'])
+  expect(calls).toEqual([
+    { endpoint: 'check-runs', page: 1 },
+    { endpoint: 'check-runs', page: 3 },
+    { endpoint: 'statuses', page: 1 },
   ])
 })
 it('reads any requested PR’s CI on demand without restricting the author', async () => {

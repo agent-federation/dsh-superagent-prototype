@@ -63,9 +63,13 @@ export interface CiPage<T> {
   next?: string
   items: T[]
 }
+/** How often cached CI pages are refetched unconditionally to reconcile pagination `Link` topology. */
+export const CI_TOPOLOGY_REVALIDATE_MS = 5 * 60_000
 /** Page-aware ETag cache and head commit of the last conditional CI read. */
 export interface CiCache {
   head?: string
+  /** Instant (epoch ms) of the last unconditional topology revalidation of the cached pages. */
+  validatedAt?: number
   checksPages?: CiPage<Check>[]
   statusPages?: CiPage<Status>[]
 }
@@ -154,7 +158,7 @@ function parseStatusesPage(body: string, tally?: Tally): Status[] {
  * cached pages are dropped.
  */
 async function readPages<T>(commands: Commands, head: string, endpoint: 'check-runs' | 'statuses',
-  cached: CiPage<T>[] | undefined, parse: (body: string, tally?: Tally) => T[], tally?: Tally):
+  cached: CiPage<T>[] | undefined, parse: (body: string, tally?: Tally) => T[], tally: Tally | undefined, unconditional: boolean):
 Promise<{ pages: CiPage<T>[]; unchanged: boolean; remaining?: number }> {
   const byPath = new Map((cached ?? []).map(page => [page.path, page]))
   const pages: CiPage<T>[] = []
@@ -166,7 +170,7 @@ Promise<{ pages: CiPage<T>[]; unchanged: boolean; remaining?: number }> {
     if (seen.has(path)) throw new Error(`GitHub returned a cyclic next page for ${endpoint}`)
     seen.add(path)
     const prior = byPath.get(path)
-    const conditional = prior?.etag ? ['-H', `If-None-Match: ${prior.etag}`] : []
+    const conditional = !unconditional && prior?.etag ? ['-H', `If-None-Match: ${prior.etag}`] : []
     let items: T[]
     let etag: string | undefined
     let next: string | undefined
@@ -197,17 +201,22 @@ Promise<{ pages: CiPage<T>[]; unchanged: boolean; remaining?: number }> {
 }
 /**
  * Reads a commit's CI snapshot page by page, conditionally per cached page: each known page sends its own ETag and a
- * 304 reuses that page's cached items without spending rate-limit budget. Pagination is reconciled against each
- * response's Link chain, dropping stale cached pages; the snapshot is unchanged only when every page is reused and
- * the page set stays the same. A changed head is read unconditionally.
+ * 304 reuses that page's cached items without spending rate-limit budget. Every `CI_TOPOLOGY_REVALIDATE_MS` (or on
+ * the first read) the known pages are fetched unconditionally, because an ETag validates a page's representation but
+ * not its `Link` pagination chain; that pass discovers pages added or removed behind an unchanged first page and drops
+ * stale cached pages. The snapshot is unchanged only when every page is reused and the page set stays the same. A
+ * changed head is read unconditionally.
  */
-export async function pullChecksConditional(commands: Commands, head: string, cache?: CiCache, tally?: Tally): Promise<CiSnapshotRead> {
+export async function pullChecksConditional(commands: Commands, head: string, cache?: CiCache, tally?: Tally,
+  now = Date.now()): Promise<CiSnapshotRead> {
   const known = cache?.head === head ? cache : undefined
-  const checks = await readPages(commands, head, 'check-runs', known?.checksPages, parseCheckRunsPage, tally)
-  const statuses = await readPages(commands, head, 'statuses', known?.statusPages, parseStatusesPage, tally)
+  const revalidate = !known || known.validatedAt === undefined || now - known.validatedAt >= CI_TOPOLOGY_REVALIDATE_MS
+  const checks = await readPages(commands, head, 'check-runs', known?.checksPages, parseCheckRunsPage, tally, revalidate)
+  const statuses = await readPages(commands, head, 'statuses', known?.statusPages, parseStatusesPage, tally, revalidate)
   const snapshot = canonicalSnapshot(head, checks.pages.flatMap(page => page.items), statuses.pages.flatMap(page => page.items))
   const remaining = statuses.remaining ?? checks.remaining
-  return { snapshot, cache: { head, checksPages: checks.pages, statusPages: statuses.pages },
+  return { snapshot, cache: { head, validatedAt: revalidate ? now : known?.validatedAt ?? now,
+    checksPages: checks.pages, statusPages: statuses.pages },
     unchanged: checks.unchanged && statuses.unchanged,
     ...remaining !== undefined ? { remaining } : {} }
 }
