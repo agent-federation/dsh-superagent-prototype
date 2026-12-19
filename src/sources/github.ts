@@ -11,7 +11,7 @@ import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, PullRef } from './github-trigger.ts'
 import { observePull, pullsOf, readPull, type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
-import { KV } from '../kv.ts'
+import { KV, type Key } from '../kv.ts'
 import { cursorAt, pause, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import { z } from 'zod'
@@ -332,11 +332,29 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
   return interval
 }
 /** Reads notifications since the cursor and each Issue or PR they name, advancing the cursor atomically with the retry map for failed reads; deleted (410) Issues are dropped once their error is recorded. */
+/** How far back a fresh notification cursor reaches: requests made shortly before the Source went live are still read,
+ * so the onboarding smoke and restart gaps need no rewind (ownima-workspace#16). */
+const BOOT_CATCH_UP_MS = 60 * 60_000
+/** Resolves the effective notification cursor: the stored one, clamped to the migration watermark (a rewind below the
+ * upgrade cannot re-read references in their legacy identity), or a bounded catch-up seed on a fresh cursor. */
+function notificationSince(state: StoreLike, round: Round): string {
+  const watermark = state.get(KV.migration.watermark)
+  const floor = watermark ? Date.parse(watermark) : 0
+  const stored = state.get(KV.github.since)
+  const candidate = stored ?? new Date(Math.max(Date.now() - BOOT_CATCH_UP_MS, floor)).toISOString()
+  const clamped = floor && Date.parse(candidate) < floor ? watermark! : candidate
+  state.set(KV.github.since, clamped)
+  return clamped
+}
+/** The store shape the cursor resolution reads; the SourceContext state and tests provide it. */
+interface StoreLike {
+  get<V>(name: Key<V>): V | undefined
+  set<V>(name: Key<V>, value: V): void
+}
 async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ count: number; interval: number }> {
   const { state } = ctx
   const commands = ctx.commands.withSignal(round.signal)
-  const since = state.get(KV.github.since) ?? round.started
-  if (state.get(KV.github.since) === undefined) state.set(KV.github.since, since)
+  const since = notificationSince(state, round)
   const { repository, organization } = ctx.deployment
   const watched = (full: string): boolean => organization
     ? full.split('/')[0]!.toLowerCase() === organization.toLowerCase() : sameName(full, repository)

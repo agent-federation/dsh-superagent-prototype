@@ -1565,4 +1565,28 @@ describe('observing the GitHub repository', () => {
     expect(h.receive.mock.calls[0]![0].text).toContain('Read github/commits/bbb2222/checks for every check.')
     h.store.close()
   })
+
+  it('seeds a fresh notification cursor with a bounded catch-up, and clamps a rewind below the migration watermark', async () => {
+    // A fresh cursor reaches one hour back: the requests made just before the Source went live are still read. The round
+    // advances the stored cursor past itself, so the catch-up is asserted on the request the wire saw.
+    const h = host()
+    const reads = github(h, { notifications: [] })
+    await pollRound(h)
+    const notificationsPath = reads.find(path => path.includes('since='))!
+    const wire = decodeURIComponent(/since=([^&\r]+)/.exec(notificationsPath)![1]!)
+    expect(Date.parse(wire)).toBeLessThanOrEqual(Date.now() - 55 * 60_000)
+    expect(Date.parse(wire)).toBeGreaterThan(Date.now() - 65 * 60_000)
+    h.store.close()
+    // A rewind that wrote a cursor below the migration watermark is clamped to the watermark.
+    const rewound = host()
+    rewound.store.set(KV.migration.watermark, '2026-09-01T00:00:00.000Z')
+    rewound.store.set(KV.github.since, '2026-08-01T00:00:00.000Z')
+    const rewoundReads = github(rewound, { notifications: [] })
+    await pollRound(rewound)
+    const rewoundSince = decodeURIComponent(/since=([^&\r]+)/.exec(rewoundReads.find(path => path.includes('since='))!)![1]!)
+    expect(rewoundSince).toBe('2026-09-01T00:00:00.000Z')
+    // After the round the cursor advances past itself, never back below the watermark.
+    expect(Date.parse(rewound.store.get(KV.github.since)!)).toBeGreaterThanOrEqual(Date.parse('2026-09-01T00:00:00.000Z'))
+    rewound.store.close()
+  })
 })
