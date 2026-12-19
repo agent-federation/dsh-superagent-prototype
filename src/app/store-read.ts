@@ -64,6 +64,26 @@ export function storeReads(db: DatabaseSync) {
       .all(...options.kinds, ...(options.since ? [options.since] : []), limit + 1, offset)
     return { items: rows.slice(0, limit).map(row => JSON.parse(String(row.value)) as Decision), more: rows.length > limit }
   },
+  /**
+   * Decisions and Trigger dispositions whose `at` falls in the optional inclusive time range, oldest first,
+   * as rows for the JSONL decision log export. Iterated lazily so the HTTP response streams without buffering a range.
+   */
+  exportEntries: (range: { since?: string; until?: string }): Iterable<{ record: 'decision' | 'disposition'; id: string; at: string; value: string }> => {
+    const conditions: string[] = []
+    const params: SQLInputValue[] = []
+    if (range.since) { conditions.push("json_extract(d.value, '$.at') >= ?"); params.push(range.since) }
+    if (range.until) { conditions.push("json_extract(d.value, '$.at') <= ?"); params.push(range.until) }
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+    const sql = `SELECT 'decision' AS record, d.id AS id, json_extract(d.value, '$.at') AS at, d.value AS value FROM decision d ${where}
+      UNION ALL
+      SELECT 'disposition' AS record, d.id AS id, json_extract(d.value, '$.at') AS at, d.value AS value FROM disposition d ${where}
+      ORDER BY at, record, id`
+    const statement = db.prepare(sql)
+    return (function* () {
+      for (const row of statement.iterate(...params, ...params))
+        yield { record: row.record as 'decision' | 'disposition', id: String(row.id), at: String(row.at ?? ''), value: String(row.value) }
+    })()
+  },
   /** Newest decisions of the given kinds, for surfaces that must surface rare outcomes among many ignores. */
   decisionsOfKinds: (kinds: string[], limit = 30): Decision[] => db.prepare(`SELECT value FROM decision WHERE json_extract(value, '$.kind') IN (${kinds.map(() => '?').join(',')}) ORDER BY rowid DESC LIMIT ?`).all(...kinds, limit).map(row => JSON.parse(String(row.value)) as Decision),
   /** Messages whose `reply` effect failed, with consecutive failure count and last error, oldest first. */

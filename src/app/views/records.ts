@@ -102,7 +102,7 @@ export function triggerView(view: Snapshot, trigger: Trigger, threadDecisions?: 
     disposition: { queued, evaluating, delivered, filtered: disposition?.filtered, fanout: disposition?.fanout ?? [],
       handbacks: (disposition?.handbacks ?? []).map(item => ({ ...item,
         title: store.tickets.get(item.ticketId)?.title ?? item.ticketId })),
-      decision: decision ? { id: decision.id, outcome: outcomeOf(decision), reason: decision.reason, ticketId: decision.ticketId }
+      decision: decision ? { id: decision.id, outcome: decisionOutcome(decision), reason: decision.reason, ticketId: decision.ticketId }
         : undefined } }
 }
 export type TriggerView = ReturnType<typeof triggerView>
@@ -191,7 +191,7 @@ const AuditSchema = z.object({
 }).catch({})
 /** Decision kind, or `wouldAccept` for an ignore decision that observe mode would have accepted. */
 export type DecisionOutcome = DecisionKind | 'wouldAccept'
-const outcomeOf = (decision: Decision): DecisionOutcome =>
+export const decisionOutcome = (decision: Decision): DecisionOutcome =>
   decision.kind === 'ignore' && AuditSchema.parse(decision.audit ?? {}).would_accept ? 'wouldAccept' : decision.kind
 export function decisionView(view: Snapshot, decision: Decision) {
   const { store } = view
@@ -200,7 +200,7 @@ export function decisionView(view: Snapshot, decision: Decision) {
   const audit = AuditSchema.parse(decision.audit ?? {})
   // Fall back to `matches` for assessments recorded by older versions.
   const judged = audit.rule_assessments ?? audit.matches?.map(match => ({ ...match, matched: true })) ?? []
-  return { id: decision.id, kind: decision.kind, outcome: outcomeOf(decision), reason: decision.reason, at: decision.at,
+  return { id: decision.id, kind: decision.kind, outcome: decisionOutcome(decision), reason: decision.reason, at: decision.at,
     strength: decision.strength, ticketId: decision.ticketId, triggerIds: decision.triggerIds, thread: decision.threadKey,
     rules: judged.map(rule => ({ ...view.rule(rule.rule_id), matched: rule.matched, reason: rule.reason })),
     ...audit.direction ? { direction: audit.direction } : {},

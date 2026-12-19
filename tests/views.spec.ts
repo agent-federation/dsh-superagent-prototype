@@ -10,7 +10,7 @@ import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { snapshot, threadSummary, ticketSummary, triggerView } from '../src/app/views/records.ts'
 import { basisFacts, ticketDetail } from '../src/app/views/tickets.ts'
-import { threadDetail } from '../src/app/views/threads.ts'
+import { decisionExport, threadDetail } from '../src/app/views/threads.ts'
 import { droppedReplies, sourcesStatus } from '../src/app/views/sources.ts'
 import { overview } from '../src/app/views/overview.ts'
 import { markdown, plain } from '../src/app/views/text.ts'
@@ -319,4 +319,33 @@ it('reads each ticket a page\'s follow-ups reached once, and nothing for a messa
   const records = { tickets: { get: vi.fn() }, threads: { get: vi.fn() }, triggers: store.triggers }
   expect(followupOwners(store.triggers.get('f3')!, records)).toEqual([])
   expect([records.tickets.get, records.threads.get].map(read => read.mock.calls.length)).toEqual([0, 0])
+})
+
+it('exports decisions and dispositions as timestamped records with trigger text, actor, strength, policy version and outcome', () => {
+  const alice = { source: 'github', id: 'alice' }
+  store.triggers.save({ id: 't1', source: 'github', threads: [{ source: 'github', id: 'acme/widgets#1' }], actor: alice, human: true,
+    at: '2026-09-01T00:00:00.000Z', text: 'Please fix the build', url: 'https://github.com/acme/widgets/issues/1', meta: {} })
+  store.triggers.saveDisposition('t1', { evalId: 'e1', decisionId: 'd1', fanout: ['ticket1'], at: '2026-09-01T00:00:10.000Z' })
+  store.decisions.save({ id: 'd1', evalId: 'e1', threadKey: 'github:acme/widgets#1', triggerIds: ['t1'], policyVersion: 'v1',
+    at: '2026-09-01T00:01:00.000Z', kind: 'accept', reason: [{ code: 'said', values: { text: 'please' } }], strength: 'explicit',
+    ticketId: 'ticket1', mandate: { strength: 'explicit', policyVersion: 'v1', basis: { via: 'addressed', addressed: 'mention' }, actor: alice,
+      scope: 'Acme widgets' } })
+  store.triggers.save({ id: 't2', source: 'github', threads: [{ source: 'github', id: 'acme/widgets#2' }],
+    actor: { source: 'github', id: 'bob' }, human: false, at: '2026-09-02T00:00:00.000Z', text: 'unrelated', meta: {} })
+  store.triggers.saveDisposition('t2', { filtered: { code: 'not_a_member' }, fanout: [], at: '2026-09-02T00:00:01.000Z' })
+  const lines = [...decisionExport(store, {})]
+  expect(lines).toEqual([
+    expect.objectContaining({ type: 'disposition', at: '2026-09-01T00:00:10.000Z', triggerId: 't1', actor: alice, outcome: 'accept',
+      strength: 'explicit', policyVersion: 'v1', decisionId: 'd1', evalId: 'e1', fanout: ['ticket1'],
+      trigger: expect.objectContaining({ id: 't1', text: 'Please fix the build', url: 'https://github.com/acme/widgets/issues/1' }) }),
+    expect.objectContaining({ type: 'decision', id: 'd1', kind: 'accept', outcome: 'accept', at: '2026-09-01T00:01:00.000Z', actor: alice,
+      strength: 'explicit', policyVersion: 'v1', triggerIds: ['t1'],
+      triggers: [expect.objectContaining({ id: 't1', text: 'Please fix the build' })], reason: [{ code: 'said', values: { text: 'please' } }],
+      ticketId: 'ticket1', mandate: expect.objectContaining({ scope: 'Acme widgets' }) }),
+    expect.objectContaining({ type: 'disposition', at: '2026-09-02T00:00:01.000Z', triggerId: 't2', actor: { source: 'github', id: 'bob' },
+      outcome: 'filtered', filtered: { code: 'not_a_member' }, trigger: expect.objectContaining({ id: 't2', text: 'unrelated' }) }),
+  ])
+  expect([...decisionExport(store, { since: '2026-09-01T00:00:10.000Z', until: '2026-09-01T00:01:00.000Z' })].map(line => line.type))
+    .toEqual(['disposition', 'decision'])
+  expect([...decisionExport(store, { since: '2026-09-03T00:00:00.000Z' })]).toEqual([])
 })

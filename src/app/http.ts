@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
+import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type JsonLines, type RouteParams } from './api.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
@@ -25,7 +25,7 @@ import { policyHistory } from './settings-history.ts'
 import { overview } from './views/overview.ts'
 import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
-import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
+import { decisionExport, decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 
 export interface HttpHost {
@@ -71,6 +71,9 @@ async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<un
 }
 function json(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(JSON.stringify(value))
+}
+function isJsonLines(value: unknown): value is JsonLines {
+  return typeof value === 'object' && value !== null && 'jsonl' in value
 }
 export function sameOrigin(req: Pick<IncomingMessage, 'headers'>, port: number): boolean {
   const host = req.headers.host
@@ -142,7 +145,15 @@ const ThreadsQuery = z.object({ filter: z.enum(THREAD_FILTERS).catch('subscribed
 const ThreadQuery = z.object({ limit: limit(50, 100), before: z.string().optional(), around: z.string().optional() })
 const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.literal('24h').optional().catch(undefined), offset,
   limit: limit(30, 200) })
+const ExportQuery = z.object({ since: z.string().optional(), until: z.string().optional() })
 const count = z.coerce.number().int().nonnegative()
+/** Parses an optional inclusive time bound and normalizes it to the form stored in `at`. */
+function timeBound(value: string | undefined, name: string): string | undefined {
+  if (value === undefined || value === '') return undefined
+  const time = Date.parse(value)
+  if (!Number.isFinite(time)) throw new RouteError(400, `${name} must be an ISO 8601 timestamp`)
+  return new Date(time).toISOString()
+}
 const PromptsQuery = z.object({ revision: count.optional(), offset: count.default(0) })
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
@@ -183,6 +194,10 @@ function routes(runtime: HttpHost): Routes {
       const { kind, window, offset, limit } = DecisionsQuery.parse(query)
       const since = window ? new Date(Date.now() - 86_400_000).toISOString() : ''
       return decisionList(views(runtime), kind.split(',').filter(Boolean), offset, limit, since)
+    },
+    'GET decisions/export': ({ query }) => {
+      const { since, until } = ExportQuery.parse(query)
+      return { jsonl: decisionExport(store, { since: timeBound(since, 'since'), until: timeBound(until, 'until') }) }
     },
     'POST decisions/:id/dismiss': ({ params }) => { runtime.engine.dismiss(params.id); return { dismissed: true } },
     'GET tickets': ({ query }) => {
@@ -240,13 +255,25 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      let streaming = false
       try {
         await runtime.ready
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
         if (!route) throw new RouteError(404, 'Unknown operation')
         const query = Object.fromEntries(url.searchParams)
-        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
-      } catch (error) { json(res, ...failure(error)) }
+        const result = await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) })
+        if (isJsonLines(result)) {
+          streaming = true
+          res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
+          for (const item of result.jsonl) res.write(`${JSON.stringify(item)}\n`)
+          res.end()
+          return
+        }
+        json(res, 200, result)
+      } catch (error) {
+        if (streaming) { res.end(); return }
+        json(res, ...failure(error))
+      }
     } })]
   return () => { for (const dispose of disposers) dispose() }
 }
