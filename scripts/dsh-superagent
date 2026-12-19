@@ -83,8 +83,8 @@ def yaml_scalar(text):
     return value
 
 
-def profile_setting(profile, key):
-    """Read a config value of the dsh-superagent entry from the profile's cordis.patch.yml (the single profile resolver)."""
+def profile_setting(profile, entry, key):
+    """Read a config value of one profile entry from its cordis.patch.yml (the single profile resolver)."""
     patch = (Path(os.environ.get('DSH_HOME') or (Path.home() / '.dsh')).expanduser() / 'profiles' / profile / 'cordis.patch.yml')
     try:
         lines = patch.read_text(encoding='utf-8').splitlines()
@@ -120,19 +120,27 @@ def profile_setting(profile, key):
                 elif text.startswith(key + ':'):
                     value = yaml_scalar(text[len(key) + 1:])
                     break
-        if entry_id == 'dsh-superagent':
+        if entry_id == entry:
             if not value:
-                raise RuntimeError(f'Profile {profile} has no dsh-superagent {key} in {patch}')
+                raise RuntimeError(f'Profile {profile} has no {entry} {key} in {patch}')
             return patch, value
-    raise RuntimeError(f'Profile {profile} has no dsh-superagent entry in {patch}')
+    raise RuntimeError(f'Profile {profile} has no {entry} entry in {patch}')
 
 
 def resolve_state_dir(profile):
     """Resolve the profile's dsh-superagent state directory without a second cordis.patch.yml parser."""
-    patch, state_dir = profile_setting(profile, 'stateDir')
+    patch, state_dir = profile_setting(profile, 'dsh-superagent', 'stateDir')
     if not os.path.isabs(state_dir):
         raise RuntimeError(f'Profile {profile} has a relative stateDir in {patch}: {state_dir}')
     return state_dir
+
+
+def resolve_profile_port(profile):
+    """Resolve the profile webserver port with the same cordis.patch.yml parser as stateDir."""
+    patch, port = profile_setting(profile, 'webserver', 'port')
+    if not re.fullmatch(r'[0-9]+', port) or not 1 <= int(port) <= 65535:
+        raise RuntimeError(f'Profile {profile} has an invalid webserver port in {patch}: {port}')
+    return port
 
 
 def read_token(state_dir):
@@ -347,7 +355,7 @@ def start(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['start', 'stop', 'restart', 'status', 'state-dir'])
+    parser.add_argument('action', choices=['start', 'stop', 'restart', 'status', 'state-dir', 'profile-port'])
     parser.add_argument('--profile', default=os.environ.get('DSH_SUPERAGENT_PROFILE') or 'superagent',
                         help='DSH profile that loads dsh-superagent; its tmux session is dsh-<profile>.')
     parser.add_argument('--url', default=os.environ.get('DSH_SUPERAGENT_URL') or 'http://127.0.0.1:3082',
@@ -364,6 +372,9 @@ def main():
         parser.error('--profile must be a DSH profile name')
     if args.action == 'state-dir':
         print(resolve_state_dir(args.profile))
+        return 0
+    if args.action == 'profile-port':
+        print(resolve_profile_port(args.profile))
         return 0
     os.umask(0o077)
     with (control(args.profile) / 'operation.lock').open('a') as lock:

@@ -288,6 +288,7 @@ it('does not signal a process that took the recorded service PID, and keeps a st
 }, 20_000)
 it('resolves stateDir from the profile patch through state-dir and reports missing profiles clearly', async () => {
   expect(await run('state-dir', '--profile', 'superagent')).toMatchObject({ code: 0, stdout: `${stateDir('superagent')}\n`, stderr: '' })
+  expect(await run('profile-port', '--profile', 'superagent')).toMatchObject({ code: 0, stdout: '3082\n', stderr: '' })
   const missing = await run('state-dir', '--profile', 'missing')
   expect(missing.code).toBe(1)
   expect(missing.stderr).toContain('Cannot read profile configuration')
@@ -296,6 +297,9 @@ it('resolves stateDir from the profile patch through state-dir and reports missi
   mkdirSync(quoted, { recursive: true })
   writeFileSync(join(quoted, 'cordis.patch.yml'), `- id: dsh-superagent\n  config:\n    stateDir: '${join(root, 'spaced state')}' # comment\n`)
   expect(await run('state-dir', '--profile', 'quoted')).toMatchObject({ code: 0, stdout: `${join(root, 'spaced state')}\n` })
+  const noPort = await run('profile-port', '--profile', 'quoted')
+  expect(noPort.code).toBe(1)
+  expect(noPort.stderr).toContain('no webserver entry')
 })
 it('reads the management token from the state directory and sends it as a Bearer header', async () => {
   processes(service(sleeper()))

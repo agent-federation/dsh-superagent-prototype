@@ -18,9 +18,10 @@ function validToken(text: string): boolean {
     && Buffer.from(text, 'base64url').toString('base64url') === text
 }
 
-/** Extract the token from an `Authorization: Bearer <token>` header. */
+/** Extract the token from an `Authorization: Bearer <token>` header; the auth scheme is case-insensitive. */
 export function bearerToken(header: string | string[] | undefined): string | undefined {
-  if (typeof header !== 'string' || !header.startsWith('Bearer ')) return undefined
+  if (typeof header !== 'string' || header.length <= 'Bearer '.length) return undefined
+  if (header.slice(0, 'Bearer '.length).toLowerCase() !== 'bearer ') return undefined
   return header.slice('Bearer '.length)
 }
 

@@ -147,6 +147,10 @@ it('refuses every management request without the valid capability token before d
   expect(read.text).not.toContain(TEST_TOKEN)
   expect(await send('POST', 'threads/github%3A1/unsubscribe')).toMatchObject({ status: 200 })
   expect(calls).toEqual(['read', 'github:1'])
+  // The auth scheme is case-insensitive; only the presented token must match.
+  for (const scheme of ['bearer', 'BEARER']) {
+    expect(await send('GET', 'decisions', undefined, { authorization: `${scheme} ${TEST_TOKEN}` })).toMatchObject({ status: 200 })
+  }
 })
 
 it('delivers the capability token only through the Peer-authenticated bootstrap route with no-store', async () => {
