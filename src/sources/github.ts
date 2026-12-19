@@ -214,10 +214,10 @@ function failed(ctx: SourceContext, round: Round, ref: string, error: unknown, a
   else round.failures.push(`#${ref}: ${String(error)}`)
   ctx.threads.patch(`github:${ref}`, { pollError: String(error) })
 }
-/** Records a response's rate-limit headroom for the round's budget guard. */
+/** Records the lowest response rate-limit headroom observed in the round for the budget guard. */
 function observeRemaining(round: Round, headers: string): void {
   const remaining = remainingRateLimit(headers)
-  if (remaining !== undefined) round.remaining = remaining
+  if (remaining !== undefined) round.remaining = round.remaining === undefined ? remaining : Math.min(round.remaining, remaining)
 }
 /** Stores the head and per-page CI cache only when at least one page ETag can be sent on the next poll. */
 function cacheFields(cache: CiCache): Partial<CiCache> {

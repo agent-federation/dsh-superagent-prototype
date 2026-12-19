@@ -177,7 +177,7 @@ Promise<{ pages: CiPage<T>[]; unchanged: boolean; remaining?: number }> {
     let reused = false
     try {
       const response = await readPage(commands, path, conditional)
-      if (response.remaining !== undefined) remaining = response.remaining
+      if (response.remaining !== undefined) remaining = remaining === undefined ? response.remaining : Math.min(remaining, response.remaining)
       items = parse(response.body, tally)
       etag = response.etag
       next = nextPage(response.headers, head, endpoint)
@@ -214,7 +214,8 @@ export async function pullChecksConditional(commands: Commands, head: string, ca
   const checks = await readPages(commands, head, 'check-runs', known?.checksPages, parseCheckRunsPage, tally, revalidate)
   const statuses = await readPages(commands, head, 'statuses', known?.statusPages, parseStatusesPage, tally, revalidate)
   const snapshot = canonicalSnapshot(head, checks.pages.flatMap(page => page.items), statuses.pages.flatMap(page => page.items))
-  const remaining = statuses.remaining ?? checks.remaining
+  const remaining = checks.remaining === undefined ? statuses.remaining
+    : statuses.remaining === undefined ? checks.remaining : Math.min(checks.remaining, statuses.remaining)
   return { snapshot, cache: { head, validatedAt: revalidate ? now : known?.validatedAt ?? now,
     checksPages: checks.pages, statusPages: statuses.pages },
     unchanged: checks.unchanged && statuses.unchanged,

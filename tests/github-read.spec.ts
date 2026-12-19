@@ -28,7 +28,7 @@ it('reads checks across pages and canonicalizes the latest status per context', 
   expect(result.statuses).toEqual([{ context: 'build', state: 'success' }])
 })
 
-type CiPageFixture = { etag: string; items: unknown[]; next?: number }
+type CiPageFixture = { etag?: string; items: unknown[]; next?: number }
 type CiFixtures = { checks: Map<number, CiPageFixture>; statuses: Map<number, CiPageFixture> }
 /** Two pages per endpoint with independent ETags, so tests can exercise a 304 on one page beside a 200 on another. */
 function initialCi(): CiFixtures {
@@ -55,11 +55,11 @@ function serveCi(fixtures: CiFixtures) {
     calls.push({ endpoint, page, ...ifNone !== undefined ? { ifNone } : {} })
     const fixture = (endpoint === 'check-runs' ? fixtures.checks : fixtures.statuses).get(page)
     if (!fixture) return `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(endpoint === 'check-runs' ? { check_runs: [] } : [])}`
-    if (ifNone === fixture.etag) throw commandError({ stderr: 'gh: HTTP 304', code: 1 })
+    if (fixture.etag && ifNone === fixture.etag) throw commandError({ stderr: 'gh: HTTP 304', code: 1 })
     const link = fixture.next
       ? `Link: <https://api.github.com/repos/acme/widgets/commits/abc/${endpoint}?per_page=100&page=${fixture.next}>; rel="next"\r\n` : ''
     const body = endpoint === 'check-runs' ? { check_runs: fixture.items } : fixture.items
-    return `HTTP/2.0 200 OK\r\nETag: ${fixture.etag}\r\n${link}X-RateLimit-Remaining: 800\r\n\r\n${JSON.stringify(body)}`
+    return `HTTP/2.0 200 OK\r\n${fixture.etag ? `ETag: ${fixture.etag}\r\n` : ''}${link}X-RateLimit-Remaining: 800\r\n\r\n${JSON.stringify(body)}`
   })
   return calls
 }
@@ -256,6 +256,40 @@ it('reconciles a changed or shortened Link chain on revalidation and removes sta
     { endpoint: 'check-runs', page: 3 },
     { endpoint: 'statuses', page: 1 },
   ])
+})
+it('never treats a page without an ETag as conditionally reusable', async () => {
+  const fixtures: CiFixtures = {
+    checks: new Map([[1, { items: [{ name: 'lint', status: 'completed', conclusion: 'success' }] }]]),
+    statuses: new Map([[1, { items: [{ context: 'build', state: 'success' }] }]]),
+  }
+  const calls = serveCi(fixtures)
+  const t0 = 3_000_000
+  const first = await pullChecksConditional(commands, 'abc', undefined, undefined, t0)
+  expect(first.unchanged).toBe(false)
+  expect(first.cache.checksPages?.[0]?.etag).toBeUndefined()
+  expect(first.cache.statusPages?.[0]?.etag).toBeUndefined()
+  calls.length = 0
+  const second = await pullChecksConditional(commands, 'abc', first.cache, undefined, t0 + 1000)
+  expect(second.unchanged).toBe(false)
+  expect(calls).toEqual([
+    { endpoint: 'check-runs', page: 1 },
+    { endpoint: 'statuses', page: 1 },
+  ])
+})
+it('fails loudly on a foreign or cyclic next-page Link', async () => {
+  const run = vi.spyOn(commands, 'run')
+  run.mockImplementation(async (_program, args) => {
+    if (args[1]!.includes('/check-runs')) {
+      const tag = /page=(\d+)/.exec(args[1]!)?.[1] ?? '1'
+      const next = tag === '1' ? 2 : 1
+      return `HTTP/2.0 200 OK\r\nLink: <https://api.github.com/repos/acme/widgets/commits/abc/check-runs?per_page=100&page=${next}>; rel="next"\r\n\r\n${JSON.stringify({ check_runs: [] })}`
+    }
+    return 'HTTP/2.0 200 OK\r\n\r\n[]'
+  })
+  await expect(pullChecksConditional(commands, 'abc')).rejects.toThrow('cyclic next page for check-runs')
+  run.mockReset()
+  run.mockImplementation(async () => `HTTP/2.0 200 OK\r\nLink: <https://api.github.com/repos/acme/widgets/commits/other/check-runs?page=2>; rel="next"\r\n\r\n${JSON.stringify({ check_runs: [] })}`)
+  await expect(pullChecksConditional(commands, 'abc')).rejects.toThrow('unexpected next page for check-runs')
 })
 it('reads any requested PR’s CI on demand without restricting the author', async () => {
   const gh = vi.spyOn(commands, 'gh').mockResolvedValueOnce({ head: { sha: 'abc' }, user: { login: 'another-author' } }).mockResolvedValueOnce([{ check_runs: [] }])

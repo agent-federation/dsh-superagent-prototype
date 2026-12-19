@@ -1139,6 +1139,39 @@ it('in organization mode reads account-wide notifications with pagination and sc
     expect(h.health.github).not.toHaveProperty('code')
     h.store.close()
   })
+  it('uses the lowest remaining headroom seen in a round', async () => {
+    const h = host()
+    h.store.tickets.save({ ...openTicket('t9'), ...pulled(9) })
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    const pr = openPull(9)
+    vi.spyOn(h.commands, 'run').mockImplementation(async (_program, args) => {
+      const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
+      if (path === 'pulls/9') return JSON.stringify(pr)
+      if (path === 'notifications') return 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\nX-RateLimit-Remaining: 450\r\n\r\n[]'
+      if (path === 'commits/abc/check-runs') return `HTTP/2.0 200 OK\r\nETag: "c1"\r\nX-RateLimit-Remaining: 350\r\n\r\n${JSON.stringify({ check_runs: [] })}`
+      if (path === 'commits/abc/statuses') return 'HTTP/2.0 200 OK\r\nETag: "s1"\r\nX-RateLimit-Remaining: 400\r\n\r\n[]'
+      return JSON.stringify([])
+    })
+    expect(await pollRound(h)).toBe(120)
+    expect(h.store.get(KV.github.budget)).toBe(350)
+    expect(h.health.github).toMatchObject({ state: 'paused', code: 'budgetGuard', values: { remaining: '350', interval: '120' } })
+    h.store.close()
+  })
+  it('reuses stored rate-limit headroom when a round reports none', async () => {
+    const h = host()
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    h.store.set(KV.github.budget, 350)
+    vi.spyOn(h.commands, 'run').mockImplementation(async (_program, args) => {
+      if (String(args[1]).includes('/notifications')) return 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n[]'
+      return 'HTTP/2.0 200 OK\r\n\r\n[]'
+    })
+    expect(await pollRound(h)).toBe(120)
+    expect(h.health.github).toMatchObject({ state: 'paused', code: 'budgetGuard', values: { remaining: '350', interval: '120' } })
+    h.state.set(KV.github.budget, undefined)
+    expect(await pollRound(h)).toBe(60)
+    expect(h.health.github).toMatchObject({ state: 'ready', detail: '0 notifications; next poll ≥ 60s' })
+    h.store.close()
+  })
   it('waits twice as long between watcher rounds while guarded and resumes normal pacing once headroom returns', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
