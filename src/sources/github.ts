@@ -335,15 +335,21 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
 /** How far back a fresh notification cursor reaches: requests made shortly before the Source went live are still read,
  * so the onboarding smoke and restart gaps need no rewind (ownima-workspace#16). */
 const BOOT_CATCH_UP_MS = 60 * 60_000
+/** Parses a stored instant, or undefined when the value is not a valid date: the cursor is written by the watcher and by
+ * external helpers (a rewind takes operator input), so garbage must fall back to safe defaults instead of NaN. */
+const parseInstant = (value: string | undefined): number | undefined => {
+  if (!value) return undefined
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
 /** Resolves the effective notification cursor: the stored one, clamped to the migration watermark (a rewind below the
- * upgrade cannot re-read references in their legacy identity), or a bounded catch-up seed on a fresh cursor. The window is
- * measured from the round's own start, so the catch-up stays deterministic within the round's timeline. */
+ * upgrade cannot re-read references in their legacy identity), or a bounded catch-up seed on a fresh or invalid cursor.
+ * The window is measured from the round's own start, so the catch-up stays deterministic within the round's timeline. */
 function notificationSince(state: StoreLike, round: Round): string {
-  const watermark = state.get(KV.migration.watermark)
-  const floor = watermark ? Date.parse(watermark) : 0
-  const stored = state.get(KV.github.since)
-  const candidate = stored ?? new Date(Math.max(Date.parse(round.started) - BOOT_CATCH_UP_MS, floor)).toISOString()
-  const clamped = floor && Date.parse(candidate) < floor ? watermark! : candidate
+  const floor = parseInstant(state.get(KV.migration.watermark)) ?? 0
+  const stored = parseInstant(state.get(KV.github.since))
+  const candidate = stored ?? Math.max(Date.parse(round.started) - BOOT_CATCH_UP_MS, floor)
+  const clamped = new Date(Math.max(candidate, floor)).toISOString()
   state.set(KV.github.since, clamped)
   return clamped
 }

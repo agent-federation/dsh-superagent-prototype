@@ -1588,5 +1588,18 @@ describe('observing the GitHub repository', () => {
     // After the round the cursor advances past itself, never back below the watermark.
     expect(Date.parse(rewound.store.get(KV.github.since)!)).toBeGreaterThanOrEqual(Date.parse('2026-09-01T00:00:00.000Z'))
     rewound.store.close()
+    // A garbage cursor falls back to the catch-up seed; a garbage watermark is ignored.
+    const garbage = host()
+    garbage.store.set(KV.migration.watermark, 'not-a-date')
+    garbage.store.set(KV.github.since, 'also-not-a-date')
+    const garbagePaths: string[] = []
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      garbagePaths.push(String(args[1]))
+      return args.includes('--include') ? 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n[]' : JSON.stringify([])
+    })
+    await pollRound(garbage)
+    const garbageSince = decodeURIComponent(/since=([^&\r]+)/.exec(garbagePaths.find(path => path.includes('since='))!)![1]!)
+    expect(Date.parse(garbageSince)).toBeGreaterThan(Date.now() - 65 * 60_000)
+    garbage.store.close()
   })
 })
