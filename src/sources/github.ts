@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { key, liveTicket, threadKey, type Thread } from '../core/index.ts'
 import { sameName } from '../infra/text.ts'
 import { GithubAccountsSchema } from '../deployment.ts'
-import { CliError, validItems, type Tally } from '../infra/commands.ts'
+import { CliError, validItems, type Commands, type Tally } from '../infra/commands.ts'
 import { ciCounts, ciFact, ciFailures, ciSummary, githubThreadContext, pullChecks } from './github-read.ts'
 import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, githubRefId, issueTrigger, IssueSchema, mentions, parseGithubThread, pullTrigger, SOURCE }
   from './github-trigger.ts'
@@ -44,9 +44,9 @@ export const githubKind: SourceKind<GithubConfig> = {
   description: { zh: '智能体的 GitHub 账号；接收仓库里发给它的通知、已订阅 Issue 与 PR 的讨论、CI 状态变化和 PR 合并关闭。', en: 'The agent\'s GitHub accounts; receives notifications to it in the repository, discussion on subscribed Issues and PRs, CI changes, and PR merge or close.' },
   schema: GithubConfigSchema,
   fields: [
-    { key: 'repository', type: 'text', pattern: '[A-Za-z0-9_.\\-]+/[A-Za-z0-9_.\\-]+', label: { zh: '监听的仓库', en: 'Repository' },
+    { key: 'repository', type: 'text', pattern: String.raw`[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+`, label: { zh: '监听的仓库', en: 'Repository' },
       hint: { zh: '写作 owner/name。与组织互斥；仓库模式接收这个仓库的通知和讨论；保存时检查智能体账号能否推送到它，然后重启 dsh-superagent。', en: 'Written owner/name. Mutually exclusive with Organization; repository mode receives this repository\'s notifications and discussion; saving checks that the agent account can push to it, then restarts dsh-superagent.' } },
-    { key: 'organization', type: 'text', pattern: '[A-Za-z0-9_.\\-]+', label: { zh: '监听的组织', en: 'Organization' },
+    { key: 'organization', type: 'text', pattern: String.raw`[A-Za-z0-9_.-]+`, label: { zh: '监听的组织', en: 'Organization' },
       hint: { zh: '写作 owner。组织模式接收这个组织任何仓库里发给智能体的通知（仅 @），并跟随它参与的讨论；保存时检查智能体账号能读到组织，然后重启 dsh-superagent。', en: 'Written owner. Organization mode receives the agent\'s notifications in every repository of this owner (mentions only) and follows the discussions it takes part in; saving checks that the agent account can read the organization, then restarts dsh-superagent.' } },
     { key: 'cli', type: 'text', label: { zh: '智能体的 GitHub CLI', en: 'Agent GitHub CLI' },
       hint: { zh: '命令名或绝对路径，通常是用 GH_CONFIG_DIR 登录智能体账号的 gh 包装脚本。智能体以它登录的账号行事，执行器以 gh 调用它。保存时检查它登录的账号能否推送到仓库，然后重启 dsh-superagent。', en: 'A command name or absolute path, usually a gh wrapper signed in to the agent account through GH_CONFIG_DIR. The agent acts as the account it is signed in to, and the Executor calls it as gh. Saving checks that this account can push to the repository, then restarts dsh-superagent.' } },
@@ -351,8 +351,7 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
   const asked = Number(/x-poll-interval:\s*(\d+)/i.exec(headers)?.[1] ?? 60)
   const interval = Math.max(60, Number.isFinite(asked) ? asked : 60)
   const notifications = /rel="next"/.test(headers)
-    ? await (organization ? commands.pagesAccount(NotificationSchema, path, round.tally)
-      : commands.pages(NotificationSchema, path, round.tally))
+    ? await notificationsPages(commands, organization, path, round.tally)
     : validItems(NotificationSchema, z.array(z.unknown()).parse(JSON.parse(body)), round.tally)
   const retries = { ...state.get(KV.github.retries) }
   // Failed items from the previous round run first, followed by newly notified items in chronological order; each is read once.
@@ -385,6 +384,10 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
   }
   ctx.atomic(() => { state.set(KV.github.since, cursorAt(round.started)); state.set(KV.github.retries, retries) })
   return { count: notifications.length, interval }
+}
+/** Pages the notifications list: account-wide in organization mode, repository-scoped otherwise. */
+function notificationsPages(commands: Commands, organization: string | undefined, path: string, tally?: Tally): Promise<(z.infer<typeof NotificationSchema>)[]> {
+  return organization ? commands.pagesAccount(NotificationSchema, path, tally) : commands.pages(NotificationSchema, path, tally)
 }
 /** Reads one notified Issue or PR; `ref` is the repository-qualified identity the notification named. */
 async function readNotified(ctx: SourceContext, round: Round, ref: string, item: Retry): Promise<void> {
