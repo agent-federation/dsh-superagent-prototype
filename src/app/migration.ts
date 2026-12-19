@@ -18,7 +18,7 @@ import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
-export const SCHEMA_VERSION = 12
+export const SCHEMA_VERSION = 13
 /** The oldest database schema version this build can open and migrate directly. */
 export const OLDEST_SCHEMA = 10
 /** Returns an error message explaining why `version` cannot be opened: older schemas need a new state directory. */
@@ -996,7 +996,13 @@ export function migrateTo12(store: Store): void {
   qualifyOutbox(store, provenance.resolved)
   rekeyCursors(store, provenance.resolved)
   assertNothingLegacy(store, provenance.renumbered)
-  // The watermark is the instant this migration committed: notification reads never reach past it, so a rewind below the
-  // upgrade cannot re-read references in their legacy identity (docs/009).
+}
+/**
+ * Stamps the migration watermark: the instant this migration committed, before which no repository-qualified identity
+ * existed. Notification reads never reach past it, so a rewind below the upgrade cannot re-read references in their legacy
+ * identity (docs/009). Every database that has run any migration carries the watermark; only databases created at the
+ * current schema hold no migration history, and the Store stamps their watermark at creation.
+ */
+export function migrateTo13(store: Store): void {
   store.set(KV.migration.watermark, new Date().toISOString())
 }

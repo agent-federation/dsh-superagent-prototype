@@ -32,6 +32,9 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
   const sources = new SourceRegistry(() => store.settings(), board)
   // The deployment resolves before the Commands do, so an override reaches every scope check.
   const deployment = overrides.deployment ?? testDeployment()
+  // The harness simulates a long-running deployment: its watermark predates every fixture timestamp, so seeded cursors
+  // and fixture dates inside the simulated past are never clamped by the creation watermark.
+  store.set(KV.migration.watermark, '2026-09-01T00:00:00.000Z')
   sources.register(feishuKind); sources.register(githubKind)
   const assessor: Assessor = { request: vi.fn(async () => {}) }
   const executor: Executor = { start: vi.fn(async () => {}), deliver: vi.fn(async () => {}), stop: vi.fn(async () => {}) }
@@ -1588,18 +1591,26 @@ describe('observing the GitHub repository', () => {
     // After the round the cursor advances past itself, never back below the watermark.
     expect(Date.parse(rewound.store.get(KV.github.since)!)).toBeGreaterThanOrEqual(Date.parse('2026-09-01T00:00:00.000Z'))
     rewound.store.close()
-    // A garbage cursor falls back to the catch-up seed; a garbage watermark is ignored.
-    const garbage = host()
-    garbage.store.set(KV.migration.watermark, 'not-a-date')
-    garbage.store.set(KV.github.since, 'also-not-a-date')
-    const garbagePaths: string[] = []
-    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
-      garbagePaths.push(String(args[1]))
-      return args.includes('--include') ? 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n[]' : JSON.stringify([])
-    })
-    await pollRound(garbage)
-    const garbageSince = decodeURIComponent(/since=([^&\r]+)/.exec(garbagePaths.find(path => path.includes('since='))!)![1]!)
-    expect(Date.parse(garbageSince)).toBeGreaterThan(Date.now() - 65 * 60_000)
-    garbage.store.close()
+    // A garbage cursor with a valid watermark falls back to the catch-up seed, clamped to the watermark: no crossing.
+    const garbageCursor = host()
+    garbageCursor.store.set(KV.migration.watermark, new Date(Date.now() - 30 * 60_000).toISOString())
+    garbageCursor.store.set(KV.github.since, 'also-not-a-date')
+    const garbageReads = github(garbageCursor, { notifications: [] })
+    await pollRound(garbageCursor)
+    const garbageSince = decodeURIComponent(/since=([^&\r]+)/.exec(garbageReads.find(path => path.includes('since='))!)![1]!)
+    expect(Date.parse(garbageSince)).toBeGreaterThanOrEqual(Date.now() - 31 * 60_000)
+    expect(Date.parse(garbageSince)).toBeLessThanOrEqual(Date.now() - 29 * 60_000)
+    garbageCursor.store.close()
+    // A missing or malformed watermark is corruption in a migrated database: the round fails loudly, reading nothing.
+    for (const watermark of [undefined, 'not-a-date']) {
+      const corrupt = host()
+      if (watermark === undefined) corrupt.store.delete(KV.migration.watermark)
+      else corrupt.store.set(KV.migration.watermark, watermark)
+      const corruptPaths: string[] = []
+      vi.spyOn(corrupt.commands, 'run').mockImplementation(async (_program, args) => { corruptPaths.push(String(args[1])); return 'HTTP/2.0 200 OK\r\n\r\n[]' })
+      await expect(pollRound(corrupt)).rejects.toThrow(/migration watermark is missing or unreadable/)
+      expect(corruptPaths).toEqual([])
+      corrupt.store.close()
+    }
   })
 })

@@ -268,7 +268,8 @@ it('assesses a proactive observation in the orchestrator Session and creates the
   const trigger = feishu('3', '这个文案好奇怪，改成“浏览网页”吧', { mentions: [] })
   await receive(trigger)
   const candidate = relays(runtime.masterId).at(-1)!
-  expect(candidate).toMatchObject({ kind: 'candidate', strength: 'inferred', mode: 'observe', next_action: expect.stringContaining('orchestrator_eval') })
+  const diag = JSON.stringify({ triggers: runtime.store.read.threadTriggers('github:acme/widgets#12', 5).map(t => ({ id: t.id.slice(0, 10), text: t.text.slice(0, 20) })), health: runtime.health.board?.all ?? 'n/a' })
+  expect(candidate, diag).toMatchObject({ kind: 'candidate', strength: 'inferred', mode: 'observe', next_action: expect.stringContaining('orchestrator_eval') })
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ items: [{ message_id: 'om_3', chat_id: CHAT }] })
   const details = await runTool(runtime.masterId, 'orchestrator_eval', { trigger_id: trigger.id })
   // The rules are in the main Session's Policy section; the context names the Policy version it was built from.
@@ -476,13 +477,20 @@ it('relays an allowed sender\'s mention in a new Issue as an explicit candidate 
     created_at: '2026-09-09T00:00:00Z', html_url: 'https://github.com/acme/widgets/issues/12', user: { login: 'alice', type: 'User' } }
   const notification = { id: 'n1', updated_at: issue.created_at, reason: 'mention', repository: { full_name: 'acme/widgets' },
     subject: { url: 'https://api.github.com/repos/acme/widgets/issues/12', type: 'Issue', title: issue.title } }
-  vi.spyOn(Commands.prototype, 'run').mockResolvedValue(`HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n${JSON.stringify([notification])}`)
+  const paths: string[] = []
+
+  vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_p, args) => {
+    if (args.includes('--include')) return `HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n${JSON.stringify([notification])}`
+    return JSON.stringify(issue)
+  })
   vi.spyOn(Commands.prototype, 'gh').mockResolvedValue(issue)
   vi.spyOn(Commands.prototype, 'pages').mockResolvedValue([])
   runtime.store.set('github-since', '2026-09-08T23:59:00.000Z')
   await pollRound(runtime.context(githubKind))
   await runtime.idle()
   const candidate = relays(runtime.masterId).at(-1)
+  const diag = JSON.stringify({ triggers: runtime.store.read.threadTriggers('github:acme/widgets#12', 5).map(t => ({ id: t.id.slice(0, 12), text: t.text.slice(0, 24) })), since: runtime.store.get('github-since'), watermark: runtime.store.get(KV.migration.watermark) })
+  if (!candidate) throw new Error(`DEBUG no candidate: diag=${diag}`)
   expect(candidate).toMatchObject({ kind: 'candidate', strength: 'explicit', trigger_id: key('github-issue', 'acme/widgets#12'), thread: 'github:acme/widgets#12' })
 })
 

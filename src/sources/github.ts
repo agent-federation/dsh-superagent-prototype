@@ -344,14 +344,16 @@ const parseInstant = (value: string | undefined): number | undefined => {
 }
 /** Resolves the effective notification cursor: the stored one, clamped to the migration watermark (a rewind below the
  * upgrade cannot re-read references in their legacy identity), or a bounded catch-up seed on a fresh or invalid cursor.
- * The window is measured from the round's own start, so the catch-up stays deterministic within the round's timeline. */
+ * The window is measured from the round's own start, so the catch-up stays deterministic within the round's timeline.
+ * Every database at the current schema carries a valid watermark — a fresh one at creation, a migrated one at the
+ * migration — so a missing or malformed watermark is corruption and fails the round loudly. */
 function notificationSince(state: StoreLike, round: Round): string {
-  const floor = parseInstant(state.get(KV.migration.watermark)) ?? 0
+  const floor = parseInstant(state.get(KV.migration.watermark))
+  if (floor === undefined)
+    throw new Error('The migration watermark is missing or unreadable; the notification cursor cannot be resolved safely')
   const stored = parseInstant(state.get(KV.github.since))
   const candidate = stored ?? Math.max(Date.parse(round.started) - BOOT_CATCH_UP_MS, floor)
-  const clamped = new Date(Math.max(candidate, floor)).toISOString()
-  state.set(KV.github.since, clamped)
-  return clamped
+  return new Date(Math.max(candidate, floor)).toISOString()
 }
 /** The store shape the cursor resolution reads; the SourceContext state and tests provide it. */
 interface StoreLike {

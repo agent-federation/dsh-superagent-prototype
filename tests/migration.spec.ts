@@ -51,6 +51,25 @@ it('refuses a database older than schema 10 and asks for a new state directory',
   expect(() => new Store(path)).toThrow(/schema 9 predates schema 10, which this version cannot migrate; start with a new state directory/)
 })
 
+it('stamps the watermark of a fresh database at creation, and re-establishes it for existing schema-12 databases', () => {
+  const fresh = join(directory, 'fresh.sqlite')
+  const store = new Store(fresh)
+  expect(store.get(KV.store.schema)).toBe(SCHEMA_VERSION)
+  const created = store.get(KV.migration.watermark)!
+  expect(Date.parse(created)).toBeLessThanOrEqual(Date.now())
+  store.close()
+  // An existing schema-12 database (migrated by the previous release) re-runs no qualify step, but migrateTo13
+  // establishes the watermark for it in the same transaction that advances the schema version.
+  const db = new DatabaseSync(fresh)
+  db.prepare("UPDATE kv SET value='12' WHERE key='schema'").run()
+  db.prepare("DELETE FROM kv WHERE key='migration-watermark'").run()
+  db.close()
+  const reopened = new Store(fresh)
+  expect(reopened.get(KV.store.schema)).toBe(SCHEMA_VERSION)
+  expect(reopened.get(KV.migration.watermark)).toBeDefined()
+  reopened.close()
+})
+
 it('writes a schema 10 database in its current shape once, so nothing reads an older shape', () => {
   const path = join(directory, 'db.sqlite')
   const ticket = {
@@ -208,7 +227,7 @@ it('changes nothing when one step fails: the database stays at schema 10 as it w
     updatedAt: '2', mandate: mandate({ via: 'listed' }), meta: { sourceTriggerId: 'trig-1', workspace: '/w/fix-1' } }
   // The current settings must validate; an invalid value aborts the migration transaction.
   schema10(path, { settings: { executor: { maxWorkers: 'many' } } }, { ticket: [ticket] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: the settings: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 13 failed: the settings: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t1'").get()!.value))).toMatchObject({ meta: { workspace: '/w/fix-1' } })
@@ -481,7 +500,7 @@ it('names the ticket it stopped at when a ticket does not read, and leaves the d
   const path = join(directory, 'db.sqlite')
   const { inputs: _inputs, ...broken } = ticket10('t9')
   schema10(path, {}, { ticket: [broken] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: ticket t9: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 13 failed: ticket t9: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t9'").get()!.value))).toEqual(broken)
