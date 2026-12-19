@@ -88,6 +88,8 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
         const origin = current.origin.triggerId ? host.store.triggers.get(current.origin.triggerId) : undefined
         const ref = origin?.threads[0] ? parseGithubThread(origin.threads[0].id) : undefined
+        if (args.pr_number != null && !ref?.repository && host.github.deployment.organization)
+          throw new Error('The ticket\'s origin does not name a repository; report pr_number only on tickets that started on GitHub')
         const pull = args.pr_number != null ? await readPull(host.github, { repository: ref?.repository ?? host.github.deployment.repository, number: args.pr_number }, signal) : undefined
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {

@@ -2,7 +2,7 @@
 
 This document designs organization-scope watching: one dsh-superagent deployment receives requests from any repository of one GitHub organization. It builds on [001 Domain model](001-domain.md), [002 Authorization](002-authorization.md) and [007 Architecture](007-architecture.md), and follows the Source recipe in [008 Cookbook](008-cookbook.md).
 
-Status: stages 0 and 1 below are the committed design; both are implemented, and the migration contract was revised after an architecture and migration audit — it is normative for the stage 0 implementation. Stage 2 is sketched, not committed. Everything listed under Out of scope stays out. The migration contract was revised after an architecture and migration audit; it is normative for the stage 0 implementation.
+Status: stages 0 and 1 below are the committed design; both are implemented, and the migration contract was revised after an architecture and migration audit — it is normative for the stage 0 implementation. Stage 2 is sketched, not committed. Everything listed under Out of scope stays out.
 
 ## Motivation
 

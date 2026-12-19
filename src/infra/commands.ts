@@ -68,7 +68,8 @@ export class Commands {
     this.scope = scope
   }
   get deployment(): Deployment { return this.resolved() }
-  get repository(): string { return this.deployment.repository }
+  /** The repository this view targets: a scoped view's repository, or the deployment's own. */
+  get repository(): string { return this.scope ?? this.deployment.repository }
   /** True when `repository` lies inside the deployment's scope: the exact repository in repository mode, or any repository
    * of the organization in organization mode. */
   private watched(repository: string): boolean {
