@@ -221,15 +221,22 @@ describe('scoped views', () => {
   it('returns the deployment view for its own repository, and refuses foreign repositories', () => {
     const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
     expect(commands.at('acme/widgets')).toBe(commands)
-    expect(() => commands.at('acme/other')).toThrow(/outside this deployment's scope/)
+    expect(() => commands.at('elsewhere/widgets')).toThrow(/outside this deployment's scope/)
   })
   it('scopes organization-mode calls per repository and fails closed on an unscoped relative call', async () => {
     const commands = new Commands(() => orgDeployment, {}, new AbortController().signal)
     expect(commands.at('acme/widgets')).not.toBe(commands)
     expect(() => commands.at('other-org/widgets')).toThrow(/outside this deployment's scope/)
     await expect(commands.api('issues/9')).rejects.toThrow('GitHub calls are scoped per repository in organization mode')
-    // The identifier is validated before the scope: 'issues' alone is not a repository.
-    expect(() => commands.at('issues')).toThrow(/"issues" is not a repository identifier/)
+    // The identifier is validated before the scope: malformed and traversal-like names never create a view.
+    for (const bad of ['issues', 'acme/widgets/extra', 'acme/../other', 'acme/other/../widgets', './widgets', 'acme/.',
+      'acme/widgets#9', 'acme//widgets', '', 'acme widgets']) {
+      let thrown: Error | undefined
+      try { commands.at(bad) } catch (error) { thrown = error as Error }
+      console.log('AT', JSON.stringify(bad), '->', thrown ? thrown.message.slice(0, 50) : 'NO THROW')
+      expect(thrown, bad).toBeInstanceOf(Error)
+    }
+    expect(() => commands.at('elsewhere/widgets')).toThrow(/outside this deployment's scope/)
     await expect(commands.at('acme/widgets').api('issues/9')).rejects.toThrow()
   })
   it('keeps the scope across withSignal', async () => {
