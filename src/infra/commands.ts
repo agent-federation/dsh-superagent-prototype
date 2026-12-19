@@ -81,6 +81,10 @@ export class Commands {
    * deployment has no default repository, so forgetting `at` fails instead of reaching a same-named repository elsewhere.
    * In repository mode the deployment's own view already targets every watched repository, and `at` returns it unchanged. */
   at(repository: string): Commands {
+    // The identifier is validated here, before any scope is created: the boundary does not rely on upstream parsers.
+    const match = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(repository)
+    if (!match || match[1] === '.' || match[1] === '..' || match[2] === '.' || match[2] === '..')
+      throw new Error(`"${repository}" is not a repository identifier (owner/name)`)
     if (!this.watched(repository)) throw new Error(`GitHub ${repository} is outside this deployment's scope`)
     if (!this.scope && !this.deployment.organization) return this
     if (this.scope?.toLowerCase() === repository.toLowerCase()) return this
@@ -129,6 +133,11 @@ export class Commands {
     if (typeof schema === 'string') return this.run(this.deployment.github.cli, ['api', schema, ...rest])
     const [path = '', ...flags] = rest
     return schema.parse(await this.gh(['api', path, ...flags]))
+  }
+  /** Fetches all pages of an account-wide GitHub API list, preserving schema validation and unreadable-item accounting. */
+  async pagesAccount<T>(item: z.ZodType<T>, path: string, tally?: Tally): Promise<T[]> {
+    const pages = z.array(z.array(z.unknown())).parse(await this.gh(['api', path, '--paginate', '--slurp']))
+    return validItems(item, pages.flat(), tally)
   }
   /**
    * Runs the Feishu bot's `lark-cli` and returns the JSON `data` payload.

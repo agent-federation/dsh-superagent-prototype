@@ -81,6 +81,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
         pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
+        repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).nullish().describe('The PR\'s repository as owner/name; required when the ticket did not start on GitHub and the deployment watches an organization — pass DSH_SUPERAGENT_GITHUB_REPOSITORY from the execution environment.'),
         reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
       }).strict(),
       execute: async (args, signal) => {
@@ -88,9 +89,12 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
         const origin = current.origin.triggerId ? host.store.triggers.get(current.origin.triggerId) : undefined
         const ref = origin?.threads[0] ? parseGithubThread(origin.threads[0].id) : undefined
-        if (args.pr_number != null && !ref?.repository && host.github.deployment.organization)
-          throw new Error('The ticket\'s origin does not name a repository; report pr_number only on tickets that started on GitHub')
-        const pull = args.pr_number != null ? await readPull(host.github, { repository: ref?.repository ?? host.github.deployment.repository, number: args.pr_number }, signal) : undefined
+        // The qualified repository comes from authoritative context only: the GitHub-origin trigger, or the repository the
+        // execution environment names. A bare PR number never infers one in organization mode.
+        const repository = ref?.repository ?? args.repository ?? (host.github.deployment.organization ? undefined : host.github.deployment.repository)
+        if (args.pr_number != null && !repository)
+          throw new Error('The ticket\'s origin does not name a repository and the deployment watches an organization: pass repository (owner/name, as DSH_SUPERAGENT_GITHUB_REPOSITORY names it) with pr_number')
+        const pull = args.pr_number != null ? await readPull(host.github, { repository: repository!, number: args.pr_number }, signal) : undefined
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
           const refused = pull && claimPull(host.github, ticketId, pull)

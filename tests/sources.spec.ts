@@ -30,7 +30,8 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
   store.saveSettings(settings)
   const board = new HealthBoard()
   const sources = new SourceRegistry(() => store.settings(), board)
-  const deployment = testDeployment()
+  // The deployment resolves before the Commands do, so an override reaches every scope check.
+  const deployment = overrides.deployment ?? testDeployment()
   sources.register(feishuKind); sources.register(githubKind)
   const assessor: Assessor = { request: vi.fn(async () => {}) }
   const executor: Executor = { start: vi.fn(async () => {}), deliver: vi.fn(async () => {}), stop: vi.fn(async () => {}) }
@@ -495,6 +496,56 @@ describe('github source', () => {
     expect(frontend.id).not.toBe(backend.id)
     h.store.close()
   })
+
+it('in organization mode reads account-wide notifications with pagination and scopes every repository read', async () => {
+  const h = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })
+  const notificationFor = (full: string, number: number) => ({ ...notification(number), id: `n${full}-${number}`,
+    repository: { full_name: full }, subject: { ...notification(number).subject, url: `https://api.github.com/repos/${full}/issues/${number}` } })
+  const pages = [
+    [notificationFor('acme/widgets', 12)],
+    [notificationFor('acme/other', 55), { ...notificationFor('elsewhere/x', 77), reason: 'mention' }],
+  ]
+  let page = 0
+  const paths: string[] = []
+  // The since cursor predates the fixture timestamps, so the notified Issues mint triggers.
+  h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+  vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+    const path = String(args[1])
+    paths.push(path)
+    if (path.startsWith('notifications')) {
+      // The --include call reads page 1 and sees rel="next"; the paginated slurp reads every page at once.
+      if (args.includes('--include')) {
+        page += 1
+        return 'HTTP/2.0 200 OK\r\nLink: <https://api.github.com/notifications?page=2>; rel="next"\r\n\r\n' + JSON.stringify(pages[0])
+      }
+      return JSON.stringify(pages)
+    }
+    const repo = /repos\/([^/]+\/[^/]+)\//.exec(path)?.[1] ?? ''
+    const rest = path.slice(`repos/${repo}/`.length)
+    const number = Number(/(?:issues|pulls)\/(\d+)/.exec(rest)?.[1])
+    const body = rest.startsWith(`issues/${number}`) && !rest.includes('/comments')
+      ? { id: 100 + number, number, state: 'open', html_url: `https://github.com/${repo}/issues/${number}`, user: { login: 'carol' },
+        created_at: '2026-09-09T00:00:00Z', title: 'Issue', body: '@agent-bot please fix' }
+      : []
+    return JSON.stringify(body)
+  })
+  await pollRound(h)
+  // The account-wide stream: no repository prefix, both pages read.
+  const notificationPaths = paths.filter(path => path.startsWith('notifications'))
+  expect(notificationPaths).toHaveLength(2)
+  expect(notificationPaths.every(path => !path.startsWith('repos/'))).toBe(true)
+  // Same-numbered Issues of two watched repositories each read from their own repository, fully qualified.
+  expect(paths).toContain('repos/acme/widgets/issues/12')
+  expect(paths).toContain('repos/acme/other/issues/55')
+  // The comment intake names the qualified repository; `since` is the round cursor.
+  expect(paths.some(path => path.startsWith('repos/acme/other/issues/55/comments?per_page=100&since='))).toBe(true)
+  // The second page\'s notification, from another repository of the same organization, was processed; a foreign owner was dropped.
+  const received = h.receive.mock.calls.map(([trigger]) => trigger)
+  console.log('RECEIVED', JSON.stringify(received.map(t => t.threads[0]?.id)))
+  expect(received.map(trigger => trigger.threads[0]!.id).sort()).toEqual(['acme/other#55', 'acme/widgets#12'])
+  expect(received.every(trigger => trigger.threads[0]!.id !== 'elsewhere/x#77')).toBe(true)
+  h.store.close()
+})
   it('never reads a same-numbered pull request of a repository it does not watch, and says so loudly', async () => {
     const h = host()
     const ticket = (id: string, thread: string) => h.store.tickets.save({ id, title: id, decisionId: `d-${id}`, mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'github', id: 'alice' }, scope: '' }, channels: [], assignments: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '', follows: [{ thread, own: true }], origin: { triggerId: 'x', triggerIds: [] } })

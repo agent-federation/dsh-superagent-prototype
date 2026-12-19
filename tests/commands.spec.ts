@@ -228,7 +228,8 @@ describe('scoped views', () => {
     expect(commands.at('acme/widgets')).not.toBe(commands)
     expect(() => commands.at('other-org/widgets')).toThrow(/outside this deployment's scope/)
     await expect(commands.api('issues/9')).rejects.toThrow('GitHub calls are scoped per repository in organization mode')
-    expect(() => commands.at('issues')).toThrow(/outside this deployment's scope/)
+    // The identifier is validated before the scope: 'issues' alone is not a repository.
+    expect(() => commands.at('issues')).toThrow(/"issues" is not a repository identifier/)
     await expect(commands.at('acme/widgets').api('issues/9')).rejects.toThrow()
   })
   it('keeps the scope across withSignal', async () => {
