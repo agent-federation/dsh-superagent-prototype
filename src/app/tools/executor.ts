@@ -1,18 +1,20 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
-import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import { liveTicket, type EngineForExecutor, type Ticket, type Trigger } from '../../core/index.ts'
 import { IM_WORDS } from '../../infra/text.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
+import { parseGithubThread } from '../../sources/github-trigger.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
+import type { Deployment } from '../../deployment.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 export interface ExecutorToolsHost {
   readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
-  readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
+  readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic' | 'triggers'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
@@ -20,6 +22,13 @@ export interface ExecutorToolsHost {
   sendReplies(): Promise<void>
 }
 
+/** The qualified repository a PR report targets, from authoritative context only: the GitHub-origin trigger's thread, or
+ * the repository the execution environment names. A bare PR number never infers one in organization mode (docs/009). */
+export function pullRepository(origin: Trigger | undefined, args: { repository?: string | null },
+  deployment: Pick<Deployment, 'repository'> & { organization?: string }): string | undefined {
+  const ref = origin?.threads[0] ? parseGithubThread(origin.threads[0].id) : undefined
+  return ref?.repository ?? args.repository ?? (deployment.organization ? undefined : deployment.repository)
+}
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const ticketId = ticket.id
   return [
@@ -80,12 +89,17 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
         pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
+        repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).nullish().describe('The PR\'s repository as owner/name; required when the ticket did not start on GitHub and the deployment watches an organization — pass DSH_SUPERAGENT_GITHUB_REPOSITORY from the execution environment.'),
         reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
       }).strict(),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
-        const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
+        const origin = current.origin.triggerId ? host.store.triggers.get(current.origin.triggerId) : undefined
+        const repository = args.pr_number != null ? pullRepository(origin, args, host.github.deployment) : undefined
+        if (args.pr_number != null && !repository)
+          throw new Error('The ticket\'s origin does not name a repository and the deployment watches an organization: pass repository (owner/name, as DSH_SUPERAGENT_GITHUB_REPOSITORY names it) with pr_number')
+        const pull = args.pr_number != null ? await readPull(host.github, { repository: repository!, number: args.pr_number }, signal) : undefined
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
           const refused = pull && claimPull(host.github, ticketId, pull)

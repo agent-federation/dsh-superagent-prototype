@@ -1,7 +1,9 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
+import type { Trigger } from '../src/core/index.ts'
+import { pullRepository } from '../src/app/tools/executor.ts'
 import { UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { RESOURCES } from '../src/app/resources.ts'
@@ -488,4 +490,19 @@ it('gives a worker the other messages of the request its ticket was accepted fro
   const page = await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `ticket/${ticket.id}` })
   expect(page).toMatchObject({ batch: [{ trigger_id: other, read: `trigger/${other}` }] })
   expect(await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `trigger/${other}` })).toMatchObject({ trigger_id: other })
+})
+
+describe('pullRepository: the qualified repository of a reported PR', () => {
+  const deployment = { repository: '', organization: 'acme' }
+  const githubOrigin = { id: 'gh-1', source: 'github', threads: [{ source: 'github', id: 'acme/widgets#12' }], meta: {} } as unknown as Trigger
+  const feishuOrigin = { id: 'fs-1', source: 'feishu', threads: [{ source: 'feishu', id: 'oc_1' }], meta: {} } as unknown as Trigger
+  it('takes the repository of a GitHub-origin ticket from its own thread', () => {
+    expect(pullRepository(githubOrigin, {}, deployment)).toBe('acme/widgets')
+  })
+  it('takes an agent-created PR\'s repository from the explicit report when the ticket originated elsewhere', () => {
+    expect(pullRepository(feishuOrigin, { repository: 'acme/other' }, deployment)).toBe('acme/other')
+  })
+  it('fails closed when a Feishu-origin ticket names no repository in organization mode', () => {
+    expect(pullRepository(feishuOrigin, {}, deployment)).toBeUndefined()
+  })
 })

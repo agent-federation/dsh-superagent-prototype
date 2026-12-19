@@ -155,11 +155,11 @@ it('exits 2 while a part such as a Source reports an error, which a restart does
 it('exits 3 while the service waits for setup, from status and from start, which a restart does not fix', async () => {
   processes(service(sleeper()))
   const waiting = { health: { runtime: { state: 'paused', detail: '' } },
-    setup: { problem: { code: 'repositoryUnset', detail: 'The GitHub Source names no repository.' }, feishuProblem: null } }
+    setup: { problem: { code: 'scopeUnset', detail: 'The GitHub Source names neither a repository nor an organization.' }, feishuProblem: null } }
   const url = await answering(waiting, true)
   expect(await run('status', '--url', url)).toMatchObject({ code: 3 })
   expect(await run('start', '--url', url, '--timeout', '10'))
-    .toMatchObject({ code: 3, stdout: expect.stringContaining('waiting for setup: The GitHub Source names no repository.') })
+    .toMatchObject({ code: 3, stdout: expect.stringContaining('waiting for setup: The GitHub Source names neither a repository nor an organization.') })
 }, 20_000)
 it('restarts the service, and a restart whose graceful stop timed out does not keep recovery off', async () => {
   const url = await answering()

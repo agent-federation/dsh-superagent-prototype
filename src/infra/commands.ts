@@ -57,14 +57,42 @@ function membership(error: unknown): unknown {
  * Restricts GitHub API calls to the configured repository and translates CLI failures into CliError instances for Sources, MasterAssessor, Outbox, and Settings.
  */
 export class Commands {
+  private readonly scope?: string
   /**
    * @param resolved - returns the resolved deployment setup, or throws while setup is still pending.
    * @param environment - variables overriding `process.env` for every command (such as isolated git settings).
+   * @param scope - the repository this view targets; present on views built by `at`.
    */
-  constructor(private readonly resolved: () => Deployment, private readonly environment: Record<string, string | undefined>, private readonly signal: AbortSignal) {}
+  constructor(private readonly resolved: () => Deployment, private readonly environment: Record<string, string | undefined>,
+    private readonly signal: AbortSignal, scope?: string) {
+    this.scope = scope
+  }
   get deployment(): Deployment { return this.resolved() }
-  get repository(): string { return this.deployment.repository }
-  withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal])) : this }
+  /** The repository this view targets: a scoped view's repository, or the deployment's own. */
+  get repository(): string { return this.scope ?? this.deployment.repository }
+  /** True when `repository` lies inside the deployment's scope: the exact repository in repository mode, or any repository
+   * of the organization in organization mode. */
+  private watched(repository: string): boolean {
+    const { repository: own, organization } = this.deployment
+    if (organization && !own) return repository.split('/')[0]!.toLowerCase() === organization.toLowerCase()
+    return !!own && repository.toLowerCase() === own.toLowerCase()
+  }
+  /** A view that targets one repository. In organization mode a view is the only way to make a relative GitHub call: the
+   * deployment has no default repository, so forgetting `at` fails instead of reaching a same-named repository elsewhere.
+   * In repository mode the deployment's own view already targets every watched repository, and `at` returns it unchanged. */
+  at(repository: string): Commands {
+    // The identifier is validated here, before any scope is created: the boundary does not rely on upstream parsers.
+    const match = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(repository)
+    if (!match || match[1] === '.' || match[1] === '..' || match[2] === '.' || match[2] === '..')
+      throw new Error(`"${repository}" is not a repository identifier (owner/name)`)
+    if (!this.watched(repository)) throw new Error(`GitHub ${repository} is outside this deployment's scope`)
+    if (!this.scope && !this.deployment.organization) return this
+    if (this.scope?.toLowerCase() === repository.toLowerCase()) return this
+    return new Commands(this.resolved, this.environment, this.signal, repository)
+  }
+  withSignal(signal?: AbortSignal): Commands {
+    return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal]), this.scope) : this
+  }
   async run(program: string, args: string[], cwd?: string): Promise<string> {
     try {
       const { stdout } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
@@ -93,8 +121,23 @@ export class Commands {
   }
   private path(path: string): string {
     const outside = /^\/|^[a-z]+:|(^|\/)\.\.?(\/|\?|$)/i.test(path)
-    if (outside) throw new Error('GitHub calls are restricted to the configured repository')
-    return path ? `repos/${this.repository}/${path}` : `repos/${this.repository}`
+    if (outside) throw new Error('GitHub calls are restricted to the deployment\'s scope')
+    const target = this.scope ?? this.deployment.repository
+    if (!target) throw new Error('GitHub calls are scoped per repository in organization mode; name the repository with at()')
+    return path ? `repos/${target}/${path}` : `repos/${target}`
+  }
+  /** Runs an account-wide GitHub API path (`notifications`), which no repository scope can prefix. */
+  async apiAccount<T>(schema: z.ZodType<T>, path: string, ...flags: string[]): Promise<T>
+  async apiAccount(path: string, ...flags: string[]): Promise<string>
+  async apiAccount<T>(schema: z.ZodType<T> | string, ...rest: string[]): Promise<T | string> {
+    if (typeof schema === 'string') return this.run(this.deployment.github.cli, ['api', schema, ...rest])
+    const [path = '', ...flags] = rest
+    return schema.parse(await this.gh(['api', path, ...flags]))
+  }
+  /** Fetches all pages of an account-wide GitHub API list, preserving schema validation and unreadable-item accounting. */
+  async pagesAccount<T>(item: z.ZodType<T>, path: string, tally?: Tally): Promise<T[]> {
+    const pages = z.array(z.array(z.unknown())).parse(await this.gh(['api', path, '--paginate', '--slurp']))
+    return validItems(item, pages.flat(), tally)
   }
   /**
    * Runs the Feishu bot's `lark-cli` and returns the JSON `data` payload.
