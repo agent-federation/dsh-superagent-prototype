@@ -1,7 +1,7 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
+import { followsDone, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
@@ -88,16 +88,22 @@ export class Tickets extends EnginePart {
       this.end(ticket.id, 'executor', done.outcome, resumed ? this.now() : done.at)
     }
   }
+  /** How a ticket that follows Threads is done with them (see `followsDone`). */
+  followsDone(ticket: Ticket): Follow['closed'] { return followsDone(ticket) }
   /**
-   * How a ticket that follows Threads is done with them: once no Thread it opened (`own`) is still open, or, when it opened none,
-   * once every one it follows closed. It ends as the latest close among those Threads did; undefined while it is not done.
+   * Ends the running Assignment `assignmentId` of an open Ticket as stale after a host restart, recording `reason` on it
+   * and stopping its worker, and leaves the Ticket open and idle. Returns false when the Ticket has ended or that
+   * Assignment no longer runs it.
    */
-  followsDone(ticket: Ticket): Follow['closed'] {
-    const follows = ticket.follows ?? []
-    const own = follows.filter(item => item.own)
-    const counted = own.length ? own : follows
-    if (!counted.length || counted.some(item => !item.closed)) return undefined
-    return counted.map(item => item.closed!).sort((a, b) => a.at.localeCompare(b.at)).at(-1)
+  reconciled(ticketId: string, assignmentId: string, reason: string): boolean {
+    const ticket = this.repo.tickets.get(ticketId)
+    const running = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
+    if (!ticket || !running || running.id !== assignmentId) return false
+    this.endAssignment(ticket, running, reason)
+    ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
+    this.options.executor.stop(ticket, running, reason)
+    return true
   }
   /**
    * The Trigger to attach to a ticket, once the ticket may take it.

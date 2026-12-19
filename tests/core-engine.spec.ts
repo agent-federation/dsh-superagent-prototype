@@ -720,6 +720,19 @@ describe('interrupted assignments', () => {
     expect(h.repo.tickets.get(waiting)!.assignments).toHaveLength(1)
     expect(h.executor.deliver).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: waiting }), expect.objectContaining({ state: 'running' }))
   })
+  it('ends a running Assignment that startup reconciliation finds stale with its reason, leaving the Ticket idle', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    const running = runningAssignment(h.repo.tickets.get(ticketId)!)!
+    expect(h.engine.assignmentReconciled(ticketId, running.id, 'threadMerged')).toBe(true)
+    const ticket = h.repo.tickets.get(ticketId)!
+    expect(ticket.ended).toBeUndefined()
+    expect(ticket.assignments).toEqual([expect.objectContaining({ id: running.id, state: 'ended', endedAt: expect.any(String), endedReason: 'threadMerged' })])
+    expect(h.executor.stop).toHaveBeenCalledExactlyOnceWith(ticket, expect.objectContaining({ id: running.id }), 'threadMerged')
+    expect(ticketStage(ticket)).toEqual({ stage: 'idle' })
+    // An Assignment that no longer runs the Ticket is ignored, so a repeated reconciliation changes nothing.
+    expect(h.engine.assignmentReconciled(ticketId, running.id, 'sessionMissing')).toBe(false)
+  })
   it('starts again a worker that reported but then got a person\'s message, which it was working on', () => {
     const h = harness()
     const other = accepted(h, '2', 't2').ticketId!

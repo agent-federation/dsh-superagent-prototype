@@ -332,6 +332,17 @@ export function reached(ticket: Ticket, trigger: Trigger, thread: (key: string) 
   }) || (input && (context || !trigger.threads.every(ref => thread(threadKey(ref))?.context?.includes(ticket.id))))
 }
 export const latestAssignment = (ticket: Ticket): Assignment | undefined => ticket.assignments.at(-1)
+/**
+ * How a ticket that follows Threads is done with them: once no Thread it opened (`own`) is still open, or, when it opened none,
+ * once every one it follows closed. It ends as the latest close among those Threads did; undefined while it is not done.
+ */
+export function followsDone(ticket: Pick<Ticket, 'follows'>): Follow['closed'] {
+  const follows = ticket.follows ?? []
+  const own = follows.filter(item => item.own)
+  const counted = own.length ? own : follows
+  if (!counted.length || counted.some(item => !item.closed)) return undefined
+  return counted.map(item => item.closed!).sort((a, b) => a.at.localeCompare(b.at)).at(-1)
+}
 /** The latest report any of a ticket's Assignments made, which is what the ticket last said. */
 export const latestReport = (ticket: Pick<Ticket, 'assignments'>): Assignment['report'] => ticket.assignments.findLast(assignment => assignment.report)?.report
 /**

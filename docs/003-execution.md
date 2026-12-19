@@ -143,7 +143,7 @@ A retry ends the current Assignment and starts a new one in the same Executor Se
 The Executor model applies only when a Session is created; an existing Session keeps its model.
 ### Restart
 
-Running Assignments end with "host restarted" and new ones start with a recovery note that tells the Executor to check its directory, git history and GitHub before repeating any outside action, oldest Ticket first.
+At startup, a running Assignment whose followed Thread has closed or whose worker Session no longer exists is stale: it ends with an explicit reason (`threadMerged`, `threadClosed`, or `sessionMissing`), its Ticket stays open and idle, and one line is logged for that Ticket. Other running Assignments end with "host restarted" and new ones start with a recovery note that tells the Executor to check its directory, git history and GitHub before repeating any outside action, oldest Ticket first.
 
 Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, in which case they start again too.
 

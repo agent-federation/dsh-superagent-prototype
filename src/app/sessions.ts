@@ -4,6 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session-persistence'
 import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
@@ -152,6 +153,21 @@ export class Sessions {
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
+  }
+  /**
+   * Whether Session `sessionId` still exists: loaded as an Agent, stored in DSH's session persistence, or resolvable.
+   * A persistence or resolution failure counts as existing so startup reconciliation does not end live work on an unknown.
+   */
+  async exists(sessionId: string): Promise<boolean> {
+    if (this.ctx.agents.get(sessionId as SessionId)) return true
+    const persistence = this.ctx.get('sessionPersistence') as { stat?: (id: SessionId) => Promise<unknown> } | undefined
+    if (typeof persistence?.stat === 'function') {
+      try { return await persistence.stat(sessionId as SessionId) !== undefined } catch { return true }
+    }
+    try {
+      const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
+      return !('error' in result) || result.error.code !== 'session/not-found'
+    } catch { return true }
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {

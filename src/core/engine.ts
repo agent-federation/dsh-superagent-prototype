@@ -245,6 +245,15 @@ export class Engine {
   assignmentInterrupted(ticketId: string, assignmentId: string): void {
     this.repo.atomic(() => { this.assignments.interrupted(ticketId, assignmentId) })
   }
+  /**
+   * The Executor's fact that startup reconciliation found an open Ticket's running Assignment stale, because its followed
+   * Thread closed or its worker Session no longer exists: ends the Assignment with the explicit `reason`, stopping its
+   * worker and leaving the Ticket open and idle.
+   * @returns whether that Assignment was running and ended.
+   */
+  assignmentReconciled(ticketId: string, assignmentId: string, reason: string): boolean {
+    return this.repo.atomic(() => this.assignments.reconciled(ticketId, assignmentId, reason))
+  }
 
   // Settings
 
@@ -267,4 +276,4 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
 export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
-  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
+  | 'assignmentInterrupted' | 'assignmentReconciled' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
