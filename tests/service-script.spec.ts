@@ -219,6 +219,21 @@ it('starts the service in a new window of the profile\'s tmux session when the s
   expect(calls.find(call => call[0] === 'new-window')).toEqual(expect.arrayContaining(['-t', '=dsh-superagent:']))
   expect(calls.some(call => call[0] === 'new-session')).toBe(false)
 }, 20_000)
+it('restarts the service in a new session when the tmux session disappears before new-window', async () => {
+  program('tmux', `for a in "$@"; do printf '%s\\n' "$a"; done >> '${root}/tmux.log'; echo --- >> '${root}/tmux.log'\n`
+    + `case "$1" in has-session) exit 0;; new-window) exit 1;; new-*) touch '${root}/launched'; cat '${root}/pane';; esac`)
+  const url = await answering()
+  const old = sleeper(), pid = sleeper()
+  processes(service(old))
+  writeFileSync(join(root, 'pane'), `${pid}\n`)
+  started(service(pid))
+  const restarted = await run('restart', '--url', url, '--timeout', '10', '--stop-timeout', '5')
+  expect(restarted).toMatchObject({ code: 0, stdout: expect.stringContaining('dsh-superagent stopped.') })
+  expect(readFileSync(join(control('superagent'), 'service.pid'), 'utf8')).toBe(`${pid}\n`)
+  const calls = readFileSync(join(root, 'tmux.log'), 'utf8').split('---\n').filter(Boolean).map(call => call.split('\n'))
+  expect(calls.map(call => call[0])).toEqual(['has-session', 'new-window', 'new-session'])
+  expect(calls.find(call => call[0] === 'new-session')).toEqual(expect.arrayContaining(['-s', 'dsh-superagent']))
+}, 20_000)
 it('exits 1 when the started service does not answer in time, and leaves its process running', async () => {
   const pid = sleeper()
   writeFileSync(join(root, 'pane'), `${pid}\n`)

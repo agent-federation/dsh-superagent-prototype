@@ -176,10 +176,19 @@ def start(args):
         # `exec` replaces the shell so the pane PID printed by tmux is the DSH service process itself.
         command = ('umask 077; exec ' + shlex.join([dsh, '--profile', args.profile, '--no-open'])
                    + ' >> ' + shlex.quote(str(log)) + ' 2>&1')
-        # Reuse an existing tmux session without disturbing other windows.
-        target = ['new-window', '-t', '=' + session + ':'] if exists else ['new-session', '-s', session]
-        pane = subprocess.run(['tmux', *target, '-d', '-P', '-F', '#{pane_pid}', '-n', 'server', '-c', str(ROOT), command],
-                              check=True, capture_output=True, text=True).stdout.strip()
+        # Reuse an existing tmux session without disturbing other windows. The session may disappear
+        # between has-session and new-window (for example when its only pane just exited), so retry once
+        # as a new session instead of leaving the service stopped.
+        def launch(kind, target):
+            return subprocess.run(['tmux', kind, *target, '-d', '-P', '-F', '#{pane_pid}', '-n', 'server', '-c', str(ROOT), command],
+                                  capture_output=True, text=True)
+        if exists:
+            launched = launch('new-window', ['-t', '=' + session + ':'])
+        if not exists or launched.returncode != 0:
+            launched = launch('new-session', ['-s', session])
+        if launched.returncode != 0:
+            raise subprocess.CalledProcessError(launched.returncode, launched.args, output=launched.stdout, stderr=launched.stderr)
+        pane = launched.stdout.strip()
         if pane.isdigit():
             (control(args.profile) / 'service.pid').write_text(pane + '\n')
         print('Log: ' + str(log), flush=True)
