@@ -118,13 +118,21 @@ async function readPage(commands: Commands, path: string, conditional: string[])
 }
 /** Builds the scoped relative path of GitHub's Link next page, refusing a link that leaves the requested commit endpoint. */
 function nextPage(headers: string, head: string, endpoint: 'check-runs' | 'statuses'): string | undefined {
-  const link = /<([^>]+)>;\s*rel="next"/i.exec(headers)?.[1]
-  if (!link) return undefined
-  let url: URL
-  try { url = new URL(link) } catch { throw new Error(`GitHub returned an invalid next-page link for ${endpoint}`) }
-  if (!url.pathname.toLowerCase().endsWith(`/commits/${head}/${endpoint}`.toLowerCase()))
-    throw new Error(`GitHub returned an unexpected next page for ${endpoint}`)
-  return `commits/${head}/${endpoint}${url.search}`
+  const values = headers.split('\n').filter(line => line.toLowerCase().startsWith('link:'))
+    .map(line => line.slice(line.indexOf(':') + 1))
+  for (const value of values) {
+    for (const part of value.split(',')) {
+      if (!part.toLowerCase().includes('rel="next"')) continue
+      const start = part.indexOf('<'), end = part.indexOf('>', start + 1)
+      if (start < 0 || end < 0) continue
+      let url: URL
+      try { url = new URL(part.slice(start + 1, end).trim()) } catch { throw new Error(`GitHub returned an invalid next-page link for ${endpoint}`) }
+      if (!url.pathname.toLowerCase().endsWith(`/commits/${head}/${endpoint}`.toLowerCase()))
+        throw new Error(`GitHub returned an unexpected next page for ${endpoint}`)
+      return `commits/${head}/${endpoint}${url.search}`
+    }
+  }
+  return undefined
 }
 /** Parses one check-runs response page into normalized check runs. */
 function parseCheckRunsPage(body: string, tally?: Tally): Check[] {

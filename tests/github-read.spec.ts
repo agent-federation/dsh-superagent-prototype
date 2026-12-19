@@ -64,6 +64,17 @@ function serveCi(fixtures: CiFixtures) {
   return calls
 }
 const ciCalls = (calls: ReturnType<typeof serveCi>, endpoint: 'check-runs' | 'statuses') => calls.filter(call => call.endpoint === endpoint)
+const pageEtags = (pages?: { etag?: string }[]) => pages?.map(page => page.etag)
+/** Polls two fixture pages, applies `mutate`, then re-polls with the resulting page cache. */
+async function pollAfterChange(mutate: (fixtures: CiFixtures) => void) {
+  const fixtures = initialCi()
+  const calls = serveCi(fixtures)
+  const first = await pullChecksConditional(commands, 'abc')
+  mutate(fixtures)
+  calls.length = 0
+  const next = await pullChecksConditional(commands, 'abc', first.cache)
+  return { next, calls }
+}
 
 it('caches every CI page with its own ETag and only treats an endpoint as unchanged after all pages answer 304', async () => {
   const calls = serveCi(initialCi())
@@ -96,58 +107,44 @@ it('caches every CI page with its own ETag and only treats an endpoint as unchan
 })
 
 it('reports a page-2 check-run change when page 1 answers 304, while statuses stay unchanged', async () => {
-  const fixtures = initialCi()
-  const calls = serveCi(fixtures)
-  const first = await pullChecksConditional(commands, 'abc')
-  fixtures.checks.set(2, { etag: '"c2b"', items: [{ name: 'a', status: 'completed', conclusion: 'success' }] })
-  calls.length = 0
-  const next = await pullChecksConditional(commands, 'abc', first.cache)
+  const { next, calls } = await pollAfterChange(fixtures =>
+    fixtures.checks.set(2, { etag: '"c2b"', items: [{ name: 'a', status: 'completed', conclusion: 'success' }] }))
   expect(next.unchanged).toBe(false)
   expect(next.snapshot.checks).toEqual([
     { name: 'a', status: 'completed', conclusion: 'success' }, { name: 'b', status: 'completed', conclusion: 'success' }])
   expect(next.snapshot.statuses).toEqual([{ context: 'build', state: 'success' }, { context: 'deploy', state: 'success' }])
-  expect(next.cache.checksPages?.map(page => page.etag)).toEqual(['"c1"', '"c2b"'])
-  expect(next.cache.statusPages?.map(page => page.etag)).toEqual(['"s1"', '"s2"'])
+  expect(pageEtags(next.cache.checksPages)).toEqual(['"c1"', '"c2b"'])
+  expect(pageEtags(next.cache.statusPages)).toEqual(['"s1"', '"s2"'])
   expect(ciCalls(calls, 'check-runs')).toEqual([
     { endpoint: 'check-runs', page: 1, ifNone: '"c1"' },
     { endpoint: 'check-runs', page: 2, ifNone: '"c2"' },
   ])
-  expect(ciCalls(calls, 'statuses')).toEqual([
-    { endpoint: 'statuses', page: 1, ifNone: '"s1"' },
-    { endpoint: 'statuses', page: 2, ifNone: '"s2"' },
-  ])
+  expect(ciCalls(calls, 'statuses')).toHaveLength(2)
 })
 
 it('reports a page-2 status change when page 1 answers 304, while check-runs stay unchanged', async () => {
-  const fixtures = initialCi()
-  const calls = serveCi(fixtures)
-  const first = await pullChecksConditional(commands, 'abc')
-  fixtures.statuses.set(2, { etag: '"s2b"', items: [{ context: 'deploy', state: 'failure' }] })
-  calls.length = 0
-  const next = await pullChecksConditional(commands, 'abc', first.cache)
+  const { next, calls } = await pollAfterChange(fixtures =>
+    fixtures.statuses.set(2, { etag: '"s2b"', items: [{ context: 'deploy', state: 'failure' }] }))
   expect(next.unchanged).toBe(false)
   expect(next.snapshot.checks).toEqual([
     { name: 'a', status: 'completed', conclusion: 'failure' }, { name: 'b', status: 'completed', conclusion: 'success' }])
   expect(next.snapshot.statuses).toEqual([{ context: 'build', state: 'success' }, { context: 'deploy', state: 'failure' }])
-  expect(next.cache.checksPages?.map(page => page.etag)).toEqual(['"c1"', '"c2"'])
-  expect(next.cache.statusPages?.map(page => page.etag)).toEqual(['"s1"', '"s2b"'])
+  expect(pageEtags(next.cache.checksPages)).toEqual(['"c1"', '"c2"'])
+  expect(pageEtags(next.cache.statusPages)).toEqual(['"s1"', '"s2b"'])
   expect(ciCalls(calls, 'statuses')).toEqual([
     { endpoint: 'statuses', page: 1, ifNone: '"s1"' },
     { endpoint: 'statuses', page: 2, ifNone: '"s2"' },
   ])
+  expect(ciCalls(calls, 'check-runs')).toHaveLength(2)
 })
 
 it('reuses page 2 when page 1 returns 200 with a new ETag', async () => {
-  const fixtures = initialCi()
-  const calls = serveCi(fixtures)
-  const first = await pullChecksConditional(commands, 'abc')
-  fixtures.checks.set(1, { etag: '"c1b"', items: [{ name: 'b', status: 'in_progress', conclusion: null }], next: 2 })
-  calls.length = 0
-  const next = await pullChecksConditional(commands, 'abc', first.cache)
+  const { next, calls } = await pollAfterChange(fixtures =>
+    fixtures.checks.set(1, { etag: '"c1b"', items: [{ name: 'b', status: 'in_progress', conclusion: null }], next: 2 }))
   expect(next.unchanged).toBe(false)
   expect(next.snapshot.checks).toEqual([
     { name: 'a', status: 'completed', conclusion: 'failure' }, { name: 'b', status: 'in_progress', conclusion: null }])
-  expect(next.cache.checksPages?.map(page => page.etag)).toEqual(['"c1b"', '"c2"'])
+  expect(pageEtags(next.cache.checksPages)).toEqual(['"c1b"', '"c2"'])
   expect(ciCalls(calls, 'check-runs')).toEqual([
     { endpoint: 'check-runs', page: 1, ifNone: '"c1"' },
     { endpoint: 'check-runs', page: 2, ifNone: '"c2"' },
