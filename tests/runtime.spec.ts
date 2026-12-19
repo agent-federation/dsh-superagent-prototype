@@ -206,7 +206,11 @@ beforeEach(async () => {
   services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, modelController: { catalog: vi.fn(async () => ({ default: { provider: 'p', model: 'm' }, groups: [], failures: [] })) }, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
-  const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
+  const store = new Store(join(directory, 'orchestrator.sqlite'))
+  // The fixture simulates a long-running deployment: the watermark predates the notification fixtures (September).
+  store.set(KV.migration.watermark, '2026-09-01T00:00:00.000Z')
+  store.set(KV.github.since, '2026-09-08T00:00:00.000Z')
+  seed(store); store.close()
   runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts)
   await runtime.ready
   // Source kinds are normally registered by plugins that are not loaded in unit tests.
@@ -268,8 +272,7 @@ it('assesses a proactive observation in the orchestrator Session and creates the
   const trigger = feishu('3', '这个文案好奇怪，改成“浏览网页”吧', { mentions: [] })
   await receive(trigger)
   const candidate = relays(runtime.masterId).at(-1)!
-  const diag = JSON.stringify({ triggers: runtime.store.read.threadTriggers('github:acme/widgets#12', 5).map(t => ({ id: t.id.slice(0, 10), text: t.text.slice(0, 20) })), health: runtime.health.board?.all ?? 'n/a' })
-  expect(candidate, diag).toMatchObject({ kind: 'candidate', strength: 'inferred', mode: 'observe', next_action: expect.stringContaining('orchestrator_eval') })
+  expect(candidate).toMatchObject({ kind: 'candidate', strength: 'inferred', mode: 'observe', next_action: expect.stringContaining('orchestrator_eval') })
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ items: [{ message_id: 'om_3', chat_id: CHAT }] })
   const details = await runTool(runtime.masterId, 'orchestrator_eval', { trigger_id: trigger.id })
   // The rules are in the main Session's Policy section; the context names the Policy version it was built from.
@@ -489,8 +492,6 @@ it('relays an allowed sender\'s mention in a new Issue as an explicit candidate 
   await pollRound(runtime.context(githubKind))
   await runtime.idle()
   const candidate = relays(runtime.masterId).at(-1)
-  const diag = JSON.stringify({ triggers: runtime.store.read.threadTriggers('github:acme/widgets#12', 5).map(t => ({ id: t.id.slice(0, 12), text: t.text.slice(0, 24) })), since: runtime.store.get('github-since'), watermark: runtime.store.get(KV.migration.watermark) })
-  if (!candidate) throw new Error(`DEBUG no candidate: diag=${diag}`)
   expect(candidate).toMatchObject({ kind: 'candidate', strength: 'explicit', trigger_id: key('github-issue', 'acme/widgets#12'), thread: 'github:acme/widgets#12' })
 })
 
