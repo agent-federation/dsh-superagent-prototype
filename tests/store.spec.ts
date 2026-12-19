@@ -302,3 +302,22 @@ it('exports decisions and dispositions through ordered index scans without a tem
   ])
   store.close()
 })
+
+it('adds the decision export expression indexes to an existing database when it opens', () => {
+  const path = join(directory, 'orchestrator.sqlite')
+  const first = new Store(path)
+  first.decisions.save({ id: 'd1', evalId: 'e', threadKey: 'github:acme/widgets#1', triggerIds: [], policyVersion: 'v',
+    at: '2026-09-10T00:00:00.000Z', kind: 'ignore', reason: [], strength: 'inferred' })
+  first.close()
+  const raw = new DatabaseSync(path)
+  raw.exec('DROP INDEX decision_export_at_id; DROP INDEX disposition_export_at_id;')
+  expect(raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%_export_at_id'").all()).toEqual([])
+  raw.close()
+  const reopened = new Store(path)
+  expect(reopened.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%_export_at_id' ORDER BY name").all().map(row => String(row.name)))
+    .toEqual(['decision_export_at_id', 'disposition_export_at_id'])
+  const { sql, params } = exportEntrySql('decision', {})
+  expect(reopened.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map(row => String(row.detail)).join('\n'))
+    .toContain('USING INDEX decision_export_at_id')
+  reopened.close()
+})
