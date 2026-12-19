@@ -242,12 +242,26 @@ From an allowed GitHub account, open an Issue or post a comment containing `@<ag
 
 1. Wait until no Executor is in the middle of a turn.
 2. Back up `<stateDir>/orchestrator.sqlite`.
-3. Run `git pull && pnpm install && pnpm build`.
+3. Run `git pull && pnpm install && pnpm build` (or `pnpm check`, which also runs the typecheck and the tests) in the checkout.
 4. Run `scripts/dsh-superagent restart` and inspect its status.
 
 A restart ends running Assignments and starts replacements with recovery notes. Team text and overridden prompt parts are retained; parts without overrides follow the new defaults. Review parts marked **Default updated** after upgrading.
 
 A database migrated by a newer version cannot be opened by an older one. Rollback therefore requires the pre-upgrade backup. After upgrading DeepSeek Harness itself, restart the running instance so the panel loads matching artifacts.
+
+### Upgrading DeepSeek Harness itself
+
+`package.json` declares `engines.dsh` and `engines.node`; DSH 0.3.0 needs Node `^24.22.3 || >=26.13.1`. The plugin checks the Node version at startup and refuses to run outside the range with a message naming the required range and the running version.
+
+1. **Install the new DSH beside the old one, not over it**:
+   `npm install --prefix <new dsh prefix> @deepseek-ai/dsh@<version>`. A failed install leaves the running service untouched.
+2. **Switch the launcher through symlinks.** The fleet keeps `~/.local/bin/dsh` pointing into the active prefix and selects Node with `~/.local/node/current`; switching is two `ln -sfn` calls and the rollback is the reverse. Keep the previous prefix until the fleet has been stable for a while.
+3. **Rebuild this checkout** with the new runtime: `pnpm install --frozen-lockfile && pnpm check`. In a non-interactive shell set `CI=true`, otherwise pnpm stops before purging a changed `node_modules`.
+4. **Back up every instance's database** before its restart. Use a SQLite backup (or copy the database, `-wal` and `-shm` while the service is stopped), not a plain `cp` of the database file while it runs.
+5. **Restart one instance at a time** and verify after each: `readlink /proc/<pid>/exe` names the intended Node, `scripts/dsh-superagent --profile <profile> --url <url> status` reports `runtime: ready`, the panel answers, and `kv: schema` in `<stateDir>/orchestrator.sqlite` is the expected version.
+6. **Leave the Source configuration alone until the database has opened once.** The pending migrations run against the still-configured `repository`/`organization`; changing it first can make legacy identity unresolvable.
+
+Rollback: point both symlinks back, restore each database from its pre-upgrade backup, and restart the instance. A restart of the whole fleet is not needed for a rollback of one instance.
 
 ### Agent presets
 
