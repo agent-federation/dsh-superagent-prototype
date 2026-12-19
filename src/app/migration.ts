@@ -709,6 +709,14 @@ function resolveProvenance(store: Store, provenance: Provenance): void {
   if (failures.length)
     throw new Error(`legacy GitHub thread references cannot be resolved to a repository; resolve them or start a new state directory: ${failures.join('; ')}`)
 }
+/** The id a trigger's kind computes for its reference in one of the two identity formats, or undefined when the kind names
+ * neither: issue and pull triggers share `github-issue`, numbered-CI triggers use `github-ci`, and the rest name no number. */
+function triggerIdOf(trigger: Trigger, format: 'legacy' | 'qualified', parsed: { number: number }, refId: string): string | undefined {
+  const slot = format === 'legacy' ? String(parsed.number) : refId
+  if (trigger.meta.kind === 'issue' || trigger.meta.kind === 'pull') return key('github-issue', slot)
+  if (trigger.meta.ci === true && typeof trigger.meta.revision === 'number') return key('github-ci', slot, String(trigger.meta.revision))
+  return undefined
+}
 /** True when mapping changed at least one element of the list. */
 const moved = (list: readonly unknown[], mapped: readonly unknown[]): boolean => list.some((item, index) => mapped[index] !== item)
 /**
@@ -725,11 +733,10 @@ function renumberTriggerIds(store: Store, resolved: Map<string, string>, renumbe
     const qualified = resolved.get(`github:${ref.id}`)
     if (!qualified) continue
     const refId = qualified.slice('github:'.length)
-    const named = trigger.meta.kind === 'issue' || trigger.meta.kind === 'pull'
-    const numberedCi = trigger.meta.ci === true && typeof trigger.meta.revision === 'number'
-    if (!named && !numberedCi) continue
-    const legacyId = named ? key('github-issue', ref.id) : key('github-ci', ref.id, String(trigger.meta.revision))
-    const newId = named ? key('github-issue', refId) : key('github-ci', refId, String(trigger.meta.revision))
+    const bare = { number: Number(ref.id) }
+    const legacyId = triggerIdOf(trigger, 'legacy', bare, refId)
+    const newId = triggerIdOf(trigger, 'qualified', bare, refId)
+    if (!legacyId || !newId) continue
     if (String(row.id) === legacyId && legacyId !== newId) renumbered.set(String(row.id), newId)
   }
   for (const [legacy, qualified] of renumbered) {
@@ -885,9 +892,7 @@ function assertNothingLegacy(store: Store, renumbered: Map<string, string>): voi
     const trigger = JSON.parse(String(row.value)) as Trigger
     const parsed = trigger.threads[0] ? parseGithubThread(trigger.threads[0].id) : undefined
     if (!parsed) continue
-    const named = trigger.meta.kind === 'issue' || trigger.meta.kind === 'pull'
-    const legacyId = named ? key('github-issue', String(parsed.number))
-      : trigger.meta.ci === true && typeof trigger.meta.revision === 'number' ? key('github-ci', String(parsed.number), String(trigger.meta.revision)) : undefined
+    const legacyId = triggerIdOf(trigger, 'legacy', parsed, trigger.threads[0]!.id)
     if (legacyId && String(row.id) === legacyId) throw new Error(`trigger ${String(row.id)} still carries its legacy-format id`)
   }
 }
