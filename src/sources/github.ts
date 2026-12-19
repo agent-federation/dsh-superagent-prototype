@@ -28,10 +28,21 @@ const GithubConfigSchema = GithubAccountsSchema.extend({ pollSeconds: z.number()
   observeCi: z.boolean().default(false),
   // Issue/PR labels that admit an unaddressed (non-mention) Issue or PR from the observed streams; empty means the filter is off.
   labels: z.array(z.object({ label: z.string().regex(/^[A-Za-z0-9_.-]+$/) }).strict())
-    .default([{ label: 'ready-for-agent' }, { label: 'agent-ready' }]) }).strict()
+    .default([{ label: 'ready-for-agent' }, { label: 'agent-ready' }]),
+  // Organization-mode notification admission filters: `repositories` is an allow-list (empty means the whole organization)
+  // and `excludedRepositories` a deny-list that wins over it; both are ignored in repository mode (docs/009).
+  repositories: z.array(z.object({ repository: z.string().trim().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'owner/name') })
+    .strict()).default([]),
+  excludedRepositories: z.array(z.object({ repository: z.string().trim().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'owner/name') })
+    .strict()).default([]) }).strict()
 export type GithubConfig = z.infer<typeof GithubConfigSchema>
 const OBSERVED = { issues: 'observeIssues', pulls: 'observePulls', comments: 'observeComments', ci: 'observeCi' } as const
 type Scope = keyof typeof OBSERVED
+/** True when a repository passes the organization-mode allow/deny filters; deny-list entries win over allow-list entries. */
+export function repositoryAdmitted(full: string, config: Pick<GithubConfig, 'repositories' | 'excludedRepositories'>): boolean {
+  if (config.excludedRepositories.some(row => sameName(row.repository, full))) return false
+  return !config.repositories.length || config.repositories.some(row => sameName(row.repository, full))
+}
 function scopeOf(meta: Record<string, unknown>): Scope | undefined {
   if (meta.ci === true) return typeof meta.branch === 'string' ? 'ci' : undefined
   if (meta.kind === 'issue') return 'issues'
@@ -62,7 +73,13 @@ export const githubKind: SourceKind<GithubConfig> = {
       hint: { zh: '打开后，默认分支的 CI 失败和恢复会收到，由策略的接收表决定是否成为候选。', en: 'Failures of the default branch\'s CI, and its recovery, are received, and the Policy\'s admission table decides whether they become candidates.' } },
     { key: 'labels', type: 'rows', label: { zh: '接收这些标签的 Issue/PR', en: 'Accept Issues/PRs with these labels' },
       hint: { zh: '从“接收仓库里的新 Issue/PR”流里，只接收带有其中任一标签、且没有 @ 智能体的 Issue/PR。留空则不过滤。@ 智能体的请求始终接收。', en: 'From the new-Issue/PR streams, only receive unaddressed Issues/PRs carrying one of these labels. Empty means no filter; a mention of the agent is always received.' },
-      columns: [{ key: 'label', type: 'text', label: { zh: '标签', en: 'Label' }, pattern: '[A-Za-z0-9_.-]+' }] }],
+      columns: [{ key: 'label', type: 'text', label: { zh: '标签', en: 'Label' }, pattern: '[A-Za-z0-9_.-]+' }] },
+    { key: 'repositories', type: 'rows', label: { zh: '只接收这些仓库', en: 'Only receive these repositories' },
+      hint: { zh: '组织模式下只接收名单里仓库的通知；留空表示整个组织。只过滤新通知，不影响智能体已参与的讨论和工单。仓库模式忽略此项。', en: 'In organization mode, only receive notifications from repositories on this list; empty means the whole organization. Filters new notifications only and does not affect discussions or tickets the agent already takes part in. Ignored in repository mode.' },
+      columns: [{ key: 'repository', type: 'text', label: { zh: '仓库', en: 'Repository' }, pattern: '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' }] },
+    { key: 'excludedRepositories', type: 'rows', label: { zh: '不接收这些仓库', en: 'Exclude these repositories' },
+      hint: { zh: '组织模式下不接收名单里仓库的通知，优先于上面的名单。只过滤新通知，不影响智能体已参与的讨论和工单。仓库模式忽略此项。', en: 'In organization mode, do not receive notifications from repositories on this list; takes precedence over the list above. Filters new notifications only and does not affect discussions or tickets the agent already takes part in. Ignored in repository mode.' },
+      columns: [{ key: 'repository', type: 'text', label: { zh: '仓库', en: 'Repository' }, pattern: '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' }] }],
   // What the Source observes across the repository it receives in full; elsewhere, only what addresses the agent.
   scope: ({ meta }, config) => {
     const row = scopeOf(meta)
@@ -364,11 +381,15 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
   const { state } = ctx
   const commands = ctx.commands.withSignal(round.signal)
   const since = notificationSince(state, round)
+  const config = ctx.config<GithubConfig>(SOURCE) ?? GithubConfigSchema.parse({})
   const { repository, organization } = ctx.deployment
+  // The repository filter only narrows notification admission in organization mode; followed threads stay watched
+  // in assertWatched below (docs/009).
   const watched = (full: string): boolean => organization
-    ? full.split('/')[0]!.toLowerCase() === organization.toLowerCase() : sameName(full, repository)
+    ? full.split('/')[0]!.toLowerCase() === organization.toLowerCase() && repositoryAdmitted(full, config)
+    : sameName(full, repository)
   // Repository mode reads the repository's notifications; organization mode reads the account-wide stream, which mentions
-  // in every watched repository reach (docs/009), and matches the owner segment.
+  // in every watched repository reach (docs/009), and matches the owner segment plus the optional repository filter.
   const path = `notifications?all=true&per_page=50&since=${encodeURIComponent(since)}`
   const raw = await (organization ? commands.apiAccount(path, '--include') : commands.api(path, '--include'))
   const split = raw.search(/\r?\n\r?\n/)
@@ -384,6 +405,11 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
   // Failed items from the previous round run first, followed by newly notified items in chronological order; each is read once.
   // Retry-map keys and cursors are repository-qualified refs (`owner/name#n`), so each read names its repository.
   const items = new Map(Object.entries(retries))
+  // Drop retries whose repository the filter no longer admits, so changing the filter takes effect without a restart.
+  for (const ref of items.keys()) {
+    const parsed = parseGithubThread(ref)
+    if (parsed && !watched(parsed.repository)) { items.delete(ref); delete retries[ref] }
+  }
   for (const notification of notifications.reverse()) {
     if (!watched(notification.repository.full_name)) continue
     const repo = notification.repository.full_name
@@ -456,6 +482,8 @@ function assertWatched(ctx: SourceContext, ref: string): { repository: string; n
   const parsed = parseGithubThread(ref)
   if (!parsed) throw new Error(`GitHub thread ${ref} has no repository-qualified reference`)
   const { repository, organization } = ctx.deployment
+  // The repository filter does not hide threads the agent already takes part in: subscribed threads and open-ticket
+  // PRs stay watched even if their repository is excluded from notification admission (docs/009).
   const watched = organization && !repository
     ? parsed.repository.split('/')[0]!.toLowerCase() === organization.toLowerCase()
     : sameName(parsed.repository, repository)
