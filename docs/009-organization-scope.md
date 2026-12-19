@@ -70,6 +70,16 @@ The filter deliberately does not hide threads the agent already takes part in. S
 
 Repository mode ignores both fields; its configured repository remains the only watched scope. Neither field joins `SETUP_FIELDS`, so saving the filter takes effect on the next poll without restarting dsh-superagent.
 
+### Tiered thread polling
+
+Subscribed Threads are polled through the shared `pollThreads` helper (`src/sources/poll.ts`), which paces each Thread by its activity inside the 14-day `POLL_HORIZON_MS` gate:
+
+- **live Ticket attached:** every round, as before;
+- **activity within 48 hours** (last Trigger, creation, or subscribed Ticket end): every 5 minutes;
+- **dormant:** hourly, until the horizon ends.
+
+The last poll attempt of each active or dormant Thread is recorded in `KV.poll.at`, so the pace survives a restart; live-ticket Threads need no pace record and write none, and records are dropped when their Thread leaves the horizon, is unsubscribed, or is deleted. A failed attempt is still paced and keeps its `pollError` until a later poll succeeds. The existing contracts stay intact: a PR whose subscribed Tickets have all ended is not re-read by thread polling, and later human comments still arrive through the notification stream, which is not paced by thread polling. Feishu topics use the same helper.
+
 ### Branch CI identity
 
 `branchCiTrigger` uses the thread ref `ci:<branch>`, not an Issue/PR number, and the baseline lives in one KV record (`github-branch-ci`). This is deliberate and stays:
