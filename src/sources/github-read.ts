@@ -56,17 +56,24 @@ export async function readRepositoryPath(commands: Commands, path: string, kind:
   return entries.map(entry => entry.name).filter(name => !name.startsWith('.') && name !== 'node_modules').sort().join('\n')
 }
 
-/** ETags and snapshot of the last conditional CI read, reused when GitHub answers 304. */
+/** One cached page of a paginated CI endpoint: its request path, ETag, next-page path, and parsed items. */
+export interface CiPage<T> {
+  path: string
+  etag?: string
+  next?: string
+  items: T[]
+}
+/** Page-aware ETag cache and head commit of the last conditional CI read. */
 export interface CiCache {
-  checksEtag?: string
-  statusesEtag?: string
-  snapshot?: CiSnapshot
+  head?: string
+  checksPages?: CiPage<Check>[]
+  statusPages?: CiPage<Status>[]
 }
 /** Result of reading one commit's CI snapshot conditionally. */
 export interface CiSnapshotRead {
   snapshot: CiSnapshot
   cache: CiCache
-  /** True when both check-runs and statuses answered HTTP 304 (nothing changed since the cached snapshot). */
+  /** True when every cached page of both endpoints answered HTTP 304 and the page set is unchanged. */
   unchanged: boolean
   /** The latest `X-RateLimit-Remaining` observed on a non-304 response, when present. */
   remaining?: number
@@ -119,84 +126,81 @@ function nextPage(headers: string, head: string, endpoint: 'check-runs' | 'statu
     throw new Error(`GitHub returned an unexpected next page for ${endpoint}`)
   return `commits/${head}/${endpoint}${url.search}`
 }
-/** Reads check runs page by page, sending the cached ETag so an unchanged list answers 304. */
-async function readCheckRuns(commands: Commands, head: string, cache: CiCache | undefined, tally?: Tally):
-Promise<{ checks: Check[]; etag?: string; unchanged: boolean; remaining?: number }> {
-  const conditional = cache?.checksEtag && cache.snapshot ? ['-H', `If-None-Match: ${cache.checksEtag}`] : []
-  let first: Awaited<ReturnType<typeof readPage>>
-  try { first = await readPage(commands, `commits/${head}/check-runs?per_page=100`, conditional) }
-  catch (error) {
-    if (error instanceof CliError && error.code === 304 && cache?.snapshot)
-      return { checks: cache.snapshot.checks, etag: cache.checksEtag, unchanged: true }
-    throw error
-  }
-  const page = z.looseObject({ check_runs: z.array(z.unknown()) })
-  const rawChecks: unknown[] = []
-  const collect = (body: string) => {
-    const parsed: unknown = JSON.parse(body)
-    for (const item of z.array(page).parse(Array.isArray(parsed) ? parsed : [parsed])) rawChecks.push(...item.check_runs)
-  }
-  collect(first.body)
-  const etag = first.etag
-  let remaining = first.remaining
-  let headers = first.headers
-  for (let next = nextPage(headers, head, 'check-runs'); next;) {
-    const more = await readPage(commands, next, [])
-    collect(more.body)
-    if (more.remaining !== undefined) remaining = more.remaining
-    headers = more.headers
-    next = nextPage(headers, head, 'check-runs')
-  }
-  return { checks: validItems(CheckSchema, rawChecks, tally), etag, unchanged: false,
-    ...remaining !== undefined ? { remaining } : {} }
+/** Parses one check-runs response page into normalized check runs. */
+function parseCheckRunsPage(body: string, tally?: Tally): Check[] {
+  const parsed: unknown = JSON.parse(body)
+  const pages = z.array(z.looseObject({ check_runs: z.array(z.unknown()) }))
+    .parse(Array.isArray(parsed) ? parsed : [parsed])
+  return validItems(CheckSchema, pages.flatMap(page => page.check_runs), tally)
+    .map(({ name, status, conclusion }) => ({ name, status, conclusion }))
 }
-/** Reads commit statuses page by page, sending the cached ETag so an unchanged list answers 304. */
-async function readStatuses(commands: Commands, head: string, cache: CiCache | undefined, tally?: Tally):
-Promise<{ statuses: Status[]; etag?: string; unchanged: boolean; remaining?: number }> {
-  const conditional = cache?.statusesEtag && cache.snapshot ? ['-H', `If-None-Match: ${cache.statusesEtag}`] : []
-  let first: Awaited<ReturnType<typeof readPage>>
-  try { first = await readPage(commands, `commits/${head}/statuses?per_page=100`, conditional) }
-  catch (error) {
-    if (error instanceof CliError && error.code === 304 && cache?.snapshot)
-      return { statuses: cache.snapshot.statuses, etag: cache.statusesEtag, unchanged: true }
-    throw error
-  }
-  const rawStatuses: unknown[] = []
-  const collect = (body: string) => {
-    const parsed = z.array(z.unknown()).parse(JSON.parse(body))
-    rawStatuses.push(...parsed.every(item => Array.isArray(item)) ? parsed.flat() : parsed)
-  }
-  collect(first.body)
-  const etag = first.etag
-  let remaining = first.remaining
-  let headers = first.headers
-  for (let next = nextPage(headers, head, 'statuses'); next;) {
-    const more = await readPage(commands, next, [])
-    collect(more.body)
-    if (more.remaining !== undefined) remaining = more.remaining
-    headers = more.headers
-    next = nextPage(headers, head, 'statuses')
-  }
-  return { statuses: validItems(StatusSchema, rawStatuses, tally), etag, unchanged: false,
-    ...remaining !== undefined ? { remaining } : {} }
+/** Parses one commit-statuses response page into normalized statuses. */
+function parseStatusesPage(body: string, tally?: Tally): Status[] {
+  const parsed = z.array(z.unknown()).parse(JSON.parse(body))
+  const items = parsed.every(item => Array.isArray(item)) ? parsed.flat() : parsed
+  return validItems(StatusSchema, items, tally).map(({ context, state }) => ({ context, state }))
 }
 /**
- * Reads a commit's CI snapshot conditionally: sends each endpoint's cached ETag with `If-None-Match` and treats 304 as
- * no change (reusing the cached endpoint data) without spending rate-limit budget. The cached snapshot is only used
- * when it belongs to the same commit; a changed head is read unconditionally.
+ * Reads one endpoint's pages in Link order. Each cached page is requested with its own ETag; a page may answer 304
+ * while another answers 200. When the Link chain changes, only the pages in the reported chain are kept and stale
+ * cached pages are dropped.
+ */
+async function readPages<T>(commands: Commands, head: string, endpoint: 'check-runs' | 'statuses',
+  cached: CiPage<T>[] | undefined, parse: (body: string, tally?: Tally) => T[], tally?: Tally):
+Promise<{ pages: CiPage<T>[]; unchanged: boolean; remaining?: number }> {
+  const byPath = new Map((cached ?? []).map(page => [page.path, page]))
+  const pages: CiPage<T>[] = []
+  const seen = new Set<string>()
+  let path = `commits/${head}/${endpoint}?per_page=100`
+  let remaining: number | undefined
+  let allReused = true
+  while (true) {
+    if (seen.has(path)) throw new Error(`GitHub returned a cyclic next page for ${endpoint}`)
+    seen.add(path)
+    const prior = byPath.get(path)
+    const conditional = prior?.etag ? ['-H', `If-None-Match: ${prior.etag}`] : []
+    let items: T[]
+    let etag: string | undefined
+    let next: string | undefined
+    let reused = false
+    try {
+      const response = await readPage(commands, path, conditional)
+      if (response.remaining !== undefined) remaining = response.remaining
+      items = parse(response.body, tally)
+      etag = response.etag
+      next = nextPage(response.headers, head, endpoint)
+    } catch (error) {
+      if (!(error instanceof CliError) || error.code !== 304 || !prior?.etag) throw error
+      items = prior.items
+      etag = prior.etag
+      next = prior.next
+      reused = true
+    }
+    // A trailing empty page reached through a previous page's cached Link is stale after pagination shrank.
+    if (pages.length > 0 && items.length === 0 && !next) break
+    pages.push({ path, items, ...etag ? { etag } : {}, ...next ? { next } : {} })
+    if (!reused) allReused = false
+    if (!next) break
+    path = next
+  }
+  const samePages = !!cached && cached.length === pages.length
+    && cached.every((page, index) => page.path === pages[index]!.path && page.next === pages[index]!.next)
+  return { pages, unchanged: allReused && samePages, ...remaining !== undefined ? { remaining } : {} }
+}
+/**
+ * Reads a commit's CI snapshot page by page, conditionally per cached page: each known page sends its own ETag and a
+ * 304 reuses that page's cached items without spending rate-limit budget. Pagination is reconciled against each
+ * response's Link chain, dropping stale cached pages; the snapshot is unchanged only when every page is reused and
+ * the page set stays the same. A changed head is read unconditionally.
  */
 export async function pullChecksConditional(commands: Commands, head: string, cache?: CiCache, tally?: Tally): Promise<CiSnapshotRead> {
-  const known = cache?.snapshot?.head === head ? cache : undefined
-  const checks = await readCheckRuns(commands, head, known, tally)
-  const statuses = await readStatuses(commands, head, known, tally)
-  const snapshot = canonicalSnapshot(head, checks.checks, statuses.statuses)
-  const nextCache: CiCache = {
-    ...checks.etag ? { checksEtag: checks.etag } : {},
-    ...statuses.etag ? { statusesEtag: statuses.etag } : {},
-    snapshot,
-  }
+  const known = cache?.head === head ? cache : undefined
+  const checks = await readPages(commands, head, 'check-runs', known?.checksPages, parseCheckRunsPage, tally)
+  const statuses = await readPages(commands, head, 'statuses', known?.statusPages, parseStatusesPage, tally)
+  const snapshot = canonicalSnapshot(head, checks.pages.flatMap(page => page.items), statuses.pages.flatMap(page => page.items))
   const remaining = statuses.remaining ?? checks.remaining
-  return { snapshot, cache: nextCache, unchanged: checks.unchanged && statuses.unchanged,
+  return { snapshot, cache: { head, checksPages: checks.pages, statusPages: statuses.pages },
+    unchanged: checks.unchanged && statuses.unchanged,
     ...remaining !== undefined ? { remaining } : {} }
 }
 

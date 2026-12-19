@@ -28,37 +28,173 @@ it('reads checks across pages and canonicalizes the latest status per context', 
   expect(result.statuses).toEqual([{ context: 'build', state: 'success' }])
 })
 
-it('reads a CI snapshot conditionally page by page, reuses cached data on 304 and reports rate-limit headroom', async () => {
-  let respond304 = false
-  const calls: string[][] = []
-  const checkTag = '"c1"', statusTag = '"s1"'
+type CiPageFixture = { etag: string; items: unknown[]; next?: number }
+type CiFixtures = { checks: Map<number, CiPageFixture>; statuses: Map<number, CiPageFixture> }
+/** Two pages per endpoint with independent ETags, so tests can exercise a 304 on one page beside a 200 on another. */
+function initialCi(): CiFixtures {
+  return {
+    checks: new Map([
+      [1, { etag: '"c1"', items: [{ name: 'b', status: 'completed', conclusion: 'success' }], next: 2 }],
+      [2, { etag: '"c2"', items: [{ name: 'a', status: 'completed', conclusion: 'failure' }] }],
+    ]),
+    statuses: new Map([
+      [1, { etag: '"s1"', items: [{ context: 'build', state: 'success' }], next: 2 }],
+      [2, { etag: '"s2"', items: [{ context: 'deploy', state: 'success' }] }],
+    ]),
+  }
+}
+/** Serves paginated CI endpoints with per-page ETags and records each page request and its If-None-Match. */
+function serveCi(fixtures: CiFixtures) {
+  const calls: { endpoint: 'check-runs' | 'statuses'; page: number; ifNone?: string }[] = []
   vi.spyOn(commands, 'run').mockImplementation(async (_program, args) => {
-    calls.push(args)
     const path = args[1]!
-    const conditional = args.find(arg => arg.startsWith('If-None-Match:'))
-    if (path.includes('/check-runs') && !path.includes('page=2')) {
-      if (respond304 && conditional === `If-None-Match: ${checkTag}`) throw commandError({ stderr: 'gh: HTTP 304', code: 1 })
-      return `HTTP/2.0 200 OK\r\nETag: ${checkTag}\r\nLink: <https://api.github.com/repos/acme/widgets/commits/abc/check-runs?per_page=100&page=2>; rel="next"\r\nX-RateLimit-Remaining: 800\r\n\r\n${JSON.stringify({ check_runs: [{ name: 'b', status: 'completed', conclusion: 'success' }] })}`
-    }
-    if (path.includes('/check-runs')) return `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify({ check_runs: [{ name: 'a', status: 'completed', conclusion: 'failure' }] })}`
-    if (path.includes('/statuses')) {
-      if (respond304 && conditional === `If-None-Match: ${statusTag}`) throw commandError({ stderr: 'gh: HTTP 304', code: 1 })
-      return `HTTP/2.0 200 OK\r\nETag: ${statusTag}\r\nX-RateLimit-Remaining: 799\r\n\r\n[]`
-    }
-    throw new Error(path)
+    const endpoint = path.includes('/check-runs?') ? 'check-runs' : path.includes('/statuses?') ? 'statuses' : undefined
+    if (!endpoint) throw new Error(path)
+    const page = Number(new URLSearchParams(path.split('?')[1] ?? '').get('page') ?? '1')
+    const ifNone = args.find(arg => arg.startsWith('If-None-Match:'))?.slice('If-None-Match: '.length)
+    calls.push({ endpoint, page, ...ifNone !== undefined ? { ifNone } : {} })
+    const fixture = (endpoint === 'check-runs' ? fixtures.checks : fixtures.statuses).get(page)
+    if (!fixture) return `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(endpoint === 'check-runs' ? { check_runs: [] } : [])}`
+    if (ifNone === fixture.etag) throw commandError({ stderr: 'gh: HTTP 304', code: 1 })
+    const link = fixture.next
+      ? `Link: <https://api.github.com/repos/acme/widgets/commits/abc/${endpoint}?per_page=100&page=${fixture.next}>; rel="next"\r\n` : ''
+    const body = endpoint === 'check-runs' ? { check_runs: fixture.items } : fixture.items
+    return `HTTP/2.0 200 OK\r\nETag: ${fixture.etag}\r\n${link}X-RateLimit-Remaining: 800\r\n\r\n${JSON.stringify(body)}`
   })
+  return calls
+}
+const ciCalls = (calls: ReturnType<typeof serveCi>, endpoint: 'check-runs' | 'statuses') => calls.filter(call => call.endpoint === endpoint)
+
+it('caches every CI page with its own ETag and only treats an endpoint as unchanged after all pages answer 304', async () => {
+  const calls = serveCi(initialCi())
   const first = await pullChecksConditional(commands, 'abc')
   expect(first.snapshot).toEqual({ head: 'abc', checks: [
-    { name: 'a', status: 'completed', conclusion: 'failure' }, { name: 'b', status: 'completed', conclusion: 'success' }], statuses: [] })
-  expect(first).toMatchObject({ unchanged: false, remaining: 799, cache: { checksEtag: checkTag, statusesEtag: statusTag } })
-  expect(calls.find(args => args[1]!.includes('page=2'))).toEqual(expect.arrayContaining(['--include']))
-  respond304 = true
+    { name: 'a', status: 'completed', conclusion: 'failure' }, { name: 'b', status: 'completed', conclusion: 'success' }],
+  statuses: [{ context: 'build', state: 'success' }, { context: 'deploy', state: 'success' }] })
+  expect(first.unchanged).toBe(false)
+  expect(first.remaining).toBe(800)
+  expect(first.cache.head).toBe('abc')
+  expect(first.cache.checksPages?.map(page => [page.path, page.etag, page.next])).toEqual([
+    ['commits/abc/check-runs?per_page=100', '"c1"', 'commits/abc/check-runs?per_page=100&page=2'],
+    ['commits/abc/check-runs?per_page=100&page=2', '"c2"', undefined],
+  ])
+  expect(first.cache.statusPages?.map(page => [page.path, page.etag, page.next])).toEqual([
+    ['commits/abc/statuses?per_page=100', '"s1"', 'commits/abc/statuses?per_page=100&page=2'],
+    ['commits/abc/statuses?per_page=100&page=2', '"s2"', undefined],
+  ])
   calls.length = 0
   const second = await pullChecksConditional(commands, 'abc', first.cache)
-  expect(second).toMatchObject({ unchanged: true, snapshot: first.snapshot, cache: { checksEtag: checkTag, statusesEtag: statusTag } })
+  expect(second.unchanged).toBe(true)
+  expect(second.snapshot).toEqual(first.snapshot)
   expect(second.remaining).toBeUndefined()
-  expect(calls.find(args => args[1]!.includes('/check-runs?'))).toEqual(expect.arrayContaining(['-H', `If-None-Match: ${checkTag}`]))
-  expect(calls.find(args => args[1]!.includes('/statuses'))).toEqual(expect.arrayContaining(['-H', `If-None-Match: ${statusTag}`]))
+  expect(calls).toEqual([
+    { endpoint: 'check-runs', page: 1, ifNone: '"c1"' },
+    { endpoint: 'check-runs', page: 2, ifNone: '"c2"' },
+    { endpoint: 'statuses', page: 1, ifNone: '"s1"' },
+    { endpoint: 'statuses', page: 2, ifNone: '"s2"' },
+  ])
+})
+
+it('reports a page-2 check-run change when page 1 answers 304, while statuses stay unchanged', async () => {
+  const fixtures = initialCi()
+  const calls = serveCi(fixtures)
+  const first = await pullChecksConditional(commands, 'abc')
+  fixtures.checks.set(2, { etag: '"c2b"', items: [{ name: 'a', status: 'completed', conclusion: 'success' }] })
+  calls.length = 0
+  const next = await pullChecksConditional(commands, 'abc', first.cache)
+  expect(next.unchanged).toBe(false)
+  expect(next.snapshot.checks).toEqual([
+    { name: 'a', status: 'completed', conclusion: 'success' }, { name: 'b', status: 'completed', conclusion: 'success' }])
+  expect(next.snapshot.statuses).toEqual([{ context: 'build', state: 'success' }, { context: 'deploy', state: 'success' }])
+  expect(next.cache.checksPages?.map(page => page.etag)).toEqual(['"c1"', '"c2b"'])
+  expect(next.cache.statusPages?.map(page => page.etag)).toEqual(['"s1"', '"s2"'])
+  expect(ciCalls(calls, 'check-runs')).toEqual([
+    { endpoint: 'check-runs', page: 1, ifNone: '"c1"' },
+    { endpoint: 'check-runs', page: 2, ifNone: '"c2"' },
+  ])
+  expect(ciCalls(calls, 'statuses')).toEqual([
+    { endpoint: 'statuses', page: 1, ifNone: '"s1"' },
+    { endpoint: 'statuses', page: 2, ifNone: '"s2"' },
+  ])
+})
+
+it('reports a page-2 status change when page 1 answers 304, while check-runs stay unchanged', async () => {
+  const fixtures = initialCi()
+  const calls = serveCi(fixtures)
+  const first = await pullChecksConditional(commands, 'abc')
+  fixtures.statuses.set(2, { etag: '"s2b"', items: [{ context: 'deploy', state: 'failure' }] })
+  calls.length = 0
+  const next = await pullChecksConditional(commands, 'abc', first.cache)
+  expect(next.unchanged).toBe(false)
+  expect(next.snapshot.checks).toEqual([
+    { name: 'a', status: 'completed', conclusion: 'failure' }, { name: 'b', status: 'completed', conclusion: 'success' }])
+  expect(next.snapshot.statuses).toEqual([{ context: 'build', state: 'success' }, { context: 'deploy', state: 'failure' }])
+  expect(next.cache.checksPages?.map(page => page.etag)).toEqual(['"c1"', '"c2"'])
+  expect(next.cache.statusPages?.map(page => page.etag)).toEqual(['"s1"', '"s2b"'])
+  expect(ciCalls(calls, 'statuses')).toEqual([
+    { endpoint: 'statuses', page: 1, ifNone: '"s1"' },
+    { endpoint: 'statuses', page: 2, ifNone: '"s2"' },
+  ])
+})
+
+it('reuses page 2 when page 1 returns 200 with a new ETag', async () => {
+  const fixtures = initialCi()
+  const calls = serveCi(fixtures)
+  const first = await pullChecksConditional(commands, 'abc')
+  fixtures.checks.set(1, { etag: '"c1b"', items: [{ name: 'b', status: 'in_progress', conclusion: null }], next: 2 })
+  calls.length = 0
+  const next = await pullChecksConditional(commands, 'abc', first.cache)
+  expect(next.unchanged).toBe(false)
+  expect(next.snapshot.checks).toEqual([
+    { name: 'a', status: 'completed', conclusion: 'failure' }, { name: 'b', status: 'in_progress', conclusion: null }])
+  expect(next.cache.checksPages?.map(page => page.etag)).toEqual(['"c1b"', '"c2"'])
+  expect(ciCalls(calls, 'check-runs')).toEqual([
+    { endpoint: 'check-runs', page: 1, ifNone: '"c1"' },
+    { endpoint: 'check-runs', page: 2, ifNone: '"c2"' },
+  ])
+})
+
+it('reconciles changed page counts, dropping stale cached pages and fetching newly linked pages', async () => {
+  const fixtures = initialCi()
+  const calls = serveCi(fixtures)
+  const first = await pullChecksConditional(commands, 'abc')
+  // Shrink to one page: page 1 is unchanged (304), page 2 is out of range (empty 200), and stale cached pages are dropped.
+  fixtures.checks.delete(2)
+  fixtures.statuses.delete(2)
+  calls.length = 0
+  const shrunk = await pullChecksConditional(commands, 'abc', first.cache)
+  expect(shrunk.unchanged).toBe(false)
+  expect(shrunk.cache.checksPages).toHaveLength(1)
+  expect(shrunk.cache.statusPages).toHaveLength(1)
+  expect(shrunk.snapshot).toEqual({ head: 'abc',
+    checks: [{ name: 'b', status: 'completed', conclusion: 'success' }],
+    statuses: [{ context: 'build', state: 'success' }] })
+  expect(calls).toEqual([
+    { endpoint: 'check-runs', page: 1, ifNone: '"c1"' },
+    { endpoint: 'check-runs', page: 2, ifNone: '"c2"' },
+    { endpoint: 'statuses', page: 1, ifNone: '"s1"' },
+    { endpoint: 'statuses', page: 2, ifNone: '"s2"' },
+  ])
+  // Grow back to two pages through a changed Link on page 1; the new page 2 is fetched without a cached ETag.
+  fixtures.checks.set(1, { etag: '"c1g"', items: [{ name: 'b', status: 'completed', conclusion: 'success' }], next: 2 })
+  fixtures.checks.set(2, { etag: '"c2g"', items: [{ name: 'a', status: 'completed', conclusion: 'failure' }] })
+  fixtures.statuses.set(1, { etag: '"s1g"', items: [{ context: 'build', state: 'success' }], next: 2 })
+  fixtures.statuses.set(2, { etag: '"s2g"', items: [{ context: 'deploy', state: 'failure' }] })
+  calls.length = 0
+  const grown = await pullChecksConditional(commands, 'abc', shrunk.cache)
+  expect(grown.unchanged).toBe(false)
+  expect(grown.cache.checksPages).toHaveLength(2)
+  expect(grown.cache.statusPages).toHaveLength(2)
+  expect(grown.cache.checksPages?.[1]?.etag).toBe('"c2g"')
+  expect(grown.snapshot.checks).toEqual([
+    { name: 'a', status: 'completed', conclusion: 'failure' }, { name: 'b', status: 'completed', conclusion: 'success' }])
+  expect(grown.snapshot.statuses).toEqual([{ context: 'build', state: 'success' }, { context: 'deploy', state: 'failure' }])
+  expect(calls).toEqual([
+    { endpoint: 'check-runs', page: 1, ifNone: '"c1"' },
+    { endpoint: 'check-runs', page: 2 },
+    { endpoint: 'statuses', page: 1, ifNone: '"s1"' },
+    { endpoint: 'statuses', page: 2 },
+  ])
 })
 it('reads any requested PR’s CI on demand without restricting the author', async () => {
   const gh = vi.spyOn(commands, 'gh').mockResolvedValueOnce({ head: { sha: 'abc' }, user: { login: 'another-author' } }).mockResolvedValueOnce([{ check_runs: [] }])

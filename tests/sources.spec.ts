@@ -854,8 +854,13 @@ it('in organization mode reads account-wide notifications with pagination and sc
     })
     await pollRound(h)
     expect(h.receive).not.toHaveBeenCalled()
-    const stored = h.store.get<{ fingerprint: string; revision: number; checksEtag?: string; statusesEtag?: string; snapshot?: { head: string } }>('github-ci:acme/widgets#9')!
-    expect(stored).toMatchObject({ revision: 0, checksEtag: '"checks-1"', statusesEtag: '"statuses-1"', snapshot: { head: 'abc' } })
+    type CachedPage = { etag?: string; path: string; items: unknown[]; next?: string }
+    const stored = h.store.get<{ fingerprint: string; revision: number; head?: string; checksPages?: CachedPage[]; statusPages?: CachedPage[] }>('github-ci:acme/widgets#9')!
+    expect(stored).toMatchObject({ revision: 0, head: 'abc' })
+    expect(stored.checksPages).toHaveLength(1)
+    expect(stored.checksPages?.[0]).toMatchObject({ path: 'commits/abc/check-runs?per_page=100', etag: '"checks-1"',
+      items: [{ name: 'test', status: 'in_progress', conclusion: null }] })
+    expect(stored.statusPages?.[0]).toMatchObject({ path: 'commits/abc/statuses?per_page=100', etag: '"statuses-1"', items: [] })
     expect(reads.filter(args => args[1]!.includes('/check-runs')).every(args => !args.includes('-H'))).toBe(true)
     // The next round asks for both endpoints with their stored ETags; both answer 304 and nothing changes.
     reads.length = 0
@@ -872,7 +877,10 @@ it('in organization mode reads account-wide notifications with pagination and sc
     expect(h.receive).toHaveBeenCalledTimes(1)
     expect(h.receive.mock.calls[0]![0]).toMatchObject({ meta: { ci: true, number: 9, isPr: true, revision: 1 } })
     expect(h.receive.mock.calls[0]![0].text).toContain('CI failed 1/1 on PR #9 at abc: test')
-    expect(h.store.get('github-ci:acme/widgets#9')).toMatchObject({ revision: 1, checksEtag: '"checks-2"', statusesEtag: '"statuses-1"' })
+    const changed = h.store.get<{ revision: number; head?: string; checksPages?: CachedPage[]; statusPages?: CachedPage[] }>('github-ci:acme/widgets#9')!
+    expect(changed).toMatchObject({ revision: 1, head: 'abc' })
+    expect(changed.checksPages?.[0]).toMatchObject({ etag: '"checks-2"', items: [{ name: 'test', status: 'completed', conclusion: 'failure' }] })
+    expect(changed.statusPages?.[0]?.etag).toBe('"statuses-1"')
     expect(reads.find(args => args[1]!.includes('/statuses'))).toEqual(expect.arrayContaining(['-H', 'If-None-Match: "statuses-1"']))
     // The refreshed ETag is used on the next idle round, which emits nothing.
     reads.length = 0
@@ -2045,15 +2053,20 @@ describe('observing the GitHub repository', () => {
     const answers = { branch: { sha: 'abc1234', checks: [{ name: 'lint', status: 'completed', conclusion: 'success' }] } }
     const calls = repository(h, answers)
     await pollRound(h)
-    const stored = h.store.get<{ checksEtag: string; statusesEtag: string; snapshot: { head: string; checks: unknown[] } }>('github-branch-ci')!
-    expect(stored).toMatchObject({ repository: 'acme/widgets', branch: 'main', failures: [], revision: 0 })
-    expect(stored.snapshot).toMatchObject({ head: 'abc1234', checks: [{ name: 'lint', status: 'completed', conclusion: 'success' }] })
+    type CachedPage = { etag?: string; path: string; items: unknown[]; next?: string }
+    const stored = h.store.get<{ head?: string; checksPages?: CachedPage[]; statusPages?: CachedPage[] }>('github-branch-ci')!
+    expect(stored).toMatchObject({ repository: 'acme/widgets', branch: 'main', failures: [], revision: 0, head: 'abc1234' })
+    expect(stored.checksPages?.[0]?.items).toEqual([{ name: 'lint', status: 'completed', conclusion: 'success' }])
+    const checksTag = stored.checksPages![0]!.etag!
+    const statusesTag = stored.statusPages![0]!.etag!
+    expect(checksTag).toBeDefined()
+    expect(statusesTag).toBeDefined()
     expect(calls.filter(args => args[1]!.includes('/commits/abc1234/')).every(args => !args.includes('-H'))).toBe(true)
     const start = calls.length
     await pollRound(h)
     const second = calls.slice(start).filter(args => args[1]!.includes('/commits/abc1234/'))
-    expect(second.find(args => args[1]!.includes('/check-runs'))).toEqual(expect.arrayContaining(['-H', `If-None-Match: ${stored.checksEtag}`]))
-    expect(second.find(args => args[1]!.includes('/statuses'))).toEqual(expect.arrayContaining(['-H', `If-None-Match: ${stored.statusesEtag}`]))
+    expect(second.find(args => args[1]!.includes('/check-runs'))).toEqual(expect.arrayContaining(['-H', `If-None-Match: ${checksTag}`]))
+    expect(second.find(args => args[1]!.includes('/statuses'))).toEqual(expect.arrayContaining(['-H', `If-None-Match: ${statusesTag}`]))
     expect(h.receive).not.toHaveBeenCalled()
     // A changed check at the same head still reaches the Source through the conditional read.
     answers.branch.checks = [{ name: 'lint', status: 'completed', conclusion: 'failure' }]

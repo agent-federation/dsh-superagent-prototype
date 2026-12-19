@@ -219,11 +219,11 @@ function observeRemaining(round: Round, headers: string): void {
   const remaining = remainingRateLimit(headers)
   if (remaining !== undefined) round.remaining = remaining
 }
-/** Stores the cached CI snapshot and ETags only when at least one ETag can be sent on the next poll. */
+/** Stores the head and per-page CI cache only when at least one page ETag can be sent on the next poll. */
 function cacheFields(cache: CiCache): Partial<CiCache> {
-  return (cache.checksEtag || cache.statusesEtag) && cache.snapshot
-    ? { ...cache.checksEtag ? { checksEtag: cache.checksEtag } : {}, ...cache.statusesEtag ? { statusesEtag: cache.statusesEtag } : {}, snapshot: cache.snapshot }
-    : {}
+  const hasEtag = (cache.checksPages ?? []).some(page => page.etag) || (cache.statusPages ?? []).some(page => page.etag)
+  if (!cache.head || !hasEtag) return {}
+  return { head: cache.head, ...cache.checksPages ? { checksPages: cache.checksPages } : {}, ...cache.statusPages ? { statusPages: cache.statusPages } : {} }
 }
 const ListedSchema = CommentSchema.extend({ issue_url: z.string().nullish(), pull_request_url: z.string().nullish(),
   labels: z.array(z.looseObject({ name: z.string() })).nullish() })
@@ -322,8 +322,9 @@ async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
   const previous = ctx.state.get(KV.github.branchCi)
   // The first observation after switching on, renaming the default branch, or changing the repository establishes the baseline.
   const current = previous?.branch === branch && previous.repository === ctx.deployment.repository ? previous : undefined
-  const cache: CiCache | undefined = current?.snapshot
-    ? { checksEtag: current.checksEtag, statusesEtag: current.statusesEtag, snapshot: current.snapshot } : undefined
+  const cache: CiCache | undefined = current?.head === head.sha
+    ? { head: current.head, ...current.checksPages ? { checksPages: current.checksPages } : {}, ...current.statusPages ? { statusPages: current.statusPages } : {} }
+    : undefined
   const read = await pullChecksConditional(commands, head.sha, cache, round.tally)
   if (read.remaining !== undefined) round.remaining = read.remaining
   // An unchanged snapshot (both endpoints 304) leaves the stored baseline and its ETags as they are.
@@ -562,8 +563,9 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
 /** Polls a PR's CI checks conditionally; only changes after the first baseline observation become Triggers. */
 async function pollChecks(ctx: SourceContext, round: Round, ref: string, pr: Pull): Promise<void> {
   const previous = ctx.state.get(KV.github.ci(ref))
-  const cache: CiCache | undefined = previous?.snapshot?.head === pr.head.sha
-    ? { checksEtag: previous.checksEtag, statusesEtag: previous.statusesEtag, snapshot: previous.snapshot } : undefined
+  const cache: CiCache | undefined = previous?.head === pr.head.sha
+    ? { head: previous.head, ...previous.checksPages ? { checksPages: previous.checksPages } : {}, ...previous.statusPages ? { statusPages: previous.statusPages } : {} }
+    : undefined
   const read = await pullChecksConditional(ctx.commands.at(pr.repository).withSignal(round.signal), pr.head.sha, cache, round.tally)
   if (read.remaining !== undefined) round.remaining = read.remaining
   if (read.unchanged) return
