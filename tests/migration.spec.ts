@@ -6,6 +6,8 @@ import { afterEach, beforeEach, expect, it } from 'vitest'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
 import { basisOf, reasonsOf, withoutCopies } from '../src/app/migration.ts'
+import { key } from '../src/core/index.ts'
+import { issueTrigger } from '../src/sources/github-trigger.ts'
 import { Prompts, composePrompt, defaultPrompts } from '../src/app/prompts.ts'
 import { masterPrompt } from '../src/app/context.ts'
 
@@ -638,4 +640,25 @@ it('fails closed when legacy references have no evidence and no repository was e
   schema11(path, { thread: [{ key: 'github:9', ref: { source: 'github', id: '9' }, createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {} }] })
   expect(() => new Store(path)).toThrow(/github:9 has no repository evidence and no repository was configured/)
   expect(new DatabaseSync(path).prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '11' })
+})
+
+it('renames legacy-format trigger ids so a re-delivered Issue deduplicates against its stored trigger', () => {
+  const path = join(directory, 'db.sqlite')
+  schema11(path, {
+    kv: { 'settings-version:1': version11(1, { sources: { github: { enabled: true, config: { repository: 'acme/widgets' } } } }) },
+    thread: [{ key: 'github:9', ref: { source: 'github', id: '9' }, createdAt: '2026-09-01T00:00:00Z', subscriptions: [], correlated: [], pending: [], meta: {} }],
+    trigger: [{ trigger: { id: key('github-issue', '9'), source: 'github', threads: [{ source: 'github', id: '9' }],
+      actor: { source: 'github', id: 'alice' }, human: true, at: '2026-09-01T00:00:00Z', text: 'Bug\n\ndetails',
+      url: 'https://github.com/acme/widgets/issues/9', meta: { number: 9, isPr: false, kind: 'issue' } }, at: '2026-09-01T00:00:00Z', thread: 'github:9' }],
+  })
+  const store = new Store(path)
+  // The stored trigger now lives under the id the watcher mints today for the same Issue...
+  const minted = issueTrigger({ number: 9, title: 'Bug', body: 'Bug\n\ndetails', user: { login: 'alice' }, created_at: '2026-09-01T00:00:00Z',
+    html_url: 'https://github.com/acme/widgets/issues/9' }, 'agent-bot', 'acme/widgets')
+  expect(store.triggers.get(minted.id)).toBeDefined()
+  expect(store.triggers.get(key('github-issue', '9'))).toBeUndefined()
+  // ...so a re-delivery of the same event after a crash between save and cursor advance deduplicates: one trigger, no second Eval.
+  expect(store.db.prepare('SELECT COUNT(*) AS count FROM trigger').get()).toEqual({ count: 1 })
+  expect(store.db.prepare("SELECT id FROM trigger_thread WHERE thread = 'github:acme/widgets#9'").get()).toEqual({ id: minted.id })
+  store.close()
 })

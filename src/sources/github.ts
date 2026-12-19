@@ -377,7 +377,7 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
 }
 /** Reads one notified Issue or PR; `ref` is the repository-qualified identity the notification named. */
 async function readNotified(ctx: SourceContext, round: Round, ref: string, item: Retry): Promise<void> {
-  const { repository, number } = parseGithubThread(ref)!
+  const { repository, number } = assertWatched(ctx, ref)
   const { since } = item
   let isPr = item.pr
   if (!isPr) {
@@ -408,8 +408,18 @@ async function readNotified(ctx: SourceContext, round: Round, ref: string, item:
   ctx.state.set(KV.github.cursor(ref), cursorAt(round.started))
   ctx.threads.patch(`github:${ref}`, { pollError: undefined })
 }
+/** Throws when a qualified reference names a repository this deployment does not watch: reading it here would silently
+ * address a same-numbered Issue or PR of the configured repository instead (docs/009 F1). */
+function assertWatched(ctx: SourceContext, ref: string): { repository: string; number: number } {
+  const parsed = parseGithubThread(ref)
+  if (!parsed) throw new Error(`GitHub thread ${ref} has no repository-qualified reference`)
+  if (!sameName(parsed.repository, ctx.deployment.repository))
+    throw new Error(`GitHub ${ref} belongs to ${parsed.repository}, which this deployment does not watch`)
+  return parsed
+}
 /** Reads and observes a PR at most once per polling round, cached by its qualified ref. */
 function pull(ctx: SourceContext, round: Round, ref: string): Promise<Pull> {
+  assertWatched(ctx, ref)
   let read = round.pulls.get(ref)
   if (!read) {
     read = readPull(ctx, parseGithubThread(ref)!.number, round.signal).then(async pr => { await observePull(ctx, pr); return pr })
@@ -418,6 +428,7 @@ function pull(ctx: SourceContext, round: Round, ref: string): Promise<Pull> {
   return read
 }
 async function intakeComments(ctx: SourceContext, ref: PullRef, since: string, round: Round): Promise<void> {
+  assertWatched(ctx, githubRefId(ref.repository, ref.number))
   const commands = ctx.commands.withSignal(round.signal)
   const { login } = ctx.deployment.github
   const kinds = ref.isPr ? ['conversation', 'inline', 'review'] as const : ['conversation'] as const
@@ -477,8 +488,7 @@ export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, roun
 async function pollThread(ctx: SourceContext, round: Round, thread: Thread): Promise<void> {
   // The default branch's CI Thread has no Issue or PR to read; its CI arrives as Triggers.
   if (thread.ref.id.startsWith('ci:')) return
-  const ref = parseGithubThread(thread.ref.id)
-  if (!ref) throw new Error('Subscribed thread has no repository-qualified GitHub Issue or PR reference')
+  const ref = assertWatched(ctx, thread.ref.id)
   const number = ref.number
   // An ended PR is not polled: a later human comment arrives through the notification stream (which reads the PR's
   // comments once per notification, not per round), so re-reading a dormant PR every round — four unconditional requests

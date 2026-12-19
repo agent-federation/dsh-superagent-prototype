@@ -477,6 +477,45 @@ describe('github source', () => {
       .toEqual([expect.objectContaining({ text: '[PR #12](https://github.com/acme/widgets/pull/12) was closed without merging.' })])
     h.store.close()
   })
+  it('gives same-numbered pull requests of different repositories their own terminal notices', async () => {
+    const h = host()
+    const request = feishuTrigger({ message_id: 'om_2', chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user', content: '@bot fix the title', create_time: '1', mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+    h.store.triggers.save(request)
+    const channel = [{ source: 'feishu', thread: 'feishu:oc_1', address: { chatId: 'oc_1', messageId: 'om_2' } }]
+    h.store.tickets.save({ id: 't-frontend', title: 'one', decisionId: 'd1', mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'feishu', id: MEMBER }, scope: '' }, channels: channel, assignments: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '',
+      follows: [{ thread: 'github:acme/frontend#12', own: true, closed: { at: '2026-09-02T00:00:00.000Z', outcome: 'merged' } }], ended: { at: '2026-09-02T00:00:00.000Z', by: 'executor', outcome: 'merged' }, origin: { triggerId: request.id, triggerIds: [request.id] } })
+    h.store.tickets.save({ id: 't-backend', title: 'two', decisionId: 'd2', mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'feishu', id: MEMBER }, scope: '' }, channels: channel, assignments: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '',
+      follows: [{ thread: 'github:acme/backend#12', own: true, closed: { at: '2026-09-02T00:00:00.000Z', outcome: 'merged' } }], ended: { at: '2026-09-02T00:00:00.000Z', by: 'executor', outcome: 'merged' }, origin: { triggerId: request.id, triggerIds: [request.id] } })
+    const notices = [pullEndNotices(h.store.tickets.get('t-frontend')!, request.text), pullEndNotices(h.store.tickets.get('t-backend')!, request.text)]
+    expect(notices).toHaveLength(2)
+    const frontend = notices[0]![0]!
+    const backend = notices[1]![0]!
+    expect(frontend.text).toContain('https://github.com/acme/frontend/pull/12)')
+    expect(backend.text).toContain('https://github.com/acme/backend/pull/12)')
+    expect(frontend.id).not.toBe(backend.id)
+    h.store.close()
+  })
+  it('never reads a same-numbered pull request of a repository it does not watch, and says so loudly', async () => {
+    const h = host()
+    const ticket = (id: string, thread: string) => h.store.tickets.save({ id, title: id, decisionId: `d-${id}`, mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'github', id: 'alice' }, scope: '' }, channels: [], assignments: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '', follows: [{ thread, own: true }], origin: { triggerId: 'x', triggerIds: [] } })
+    ticket('watched', 'github:acme/widgets#12')
+    ticket('foreign', 'github:acme/other#12')
+    const paths: string[] = []
+    vi.spyOn(h.commands, 'run').mockImplementation(async (_program, args) => {
+      const path = String(args[1]).replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
+      paths.push(path)
+      if (path === 'notifications') return 'HTTP/2.0 200 OK\r\n\r\n[]'
+      if (path.startsWith('pulls/')) {
+        const number = path.split('/')[1]!
+        return JSON.stringify({ number: Number(number), state: 'open', html_url: `https://github.com/acme/widgets/pull/${number}`, user: { login: 'carol' }, head: { sha: 'abc', ref: 'fix', repo: { full_name: 'acme/widgets' } } })
+      }
+      return JSON.stringify([])
+    })
+    // The foreign reference fails its read by name; the watched same-numbered PR is read exactly once.
+    await expect(pollRound(h)).rejects.toThrow(/acme\/other#12 belongs to acme\/other/)
+    expect(paths.filter(path => path.startsWith('pulls/'))).toEqual(['pulls/12'])
+    h.store.close()
+  })
   it('polls subscribed PR threads since their checkpoint and skips the bot\'s own comments', async () => {
     const h = host()
     const thread: Thread = { key: 'github:acme/widgets#7', ref: { source: 'github', id: 'acme/widgets#7' }, createdAt: '2026-09-01T00:00:00Z',
