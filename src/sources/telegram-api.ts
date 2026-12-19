@@ -29,6 +29,13 @@ function signalFor(signal: AbortSignal | undefined, timeoutMs: number): AbortSig
   return signal ? AbortSignal.any([signal, timeout]) : timeout
 }
 
+/** Removes trailing slashes without a backtracking regular expression. */
+function trimTrailingSlashes(value: string): string {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1
+  return value.slice(0, end)
+}
+
 async function call<T>(
   fetchImpl: FetchLike,
   apiBase: string,
@@ -38,7 +45,7 @@ async function call<T>(
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<T> {
-  const url = `${apiBase.replace(/\/+$/, '')}/bot${token}/${method}`
+  const url = `${trimTrailingSlashes(apiBase)}/bot${token}/${method}`
   let response: Response
   try {
     response = await fetchImpl(url, {
