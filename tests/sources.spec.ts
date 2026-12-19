@@ -11,7 +11,7 @@ import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
 import { apply as applyGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
 import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
-import { cursorAt, POLL_HORIZON_MS } from '../src/sources/poll.ts'
+import { ACTIVE_POLL_MS, ACTIVE_WINDOW_MS, cursorAt, DORMANT_POLL_MS, POLL_HORIZON_MS } from '../src/sources/poll.ts'
 import { Store } from '../src/app/store.ts'
 import { Commands, commandError } from '../src/infra/commands.ts'
 import { HealthBoard } from '../src/infra/health.ts'
@@ -169,6 +169,8 @@ describe('feishu source', () => {
     expect(h.store.get('thread-seen:feishu:oc_1:om_root')).toEqual(expect.arrayContaining(['om_reply', 'om_mine', 'om_old']))
     expect(h.store.threads.get('feishu:oc_1:om_root')?.meta).toMatchObject({ threadId: 'omt_1', url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_1', facts: { chat: { value: 'oc_1' } } })
     lark.mockRejectedValue(new Error('rate limited'))
+    // A live ticket keeps the Thread polled every round, so the next attempt records its failure.
+    h.store.tickets.save(openTicket('ticket'))
     await pollFeishuThreads(h)
     expect(h.store.threads.get('feishu:oc_1:om_root')?.meta.pollError).toContain('rate limited')
     h.store.close()
@@ -1222,6 +1224,192 @@ it('in organization mode reads account-wide notifications with pagination and sc
     expect(h.store.tickets.get('t1')).toMatchObject({ ended: { outcome: 'merged' } })
     expect(claimPull(h, 't1', openPull(30))).toBe('Ticket ended because its PR was closed')
     h.store.close()
+  })
+})
+
+describe('tiered thread polling', () => {
+  const day = 24 * 3600_000
+  const start = Date.parse('2026-09-15T12:00:00.000Z')
+  /** Runs `work` at a fixed instant under a deterministic clock and restores real timers afterwards. */
+  async function atTime<T>(work: (advance: (ms: number) => void) => Promise<T>): Promise<T> {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(start)
+    try {
+      return await work(ms => vi.setSystemTime(Date.now() + ms))
+    } finally {
+      vi.useRealTimers()
+    }
+  }
+  it('polls live-ticket Threads every round, active ones every five minutes, dormant ones hourly until the horizon', async () => {
+    await atTime(async advance => {
+      expect([ACTIVE_WINDOW_MS, ACTIVE_POLL_MS, DORMANT_POLL_MS]).toEqual([48 * 3600_000, 5 * 60_000, 60 * 60_000])
+      const h = host()
+      const issueThread = (number: number, lastAt: number, subscriptions = ['t']) =>
+        h.store.threads.save({ key: `github:acme/widgets#${number}`, ref: { source: 'github', id: `acme/widgets#${number}` },
+          createdAt: new Date(start - 30 * day).toISOString(), lastAt: new Date(start - lastAt).toISOString(),
+          subscriptions, correlated: [], pending: [], meta: { number, isPr: false, title: `Issue ${number}` } })
+      const reads = github(h, {})
+      const count = (number: number) => bare(reads).filter(path => path === `issues/${number}/comments`).length
+      const counts = () => [7, 8, 9, 10].map(count)
+      issueThread(7, day) // active
+      issueThread(8, 3 * day) // dormant, inside the horizon
+      issueThread(9, 15 * day) // past the horizon
+      issueThread(10, 20 * day, ['live']) // a live ticket ignores both the horizon and the pace
+      h.store.tickets.save(openTicket('live'))
+      await pollGithubThreads(h)
+      expect(counts()).toEqual([1, 1, 0, 1])
+      await pollGithubThreads(h)
+      expect(counts()).toEqual([1, 1, 0, 2])
+      advance(ACTIVE_POLL_MS - 1)
+      await pollGithubThreads(h)
+      expect(counts()).toEqual([1, 1, 0, 3])
+      advance(1)
+      await pollGithubThreads(h)
+      expect(counts()).toEqual([2, 1, 0, 4])
+      advance(DORMANT_POLL_MS - ACTIVE_POLL_MS - 1)
+      await pollGithubThreads(h)
+      expect(counts()).toEqual([3, 1, 0, 5])
+      advance(1)
+      await pollGithubThreads(h)
+      expect(counts()).toEqual([3, 2, 0, 6])
+      h.store.close()
+    })
+  })
+  it('treats a Ticket end within 48 hours as activity and keeps a live Ticket polled outside the horizon', async () => {
+    await atTime(async advance => {
+      const h = host()
+      h.store.threads.save({ key: 'github:acme/widgets#11', ref: { source: 'github', id: 'acme/widgets#11' },
+        createdAt: new Date(start - 30 * day).toISOString(), lastAt: new Date(start - 30 * day).toISOString(),
+        subscriptions: ['ended'], correlated: [], pending: [], meta: { number: 11, isPr: false, title: 'Ended issue' } })
+      h.store.tickets.save({ ...openTicket('ended'), ended: { at: new Date(start - day).toISOString(), by: 'executor',
+        reason: 'merged', outcome: 'merged' } })
+      const reads = github(h, {})
+      const count = () => bare(reads).filter(path => path === 'issues/11/comments').length
+      await pollGithubThreads(h)
+      expect(count()).toBe(1)
+      await pollGithubThreads(h)
+      expect(count()).toBe(1)
+      advance(ACTIVE_POLL_MS)
+      await pollGithubThreads(h)
+      expect(count()).toBe(2)
+      // Past the horizon, an open Ticket still polls its Thread every round.
+      h.store.threads.save({ ...h.store.threads.get('github:acme/widgets#11')!, subscriptions: ['ended', 'open'] })
+      h.store.tickets.save(openTicket('open'))
+      advance(15 * day)
+      await pollGithubThreads(h)
+      await pollGithubThreads(h)
+      expect(count()).toBe(4)
+      h.store.close()
+    })
+  })
+  it('paces a failed poll attempt and clears pollError only after a later poll succeeds', async () => {
+    await atTime(async advance => {
+      const h = host()
+      h.store.threads.save({ key: 'github:acme/widgets#12', ref: { source: 'github', id: 'acme/widgets#12' },
+        createdAt: new Date(start - 30 * day).toISOString(), lastAt: new Date(start - 3600_000).toISOString(),
+        subscriptions: ['t'], correlated: [], pending: [], meta: { number: 12, isPr: false, title: 'Flaky issue' } })
+      const routes: Record<string, unknown> = { 'issues/12/comments': refused(502, 'Bad Gateway') }
+      const reads = github(h, routes)
+      const count = () => bare(reads).filter(path => path === 'issues/12/comments').length
+      await pollGithubThreads(h)
+      expect(count()).toBe(1)
+      expect(h.store.threads.get('github:acme/widgets#12')!.meta.pollError).toContain('502')
+      await pollGithubThreads(h)
+      expect(count()).toBe(1)
+      expect(h.store.threads.get('github:acme/widgets#12')!.meta.pollError).toContain('502')
+      advance(ACTIVE_POLL_MS)
+      routes['issues/12/comments'] = []
+      await pollGithubThreads(h)
+      expect(count()).toBe(2)
+      expect(h.store.threads.get('github:acme/widgets#12')!.meta).not.toHaveProperty('pollError')
+      h.store.close()
+    })
+  })
+  it('paces subscribed Feishu topics by activity while a live ticket keeps every round', async () => {
+    await atTime(async advance => {
+      const h = host()
+      const root = (id: string, lastAt: number, subscriptions = ['ticket']) => {
+        const source = feishuTrigger({ message_id: id, chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user',
+          content: 'fix', create_time: String(start - lastAt) }, 'ou_bot', 'cli_bot')!
+        h.store.triggers.save(source)
+        subscribed(h, source.threads[0]!, { chatId: 'oc_1', messageId: id, sourceTriggerId: source.id })
+        h.store.threads.save({ ...h.store.threads.get(`feishu:oc_1:${id}`)!,
+          createdAt: new Date(start - 30 * day).toISOString(), lastAt: new Date(start - lastAt).toISOString(), subscriptions })
+      }
+      root('om_active', day)
+      root('om_dormant', 3 * day)
+      root('om_live', 20 * day, ['live'])
+      h.store.tickets.save(openTicket('live'))
+      const counts: Record<string, number> = {}
+      vi.spyOn(h.commands, 'lark').mockImplementation(async args => {
+        if (args[0] === 'api') {
+          const params = JSON.parse(args[args.indexOf('--params') + 1]!) as { message_ids?: string[] }
+          const id = params.message_ids?.[0] ?? ''
+          return { items: [{ message_id: id, chat_id: 'oc_1', thread_id: `omt_${id}` }] }
+        }
+        if (args[1] === '+messages-mget') return { messages: [] }
+        const thread = String(args[args.indexOf('--thread') + 1])
+        const id = thread.replace(/^omt_/, '')
+        counts[id] = (counts[id] ?? 0) + 1
+        return { thread_id: thread, has_more: false, messages: [] }
+      })
+      const snapshot = () => ({ ...counts })
+      await pollFeishuThreads(h)
+      expect(snapshot()).toEqual({ om_active: 1, om_dormant: 1, om_live: 1 })
+      await pollFeishuThreads(h)
+      expect(snapshot()).toEqual({ om_active: 1, om_dormant: 1, om_live: 2 })
+      advance(ACTIVE_POLL_MS)
+      await pollFeishuThreads(h)
+      expect(snapshot()).toEqual({ om_active: 2, om_dormant: 1, om_live: 3 })
+      advance(DORMANT_POLL_MS - ACTIVE_POLL_MS)
+      await pollFeishuThreads(h)
+      expect(snapshot()).toEqual({ om_active: 3, om_dormant: 2, om_live: 4 })
+      h.store.close()
+    })
+  })
+  it('does not re-read a dormant PR Thread and still delivers a later human comment through notifications', async () => {
+    await atTime(async advance => {
+      const h = host()
+      h.store.set('github-since', new Date(start - 3600_000).toISOString())
+      h.store.threads.save({ key: 'github:acme/widgets#9', ref: { source: 'github', id: 'acme/widgets#9' },
+        createdAt: new Date(start - 30 * day).toISOString(), lastAt: new Date(start - 5 * day).toISOString(),
+        subscriptions: ['t1'], correlated: [], pending: [], meta: { number: 9, isPr: true, title: 'Fix the margin' } })
+      h.store.tickets.save({ ...openTicket('t1'), ended: { at: new Date(start - 5 * day).toISOString(), by: 'executor',
+        reason: 'merged', outcome: 'merged' } })
+      h.store.threads.save({ key: 'github:acme/widgets#10', ref: { source: 'github', id: 'acme/widgets#10' },
+        createdAt: new Date(start - 30 * day).toISOString(), lastAt: new Date(start - 5 * day).toISOString(),
+        subscriptions: ['t2'], correlated: [], pending: [], meta: { number: 10, isPr: false, title: 'Old issue' } })
+      h.store.tickets.save({ ...openTicket('t2'), ended: { at: new Date(start - 5 * day).toISOString(), by: 'executor',
+        reason: 'closed', outcome: 'closed' } })
+      const comment = (id: number, body: string, url: string) => ({ id, body, user: { login: 'alice', type: 'User' }, html_url: url,
+        created_at: new Date(start + 60_000).toISOString(), updated_at: new Date(start + 60_000).toISOString() })
+      const prComment = comment(5, '@agent-bot please look', 'https://github.com/acme/widgets/pull/9#issuecomment-5')
+      const issueComment = comment(6, '@agent-bot check this issue', 'https://github.com/acme/widgets/issues/10#issuecomment-6')
+      const routes: Record<string, unknown> = {
+        notifications: [],
+        'pulls/9': { ...openPull(9), state: 'closed', merged: true, merged_at: new Date(start - 5 * day).toISOString() },
+        'issues/9/comments': [],
+        'issues/10': { id: 1010, number: 10, title: 'Old issue', body: 'details', state: 'open',
+          created_at: new Date(start - 10 * day).toISOString(), updated_at: new Date(start - 10 * day).toISOString(),
+          html_url: 'https://github.com/acme/widgets/issues/10', user: { login: 'carol', type: 'User' } },
+        'issues/10/comments': [],
+      }
+      const reads = github(h, routes)
+      await pollGithubThreads(h)
+      expect(bare(reads)).toEqual(['issues/10/comments'])
+      await pollGithubThreads(h)
+      expect(bare(reads)).toEqual(['issues/10/comments'])
+      // Later human comments on either dormant Thread arrive through the notification stream, not its thread poll.
+      routes.notifications = [notification(9, 'pulls'), notification(10)]
+      routes['issues/9/comments'] = [prComment]
+      routes['issues/10/comments'] = [issueComment]
+      advance(120_000)
+      await pollRound(h)
+      expect(h.receive.mock.calls.map(([trigger]) => trigger.text)).toEqual(expect.arrayContaining([prComment.body, issueComment.body]))
+      expect(bare(reads).filter(path => path === 'pulls/9')).toEqual(['pulls/9'])
+      expect(bare(reads).filter(path => path === 'issues/10/comments')).toHaveLength(2)
+      h.store.close()
+    })
   })
 })
 
