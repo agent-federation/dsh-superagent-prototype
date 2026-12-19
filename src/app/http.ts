@@ -2,6 +2,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type JsonLines, type RouteParams } from './api.ts'
 import { sourceSkills } from './context.ts'
@@ -74,6 +76,7 @@ function json(res: ServerResponse, status: number, value: unknown): void {
 }
 function isJsonLines(value: unknown): value is JsonLines {
   return typeof value === 'object' && value !== null && 'jsonl' in value
+    && typeof (value as { jsonl?: { [Symbol.iterator]?: unknown } }).jsonl?.[Symbol.iterator] === 'function'
 }
 export function sameOrigin(req: Pick<IncomingMessage, 'headers'>, port: number): boolean {
   const host = req.headers.host
@@ -265,13 +268,21 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         if (isJsonLines(result)) {
           streaming = true
           res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
-          for (const item of result.jsonl) res.write(`${JSON.stringify(item)}\n`)
-          res.end()
+          const lines = Readable.from((async function* () {
+            let count = 0
+            for (const item of result.jsonl) {
+              yield `${JSON.stringify(item)}\n`
+              // Let other requests and I/O run periodically while a fast client drains a large export.
+              if (++count % 100 === 0) await new Promise<void>(resolve => setImmediate(resolve))
+            }
+          })())
+          // Pipeline forwards backpressure from the response and ends it when the log is complete.
+          await pipeline(lines, res)
           return
         }
         json(res, 200, result)
       } catch (error) {
-        if (streaming) { res.end(); return }
+        if (streaming) { if (!res.destroyed && !res.writableEnded) res.end(); return }
         json(res, ...failure(error))
       }
     } })]

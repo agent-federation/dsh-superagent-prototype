@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Writable } from 'node:stream'
 import { expect, it } from 'vitest'
 import { z } from 'zod'
 import { registerHttp } from '../src/app/http.ts'
@@ -25,11 +26,14 @@ function mount(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
     const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([,
       value]) => value !== undefined))
     const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunksIn } }
-    await handler(req, {
+    const res = Object.assign(new Writable({
+      write(chunk: string | Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+        chunks.push(String(chunk)); callback()
+      },
+    }), {
       writeHead: (code: number, headers: Record<string, string> = {}) => { status = code; sentHeaders = headers },
-      write: (data: string | Buffer) => { chunks.push(String(data)); return true },
-      end: (data?: string | Buffer) => { if (data !== undefined) chunks.push(String(data)) },
     })
+    await handler(req, res)
     return { status, headers: sentHeaders, chunks, text: chunks.join('') }
   }
 }
