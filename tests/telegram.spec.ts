@@ -259,17 +259,29 @@ describe('telegram source', () => {
 
   it('localizes the settings hint that explains how to get Telegram ids', () => {
     const chats = telegramKind.fields.find(field => field.key === 'chats')!
-    expect(chats.hint?.en).toContain('/id')
-    expect(chats.hint?.en).toContain('/start')
+    expect(chats.hint?.en).toContain('bare /id or /start')
+    expect(chats.hint?.en).toContain('group or forum topic')
+    expect(chats.hint?.en).toContain('/id@bot_username')
+    expect(chats.hint?.en).toContain('/start@bot_username')
     expect(chats.hint?.en).toMatch(/chat id.*topic id.*sender id/i)
-    expect(chats.hint?.zh).toContain('/id')
-    expect(chats.hint?.zh).toContain('/start')
+    expect(chats.hint?.zh).toContain('单独的 /id 或 /start')
+    expect(chats.hint?.zh).toContain('群或话题')
+    expect(chats.hint?.zh).toContain('/id@bot_username')
+    expect(chats.hint?.zh).toContain('/start@bot_username')
     expect(chats.hint?.zh).toMatch(/群 id.*话题 id.*发送者 id/)
     expect(chats.hint?.zh).not.toBe(chats.hint?.en)
     const allowed = telegramKind.policy!.fields.find(field => field.key === 'allowed')!
     expect(allowed.hint).toEqual(chats.hint ? expect.objectContaining({ zh: expect.stringContaining('/id'), en: expect.stringContaining('/id') }) : undefined)
     expect(telegramKind.fields.find(field => field.key === 'bot')?.type).toBe('fact')
     expect(telegramKind.facts!(testDeployment({ telegram: { id: '999', username: 'dsh_bot' } }))).toEqual({ bot: '@dsh_bot (999)' })
+    // Once getMe resolves the bot, the hint shows the actual username for group commands.
+    const named = createTelegramKind({ botUsername: () => 'dsh_bot' })
+    for (const hint of [named.fields.find(field => field.key === 'chats')?.hint, named.policy?.fields.find(field => field.key === 'allowed')?.hint]) {
+      expect(hint?.en).toContain('/id@dsh_bot')
+      expect(hint?.en).toContain('/start@dsh_bot')
+      expect(hint?.zh).toContain('/id@dsh_bot')
+      expect(hint?.en).not.toContain('bot_username')
+    }
   })
 
   it('ingests updates, skips unsupported messages with valid ids, and never advances past unreadable updates', async () => {

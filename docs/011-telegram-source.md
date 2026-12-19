@@ -101,9 +101,11 @@ pollTimeoutSeconds: number       # advanced, default 25 (Bot API long-poll timeo
 
 - `chatId` is Telegram's numeric chat id, stored as a decimal string (groups are negative,
   forum supergroups are `-100…`). Unlike Feishu, the Bot API has no endpoint to list all
-  chats the bot is in, so the setup form cannot offer a full chooser; sending the bot a
-  bare `/id` or `/start` in a chat or forum topic replies with the chat id, topic id (or
-  `none` outside a topic) and sender id. Chat labels can be refreshed with `getChat`.
+  chats the bot is in, so the setup form cannot offer a full chooser; in a private chat
+  sending `/id` or `/start` replies with the chat id, topic id (`none` outside a topic) and
+  sender id, while a group or forum topic with Privacy Mode enabled needs the bot's
+  username: `/id@<bot username>` or `/start@<bot username>` (the Current bot fact shows
+  it). Chat labels can be refreshed with `getChat`.
 - **ID serialization:** all Telegram ids (chat id, message id, user id, topic id) are
   stored as decimal strings throughout the domain, matching `ActorRef.id: string`,
   `Channel.address: Record<string, string>`, `AllowedSchema`'s string `id`, and the shared
@@ -230,17 +232,21 @@ Mirror Feishu's scope shape:
 - `human: false` for bots; bot messages never become explicit requests or stops, matching
   the Policy model. Whether a bot allowlist is needed in v1 is optional; without it, bot
   messages are ignored/denied.
-- **Bootstrap command:** a human message whose text is exactly `/id` or `/start` (trimmed;
-  an optional `@<bot username>` suffix is accepted for group commands) is answered directly
-  through Bot API `sendMessage` with the numeric chat id, topic id (`none` when there is no
-  forum topic) and sender id. It is handled before scope, Policy and Trigger translation,
-  so it works in an unlisted chat or for an unlisted sender and creates no Trigger, Ticket,
-  Decision or Thread. The `getUpdates` offset advances after the reply is sent; a transient
-  send failure leaves it untouched for retry, while a Telegram `gone` error (blocked chat or
-  missing target) advances past the update. Bot senders, commands with arguments (including `/start <payload>`) and
+- **Bootstrap command:** a human message whose text is exactly `/id` or `/start` for private
+  chats, or `/id@<bot username>` or `/start@<bot username>` for groups and forum topics
+  (trimmed; the username must be this bot's), is answered directly through Bot API
+  `sendMessage` with the numeric chat id, topic id (`none` when there is no forum topic)
+  and sender id. With Privacy Mode enabled, Telegram delivers group commands only when
+  addressed with the bot's username; the settings hint, deployment guide and RFC describe
+  the group forms and point to the resolved Current bot username. It is handled before
+  scope, Policy and Trigger translation, so it works in an unlisted chat or for an unlisted
+  sender and creates no Trigger, Ticket, Decision or Thread. The `getUpdates` offset
+  advances after the reply is sent; a transient send failure leaves it untouched for
+  retry, while a Telegram `gone` error (blocked chat or missing target) advances past the
+  update. Bot senders, commands with arguments (including `/start <payload>`) and
   non-command text are not bootstrap commands. The Source settings form and Policy user
-  list carry a localized hint explaining the command, and the resolved bot identity remains
-  visible as a read-only fact.
+  list carry a localized hint explaining the command, and the resolved bot identity
+  remains visible as a read-only fact.
 - Edits (`edited_message`) are ignored in v1; deleted messages produce no events from the
   Bot API. If edit handling is wanted later, the Trigger id must include an edit version.
 
@@ -510,9 +516,9 @@ Acceptance criteria:
 
 ### Slice 2 — operator ergonomics and docs
 
-- `/id` and `/start` bootstrap reply and its localized settings hint (implemented), chat
-  label refresh, deployment/SETUP docs, status troubleshooting entries, optional setup
-  probe integration.
+- `/id` and `/start` bootstrap reply (with `@<bot username>` group forms) and its localized
+  settings hint (implemented), chat label refresh, deployment/SETUP docs, status
+  troubleshooting entries, optional setup probe integration.
 - Verify with a real bot in a private group and a forum topic (manual checklist recorded
   in the PR; no secrets in test artifacts).
 
@@ -542,8 +548,10 @@ Acceptance criteria:
 - **Malformed updates:** valid `update_id` + unsupported/malformed content skips with a
   diagnostic and advances; unreadable `update_id`/response never guesses the offset and
   backs off with health error (see [Inbound polling and ingestion](#inbound-polling-and-ingestion)).
-- **Telegram commands:** bare `/id` and `/start` are accepted as the only commands and
-  answered without creating domain records (see [Scope and admission](#scope-and-admission)).
+- **Telegram commands:** bare `/id` and `/start` (private chats) and `/id@<bot username>`
+  and `/start@<bot username>` (groups and forum topics) are accepted as the only commands
+  and answered without creating domain records
+  (see [Scope and admission](#scope-and-admission)).
 - **AP2 approval:** human approval gates credentials/limits/mandates outside bounds;
   human-not-present closed mandates are signed within pre-authorized open mandates (see
   [Payment boundary](#payment-boundary-ap2-future-isolated)).
