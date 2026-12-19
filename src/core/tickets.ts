@@ -91,6 +91,19 @@ export class Tickets extends EnginePart {
   /** How a ticket that follows Threads is done with them (see `followsDone`). */
   followsDone(ticket: Ticket): Follow['closed'] { return followsDone(ticket) }
   /**
+   * The reason startup reconciliation may end running Assignment `assignmentId` of an open Ticket because its followed
+   * Threads are all closed and its work is finished (see `unfinished`), or undefined while a followed Thread is open or
+   * the unfinished work after the close must still run. Applies the same close and unfinished-work semantics as `threadClosed`.
+   */
+  closedThreadReason(ticketId: string, assignmentId: string): 'threadMerged' | 'threadClosed' | undefined {
+    const ticket = this.repo.tickets.get(ticketId)
+    const running = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
+    if (!ticket || !running || running.id !== assignmentId) return undefined
+    const done = this.followsDone(ticket)
+    if (!done || this.unfinished(ticket, done.at)) return undefined
+    return done.outcome === 'merged' ? 'threadMerged' : 'threadClosed'
+  }
+  /**
    * Ends the running Assignment `assignmentId` of an open Ticket as stale after a host restart, recording `reason` on it
    * and stopping its worker, and leaves the Ticket open and idle. Returns false when the Ticket has ended or that
    * Assignment no longer runs it.

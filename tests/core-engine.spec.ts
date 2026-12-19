@@ -733,6 +733,41 @@ describe('interrupted assignments', () => {
     // An Assignment that no longer runs the Ticket is ignored, so a repeated reconciliation changes nothing.
     expect(h.engine.assignmentReconciled(ticketId, running.id, 'sessionMissing')).toBe(false)
   })
+  it('leaves a closed followed Thread to normal recovery while a follow-up taken into a step before the close is unfinished', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-7' }, true)
+    h.tick(5); h.engine.receive(trigger('2')); h.settle(); h.read(ticketId)
+    h.tick(1); h.engine.report(ticketId, { state: 'progress', summary: 'continuing the follow-up', answers: '2' })
+    h.tick(4); h.engine.threadClosed({ source: 'gh', id: 'pr-7' }, 'merged', '2026-09-23T00:00:10Z')
+    expect(h.repo.tickets.get(ticketId)!.ended).toBeUndefined()
+    const running = runningAssignment(h.repo.tickets.get(ticketId)!)!
+    expect(h.engine.closedThreadReason(ticketId, running.id)).toBeUndefined()
+    h.engine.assignmentInterrupted(ticketId, running.id)
+    expect(h.repo.tickets.get(ticketId)!.assignments).toEqual([expect.objectContaining({ id: running.id, state: 'ended',
+      endedReason: 'hostRestarted' }), expect.objectContaining({ state: 'pending' })])
+  })
+  it('leaves a later Assignment created after the Thread close unfinished until it reports ready', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-8' }, true)
+    h.engine.report(ticketId, { state: 'failed', summary: 'tests failed' })
+    h.tick(10); h.engine.retryTicket(ticketId); h.settle()
+    h.tick(1); h.engine.threadClosed({ source: 'gh', id: 'pr-8' }, 'closed', '2026-09-23T00:00:05Z')
+    expect(h.repo.tickets.get(ticketId)!.ended).toBeUndefined()
+    const running = runningAssignment(h.repo.tickets.get(ticketId)!)!
+    expect(Date.parse(running.createdAt)).toBeGreaterThan(Date.parse('2026-09-23T00:00:05.000Z'))
+    expect(h.engine.closedThreadReason(ticketId, running.id)).toBeUndefined()
+  })
+  it('classifies a closed followed Thread with finished work as reconcilable', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-9' }, true)
+    h.repo.tickets.save({ ...h.repo.tickets.get(ticketId)!, follows: [{ thread: 'gh:pr-9', own: true,
+      closed: { at: '2026-09-23T00:00:01.000Z', outcome: 'merged' } }] })
+    const running = runningAssignment(h.repo.tickets.get(ticketId)!)!
+    expect(h.engine.closedThreadReason(ticketId, running.id)).toBe('threadMerged')
+  })
   it('starts again a worker that reported but then got a person\'s message, which it was working on', () => {
     const h = harness()
     const other = accepted(h, '2', 't2').ticketId!

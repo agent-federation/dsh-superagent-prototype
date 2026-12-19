@@ -4,7 +4,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { followsDone, key, latestAssignment, latestReport, liveTicket, reasonText, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
+import { key, latestAssignment, latestReport, liveTicket, reasonText, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
@@ -61,7 +61,7 @@ export interface ExecutorHost {
   readonly context: Context
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
-    | 'assignmentInterrupted' | 'assignmentReconciled'>
+    | 'assignmentInterrupted' | 'closedThreadReason' | 'assignmentReconciled'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
@@ -530,8 +530,8 @@ export class DshExecutor implements Executor {
       const latest = latestAssignment(ticket)
       const running = latest?.state === 'running' ? latest : undefined
       if (running) {
-        const closed = followsDone(ticket)?.outcome
-        if (closed) { this.reconcile(ticket, running, closed === 'merged' ? 'threadMerged' : 'threadClosed'); continue }
+        const closed = this.host.engine.closedThreadReason(ticket.id, running.id)
+        if (closed) { this.reconcile(ticket, running, closed); continue }
         // A restart within this process may have left DSH's Sessions, jobs and subagents running: live assignments are
         // reported interrupted, while cold Sessions are checked for existence before deciding.
         if (this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)) this.interrupted(ticket, running)
