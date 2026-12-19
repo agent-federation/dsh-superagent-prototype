@@ -87,7 +87,9 @@ it('takes no `dsh plugin` command of the profile for its service', async () => {
 it('recognizes the process name Node reports on newer runtimes', async () => {
   const service = sleeper()
   // Node 24+ names the main thread, so `ps ucomm` is `node-MainThread` rather than `node`.
-  processes(`${service} node-MainThread node /opt/dsh --profile superagent --no-open`)
+  processes(`${service} node-MainThread node /opt/dsh --profile superagent --no-open`,
+    // A wrapper whose name merely starts with node is not the service runtime.
+    `${sleeper()} nodemon node /opt/dsh --profile superagent --no-open`)
   expect(await status('superagent')).toMatchObject({ pids: [service] })
 })
 it('records the service PID at start, and still refuses a second instance the scan finds', async () => {
