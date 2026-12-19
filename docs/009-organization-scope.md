@@ -26,6 +26,7 @@ Thread ref ids are repository-qualified in **both** modes; the codebase keeps on
 - Thread ref id: `owner/name#number`; the thread key follows: `github:owner/name#12` (`threadKey` in `core/model.ts` stays `${source}:${id}`).
 - `owner/name` is the canonical `full_name` as returned by the API, matching the existing `repository` resolution rule in `deployment.ts`.
 - Trigger ids gain the repository in the number slot: `key('github-issue', 'owner/name#12')`, `key('github-ci', refId, revision)`; the comment id stays `key('github-comment', comment.html_url ?? fallback, …)`, and its fallback becomes the qualified ref. Comment ids were already URL-derived, so they already carried the repository.
+- Legacy-format trigger ids are recomputed during migration together with every reference to them (below), so a re-delivered event deduplicates against its stored trigger instead of minting a second one.
 - KV families follow: `github-cursor:<owner/name#n>`, `github-ci:<owner/name#n>`, and the `github-retry` map keys by the qualified ref.
 - A repository rename changes thread ids of its org-mode threads (new Thread, subscriptions lost). Accepted for stage 1; URL-derived comment ids already behave this way today. Historical renames are recovered by migration provenance (below); only renames after a thread was created break its identity.
 
@@ -123,20 +124,21 @@ Every persisted location that can hold a GitHub thread reference, and its transf
 | `thread.value.ref.id` | bare `<n>` | rewrite to `<repo>#<n>` |
 | `thread.value.correlated[]` | thread keys | rewrite |
 | `thread.value.meta.url` | page URL | keep (provenance evidence) |
-| `thread.value.subscriptions[]`, `context[]`, `pending[]`, `evaluating.triggerIds` | ticket ids, trigger hash ids | keep |
+| `thread.value.subscriptions[]`, `context[]` | ticket ids | keep |
+| `thread.value.pending[]`, `evaluating.triggerIds` | trigger hash ids | rekeyed through the trigger-id renumbering |
 | `ticket.value.channels[].thread` | thread keys | rewrite |
 | `ticket.value.follows[].thread` | thread keys | rewrite |
-| `ticket.value.origin` | trigger hash ids | keep |
-| `decision.thread` column and `decision.value.threadKey` | thread key (`threadKey` is the only thread reference in the decision value) | rewrite |
+| `ticket.value.origin` (`triggerId`, `triggerIds[]`), `ticket.value.inputs[].triggerId` | trigger hash ids | rekeyed through the trigger-id renumbering |
+| `decision.thread` column and `decision.value.threadKey` | thread key (`threadKey` is the only thread reference in the decision value) | rewrite; `decision.value.triggerIds[]` rekeyed through the trigger-id renumbering |
 | `trigger_thread.thread` | thread key | rewrite |
 | `trigger.value.threads[].id` | ref id `<n>` | rewrite to `<repo>#<n>` |
 | `trigger.value.channel.thread` | thread key | rewrite |
 | `trigger.value.channel.address`, `trigger.value.url`, `meta.number` | address number/url, page URL, number | keep (URLs are provenance evidence) |
-| `trigger.id`, `disposition.id` | hash ids | keep — never recomputed |
+| `trigger.id`, `disposition.id`, `trigger_thread.id` | hash ids | issue/pull/CI-numbered trigger ids are **recomputed** from the qualified ref, with every reference (below); comment ids are URL-derived and stay |
 | `disposition.value` | evalId, decisionId, fanout ticket ids | keep — no thread references |
 | `outbox.value.channel.thread` | thread key | rewrite (queued reply bodies) |
 | `outbox.id` | message hash id | keep |
-| `effect` rows (`assessment`, `launch`, `delivery`, `relay`, `notice`, `reply`) | keys are eval/assignment/ticket/request/message hash ids; payloads carry only those ids; `reply` bodies live in `outbox`, its payload is empty | no rewrite |
+| `effect` rows (`assessment`, `launch`, `delivery`, `relay`, `notice`, `reply`) | keys are eval/assignment/ticket/request/message hash ids; `assessment` payloads carry a `triggerId` | `assessment` payloads rekeyed through the trigger-id renumbering; the rest carry no trigger ids |
 | `kv` `github-cursor:<n>` | per-thread read cursor | rekey |
 | `kv` `github-ci:<n>` | per-PR CI fingerprint | rekey |
 | `kv` `github-retry` | map keyed by bare number | rekey map keys |
@@ -150,9 +152,9 @@ Every persisted location that can hold a GitHub thread reference, and its transf
 
 After the rewrites, in the same transaction, migration asserts: no `thread.key` matches `^github:\d+$`; no GitHub thread ref id is a bare number; no `github-cursor:<digits>` or `github-ci:<digits>` KV keys remain; no `ticket`/`decision`/`outbox`/`trigger_thread` row still references a legacy key. Any leftover aborts the entire migration transaction. The database remains at the schema version it had before opening (10 or 11), with no partial migration committed, and the error names the offending records.
 
-### Consequences kept
+### Trigger id renumbering
 
-Trigger and disposition primary keys are hash ids and are **not** recomputed. Consequence: after the upgrade, re-reads dedupe reliably only for URL-derived ids (comments). A `rewind` beyond the upgrade instant may re-mint an issue or CI candidate under the new id; the helper's normal minutes-wide window stays safe, and operators should not rewind across the upgrade.
+The migration recomputes the primary keys of triggers whose id hashes a bare-number reference — issue, pull request, and numbered-CI triggers — and moves every reference to the old id with them: `trigger_thread.id`, `disposition.id`, ticket origins and trigger inputs, decision `triggerIds`, thread `pending` and `evaluating.triggerIds`, and `assessment` effect payloads. A trigger is renamed only when its stored id equals the id the old format computes from its own value, so ids of unknown provenance are left alone. After the upgrade, a re-delivered event deduplicates against the stored trigger: the crash window between saving a trigger and advancing its cursor cannot mint a second one. Comment triggers keep their URL-derived ids, which never changed; a comment trigger stored without a usable URL (GitHub supplies them) and a `rewind` across the upgrade instant remain the only re-delivery windows, and operators should not rewind across the upgrade.
 
 ### Order per instance
 
