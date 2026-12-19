@@ -255,6 +255,22 @@ describe('telegram source', () => {
     expect(h.store.get('telegram-offset')).toBe(200)
     expect(h.store.read.recentTriggers()).toHaveLength(1)
     expect(h.receive).toHaveBeenCalledTimes(1)
+    // A permanent gone error skips the reply and advances the offset so it cannot block the poller.
+    const blocked = vi.fn(async () => json({ ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }, 403))
+    expect(await processTelegramUpdates(h.context, [{ update_id: 201, message: message({ message_id: 25, text: '/id' }) }], BOT,
+      { resolveToken: async () => TEST_TOKEN, fetch: blocked })).toEqual({ received: 0, skipped: 0 })
+    expect(blocked).toHaveBeenCalledTimes(1)
+    expect(h.store.get('telegram-offset')).toBe(202)
+    expect(h.store.read.recentTriggers()).toHaveLength(1)
+    expect(h.receive).toHaveBeenCalledTimes(1)
+    // An unset credential fails without calling the Bot API or advancing the offset.
+    const tokenlessFetch = vi.fn()
+    await expect(processTelegramUpdates(h.context, [{ update_id: 202, message: message({ message_id: 26, text: '/start' }) }], BOT,
+      { resolveToken: async () => undefined, fetch: tokenlessFetch })).rejects.toThrow('TELEGRAM_BOT_TOKEN is not set')
+    expect(tokenlessFetch).not.toHaveBeenCalled()
+    expect(h.store.get('telegram-offset')).toBe(202)
+    expect(h.store.read.recentTriggers()).toHaveLength(1)
+    expect(h.receive).toHaveBeenCalledTimes(1)
   })
 
   it('localizes the settings hint that explains how to get Telegram ids', () => {

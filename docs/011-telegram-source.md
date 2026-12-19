@@ -1,6 +1,6 @@
 # 011 Telegram Source (RFC)
 
-Status: **Proposed RFC; Slice 1 (text-only Telegram Source) and the `/id`/`/start` bootstrap reply are implemented and merged in this repository, with the real-runtime credential gate still unverified. The remaining Slice 2–5 work remains proposed.**
+Status: **Proposed RFC; Slice 1 (text-only Telegram Source) and the `/id`/`/start` bootstrap reply are implemented, with the real-runtime credential gate still unverified. The remaining Slice 2–5 work remains proposed.**
 
 This document designs Telegram as a first-class Source and Channel for dsh-superagent, and
 sets the boundary for using one deployment as the maintainer of an
@@ -421,6 +421,12 @@ Design constraints for any later phase:
   `meta` already carry this contract in the core.
 - Use numeric Telegram user/chat ids for authorization; usernames, display names and group
   admin status are mutable and not authority.
+- **Bootstrap command exposure (accepted risk):** `/id` and `/start` are answered before
+  scope and Policy admission, for unlisted chats and senders, with no rate limit in v1. The
+  reply only echoes the chat, topic and sender ids the requester can already see and creates
+  no domain records; it does not reveal the token, configuration or other chats. The
+  accepted cost is that anyone whose command reaches the bot can prompt a static Bot API
+  reply; a per-chat command rate limit can be added later if abuse appears.
 - In groups, enable BotFather privacy mode so the bot receives only commands/mentions/replies
   unless a chat deliberately uses `listen: 'all'`; `otherChats: 'mentions'` keeps unknown
   groups out of Ticket creation.
