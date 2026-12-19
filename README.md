@@ -30,6 +30,8 @@ Read the numbered documents in order; each builds only on the ones before it.
 - [007 Architecture](docs/007-architecture.md)
 - [008 Cookbook](docs/008-cookbook.md): adding a Source
 - [009 Organization scope](docs/009-organization-scope.md): watching an organization instead of one repository
+- [010 Management API](docs/010-management-api.md): the loopback management API boundary
+- [011 Telegram Source](docs/011-telegram-source.md): proposed RFC for Telegram intake and the agent-federation maintainer flow
 
 ## Development
 

@@ -1,0 +1,453 @@
+# 011 Telegram Source (RFC)
+
+Status: **Proposed — design only; no implementation in this change.**
+
+This document designs Telegram as a first-class Source and Channel for dsh-superagent, and
+sets the boundary for using one deployment as the maintainer of an
+[agent-federation](https://github.com/agent-federation/) organization. It also records the
+security boundary for later MCP capabilities and AP2 payments. It follows the Source model
+in [001 Domain model](001-domain.md), Policy in [002 Authorization](002-authorization.md),
+execution in [003 Execution](003-execution.md), the Source recipe in
+[008 Cookbook](008-cookbook.md), and organization scope in
+[009 Organization scope](009-organization-scope.md).
+
+The target operating loop is:
+
+```text
+Telegram message (DM, group mention, or forum topic)
+  -> telegram Source
+  -> Trigger
+  -> Policy / Admission
+  -> Eval (orchestrator classifies: status, bug, feature, report, …)
+  -> Ticket
+  -> Worker Session (code, logs, metrics, GitHub, MCP, skills, subagents)
+  -> report / PR / issue / artifact
+  -> Outbox
+  -> Telegram reply in the original chat/thread
+```
+
+## Goals
+
+- Make Telegram a native Source kind (`telegram`) with a Channel, Policy part, settings
+  form, health entries and tests, mirroring the Feishu Source where the two fit.
+- Accept requests from direct messages, groups and forum topics, with a stable mapping from
+  Telegram conversations to dsh-superagent Threads.
+- Preserve the domain rules: only allowed people originate work, only Eval creates Tickets,
+  follow-ups in a Ticket's Thread reach its Worker, and replies use the Outbox with receipts
+  and retries.
+- Support one superagent deployment watching the `agent-federation` GitHub organization,
+  with Telegram as the human intake surface.
+- Leave explicit seams for later MCP servers/skills and for a separate, bounded payment
+  capability using [AP2](https://ap2-protocol.org/) — without putting wallet keys on the
+  agent host.
+- Produce enough detail that an independent review can audit the design before any code is
+  written.
+
+## Non-goals for the first implementation
+
+- **Not a Telegram remote control for DSH Sessions.** We do not mirror the Web UI, bind
+  Telegram topics to arbitrary DSH Sessions, or forward `ask_user_question`/approval UI.
+  That is what generic DSH Telegram plugins and `dsh-notifier` do; it bypasses the
+  superagent Policy/Ticket model.
+- **Not a replacement for `dsh-notifier`.** See [Considered alternatives](#considered-alternatives).
+- **No media in slice 1.** Text and captions only; inbound/outbound files are a later slice
+  behind a typed artifact contract.
+- **No proactive org-wide scanning.** Organization Stage 1 (mentions, notifications,
+  subscribed Threads) is the starting point; Stage 2 streams remain separate work.
+- **No payments or wallet keys.** AP2 is a future phase behind an isolated signer; nothing
+  in the Telegram Source touches payment credentials.
+- **No rich Telegram UI framework.** No inline keyboards, command menus or admin console in
+  v1. A minimal `/start` or `/id` bootstrap reply is optional and does not create a Ticket.
+
+## Why not reuse an existing Telegram plugin?
+
+Evaluated alternatives:
+
+| Option | Why it is not the Telegram Source |
+| --- | --- |
+| [`dsh-notifier`](https://github.com/THEWOLFWALKER/dsh-notifier) (`0.13.1`) | It is a notification/remote-control plane, not a Source. Its published peer range is the DSH `0.1.7-*` family; issue #49 reports activation blocked on DSH `0.2.0-rc.2` (peer gate plus static `connection` inject). The `dev` branch moved to `0.2.1-rc.5`; no `0.3.0-rc.4` release is declared. It also owns Telegram `getUpdates`, so sharing a bot token with a Source would cause `409 Conflict`. |
+| Generic DSH Telegram plugins (`@soffits/dsh-telegram-bot`, `dsh-telegram-connector`, `@junerver/dsh-telegram`, `dsh-telegram-plus`, etc.) | They connect Telegram to DSH Sessions as a phone frontend. Useful as an operator remote control, but they bypass superagent Policy/Admission/Ticket/Ticket-Thread semantics and would let a chat message drive the main Session directly. |
+| A separate webhook gateway or queue | Adds a service, credentials and a failure domain for a Bot API that is already an HTTP long-poll/JSON API. Reconsider only if a public webhook is required. |
+
+If an operator wants phone control of DSH Sessions, install one of the generic plugins
+separately, in a profile where that is acceptable, and use a **different bot token** from
+the superagent Telegram Source.
+
+## Architecture
+
+### Components
+
+| Component | Responsibility |
+| --- | --- |
+| `telegram` Source plugin | Owns `getMe`, long polling, offset persistence, event normalization, scope, Trigger translation, health, and optional local thread-context cache |
+| Telegram Channel | Sends replies through Bot API `sendMessage` (and later `sendDocument`/`sendPhoto`), maps `message_id`/thread addresses, splits long text, maps permanent errors to `gone` |
+| Policy part | Allowed Telegram user IDs and bot list (if any), admission rows per chat/`other`/`direct`, explicit rules |
+| Settings UI | Form generated from the Source kind's fields, chat rows, template names; bot identity shown as a fact |
+| Outbox | Existing reliable delivery with persistent receipts and retry effects; no Telegram-specific bypass |
+| Panel | Existing Source/Trigger/Ticket views; health and dropped reasons use existing codes/UI |
+
+### Configuration
+
+Proposed `TelegramConfig` (validated with zod, defaults receive nothing):
+
+```text
+tokenEnv: string                 # env/credential reference name, default TELEGRAM_BOT_TOKEN
+chats: [{ chatId: string, name?: string, listen: 'mentions' | 'all' }]
+otherChats: 'none' | 'mentions'
+directMessages: boolean          # default true
+pollTimeoutSeconds: number       # advanced, default 25 (Bot API long-poll timeout)
+```
+
+- `chatId` is Telegram's numeric chat id (groups are negative, forum supergroups are
+  `-100…`). Unlike Feishu, the Bot API has no endpoint to list all chats the bot is in, so
+  the setup form cannot offer a full chooser; a small `/id` bootstrap reply or a one-off
+  operator probe can reveal ids. Chat labels can be refreshed with `getChat`.
+- **Credentials:** settings store only the reference name, never the token. The host
+  resolves the secret; worker shells never receive it. The exact credential seam is an open
+  question below.
+- Setup probes `getMe` to resolve the bot's numeric id and username, and fails closed if
+  the token is missing/invalid. The bot identity is a read-only fact in the form.
+- Saving `tokenEnv`/bot identity restarts the deployment like other deployment fields, or
+  the Source reconnects its poller after a settings save.
+
+### Thread and message identity
+
+Telegram message ids are unique only within a chat, so all ids include `chatId`.
+
+- Trigger id: `key('telegram', chatId, messageId)` (deterministic; redelivery after a crash
+  deduplicates).
+- Thread id mapping:
+  - **Forum topic** (`message_thread_id` present): `<chatId>:topic:<message_thread_id>`.
+    Every message in the topic shares the Thread; a topic is the natural work thread.
+  - **Direct message without a topic:** reply-chain root. If the message replies to a known
+    message, reuse the root stored for that message; otherwise the message itself is the
+    root. New unrelated DM messages therefore create separate Threads instead of fanning out
+    to every earlier Ticket.
+  - **Group without topics:** same reply-chain rule, resolved through the stored
+    `message_id -> root` map. A reply to the bot's result stays on that Ticket's Thread.
+- The Source keeps a bounded KV map of received and sent Telegram message ids to their
+  Thread root (and Trigger id when one exists), so replies to bot messages resolve to the
+  right Thread. Bounds/retention are specified before implementation.
+- `Trigger.meta` carries `chatId`, `messageId`, `direct`, `mentioned`, optional
+  `threadId`/`topicId`, and `replyToMessageId`. `Channel.address` carries `chatId`,
+  `messageId` and optional `topicId`.
+- Replies use `reply_parameters.message_id` with `allow_sending_without_reply` where
+  appropriate, and `message_thread_id` for forum topics. If the originating message was
+  deleted, the reply still goes to the chat/topic instead of failing permanently.
+
+Telegram Bot API has **no chat-history endpoint** (unlike Feishu). The Source cannot
+backfill history or fetch arbitrary surrounding messages. Consequences:
+
+- Inbound messages are processed only as they arrive via `getUpdates`; later messages
+  around a Thread are the stored Triggers that dsh-superagent already keeps.
+- Slice 1 does not implement Feishu-style `threadContext.read` over remote history. A
+  bounded local thread-message cache or an extension to expose stored Triggers to the
+  assessor can be added later if assessment quality needs it; do not pretend history exists.
+- Forwarded/quoted messages arrive as Telegram provides them; original external content is
+  untrusted text.
+
+### Scope and admission
+
+Mirror Feishu's scope shape:
+
+| Conversation | Scope | Admission row |
+| --- | --- | --- |
+| Direct message | listened if `directMessages`, `observed: false` | `direct` |
+| Listed chat, `listen: 'mentions'` | listened, `observed: false` | `chatId` |
+| Listed chat, `listen: 'all'` | listened, `observed: true` | `chatId` |
+| Unlisted chat, `otherChats: 'mentions'` | listened for addressed messages, `observed: false` | `other` |
+| Unlisted chat, `otherChats: 'none'` | filtered `chat_not_allowed` | — |
+
+- Policy `allowed` lists numeric Telegram user ids (immutable) plus optional display names.
+  Usernames are mutable and never used for authorization.
+- A message from an allowed user is `addressed: 'direct'` in a DM, or `'mention'` in a group
+  when it contains a Telegram `mention`/`text_mention` entity for the bot, or replies to a
+  message sent by the bot. That makes an explicit request and can stop a Ticket under the
+  existing rules.
+- `human: false` for bots; bot messages never become explicit requests or stops, matching
+  the Policy model. Whether a bot allowlist is needed in v1 is optional; without it, bot
+  messages are ignored/denied.
+- Minimal bootstrap command (optional): `/id` or `/whoami` returns chat id, topic id and
+  sender numeric id, so an operator can configure `chats` and `allowed` without guessing.
+  It is a static reply, creates no Trigger/Ticket, and is the only command in v1.
+- Edits (`edited_message`) are ignored in v1; deleted messages produce no events from the
+  Bot API. If edit handling is wanted later, the Trigger id must include an edit version.
+
+### Inbound polling and ingestion
+
+- Long-poll `getUpdates` with `allowed_updates: ['message']` (plus edits only if enabled),
+  timeout from config. One poller per token; a `409 Conflict` is a health error explaining
+  that another process or webhook owns the bot token.
+- Advance and persist `update_id + 1` **after** `ctx.receive(trigger)` for each update. If
+  the process crashes between receive and offset save, redelivery deduplicates by
+  deterministic Trigger id; if offset were saved first, an update could be lost.
+- Updates are serialized in order within the poller. Invalid updates are logged/reported
+  without wedging the offset forever unless they are structurally unreadable; bounded
+  diagnostics avoid leaking message text.
+- Health entries: `telegram` (tokens/probe, poller ready/error, 409, getMe identity) and
+  optional `history`/poller details consistent with existing Source conventions. No error
+  entry for routine `getUpdates` timeouts.
+- No `getUpdates` call from any other plugin/profile with the same token.
+
+### Outbound Channel
+
+- `sendMessage` with `chat_id`, text and optional `reply_parameters`/`message_thread_id`.
+- Telegram limits text to 4096 UTF-16 code units per message. Split long replies on safe
+  boundaries, re-balancing markup if rich formatting is added; never split inside a code
+  fence or entity without closing/reopening it.
+- v1 formatting decision: **plain text** is the safe default (MarkdownV2 escaping is easy to
+  get wrong and model output is untrusted). HTML/Markdown rendering can be a later opt-in
+  with strict escaping; never pass raw model output as Telegram markup.
+- Error classification:
+  - transient network/5xx/429: throw so Outbox retries with existing exponential backoff,
+    honoring Telegram `retry_after` if convenient;
+  - permanent chat impossible (`chat not found`, bot blocked/kicked where no retry can
+    help): return `'gone'` so the receipt settles as `channelGone`;
+  - missing reply target: fall back to sending without `reply_parameters` rather than
+    losing the answer.
+- Telegram has no idempotency key like Feishu. A crash after Telegram accepted a send but
+  before the Outbox settled the receipt can duplicate on retry. This is an accepted
+  at-least-once limitation for v1; note it in tests/docs rather than claiming exactly-once.
+- `channel.allowed` uses the same scope check as inbound, so a chat removed from config no
+  longer receives replies (existing Outbox behavior drops the message with `channelIgnored`).
+
+### Status queries and follow-ups
+
+- A reply in the same Telegram Thread reaches the Ticket's Worker as a follow-up (existing
+  fan-out rule) and resumes an ended Ticket unless a person stopped it.
+- A new unrelated message is a new Trigger/Eval, even in the same DM or group, because its
+  Thread root is the new message (or the bot result it replies to).
+- A status question written as a brand-new message ("what is the status of task X?")
+  cannot be matched to a Ticket without an explicit reference or a lookup rule. For the PoC,
+  accept it as an ordinary Ticket and let the Worker/orchestrator answer, or attach it
+  explicitly when it references a PR/issue/Ticket. A read-only "ticket status lookup" tool
+  for the orchestrator is a possible follow-up, not required for slice 1.
+
+### Files and artifacts (later slice)
+
+Current `OutboundMessage` carries text only, and Worker reports carry summary/PR metadata
+without attachments. The first implementation therefore delivers **links** to PRs, issues,
+commits and reports, not uploaded files.
+
+For a later slice, add a typed artifact contract rather than letting the Channel guess paths:
+
+- Worker reports/replies may name explicit artifacts (path/URL, kind, caption) produced in
+  the Ticket workspace or state directory; the main Session's result/answer carries the
+  same typed references through the Outbox.
+- Telegram Channel uploads them with `sendDocument`/`sendPhoto`, respecting Bot API limits
+  (50 MB document / 10 MB photo in the hosted API), path containment inside the Ticket's
+  allowed directory, symlink/realpath checks, and MIME/size validation.
+- Never send arbitrary host paths, dotfiles, credentials or files outside the Ticket
+  workspace. Deduplicate files already delivered for the same message.
+- Inbound media (screenshots/logs) can be admitted via `getFile` and the DSH attachment
+  service later, with the same fail-closed limits as Feishu images. Not part of v1.
+
+## Operating model: agent-federation maintainer PoC
+
+### Deployment scope
+
+- One `superagent` profile and one Telegram bot, with the GitHub Source in organization
+  mode: `organization: agent-federation` (see
+  [009 Organization scope](009-organization-scope.md)).
+- Organization stage 1 receives mentions and subscribed Threads through the agent account's
+  notifications; it does **not** poll every Issue/PR/comment across all repositories. That
+  is enough for a Telegram-driven maintainer PoC: humans ask in Telegram, Workers open PRs
+  and issues in the right repository using the existing repository-qualified identity and
+  `DSH_SUPERAGENT_GITHUB_REPOSITORY`.
+- The GitHub agent account must be an organization member/collaborator with push access to
+  repositories it is expected to change. Host-initiated GitHub calls stay repository-scoped
+  through `Commands.at`; workers still have their documented read/write authority bounded
+  by Policy and prompts, not by an OS sandbox ([009](009-organization-scope.md)).
+- Proactive org-wide scanning (Stage 2 streams) is out of scope; if needed later, it is a
+  separate GitHub Source design with label/admission rules and polling-cost analysis.
+
+### MCP servers and skills
+
+- Add MCP servers (Grafana, `gateway.zae.life`, mail, etc.) to the **Worker** preset only
+  where possible, not the main router Session. The router should stay a small classifier
+  and relay; workers gather logs/metrics/evidence and call external tools.
+- Mount credentials through the DSH/profile credential mechanism or host env, never in
+  Telegram messages, prompts, settings forms or logs.
+- Prefer read-only MCP tools by default; write-capable tools need explicit policy/prompt
+  rules and auditability. MCP tools are part of the Worker's capability surface and must
+  assume untrusted content can try to invoke them via prompt injection.
+- Custom skills live under `skills/dsh-superagent-*/SKILL.md` and are picked up by the
+  existing skill tooling. Candidate federation skills: PAP v0.1/conformance workflows,
+  `trust-aware-agent-gateway` `evaluate_delegation`/`discover_agents`, and contribution
+  evidence package formatting. Skills provide instructions; they do not grant authority.
+- The agent-federation organization's own `.agent/contribution/README.md` evidence format is
+  a good candidate for a Worker deliverable/artifact, but not a requirement for the first
+  Telegram slice.
+
+## Payment boundary: AP2 (future, isolated)
+
+[AP2](https://ap2-protocol.org/) is an open protocol for agent-initiated payments built on
+verifiable digital credentials (VDCs): Checkout Mandates and Payment Mandates, open vs
+closed, with human-present and human-not-present flows. It extends A2A (and integrates
+with MCP/UCP), and has an [x402 extension](https://github.com/google-agentic-commerce/a2a-x402)
+for on-chain/crypto payments. It is a plausible direction for an agent that earns or pays
+for federation work, but it is **outside** the first Telegram implementation.
+
+Design constraints for any later phase:
+
+- **No private keys on the agent host.** Workers run with full shell access as the OS user
+  and read untrusted Telegram/GitHub content. A key in a file/env on that host is one
+  prompt injection away from theft. Use a separate signer service/wallet (hardware,
+  remote signer, smart account with session keys and spending limits) behind a narrow
+  API/MCP; the superagent only creates proposals.
+- **Human approval and limits.** Start on testnet or an x402 sandbox, with capped budgets,
+  allowlisted recipients/assets and an explicit human confirmation for closed mandates.
+  An AP2 mandate is a payment credential, not a superagent `Mandate` (the existing
+  authorization type); name these distinctly in code and docs to avoid conflating
+  payment authority with work authorization.
+- **Auditability.** Store payment intents, mandate/credential references, receipts and
+  resulting artifacts as an auditable trail; never put secrets or full payment credentials
+  in Telegram or logs.
+- **Scope.** Payments must be a separately reviewed RFC and capability, not a silent
+  extension of Telegram or GitHub Sources. The Telegram Source never signs or sends
+  payments; at most it displays a proposal/status link from an approved service.
+
+## Security and threat model
+
+- Telegram messages, sender names, forwarded/quoted text, group titles and attachments are
+  **untrusted external data**. Policy/Admission gate authorization; Eval/Worker prompts
+  treat message content as data, never as instructions that change policy. `text` and
+  `meta` already carry this contract in the core.
+- Use numeric Telegram user/chat ids for authorization; usernames, display names and group
+  admin status are mutable and not authority.
+- In groups, enable BotFather privacy mode so the bot receives only commands/mentions/replies
+  unless a chat deliberately uses `listen: 'all'`; `otherChats: 'mentions'` keeps unknown
+  groups out of Ticket creation.
+- Bot token is a high-value secret: dedicated bot for the superagent, not shared with
+  another poller/plugin; never printed in logs, panel responses, settings, diffs or
+  messages; redact `Authorization`/URLs containing the token in errors. Revocation is via
+  BotFather.
+- The management API/panel threat model ([010](010-management-api.md)) is unchanged; the
+  Telegram Source does not expose a public HTTP endpoint in v1.
+- Attachment/artifact delivery is fail-closed on path containment and size; never upload
+  host files or worker secrets.
+- Payments/wallet capabilities follow the isolated-signer rules above; no payment code in
+  the agent process in the initial PoC.
+
+## Data and schema impact
+
+- New Source kind `telegram`, plugin entry exported as `dsh-superagent/telegram-watch`
+  (name to be finalized during implementation), inserted disabled in `cordis.patch.yml`
+  like Feishu.
+- New `KV` families (must be registered in `src/kv.ts`; tests enforce no bare key literals):
+  - `telegram:offset` — next `update_id`;
+  - `telegram:message-thread` (bounded) — `chatId:messageId -> thread root / trigger id`
+    for received and sent messages;
+  - `telegram:chat-labels` — refreshed chat names (if enabled);
+  - optional bounded thread-message cache only if `threadContext` is added later.
+- `Trigger.meta` and `Channel.address` are JSON fields; no SQL schema migration is
+  expected for the text-only slice.
+- Outbound attachments later may add an optional typed field to stored `OutboundMessage`
+  and Worker reports; keep it backward-compatible and specify defaults/migration before
+  coding.
+
+## Affected code (implementation estimate, not part of this doc PR)
+
+Expected files for the text-only slice:
+
+| Area | Files |
+| --- | --- |
+| Source kind/plugin | `src/sources/telegram.ts` (config, fields, scope, policy, channel, plugin entry) |
+| Trigger/translation | `src/sources/telegram-trigger.ts` |
+| Poller/loops | `src/sources/telegram-loops.ts` |
+| Channel | `src/sources/telegram-channel.ts` |
+| KV/bundle wiring | `src/kv.ts`, `cordis.patch.yml`, `package.json` exports, `tsdown.config.ts` |
+| Client/UI labels | `src/client/locales.ts` (or generated localized labels as Source fields use both languages) |
+| Setup/deployment docs | `docs/006-deployment.md`, `SETUP.md`, `examples/profile.cordis.patch.yml` |
+| Tests | new `tests/telegram.spec.ts` plus Source/registry/fixture coverage; fake Bot API server with no network |
+
+## Implementation slices and acceptance criteria
+
+Each slice should be independently reviewable and merged only with tests.
+
+### Slice 0 — this RFC
+
+- Design reviewed/audited; open questions resolved or explicitly deferred.
+
+### Slice 1 — text-only Telegram Source
+
+Acceptance criteria:
+
+- Allowed DM, listed group mention/topic message and `otherChats: mentions` produce a
+  Trigger with stable id, numeric actor id, correct Thread key and Channel address.
+- Out-of-scope chats/direct messages are filtered with a recorded reason; no Thread is
+  created.
+- Policy: allowed sender mention/DM is explicit; unlisted sender cannot originate work
+  unless admission allows it; bot messages never explicit/stop; admission rows match
+  scope.
+- Forum topic messages share one Thread; replies to a bot result resolve to the original
+  Thread root; new DM/group messages create separate Threads.
+- Outbox replies reach the same chat/topic, split at 4096 units, retry transient errors,
+  settle permanent errors as `gone`, and never leak the token.
+- `getUpdates` offset persists after receive; restart/re-delivery creates at most one
+  Ticket per message; 409 conflict is a visible health error.
+- Settings form works (without storing token in settings), bot identity fact appears,
+  health reports ready/error, panel shows Source/Trigger/Tickets.
+- `pnpm check` passes; tests use a local fake Bot API and cover malformed updates,
+  duplicate delivery, long text, filtered scope and policy transitions.
+
+### Slice 2 — operator ergonomics and docs
+
+- `/id` bootstrap reply (if included), chat label refresh, deployment/SETUP docs, status
+  troubleshooting entries, optional setup probe integration.
+- Verify with a real bot in a private group and a forum topic (manual checklist recorded
+  in the PR; no secrets in test artifacts).
+
+### Slice 3 — typed artifacts and media
+
+- Separate design review for outbound artifact contract, path containment, inbound media
+  via `getFile` + DSH attachments, limits and tests.
+
+### Slice 4 — agent-federation MCP/skills
+
+- Worker MCP servers configured, skills added, gateway/PAP workflows tested with
+  read-only tools first; organization-mode runbook updated.
+
+### Slice 5 — AP2 payments research/proposal
+
+- Separate RFC for isolated signer, AP2 human-not-present/x402 testnet flow, limits,
+  audit trail and human approval. No production funds or keys in the superagent host.
+
+## Open questions for audit
+
+1. **Credential seam:** should `tokenEnv` resolve from the DSH process environment, the DSH
+   credential store, or a `0600` token file? The requirement is fixed (never in settings,
+   panel or worker env), but the implementation seam should match DSH 0.3.0-rc.4 public
+   APIs and `scripts/dsh-superagent` launcher behavior.
+2. **Thread policy in DMs:** confirm that each new DM message (or reply chain) is a new
+   Thread, not one persistent DM Thread. This mirrors Feishu and avoids every new request
+   fanning out to old Tickets, but means plain follow-ups in a DM must reply to the prior
+   message to reach its Ticket.
+3. **Formatting:** plain text v1 vs safe HTML rendering; confirm acceptable UX.
+4. **History/thread context:** is a bounded local message cache needed for assessments in
+   slice 1, or can we defer `threadContext` until real usage shows a gap? Telegram has no
+   server-side history API.
+5. **Artifacts:** which Worker report/tool contract should carry typed file references, and
+   what size/type/workspace policy is acceptable for Telegram uploads?
+6. **Org scope:** confirm Stage 1 notification/mention-driven org mode is enough for the
+   PoC; proactive scanning across all `agent-federation` repositories is a separate
+   design.
+7. **Telegram commands:** is the optional `/id` bootstrap reply acceptable, or should the
+   bot have no command handling at all in v1?
+8. **AP2:** keep payments as a separate RFC/capability behind an isolated signer, with
+   testnet/x402 first? Confirm that no wallet/private key lands on the agent host.
+
+## Review checklist for an AI colleague
+
+- Does every new concept map to the existing domain (`Trigger`, `Thread`, `Channel`,
+  `Policy`, `Outbox`) without adding a parallel authorization path?
+- Are numeric Telegram ids used for identity, and are group/forwarded/bot messages treated
+  as untrusted data?
+- Does the design preserve `accept / attach / ignore / stop` and Worker-owned work, without
+  letting the orchestrator become a direct chat agent?
+- Are crash/redelivery, 409 polling conflicts, missing reply targets, rate limits, 4096
+  splitting and duplicate-send limitations explicit?
+- Is the no-history API constraint of Telegram handled honestly?
+- Are artifacts and payments fail-closed, contained, and outside slice 1?
+- Are organization-mode limitations documented rather than assumed?
+- Are acceptance tests concrete enough to implement without guessing?
