@@ -973,9 +973,6 @@ function assertQualifiedTriggerIds(store: Store): void {
     const legacyId = triggerIdOf(trigger, 'legacy', parsed, trigger.threads[0]!.id)
     if (legacyId && String(row.id) === legacyId) throw new Error(`trigger ${String(row.id)} still carries its legacy-format id`)
   }
-  // The watermark is the instant this migration committed: notification reads never reach past it, so a rewind below the
-  // upgrade cannot re-read references in their legacy identity (docs/009).
-  store.set(KV.migration.watermark, new Date().toISOString())
 }
 /**
  * Qualifies every legacy bare-number GitHub thread reference (`github:12`) with its repository (`github:owner/name#12`):
@@ -999,4 +996,7 @@ export function migrateTo12(store: Store): void {
   qualifyOutbox(store, provenance.resolved)
   rekeyCursors(store, provenance.resolved)
   assertNothingLegacy(store, provenance.renumbered)
+  // The watermark is the instant this migration committed: notification reads never reach past it, so a rewind below the
+  // upgrade cannot re-read references in their legacy identity (docs/009).
+  store.set(KV.migration.watermark, new Date().toISOString())
 }

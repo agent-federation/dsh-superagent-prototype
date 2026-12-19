@@ -336,12 +336,13 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
  * so the onboarding smoke and restart gaps need no rewind (ownima-workspace#16). */
 const BOOT_CATCH_UP_MS = 60 * 60_000
 /** Resolves the effective notification cursor: the stored one, clamped to the migration watermark (a rewind below the
- * upgrade cannot re-read references in their legacy identity), or a bounded catch-up seed on a fresh cursor. */
+ * upgrade cannot re-read references in their legacy identity), or a bounded catch-up seed on a fresh cursor. The window is
+ * measured from the round's own start, so the catch-up stays deterministic within the round's timeline. */
 function notificationSince(state: StoreLike, round: Round): string {
   const watermark = state.get(KV.migration.watermark)
   const floor = watermark ? Date.parse(watermark) : 0
   const stored = state.get(KV.github.since)
-  const candidate = stored ?? new Date(Math.max(Date.now() - BOOT_CATCH_UP_MS, floor)).toISOString()
+  const candidate = stored ?? new Date(Math.max(Date.parse(round.started) - BOOT_CATCH_UP_MS, floor)).toISOString()
   const clamped = floor && Date.parse(candidate) < floor ? watermark! : candidate
   state.set(KV.github.since, clamped)
   return clamped
