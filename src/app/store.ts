@@ -83,6 +83,8 @@ export class Store implements Repositories {
             CREATE INDEX IF NOT EXISTS trigger_at ON trigger(at);
             CREATE INDEX IF NOT EXISTS trigger_thread_at ON trigger_thread(thread, at);
             CREATE INDEX IF NOT EXISTS decision_thread ON decision(thread);
+            CREATE INDEX IF NOT EXISTS decision_export_at_id ON decision(json_extract(value, '$.at'), id);
+            CREATE INDEX IF NOT EXISTS disposition_export_at_id ON disposition(json_extract(value, '$.at'), id);
             CREATE INDEX IF NOT EXISTS effect_due ON effect(kind, due, seq);
           `)
           this.addColumns()

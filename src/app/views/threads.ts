@@ -1,8 +1,9 @@
 /** Thread list, timeline detail, cross-entity search, and decision list views. */
-import { threadKey, type Thread, type Ticket, type Trigger } from '../../core/index.ts'
+import { threadKey, type Decision, type Thread, type Ticket, type Trigger, type TriggerDisposition } from '../../core/index.ts'
 import type { ThreadFilter } from '../api.ts'
 import type { TextCache } from '../cache.ts'
-import { awaitingEval, channelLink, dayAgo, decisionView, newestFirst, page, snapshot, threadSummary, threadTitle, ticketLine,
+import type { Store } from '../store.ts'
+import { awaitingEval, channelLink, dayAgo, decisionOutcome, decisionView, newestFirst, page, snapshot, threadSummary, threadTitle, ticketLine,
   ticketSummary, triggerView, type ViewHost } from './records.ts'
 import { attribute } from './text.ts'
 
@@ -93,3 +94,48 @@ export function decisionList(host: ViewHost, kinds: string[], offset: number, li
   return { items: items.map(decision => decisionView(view, decision)), next_offset: more ? offset + limit : null }
 }
 export type DecisionListView = ReturnType<typeof decisionList>
+const triggerReference = (trigger: Trigger) => ({
+  id: trigger.id, source: trigger.source, at: trigger.at, actor: trigger.actor, human: trigger.human, text: trigger.text,
+  ...trigger.url ? { url: trigger.url } : {}, threads: trigger.threads.map(threadKey),
+})
+/**
+ * The trust trail as JSON Lines records, oldest first: one Decision or Trigger disposition per record whose `at`
+ * falls in the optional inclusive time range. Decisions carry their trigger text references, actor, strength, policy
+ * version, and outcome; dispositions carry their trigger reference, actor, and the outcome and policy of any linked Decision.
+ */
+export function decisionExport(store: Pick<Store, 'read' | 'triggers' | 'decisions'>, range: { since?: string; until?: string }) {
+  const { read, triggers, decisions } = store
+  function* records(): Generator<Record<string, unknown>> {
+    for (const entry of read.exportEntries(range)) {
+      if (entry.record === 'decision') {
+        const decision = JSON.parse(entry.value) as Decision
+        const stored = decision.triggerIds.map(id => ({ id, trigger: triggers.get(id) }))
+        const references = stored.map(({ id, trigger }) => trigger ? triggerReference(trigger) : { id })
+        const first = stored.find(item => item.trigger)?.trigger
+        yield {
+          type: 'decision', id: decision.id, evalId: decision.evalId, at: decision.at, thread: decision.threadKey,
+          kind: decision.kind, outcome: decisionOutcome(decision), strength: decision.strength, policyVersion: decision.policyVersion,
+          actor: decision.mandate?.actor ?? first?.actor ?? { source: decision.threadKey.split(':')[0] ?? '', id: '' },
+          triggerIds: decision.triggerIds, triggers: references, reason: decision.reason,
+          ...decision.ticketId ? { ticketId: decision.ticketId } : {},
+          ...decision.mandate ? { mandate: decision.mandate } : {},
+          ...decision.audit ? { audit: decision.audit } : {},
+          ...decision.dismissed ? { dismissed: true } : {},
+        }
+        continue
+      }
+      const disposition = JSON.parse(entry.value) as TriggerDisposition
+      const trigger = triggers.get(entry.id)
+      const decision = disposition.decisionId ? decisions.get(disposition.decisionId) : undefined
+      const outcome = decision ? decisionOutcome(decision) : disposition.filtered ? 'filtered' : undefined
+      yield {
+        ...disposition,
+        type: 'disposition', triggerId: entry.id,
+        ...trigger ? { actor: trigger.actor, trigger: triggerReference(trigger) } : {},
+        ...outcome ? { outcome } : {},
+        ...decision ? { strength: decision.strength, policyVersion: decision.policyVersion } : {},
+      }
+    }
+  }
+  return records()
+}

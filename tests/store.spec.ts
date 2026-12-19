@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Store, SCHEMA_VERSION } from '../src/app/store.ts'
+import { exportEntrySql } from '../src/app/store-read.ts'
 import { MemoryRepositories, key, type Assignment, type Decision, type Repositories, type Thread, type Ticket } from '../src/core/index.ts'
 import { threadFacts } from '../src/app/views/records.ts'
 import { KV } from '../src/kv.ts'
@@ -263,4 +264,60 @@ it('reads `%` and `_` in a key prefix and a search query as written, not as patt
   for (const [id, text] of [['p', 'grew 50% today'], ['q', 'grew 500 today'], ['r', 'see a_b'], ['s', 'see axb']]) store.triggers.save(said(id!, text!))
   expect([store.read.search('50%').map(item => item.id), store.read.search('a_b').map(item => item.id)]).toEqual([['p'], ['r']])
   store.close()
+})
+
+it('exports decisions and dispositions through ordered index scans without a temporary sort', () => {
+  const store = new Store(join(directory, 'orchestrator.sqlite'))
+  const decision = (id: string, at: string): Decision => ({ id, evalId: 'e', threadKey: 'github:acme/widgets#1', triggerIds: [], policyVersion: 'v',
+    at, kind: 'ignore', reason: [], strength: 'inferred' })
+  for (const [id, at] of [['d-old', '2026-08-01T00:00:00.000Z'], ['d-b', '2026-09-10T00:00:00.000Z'], ['d-a', '2026-09-10T00:00:00.000Z'],
+    ['d-new', '2026-10-01T00:00:00.000Z']] as const) store.decisions.save(decision(id, at))
+  for (const [id, at] of [['p-old', '2026-08-01T00:00:00.000Z'], ['p-a', '2026-09-10T00:00:00.000Z'], ['p-z', '2026-09-11T00:00:00.000Z']] as const)
+    store.triggers.saveDisposition(id, { fanout: [], at })
+  const range = { since: '2026-09-10T00:00:00.000Z', until: '2026-09-11T00:00:00.000Z' }
+  // Both queries used by the export must seek their expression index for the range and order, never a temporary B-tree.
+  for (const table of ['decision', 'disposition'] as const) {
+    for (const bounds of [range, {}]) {
+      const { sql, params } = exportEntrySql(table, bounds)
+      const plan = store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map(row => String(row.detail)).join('\n')
+      expect(plan, `${table} ${JSON.stringify(bounds)}`).toContain(`USING INDEX ${table}_export_at_id`)
+      expect(plan, `${table} ${JSON.stringify(bounds)}`).not.toContain('TEMP B-TREE')
+    }
+  }
+  const label = (row: { at: string; record: string; id: string }) => `${row.at} ${row.record} ${row.id}`
+  expect([...store.read.exportEntries(range)].map(label)).toEqual([
+    '2026-09-10T00:00:00.000Z decision d-a',
+    '2026-09-10T00:00:00.000Z decision d-b',
+    '2026-09-10T00:00:00.000Z disposition p-a',
+    '2026-09-11T00:00:00.000Z disposition p-z',
+  ])
+  expect([...store.read.exportEntries({})].map(label)).toEqual([
+    '2026-08-01T00:00:00.000Z decision d-old',
+    '2026-08-01T00:00:00.000Z disposition p-old',
+    '2026-09-10T00:00:00.000Z decision d-a',
+    '2026-09-10T00:00:00.000Z decision d-b',
+    '2026-09-10T00:00:00.000Z disposition p-a',
+    '2026-09-11T00:00:00.000Z disposition p-z',
+    '2026-10-01T00:00:00.000Z decision d-new',
+  ])
+  store.close()
+})
+
+it('adds the decision export expression indexes to an existing database when it opens', () => {
+  const path = join(directory, 'orchestrator.sqlite')
+  const first = new Store(path)
+  first.decisions.save({ id: 'd1', evalId: 'e', threadKey: 'github:acme/widgets#1', triggerIds: [], policyVersion: 'v',
+    at: '2026-09-10T00:00:00.000Z', kind: 'ignore', reason: [], strength: 'inferred' })
+  first.close()
+  const raw = new DatabaseSync(path)
+  raw.exec('DROP INDEX decision_export_at_id; DROP INDEX disposition_export_at_id;')
+  expect(raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%_export_at_id'").all()).toEqual([])
+  raw.close()
+  const reopened = new Store(path)
+  expect(reopened.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%_export_at_id' ORDER BY name").all().map(row => String(row.name)))
+    .toEqual(['decision_export_at_id', 'disposition_export_at_id'])
+  const { sql, params } = exportEntrySql('decision', {})
+  expect(reopened.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map(row => String(row.detail)).join('\n'))
+    .toContain('USING INDEX decision_export_at_id')
+  reopened.close()
 })

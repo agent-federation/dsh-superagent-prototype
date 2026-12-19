@@ -1,26 +1,47 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Writable } from 'node:stream'
 import { expect, it } from 'vitest'
 import { z } from 'zod'
 import { registerHttp } from '../src/app/http.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
 import type { HttpHost } from '../src/app/http.ts'
+import { Store } from '../src/app/store.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
-/** Mount management HTTP routes on a fake web server and return a request helper that includes default panel headers. */
-function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
+/** Mount management HTTP routes on a fake web server and return a request helper that records status, headers and written chunks. */
+function mount(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
   let handler: Handler = async () => {}
   const ctx = { webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
   registerHttp(ctx as never, { ready: Promise.resolve(), ...runtime } as unknown as HttpHost)
   return async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
-    let status = 0, text = ''
-    const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
+    let status = 0, sentHeaders: Record<string, string> = {}
+    const chunks: string[] = []
+    const chunksIn = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
     const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([,
       value]) => value !== undefined))
-    const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
-    await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+    const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunksIn } }
+    const res = Object.assign(new Writable({
+      write(chunk: string | Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+        chunks.push(String(chunk)); callback()
+      },
+    }), {
+      writeHead: (code: number, headers: Record<string, string> = {}) => { status = code; sentHeaders = headers },
+    })
+    await handler(req, res)
+    return { status, headers: sentHeaders, chunks, text: chunks.join('') }
+  }
+}
+/** Return a request helper that also parses the JSON response body for ordinary routes. */
+function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
+  const send = mount(runtime, host)
+  return async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
+    const { status, text } = await send(method, path, body, headers)
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
 }
@@ -99,4 +120,60 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
   expect(await call('PUT', 'settings/executor', { value, revision: 0 })).toEqual({ status: 400,
     body: { error: `Request exceeds ${128 * 1024} bytes` } })
   expect(saves).toEqual([])
+})
+
+it('streams the decision log as JSON Lines within the requested inclusive date range', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-export-'))
+  const store = new Store(join(directory, 'orchestrator.sqlite'))
+  try {
+    const alice = { source: 'github', id: 'alice' }
+    const trigger = (id: string, at: string, text: string) => ({ id, source: 'github', threads: [{ source: 'github', id: `acme/widgets#${id}` }],
+      actor: alice, human: true, at, text, url: `https://github.com/acme/widgets/issues/${id}`, meta: {} })
+    store.triggers.save(trigger('old', '2026-08-01T00:00:00.000Z', 'old request'))
+    store.triggers.saveDisposition('old', { filtered: { code: 'not_a_member' }, fanout: [], at: '2026-08-01T00:00:01.000Z' })
+    store.triggers.save(trigger('mid', '2026-09-10T00:00:00.000Z', 'fix the header'))
+    store.triggers.saveDisposition('mid', { decisionId: 'd-mid', evalId: 'e-mid', fanout: ['t1'], at: '2026-09-10T00:00:01.000Z' })
+    store.decisions.save({ id: 'd-mid', evalId: 'e-mid', threadKey: 'github:acme/widgets#mid', triggerIds: ['mid'], policyVersion: 'p1',
+      at: '2026-09-10T00:01:00.000Z', kind: 'accept', reason: [{ code: 'said', values: { text: 'please' } }], strength: 'explicit',
+      ticketId: 't1', mandate: { strength: 'explicit', policyVersion: 'p1', basis: { via: 'addressed', addressed: 'mention' }, actor: alice,
+        scope: 'Fix the header' } })
+    store.triggers.save(trigger('new', '2026-10-20T00:00:00.000Z', 'later request'))
+    store.decisions.save({ id: 'd-new', evalId: 'e-new', threadKey: 'github:acme/widgets#new', triggerIds: ['new'], policyVersion: 'p2',
+      at: '2026-10-20T00:01:00.000Z', kind: 'ignore', reason: [{ code: 'noRuleMatched' }], strength: 'inferred' })
+    const send = mount({ store })
+    const range = await send('GET', 'decisions/export?since=2026-09-01T00:00:00.000Z&until=2026-10-01T00:00:00.000Z')
+    expect(range.status).toBe(200)
+    expect(range.headers).toMatchObject({ 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store' })
+    expect(range.chunks).toHaveLength(2)
+    expect(range.chunks.every(chunk => chunk.endsWith('\n'))).toBe(true)
+    expect(range.text.endsWith('\n')).toBe(true)
+    expect(range.text).not.toContain('old request')
+    expect(range.text).not.toContain('later request')
+    expect(range.text.trimEnd().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)).toEqual([
+      expect.objectContaining({ type: 'disposition', at: '2026-09-10T00:00:01.000Z', triggerId: 'mid', actor: alice, outcome: 'accept',
+        strength: 'explicit', policyVersion: 'p1', decisionId: 'd-mid', fanout: ['t1'],
+        trigger: expect.objectContaining({ id: 'mid', text: 'fix the header', url: 'https://github.com/acme/widgets/issues/mid' }) }),
+      expect.objectContaining({ type: 'decision', id: 'd-mid', at: '2026-09-10T00:01:00.000Z', outcome: 'accept', strength: 'explicit',
+        policyVersion: 'p1', actor: alice, triggerIds: ['mid'], triggers: [expect.objectContaining({ id: 'mid', text: 'fix the header' })],
+        ticketId: 't1' }),
+    ])
+    // Bounds are inclusive, and an empty range yields an empty stream.
+    const edge = await send('GET', 'decisions/export?since=2026-09-10T00:01:00.000Z&until=2026-09-10T00:01:00.000Z')
+    expect(edge.status).toBe(200)
+    expect(edge.text.trimEnd().split('\n').map(line => (JSON.parse(line) as { id?: string }).id)).toEqual(['d-mid'])
+    expect((await send('GET', 'decisions/export?since=2027-01-01T00:00:00Z')).text).toBe('')
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }) }
+})
+
+it('requires the panel origin for the decision log export and rejects an invalid date bound', async () => {
+  let reads = 0
+  const send = mount({ store: { read: { exportEntries: () => { reads++; return [] } } } })
+  const denied = await send('GET', 'decisions/export', undefined, { 'x-orchestrator-request': undefined })
+  expect(denied.status).toBe(403)
+  expect(JSON.parse(denied.text)).toEqual({ error: 'Same-origin management request required' })
+  expect(reads).toBe(0)
+  const bad = await send('GET', 'decisions/export?since=not-a-date')
+  expect(bad.status).toBe(400)
+  expect(JSON.parse(bad.text)).toEqual({ error: 'since must be an ISO 8601 timestamp' })
+  expect(reads).toBe(0)
 })

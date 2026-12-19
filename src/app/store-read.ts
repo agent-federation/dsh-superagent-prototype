@@ -3,6 +3,20 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import type { Decision, Thread, Trigger } from '../core/index.ts'
 import type { Dropped, Receipt, TimelinePlace } from './store.ts'
 
+/**
+ * Ordered scan of one export table for the inclusive optional time range. The expression index on
+ * `(json_extract(value, '$.at'), id)` serves both the range filter and the order, so the scan needs no temporary sort.
+ */
+export function exportEntrySql(table: 'decision' | 'disposition', range: { since?: string; until?: string }): { sql: string; params: SQLInputValue[] } {
+  const conditions: string[] = []
+  const params: SQLInputValue[] = []
+  if (range.since) { conditions.push("json_extract(d.value, '$.at') >= ?"); params.push(range.since) }
+  if (range.until) { conditions.push("json_extract(d.value, '$.at') <= ?"); params.push(range.until) }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+  return { params, sql: `SELECT '${table}' AS record, d.id AS id, json_extract(d.value, '$.at') AS at, d.value AS value
+    FROM ${table} d ${where} ORDER BY json_extract(d.value, '$.at'), d.id` }
+}
+
 export function storeReads(db: DatabaseSync) {
   const values = <T>(sql: string, ...parameters: SQLInputValue[]): T[] => db.prepare(sql).all(...parameters).map(row => JSON.parse(String(row.value)) as T)
   return {
@@ -63,6 +77,41 @@ export function storeReads(db: DatabaseSync) {
     const rows = db.prepare(`SELECT d.value FROM decision d ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY d.rowid DESC LIMIT ? OFFSET ?`)
       .all(...options.kinds, ...(options.since ? [options.since] : []), limit + 1, offset)
     return { items: rows.slice(0, limit).map(row => JSON.parse(String(row.value)) as Decision), more: rows.length > limit }
+  },
+  /**
+   * Decisions and Trigger dispositions whose `at` falls in the optional inclusive time range, oldest first,
+   * as rows for the JSONL decision log export. Each table is scanned in order through its expression index and the
+   * two cursors merge in memory, so the export neither buffers a full result nor sorts in SQLite.
+   */
+  exportEntries: (range: { since?: string; until?: string }): Iterable<{ record: 'decision' | 'disposition'; id: string; at: string; value: string }> => {
+    type Entry = { record: 'decision' | 'disposition'; id: string; at: string; value: string }
+    const rows = (table: 'decision' | 'disposition') => {
+      const { sql, params } = exportEntrySql(table, range)
+      const statement = db.prepare(sql)
+      return (function* (): Generator<Entry> {
+        for (const row of statement.iterate(...params))
+          yield { record: table, id: String(row.id), at: String(row.at ?? ''), value: String(row.value) }
+      })()
+    }
+    return (function* (): Generator<Entry> {
+      const decisionRows = rows('decision')[Symbol.iterator]()
+      const dispositionRows = rows('disposition')[Symbol.iterator]()
+      let decision = decisionRows.next()
+      let disposition = dispositionRows.next()
+      const before = (a: Entry, b: Entry) => a.at !== b.at ? a.at < b.at
+        : a.record !== b.record ? a.record < b.record : a.id <= b.id
+      while (!decision.done || !disposition.done) {
+        const a = decision.done ? undefined : decision.value
+        const b = disposition.done ? undefined : disposition.value
+        if (b === undefined || (a !== undefined && before(a, b))) {
+          yield a!
+          decision = decisionRows.next()
+        } else {
+          yield b!
+          disposition = dispositionRows.next()
+        }
+      }
+    })()
   },
   /** Newest decisions of the given kinds, for surfaces that must surface rare outcomes among many ignores. */
   decisionsOfKinds: (kinds: string[], limit = 30): Decision[] => db.prepare(`SELECT value FROM decision WHERE json_extract(value, '$.kind') IN (${kinds.map(() => '?').join(',')}) ORDER BY rowid DESC LIMIT ?`).all(...kinds, limit).map(row => JSON.parse(String(row.value)) as Decision),
