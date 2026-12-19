@@ -375,6 +375,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
+| `src/sources/telegram.ts` | The Telegram kind and plugin entry, exported as `./telegram-watch`, with its Policy part and settings form |
+| `src/sources/telegram-config.ts` | Telegram Source configuration schema, shared bot identity type and id rules |
+| `src/sources/telegram-api.ts` | Minimal Telegram Bot API client: getMe/getUpdates/sendMessage/getChat, error classification and token redaction |
+| `src/sources/telegram-trigger.ts` | Telegram messages as Triggers, mention/reply/topic Thread resolution and string id Channel addresses |
+| `src/sources/telegram-channel.ts` | The Telegram Channel: conservative UTF-16 text splitting, Bot API sends, sent-message Thread capture and `sent`/`gone` classification |
+| `src/sources/telegram-loops.ts` | The Telegram poller: getUpdates offset rules, update ingestion, credential resolution, health and bounded message-thread retention |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
@@ -398,7 +404,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
-`src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
+`src/sources/github.ts`, `src/sources/feishu.ts` and `src/sources/telegram.ts` are also the entries of the three Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./feishu-watch` and `./telegram-watch`. The bundle's `cordis.patch.yml` inserts the four plugins, with Feishu and Telegram disabled.
 
 ## Tests
 
@@ -409,6 +415,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, health |
+| `tests/telegram.spec.ts` | The Telegram Source: trigger/thread mapping, scope and Policy, credential seam, Channel sends/splitting, offset and malformed-update rules, thread-map retention, polling health and plugin registration |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |

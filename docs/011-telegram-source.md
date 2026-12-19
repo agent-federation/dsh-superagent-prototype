@@ -1,6 +1,6 @@
 # 011 Telegram Source (RFC)
 
-Status: **Proposed — design only; no implementation in this change.**
+Status: **Proposed design; Slice 1 (text-only Telegram Source) is implemented in this repository pending review. Slices 2–5 remain proposed.**
 
 This document designs Telegram as a first-class Source and Channel for dsh-superagent, and
 sets the boundary for using one deployment as the maintainer of an
