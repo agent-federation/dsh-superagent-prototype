@@ -1,6 +1,7 @@
 /** Per-instance management capability token: atomic `0600` creation in the state directory, cached reads and constant-time verification. */
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, mkdirSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs'
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs'
+import type { Stats } from 'node:fs'
 import { join } from 'node:path'
 
 export const MANAGEMENT_TOKEN_FILE = 'management-token'
@@ -36,10 +37,23 @@ export class ManagementToken {
     this.path = join(stateDir, MANAGEMENT_TOKEN_FILE)
   }
 
+  /** Reject a state directory that is not this user's private `0700` directory; never repair an existing directory silently. */
+  private validateStateDir(): void {
+    let stats: Stats
+    try { stats = lstatSync(this.stateDir) }
+    catch (error) { throw new ManagementTokenError(`Cannot read state directory ${this.stateDir}: ${reason(error)}`) }
+    if (!stats.isDirectory()) throw new ManagementTokenError(`State directory ${this.stateDir} is not a directory`)
+    if (typeof process.getuid === 'function' && stats.uid !== process.getuid()) {
+      throw new ManagementTokenError(`State directory ${this.stateDir} is not owned by this user`)
+    }
+    if ((stats.mode & 0o077) !== 0) throw new ManagementTokenError(`State directory ${this.stateDir} has insecure permissions`)
+  }
+
   /** Create the token with `O_CREAT|O_EXCL` and mode `0600` when absent, or validate the existing file without overwriting it. */
   initialize(): void {
     try { mkdirSync(this.stateDir, { recursive: true, mode: 0o700 }) }
     catch (error) { throw new ManagementTokenError(`Cannot create management token at ${this.path}: ${reason(error)}`) }
+    this.validateStateDir()
     const token = randomBytes(TOKEN_BYTES).toString('base64url')
     let created = false
     let fd: number | undefined
@@ -73,6 +87,7 @@ export class ManagementToken {
 
   /** Read and validate the current token; returns the cached value while the file's stat identity matches the cache. */
   read(): string {
+    this.validateStateDir()
     let fd: number
     try { fd = openSync(this.path, constants.O_RDONLY | constants.O_NOFOLLOW) }
     catch (error) {

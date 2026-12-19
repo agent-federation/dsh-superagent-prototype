@@ -195,6 +195,10 @@ it('creates the management token atomically with mode 0600, never overwrites it,
     writeFileSync(file, 'not-a-token', { mode: 0o600 })
     chmodSync(file, 0o600)
     expect(() => new ManagementToken(directory).initialize()).toThrow(/malformed/i)
+    // A 43-character value that is not canonical base64url of 32 bytes is malformed too.
+    writeFileSync(file, `${'A'.repeat(42)}B`, { mode: 0o600 })
+    chmodSync(file, 0o600)
+    expect(() => new ManagementToken(directory).initialize()).toThrow(/malformed/i)
     // Group- or world-readable token files are refused.
     writeFileSync(file, value, { mode: 0o600 })
     chmodSync(file, 0o644)
@@ -204,6 +208,12 @@ it('creates the management token atomically with mode 0600, never overwrites it,
     const uid = vi.spyOn(process, 'getuid').mockReturnValue(process.getuid!() + 1)
     try { expect(() => new ManagementToken(directory).initialize()).toThrow(/not owned by this user/i) }
     finally { uid.mockRestore() }
+    // A pre-existing state directory with group/other permission bits fails closed rather than being trusted implicitly.
+    for (const mode of [0o755, 0o770]) {
+      chmodSync(directory, mode)
+      expect(() => new ManagementToken(directory).initialize()).toThrow(/State directory .* has insecure permissions/i)
+      chmodSync(directory, 0o700)
+    }
   } finally { rmSync(directory, { recursive: true, force: true }) }
 })
 

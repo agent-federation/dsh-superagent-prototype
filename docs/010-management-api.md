@@ -17,6 +17,9 @@ HTTP method, before route dispatch:
   `Authorization: Bearer <token>`. A missing or wrong token receives the same generic `401` body,
   without route details. The comparison checks the lengths first and then uses
   `timingSafeEqual`.
+- The state directory must be a private directory owned by the process user. An existing
+  directory with group or other permission bits (for example `0755` or `0770`) is not repaired
+  or trusted: it fails startup and requests.
 - Unreadable, malformed or insecurely permissioned token state (`mode & 0o077 != 0`, owner not the
   process user) is a startup or request failure. The plugin never falls back to the
   origin-only admission model.
@@ -45,6 +48,15 @@ state, cannot invoke state-changing operations (settings, prompts, policy, execu
 controls), and cannot obtain the token from `/orchestrator/capability` without the panel's
 DSH Browser Peer session. Forging the loopback `Host`, `Origin` and `x-orchestrator-request`
 headers no longer reaches a management operation.
+
+## Deployment gate
+
+Unit tests assert the capability route's `auth: 'required'` registration and the token checks, but
+they do not exercise a live DSH Browser Peer admission. Before relying on this boundary in
+deployment, verify against a live DSH 0.3.0 Web Server that an unauthenticated peer cannot obtain
+the token from `GET /orchestrator/capability`, that an authenticated panel Browser Peer can load
+the panel and its management calls, and that `scripts/dsh-superagent status` reports the instance
+ready. Keep this gate open until such an integration test or live smoke test is recorded.
 
 ## What is explicitly not protected
 

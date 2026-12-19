@@ -7,6 +7,8 @@ and 3 when it runs and waits for setup. A restart fixes neither 2 nor 3: they ne
 """
 
 import argparse
+import base64
+import binascii
 import fcntl
 import json
 import os
@@ -27,6 +29,17 @@ ARTIFACTS = ROOT / '.artifacts'
 CONTROL = ARTIFACTS / 'control'
 KEEP_LOGS = 20
 TOKEN_PATTERN = re.compile(r'[A-Za-z0-9_-]{43}')
+
+
+def valid_token(value):
+    """Match the plugin's token validation: canonical base64url of exactly 32 bytes."""
+    if not TOKEN_PATTERN.fullmatch(value):
+        return False
+    try:
+        raw = base64.urlsafe_b64decode(value + '=')
+    except (ValueError, binascii.Error):
+        return False
+    return len(raw) == 32 and base64.urlsafe_b64encode(raw).rstrip(b'=').decode('ascii') == value
 
 
 def control(profile):
@@ -141,7 +154,7 @@ def read_token(state_dir):
         value = path.read_text(encoding='utf-8')
     except OSError as error:
         raise RuntimeError(f'Cannot read management token {path}: {error}') from None
-    if not TOKEN_PATTERN.fullmatch(value):
+    if not valid_token(value):
         raise RuntimeError(f'Management token {path} is malformed')
     return value
 

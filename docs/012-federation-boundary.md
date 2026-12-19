@@ -104,6 +104,8 @@ The panel obtains the token from `GET /orchestrator/capability`, registered with
 
 An unauthenticated local process, including another local user that can reach loopback but cannot read the `0700` state directory, can no longer reach any management read or state-changing route, and cannot obtain the token from the capability route without the panel's DSH Browser Peer session. Same-UID processes (including Workers) and `root` remain out of scope: they can read the state directory and token directly. The panel-only settings guards still rely on which caller path invokes `Settings.save`, not on operator identity. Explicit operator identity, an audit trail of management actions, and any remote management exposure remain prerequisites before broader federation claims ([`docs/010`](010-management-api.md)).
 
+**Deployment gate:** unit tests assert the route's `auth: 'required'` registration and the token and state-directory checks, not live DSH Browser Peer admission. Before relying on this boundary in deployment, verify against a live DSH 0.3.0 Web Server that an unauthenticated peer cannot obtain the bootstrap token and an authenticated Browser Peer can load the panel and management calls ([`docs/010`](010-management-api.md)).
+
 ## 5. Telegram Source status
 
 ### 5.1 Implemented: Slice 1 (text-only Telegram Source)

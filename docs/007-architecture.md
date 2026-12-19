@@ -344,7 +344,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/tools/main.ts` | The main Session's tools |
 | `src/app/tools/executor.ts` | An Executor Session's tools |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the capability-token gate before dispatch, same-origin and loopback checks, request limits, one status per kind of failure, the streamed JSON Lines decision log export, and the Peer-authenticated `/orchestrator/capability` bootstrap route |
-| `src/app/token.ts` | `ManagementToken`: the `<stateDir>/management-token` capability secret, atomic `0600` creation at plugin init, cached per-request reads, constant-time verification and fail-closed handling of malformed or insecure token state |
+| `src/app/token.ts` | `ManagementToken`: the `<stateDir>/management-token` capability secret, atomic `0600` creation at plugin init, cached per-request reads, constant-time verification, state-directory permission validation and fail-closed handling of malformed or insecure token state |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
 | `src/app/views/records.ts` | The rows the views share: Triggers, Tickets, Threads, Decisions and Channel links, and `ownersOf`, the owners of follow-ups as one request reads them |
@@ -435,7 +435,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
-| `tests/http.spec.ts` | The capability-token gate before dispatch on every method, the generic 401 and fail-closed token state, the Peer-authenticated capability bootstrap with `no-store`, token file creation/rotation/validation, the same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries, and the streamed decision log export |
+| `tests/http.spec.ts` | The capability-token gate before dispatch on every method, the generic 401 and fail-closed token state, the Peer-authenticated capability bootstrap with `no-store`, token file creation/rotation/validation and state-directory permission checks, the same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries, and the streamed decision log export |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
