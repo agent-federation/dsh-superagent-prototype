@@ -1272,6 +1272,8 @@ describe('tiered thread polling', () => {
       advance(1)
       await pollGithubThreads(h)
       expect(counts()).toEqual([3, 2, 0, 6])
+      expect(h.store.get(KV.poll.at('github:acme/widgets#10'))).toBeUndefined()
+      expect(h.store.get(KV.poll.at('github:acme/widgets#7'))).toBeDefined()
       h.store.close()
     })
   })
@@ -1322,6 +1324,41 @@ describe('tiered thread polling', () => {
       await pollGithubThreads(h)
       expect(count()).toBe(2)
       expect(h.store.threads.get('github:acme/widgets#12')!.meta).not.toHaveProperty('pollError')
+      h.store.close()
+    })
+  })
+  it('forgets poll times when a Thread leaves the horizon or is unsubscribed, and records none for live Threads', async () => {
+    await atTime(async () => {
+      const h = host()
+      const save = (number: number, lastAt: number, subscriptions = ['t']) =>
+        h.store.threads.save({ key: `github:acme/widgets#${number}`, ref: { source: 'github', id: `acme/widgets#${number}` },
+          createdAt: new Date(start - 30 * day).toISOString(), lastAt: new Date(start - lastAt).toISOString(),
+          subscriptions, correlated: [], pending: [], meta: { number, isPr: false, title: `Issue ${number}` } })
+      save(13, 3600_000)
+      save(14, 3600_000)
+      save(15, 20 * day, ['live'])
+      h.store.tickets.save(openTicket('live'))
+      // Another Source's record must stay untouched by this Source's cleanup.
+      h.store.set(KV.poll.at('feishu:oc_1:om_root'), 1)
+      const reads = github(h, {})
+      await pollGithubThreads(h)
+      expect(h.store.get(KV.poll.at('github:acme/widgets#13'))).toBeDefined()
+      expect(h.store.get(KV.poll.at('github:acme/widgets#14'))).toBeDefined()
+      expect(h.store.get(KV.poll.at('github:acme/widgets#15'))).toBeUndefined()
+      expect(h.store.get(KV.poll.at('feishu:oc_1:om_root'))).toBe(1)
+      // #13 leaves the horizon; #14 is unsubscribed.
+      h.store.threads.save({ ...h.store.threads.get('github:acme/widgets#13')!, lastAt: new Date(start - 15 * day).toISOString() })
+      h.store.threads.save({ ...h.store.threads.get('github:acme/widgets#14')!, subscriptions: [] })
+      await pollGithubThreads(h)
+      expect(h.store.get(KV.poll.at('github:acme/widgets#13'))).toBeUndefined()
+      expect(h.store.get(KV.poll.at('github:acme/widgets#14'))).toBeUndefined()
+      expect(h.store.get(KV.poll.at('feishu:oc_1:om_root'))).toBe(1)
+      // A Thread back within the horizon starts fresh and is polled on the next round.
+      h.store.threads.save({ ...h.store.threads.get('github:acme/widgets#13')!, lastAt: new Date(start - 3600_000).toISOString() })
+      const before = bare(reads).filter(path => path === 'issues/13/comments').length
+      await pollGithubThreads(h)
+      expect(bare(reads).filter(path => path === 'issues/13/comments').length).toBe(before + 1)
+      expect(h.store.get(KV.poll.at('github:acme/widgets#13'))).toBeDefined()
       h.store.close()
     })
   })

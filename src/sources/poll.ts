@@ -54,11 +54,31 @@ export const cursorAt = (started: string): string => new Date(Date.parse(started
  */
 export async function pollThreads(ctx: SourceContext, source: string, stopped: () => boolean, poll: (thread: Thread) => Promise<void>,
   skip: (thread: Thread) => boolean = () => false, now: () => number = Date.now): Promise<void> {
-  for (const thread of ctx.threads.subscribed(source)) {
+  const threads = ctx.threads.subscribed(source)
+  if (stopped()) return
+  const subscribed = new Set(threads.map(thread => thread.key))
+  // Drop poll times of Threads this Source no longer subscribes to (unsubscribed or deleted); other Sources' stay.
+  const recorded = new Set<string>()
+  for (const key of ctx.state.keys(KV.poll.at)) {
+    const record = key.slice(KV.poll.at.prefix.length)
+    if (!record.startsWith(`${source}:`)) continue
+    if (subscribed.has(record)) recorded.add(record)
+    else ctx.state.set(key, undefined)
+  }
+  for (const thread of threads) {
     if (stopped()) return
     const at = now()
     const tier = pollTier(ctx, thread, at)
-    if (!tier || skip(thread) || !due(tier, ctx.state.get(KV.poll.at(thread.key)), at)) continue
+    if (!tier) {
+      // Forget a Thread's pace once it leaves the horizon; a later resubscription starts fresh.
+      if (recorded.has(thread.key)) ctx.state.set(KV.poll.at(thread.key), undefined)
+      continue
+    }
+    if (skip(thread)) continue
+    if (tier !== 'live') {
+      const last = ctx.state.get(KV.poll.at(thread.key))
+      if (!due(tier, last, at)) continue
+    }
     try {
       await poll(thread)
       ctx.threads.patch(thread.key, { pollError: undefined })
@@ -66,7 +86,8 @@ export async function pollThreads(ctx: SourceContext, source: string, stopped: (
       if (stopped()) return
       ctx.threads.patch(thread.key, { pollError: String(error) })
     } finally {
-      if (!stopped()) ctx.state.set(KV.poll.at(thread.key), at)
+      // Live Tickets poll every round and ignore the pace, so recording them would only add writes.
+      if (!stopped() && tier !== 'live') ctx.state.set(KV.poll.at(thread.key), at)
     }
   }
 }
