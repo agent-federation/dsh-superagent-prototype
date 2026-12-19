@@ -5,7 +5,8 @@
 import { basename } from 'node:path'
 import { z } from 'zod'
 import { isoTime, said, type AcceptMode, type AdmissionCell, type ChannelRef, type Decision, type Execution, type Follow, type MandateBasis,
-  type Reason, type Thread, type Ticket, type TicketInput, type TriggerDisposition } from '../core/index.ts'
+  type Reason, type Thread, type Ticket, type TicketInput, type Trigger, type TriggerDisposition } from '../core/index.ts'
+import { parseGithubThread } from '../sources/github-trigger.ts'
 import { feishuChatLink } from '../sources/feishu-channel.ts'
 import { POLL_HORIZON_MS } from '../sources/poll.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../policy.ts'
@@ -17,7 +18,7 @@ import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 /** The oldest database schema version this build can open and migrate directly. */
 export const OLDEST_SCHEMA = 10
 /** Returns an error message explaining why `version` cannot be opened: older schemas need a new state directory. */
@@ -589,7 +590,7 @@ function issueSourceRecords(store: Store): void {
 function githubCursors(store: Store): void {
   for (const name of [...store.keys('github-thread:'), ...store.keys('thread-since:github:')]) {
     const at = store.get<string>(name as Key<string>)
-    const cursor = KV.github.cursor(Number(name.slice(name.lastIndexOf(':') + 1)))
+    const cursor = KV.github.cursor(name.slice(name.lastIndexOf(':') + 1))
     const current = store.get(cursor)
     if (at && !(current && current >= at)) store.set(cursor, at)
     store.delete(name)
@@ -612,5 +613,180 @@ function assessmentTriggers(store: Store): void {
     if (!evaluation || evaluation.delivered || !evaluation.triggerIds[0]) continue
     store.db.prepare(`INSERT INTO effect (kind, key, value, seq, due, since) VALUES ('assessment', ?, ?, ?, ?, ?) ON CONFLICT(kind, key) DO NOTHING`)
       .run(evaluation.id, JSON.stringify({ triggerId: evaluation.triggerIds[0] }), ++seq, Date.now(), new Date().toISOString())
+  }
+}
+
+/** The thread key of every record that names a legacy bare-number GitHub thread. */
+const LEGACY_REF = /^github:(\d+)$/
+/** The `owner/name` a stored `github.com` URL names; branch-CI commit pages carry their repository the same way. */
+const urlRepository = (url: unknown): string | undefined => {
+  const match = typeof url === 'string' && /^https:\/\/github\.com\/([^/]+)\/([^/]+)\//i.exec(url)
+  return match ? `${match[1]}/${match[2]}` : undefined
+}
+/**
+ * Qualifies every legacy bare-number GitHub thread reference (`github:12`) with its repository (`github:owner/name#12`):
+ * before schema 12, thread identity was scoped by the deployment's single repository, and Issue/PR numbers are only unique
+ * within one repository. Provenance comes from stored `github.com` URLs (thread and trigger pages, channel addresses); when a
+ * reference carries no URL evidence, it resolves only if exactly one repository was ever configured (the settings history
+ * plus the repository configured now). References with conflicting evidence, none, or several historical repositories fail
+ * the migration: nothing is silently assigned. The rewrite and its invariant check run in the migration's transaction, so
+ * any leftover reference aborts the whole upgrade and the database stays at its previous schema, unchanged.
+ */
+export function migrateTo12(store: Store): void {
+  const legacyRefs = new Map<string, string[]>()
+  const evidence = new Map<string, Map<string, Set<string>>>()
+  const notice = (ref: unknown, where: string): void => {
+    if (typeof ref !== 'string' || !LEGACY_REF.test(ref)) return
+    const seen = legacyRefs.get(ref) ?? []
+    seen.push(where)
+    legacyRefs.set(ref, seen)
+  }
+  const see = (ref: unknown, url: unknown, where: string): void => {
+    notice(ref, where)
+    const repository = urlRepository(url)
+    if (typeof ref !== 'string' || !repository || !LEGACY_REF.test(ref)) return
+    const per = evidence.get(ref) ?? new Map<string, Set<string>>()
+    const found = per.get(repository) ?? new Set<string>()
+    found.add(where)
+    per.set(repository, found)
+    evidence.set(ref, per)
+  }
+  // Evidence and references, from every record the inventory in docs/009 names.
+  for (const thread of store.threads.list()) {
+    notice(thread.key, `thread ${thread.key}`)
+    if (LEGACY_REF.test(thread.key)) see(thread.key, thread.meta.url, `thread ${thread.key}`)
+    for (const correlated of thread.correlated) notice(correlated, `thread ${thread.key} (correlated)`)
+  }
+  for (const row of store.db.prepare("SELECT trigger_thread.thread AS thread, trigger.value AS value FROM trigger_thread JOIN trigger ON trigger.id = trigger_thread.id WHERE GLOB('github:[0-9]*', trigger_thread.thread)").all()) {
+    const trigger = JSON.parse(String(row.value)) as Trigger
+    see(String(row.thread), trigger.url, `trigger ${trigger.id}`)
+    see(String(row.thread), (trigger.channel as ChannelRef | undefined)?.address?.url, `trigger ${trigger.id}`)
+  }
+  for (const row of store.db.prepare('SELECT id, value FROM trigger').all()) {
+    const trigger = JSON.parse(String(row.value)) as Trigger
+    for (const ref of trigger.threads) notice(`${ref.source}:${ref.id}`, `trigger ${trigger.id}`)
+    notice((trigger.channel as ChannelRef | undefined)?.thread, `trigger ${trigger.id}`)
+  }
+  for (const row of store.db.prepare('SELECT id, value FROM ticket').all()) {
+    const ticket = JSON.parse(String(row.value)) as Stored
+    for (const channel of (ticket.channels ?? []) as ChannelRef[]) see(channel.thread, channel.address?.url, `ticket ${String(row.id)}`)
+    for (const follow of (ticket.follows ?? []) as Follow[]) notice(follow.thread, `ticket ${String(row.id)}`)
+  }
+  for (const row of store.db.prepare('SELECT id, value FROM outbox').all()) {
+    const message = JSON.parse(String(row.value)) as Stored
+    const channel = message.channel as ChannelRef | undefined
+    see(channel?.thread, channel?.address?.url, `outbox message ${String(row.id)}`)
+  }
+  for (const name of store.keys(KV.github.cursor.prefix)) notice(`github:${name.slice(KV.github.cursor.prefix.length)}`, `cursor ${name}`)
+  for (const name of store.keys(KV.github.ci.prefix)) notice(`github:${name.slice(KV.github.ci.prefix.length)}`, `ci state ${name}`)
+  for (const ref of Object.keys(store.get(KV.github.retries) ?? {})) notice(`github:${ref}`, 'the notification retry map')
+  // Provenance: resolve each reference, or fail closed listing every unresolvable one.
+  const history = new Set<string>()
+  for (const name of store.keys('settings-version:')) {
+    const settings = store.get<{ settings?: { sources?: { github?: { config?: { repository?: unknown } } } } }>(name)?.settings
+    const config = settings?.sources?.github?.config
+    if (typeof config?.repository === 'string' && config.repository) history.add(config.repository)
+  }
+  const now = (store.settings().sources.github?.config as Stored | undefined)?.repository
+  if (typeof now === 'string' && now) history.add(now)
+  const resolved = new Map<string, string>()
+  const failures: string[] = []
+  for (const [ref, where] of legacyRefs) {
+    const repos = [...(evidence.get(ref) ?? new Map<string, Set<string>>()).keys()].sort()
+    const number = ref.slice('github:'.length)
+    if (repos.length === 1) { resolved.set(ref, `github:${repos[0]}#${number}`); continue }
+    if (repos.length > 1) { failures.push(`${where.join(', ')}: ${ref} is claimed by ${repos.join(' and ')}`); continue }
+    if (history.size === 1) { resolved.set(ref, `github:${[...history][0]}#${number}`); continue }
+    failures.push(history.size === 0
+      ? `${where.join(', ')}: ${ref} has no repository evidence and no repository was configured`
+      : `${where.join(', ')}: ${ref} has no repository evidence and ${history.size} repositories were configured (${[...history].sort().join(', ')})`)
+  }
+  if (failures.length) throw new Error(`legacy GitHub thread references cannot be resolved to a repository; resolve them or start a new state directory: ${failures.join('; ')}`)
+  // Threads: key, ref id, correlated.
+  for (const thread of store.threads.list()) {
+    const qualified = resolved.get(thread.key)
+    const correlated = thread.correlated.map(ref => resolved.get(ref) ?? ref)
+    if (!qualified && correlated.length === thread.correlated.length) continue
+    const value = { ...thread, ...(qualified ? { key: qualified, ref: { ...thread.ref, id: qualified.slice('github:'.length) } } : {}), correlated }
+    if (qualified) store.db.prepare('UPDATE thread SET key = ?, value = ? WHERE key = ?').run(qualified, JSON.stringify(value), thread.key)
+    else store.db.prepare('UPDATE thread SET value = ? WHERE key = ?').run(JSON.stringify(value), thread.key)
+  }
+  // Triggers: body refs; primary keys are hash ids and are never recomputed.
+  for (const row of store.db.prepare('SELECT id, value FROM trigger').all()) {
+    const trigger = JSON.parse(String(row.value)) as Trigger
+    let touched = false
+    const threads = trigger.threads.map(ref => {
+      const qualified = resolved.get(`${ref.source}:${ref.id}`)
+      if (!qualified) return ref
+      touched = true
+      return { ...ref, id: qualified.slice('github:'.length) }
+    })
+    const channelThread = (trigger.channel as ChannelRef | undefined)?.thread
+    const channel = channelThread && resolved.get(channelThread) ? { ...(trigger.channel as ChannelRef), thread: resolved.get(channelThread)! } : trigger.channel
+    if (!touched && channel === trigger.channel) continue
+    store.db.prepare('UPDATE trigger SET value = ? WHERE id = ?').run(JSON.stringify({ ...trigger, threads, channel }), String(row.id))
+  }
+  for (const row of store.db.prepare("SELECT thread FROM trigger_thread WHERE GLOB('github:[0-9]*', thread)").all()) {
+    const qualified = resolved.get(String(row.thread))
+    if (qualified) store.db.prepare('UPDATE trigger_thread SET thread = ? WHERE thread = ?').run(qualified, String(row.thread))
+  }
+  // Decisions: thread column and value.threadKey.
+  for (const row of store.db.prepare("SELECT id, thread, value FROM decision WHERE GLOB('github:[0-9]*', thread)").all()) {
+    const qualified = resolved.get(String(row.thread))!
+    const value = { ...JSON.parse(String(row.value)) as Stored, threadKey: qualified }
+    store.db.prepare('UPDATE decision SET thread = ?, value = ? WHERE id = ?').run(qualified, JSON.stringify(value), String(row.id))
+  }
+  // Tickets: follows and channels.
+  for (const row of store.db.prepare('SELECT id, value FROM ticket').all()) {
+    const ticket = JSON.parse(String(row.value)) as Stored
+    let touched = false
+    const map = (ref: unknown): string => {
+      const qualified = typeof ref === 'string' ? resolved.get(ref) : undefined
+      if (qualified) touched = true
+      return qualified ?? String(ref)
+    }
+    const follows = Array.isArray(ticket.follows) ? (ticket.follows as Stored[]).map(follow => ({ ...follow, thread: map(follow.thread) })) : ticket.follows
+    const channels = Array.isArray(ticket.channels) ? (ticket.channels as Stored[]).map(channel => ({ ...channel, thread: map(channel.thread) })) : ticket.channels
+    if (touched) store.db.prepare('UPDATE ticket SET value = ? WHERE id = ?').run(JSON.stringify({ ...ticket, follows, channels }), String(row.id))
+  }
+  // Queued messages.
+  for (const row of store.db.prepare('SELECT id, value FROM outbox').all()) {
+    const message = JSON.parse(String(row.value)) as Stored
+    const channel = message.channel as Stored | undefined
+    const qualified = typeof channel?.thread === 'string' ? resolved.get(channel.thread) : undefined
+    if (!qualified) continue
+    store.db.prepare('UPDATE outbox SET value = ? WHERE id = ?').run(JSON.stringify({ ...message, channel: { ...channel, thread: qualified } }), String(row.id))
+  }
+  // Read cursors, CI fingerprints, and the notification retry map.
+  const rekey = (family: (ref: string) => Key<string>, prefix: string): void => {
+    for (const name of store.keys(prefix)) {
+      const qualified = resolved.get(`github:${name.slice(prefix.length)}`)
+      if (!qualified) continue
+      store.set(family(qualified.slice('github:'.length)), store.get(name as Key<string>)!)
+      store.delete(name)
+    }
+  }
+  rekey(KV.github.cursor, KV.github.cursor.prefix)
+  rekey(KV.github.ci as unknown as (ref: string) => Key<string>, KV.github.ci.prefix)
+  const retries = store.get(KV.github.retries)
+  if (retries) store.set(KV.github.retries, Object.fromEntries(Object.entries(retries).map(([ref, retry]) => {
+    // Retry-map keys are bare numbers; their qualified form is the ref id without the `github:` prefix.
+    const qualified = resolved.get(`github:${ref}`)
+    return [qualified ? qualified.slice('github:'.length) : ref, retry]
+  })))
+  // Invariant check: nothing legacy remains anywhere the inventory names; a leftover aborts the whole migration transaction.
+  const check = (statement: string, message: string): void => {
+    if (Number(store.db.prepare(statement).get()?.count)) throw new Error(message)
+  }
+  for (const [table, column] of [['thread', 'key'], ['trigger_thread', 'thread'], ['decision', 'thread']] as const)
+    check(`SELECT COUNT(*) AS count FROM ${table} WHERE GLOB('github:[0-9]*', ${column})`, `the migration left a legacy GitHub thread reference in ${table}.${column}`)
+  for (const prefix of [KV.github.cursor.prefix, KV.github.ci.prefix])
+    for (const name of store.keys(prefix))
+      if (/^\d+$/.test(name.slice(prefix.length))) throw new Error(`the migration left a legacy cursor at ${name}`)
+  if (Object.keys(store.get(KV.github.retries) ?? {}).some(ref => LEGACY_REF.test(`github:${ref}`)))
+    throw new Error('the migration left a legacy key in the notification retry map')
+  for (const thread of store.threads.list()) {
+    if (thread.ref.source !== 'github' || thread.ref.id.startsWith('ci:')) continue
+    if (!parseGithubThread(thread.ref.id)) throw new Error(`thread ${thread.key} still holds a bare-number GitHub reference`)
   }
 }
