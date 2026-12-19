@@ -98,6 +98,34 @@ export function telegramMentions(message: TelegramMessage, bot: TelegramBot): bo
   return replyFrom !== undefined && String(replyFrom.id) === bot.id
 }
 
+export const TELEGRAM_BOOTSTRAP_COMMANDS = ['id', 'start'] as const
+export type TelegramBootstrapCommand = typeof TELEGRAM_BOOTSTRAP_COMMANDS[number]
+
+/**
+ * Returns the bootstrap command when a human's message text is a bare `/id` or `/start`
+ * (optionally addressed to this bot as `/id@username`); anything else is not a bootstrap command.
+ */
+export function telegramBootstrapCommand(message: TelegramMessage, bot: TelegramBot): TelegramBootstrapCommand | undefined {
+  const from = message.from
+  if (!from || from.is_bot === true || String(from.id) === bot.id) return undefined
+  const text = message.text?.trim()
+  if (!text) return undefined
+  const match = /^\/(id|start)(?:@([A-Za-z0-9_]+))?$/i.exec(text)
+  if (!match) return undefined
+  const command = match[1]!.toLowerCase() as TelegramBootstrapCommand
+  const addressee = match[2]
+  if (addressee !== undefined && addressee.toLowerCase() !== bot.username.toLowerCase()) return undefined
+  return command
+}
+
+/** Static plain-text reply with the chat, topic and sender ids for configuring the Source. */
+export function telegramBootstrapReply(message: TelegramMessage): string {
+  const chatId = String(message.chat.id)
+  const topicId = message.message_thread_id === undefined ? 'none' : String(message.message_thread_id)
+  const senderId = message.from === undefined ? 'unknown' : String(message.from.id)
+  return `Chat id: ${chatId}\nTopic id: ${topicId}\nSender id: ${senderId}`
+}
+
 /** Converts a Telegram message into a Trigger; the bot's own messages and content-less messages produce none. */
 export function telegramTrigger(message: TelegramMessage, bot: TelegramBot, threadId: string): Trigger | undefined {
   const from = message.from

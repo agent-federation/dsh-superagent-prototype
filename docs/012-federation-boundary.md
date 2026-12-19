@@ -112,21 +112,21 @@ An unauthenticated local process, including another local user that can reach lo
 
 The Telegram Source plugin is `dsh-superagent-telegram` / `dsh-superagent/telegram-watch`, exported in [`package.json`](../package.json) and inserted disabled by default in [`cordis.patch.yml`](../cordis.patch.yml). Its implementation is:
 
-- **Source kind and configuration:** `src/sources/telegram.ts` (scope, Policy part, fields, `getMe` setup probe), `src/sources/telegram-config.ts` (`tokenEnv` credential reference, `chats`, `otherChats`, `directMessages`, `pollTimeoutSeconds`), `src/sources/telegram-trigger.ts` (decimal-string ids, trigger/thread/channel translation, mention/reply/topic resolution).
-- **Polling and ingestion:** `src/sources/telegram-loops.ts` (`getUpdates` long polling, per-update offset persisted after `ctx.receive`, unsupported/malformed content skip rules, unreadable update backoff, bounded thread-mapping retention with TTL/cap and active-Ticket protection, health `telegram`).
+- **Source kind and configuration:** `src/sources/telegram.ts` (scope, Policy part, localized settings hints, `getMe` setup probe), `src/sources/telegram-config.ts` (`tokenEnv` credential reference, `chats`, `otherChats`, `directMessages`, `pollTimeoutSeconds`), `src/sources/telegram-trigger.ts` (decimal-string ids, trigger/thread/channel translation, mention/reply/topic resolution, bare `/id`/`/start` bootstrap command detection and id reply).
+- **Polling and ingestion:** `src/sources/telegram-loops.ts` (`getUpdates` long polling, bare `/id`/`/start` replies through the Bot API without creating a Trigger/Ticket/Decision, per-update offset persisted after `ctx.receive` or a bootstrap reply, unsupported/malformed content skip rules, unreadable update backoff, bounded thread-mapping retention with TTL/cap and active-Ticket protection, health `telegram`).
 - **Channel:** `src/sources/telegram-channel.ts` (plain text, conservative UTF-16 `4096` budget with grapheme/surrogate-pair handling, `sendMessage` with reply/topic targets, `gone` classification, sent-message id capture), `src/sources/telegram-api.ts` (minimal Bot API client, `getMe`/`getUpdates`/`sendMessage`/`getChat`, error redaction).
 - **Policy:** numeric Telegram user id allowlist, optional bots list, admission rows for chats/`other`/`direct`, explicit requests via addressed messages; enforced by the shared gate ([`src/sources/telegram.ts`](../src/sources/telegram.ts), [`src/policy.ts`](../src/policy.ts)).
-- **Tests:** [`tests/telegram.spec.ts`](../tests/telegram.spec.ts) covers translation, scope/admission, text splitting, sends, update/offset behavior, thread retention, health, credential seam, labels and registration. Unit tests use a fake Bot API with no network.
+- **Tests:** [`tests/telegram.spec.ts`](../tests/telegram.spec.ts) covers translation, scope/admission, text splitting, sends, update/offset behavior, bootstrap command replies and localized settings hints, thread retention, health, credential seam, labels and registration. Unit tests use a fake Bot API with no network.
 
 ### 5.2 Partially implemented / unverified
 
 - **Runtime credential gate:** unverified on a real DSH runtime as described in [section 3.2](#32-channel-credentials-are-not-isolated-from-workers); PR #22 explicitly lists it as outstanding.
-- **Operator validation:** Slice 2's manual checklist (real bot in a private group and a forum topic) is not recorded in this repository; `/id` (or `/whoami`) bootstrap handling is **not implemented**. Chat labels can be refreshed with `getChat` and setup probes `getMe`, but there is no command handler in the Telegram Source. A message containing `/id` is ordinary text, not a command reply.
+- **Operator validation:** Slice 2's manual checklist (real bot in a private group and a forum topic) is not recorded in this repository. The bare `/id` and `/start` bootstrap replies are implemented and tested with the fake Bot API, with localized settings hints; chat labels can be refreshed with `getChat` and setup probes `getMe`. A message containing `/id` with arguments is ordinary text, not a command reply.
 - **No thread history context:** Telegram Bot API has no chat-history endpoint. The Source has no `threadContext` reader; assessments use stored Triggers and the current message. A local cache is not implemented.
 
 ### 5.3 Planned / unimplemented
 
-- **Slice 2:** the optional `/id` bootstrap reply, broader status/troubleshooting operator docs and the real-bot manual validation remain incomplete.
+- **Slice 2:** broader status/troubleshooting operator docs and the real-bot manual validation remain incomplete.
 - **Slice 3:** inbound media and outbound typed artifacts/files (`sendDocument`/`sendPhoto`), path containment, size/type checks and a typed artifact contract are absent. `OutboundMessage` and Worker reports carry text and links only.
 - **Slice 4:** MCP servers, federation Gateway/PAP workflows and federation skills are not implemented. Built-in skills cover GitHub and Feishu only ([`src/app/prompts.ts`](../src/app/prompts.ts), [`src/app/skill-files.ts`](../src/app/skill-files.ts)).
 - **Slice 5:** AP2 payments, wallet/signer isolation and payment mandates are not implemented. No payment keys or payment code are present.

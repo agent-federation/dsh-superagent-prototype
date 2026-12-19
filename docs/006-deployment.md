@@ -72,7 +72,7 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and keep its token out of configuration and chat. For group use, enable privacy mode so the bot receives only commands, mentions and replies; in forum groups, topics map to separate Threads.
 2. Store the token in DeepSeek Harness's credential store under `TELEGRAM_BOT_TOKEN` (or set the matching environment variable for the host process); the Telegram Source stores only the credential reference name.
-3. Enable `dsh-superagent-telegram` in the profile patch (see [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml)), then set the credential reference, chats and allowed numeric Telegram user ids on the Telegram Source and its Policy.
+3. Enable `dsh-superagent-telegram` in the profile patch (see [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml)), then set the credential reference, chats and allowed numeric Telegram user ids on the Telegram Source and its Policy. Send the bot a bare `/id` or `/start` in a direct message, group or forum topic to get its numeric chat id, topic id and your sender id without creating a ticket.
 
 ## Install
 

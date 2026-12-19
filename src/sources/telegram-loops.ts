@@ -3,10 +3,12 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { Trigger } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { health, type SourceContext } from './host.ts'
-import { getChatLabel, getMe, getUpdates, type FetchLike } from './telegram-api.ts'
-import { SOURCE, type TelegramBot, type TelegramConfig } from './telegram-config.ts'
+import { telegramGone } from './telegram-channel.ts'
+import { getChatLabel, getMe, getUpdates, sendMessage, type FetchLike } from './telegram-api.ts'
+import { SOURCE, TelegramConfigSchema, type TelegramBot, type TelegramConfig } from './telegram-config.ts'
 import {
-  TelegramMessageSchema, telegramThreadForMessage, telegramThreadKey, telegramTrigger, type TelegramThreadEntry,
+  TelegramMessageSchema, telegramBootstrapCommand, telegramBootstrapReply, telegramThreadForMessage, telegramThreadKey,
+  telegramTrigger, type TelegramThreadEntry,
 } from './telegram-trigger.ts'
 
 export const THREAD_TTL_MS = 30 * 24 * 3600_000
@@ -112,6 +114,24 @@ export async function processTelegramUpdates(ctx: SourceContext, updates: unknow
     const parsed = TelegramMessageSchema.safeParse(update.message)
     if (!parsed.success) { advance(); skipped += 1; continue }
     const message = parsed.data
+    if (telegramBootstrapCommand(message, bot)) {
+      const config = ctx.config<TelegramConfig>(SOURCE) ?? TelegramConfigSchema.parse({})
+      const token = await deps.resolveToken(config.tokenEnv)
+      if (!token) throw new Error(`Telegram bot credential ${config.tokenEnv} is not set`)
+      const chatId = String(message.chat.id)
+      const topicId = message.message_thread_id === undefined ? undefined : String(message.message_thread_id)
+      try {
+        await sendMessage(token, {
+          chatId, text: telegramBootstrapReply(message), ...(topicId ? { topicId } : {}),
+        }, { fetch: deps.fetch, ...(deps.apiBase ? { apiBase: deps.apiBase } : {}) })
+      } catch (error) {
+        if (!telegramGone(error)) throw error
+        advance()
+        continue
+      }
+      advance()
+      continue
+    }
     const threadId = telegramThreadForMessage(message, (chatId, messageId) => ctx.state.get(KV.telegram.thread(chatId, messageId)))
     const trigger: Trigger | undefined = telegramTrigger(message, bot, threadId)
     if (!trigger) { advance(); skipped += 1; continue }

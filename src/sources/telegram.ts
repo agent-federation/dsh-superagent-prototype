@@ -19,9 +19,9 @@ export {
   getMe, getUpdates, sendMessage, getChatLabel, resolveTelegramBot, TelegramError, redactTelegram,
 } from './telegram-api.ts'
 export {
-  TelegramMessageSchema, telegramTrigger, telegramTriggerId, telegramThreadForMessage, telegramThreadKey,
-  telegramChannel, telegramMentions, telegramRootThreadId, telegramTopicThreadId, telegramAddressIds,
-  rememberTelegramMessage, telegramParentTriggerId,
+  TelegramMessageSchema, telegramBootstrapCommand, telegramBootstrapReply, telegramTrigger, telegramTriggerId,
+  telegramThreadForMessage, telegramThreadKey, telegramChannel, telegramMentions, telegramRootThreadId,
+  telegramTopicThreadId, telegramAddressIds, rememberTelegramMessage, telegramParentTriggerId,
 } from './telegram-trigger.ts'
 export type { TelegramMessage, TelegramThreadEntry, TelegramThreadMap } from './telegram-trigger.ts'
 export {
@@ -34,6 +34,11 @@ const mentionsOptions = [
   { value: 'mentions', label: { zh: '仅 @', en: '@ only' } },
   { value: 'all', label: { zh: '全部消息', en: 'All' } },
 ] as const
+
+const telegramIdHint: Localized = {
+  zh: '在私聊、群或话题里给机器人发送单独的 /id 或 /start，它会回复群 id、话题 id 和发送者 id，不创建工单，也不触发评估。',
+  en: 'Send the bot a bare /id or /start in a direct message, group or topic: it replies with the chat id, topic id and sender id, and creates no ticket or evaluation.',
+}
 
 export interface TelegramKindOptions {
   state?: () => TelegramState | undefined
@@ -55,7 +60,10 @@ export function createTelegramKind(options: TelegramKindOptions = {}): SourceKin
         hint: { zh: 'DSH 凭据引用名，而不是 token 本身；把 token 存在 DSH 凭据存储里，保存后重启生效。', en: 'A DSH credential reference name, not the token itself; store the token in the DSH credential store, and saving restarts the service.' } },
       { key: 'bot', type: 'fact', label: { zh: '当前机器人', en: 'Current bot' } },
       { key: 'chats', type: 'rows', label: { zh: '接收的群', en: 'Chats' },
-        hint: { zh: '“仅 @”只接收 @ 机器人的消息和已有工单的线程；“全部消息”也接收其余消息，评估可以按规则从中推断工作。', en: '"@ only" receives messages that mention the bot and Threads that have Tickets; "All" also receives the rest, from which Eval may infer work under the rules.' },
+        hint: {
+          zh: '“仅 @”只接收 @ 机器人的消息和已有工单的线程；“全部消息”也接收其余消息，评估可以按规则从中推断工作。' + telegramIdHint.zh,
+          en: '"@ only" receives messages that mention the bot and Threads that have Tickets; "All" also receives the rest, from which Eval may infer work under the rules. ' + telegramIdHint.en,
+        },
         columns: [
           { key: 'chatId', type: 'text', label: { zh: '群', en: 'Chat' }, pattern: '-?\\d+' },
           { key: 'listen', type: 'select', label: { zh: '接收', en: 'Receive' }, options: [...mentionsOptions] },
@@ -98,6 +106,7 @@ export function createTelegramKind(options: TelegramKindOptions = {}): SourceKin
       }).strict(),
       fields: [
         { key: 'allowed', type: 'rows', label: { zh: '能发起工作的 Telegram 用户', en: 'Telegram users who may originate work' },
+          hint: telegramIdHint,
           columns: [{ key: 'id', type: 'text', label: { zh: '用户 ID', en: 'User id' }, pattern: '\\d+' },
             { key: 'name', type: 'text', label: { zh: '名字', en: 'Name' }, optional: true }] },
         { key: 'bots', type: 'rows', label: { zh: '消息可以成为候选的机器人', en: 'Bots whose messages may become candidates' },
