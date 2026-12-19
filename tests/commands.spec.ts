@@ -231,10 +231,9 @@ describe('scoped views', () => {
     // The identifier is validated before the scope: malformed and traversal-like names never create a view.
     for (const bad of ['issues', 'acme/widgets/extra', 'acme/../other', 'acme/other/../widgets', './widgets', 'acme/.',
       'acme/widgets#9', 'acme//widgets', '', 'acme widgets']) {
-      let thrown: Error | undefined
-      try { commands.at(bad) } catch (error) { thrown = error as Error }
-      console.log('AT', JSON.stringify(bad), '->', thrown ? thrown.message.slice(0, 50) : 'NO THROW')
-      expect(thrown, bad).toBeInstanceOf(Error)
+      // The format rejection is distinct from the scope rejection: a malformed identifier never reaches the scope check.
+      expect(() => commands.at(bad), bad).toThrow(/is not a repository identifier/)
+      expect(() => commands.at(bad), bad).not.toThrow(/outside this deployment's scope/)
     }
     expect(() => commands.at('elsewhere/widgets')).toThrow(/outside this deployment's scope/)
     await expect(commands.at('acme/widgets').api('issues/9')).rejects.toThrow()
