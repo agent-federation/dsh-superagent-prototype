@@ -653,7 +653,7 @@ describe('a worker whose work runs in the background', () => {
   it('reports the inner cause of a failed background stop in the worker health detail', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     h.subagents.spawn(one.sessionId)
-    h.subagents.service.drainChildren.mockRejectedValueOnce(new Error('ACTIVATION_TEARDOWN_FAILED'))
+    h.subagents.service.waitForTreeWork.mockRejectedValueOnce(new Error('ACTIVATION_TEARDOWN_FAILED'))
     h.runtime.engine.stopTicket(one.ticket.id)
     await vi.waitFor(() => expect(h.runtime.health.worker?.state).toBe('error'))
     const detail = h.runtime.health.worker!.detail

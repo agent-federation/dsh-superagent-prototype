@@ -11,7 +11,8 @@ import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
 import { apply as applyGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
 import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
-import { ACTIVE_POLL_MS, ACTIVE_WINDOW_MS, cursorAt, DORMANT_POLL_MS, POLL_HORIZON_MS } from '../src/sources/poll.ts'
+import { ACTIVE_POLL_MS, ACTIVE_WINDOW_MS, cursorAt, DORMANT_POLL_MS, POLL_CONCURRENCY, POLL_HORIZON_MS } from '../src/sources/poll.ts'
+import { deferred } from './fixtures/async.ts'
 import { Store } from '../src/app/store.ts'
 import { Commands, commandError } from '../src/infra/commands.ts'
 import { HealthBoard } from '../src/infra/health.ts'
@@ -1596,6 +1597,262 @@ describe('tiered thread polling', () => {
       expect(bare(reads).filter(path => path === 'issues/10/comments')).toHaveLength(2)
       h.store.close()
     })
+  })
+})
+
+describe('bounded poll concurrency', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+  const issue = (number: number, fields: Partial<GithubIssue> = {}): GithubIssue => ({ id: 1000 + number, number, title: `Issue ${number}`,
+    body: '@agent-bot fix it', state: 'open', created_at: '2026-09-09T00:00:00Z', updated_at: '2026-09-09T00:00:00Z',
+    html_url: `https://github.com/acme/widgets/issues/${number}`, user: { login: 'alice', type: 'User' }, ...fields })
+  const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+  const rejected = (promise: Promise<unknown>): Promise<Error> =>
+    promise.then(() => { throw new Error('Expected the poll round to fail') }, (error: unknown) => error as Error)
+
+  it('runs notified reference reads concurrently within the bound and finishes a round in a fraction of sequential time', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    try {
+      const h = host()
+      h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+      const numbers = Array.from({ length: 12 }, (_, index) => 12 + index)
+      const notifications = numbers.map(number => notification(number))
+      const delayMs = 50
+      let inFlight = 0, peak = 0
+      vi.spyOn(h.commands, 'run').mockImplementation(async (_program, args) => {
+        const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
+        if (path === 'notifications')
+          return `HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n${JSON.stringify(notifications)}`
+        if (/^issues\/\d+$/.test(path)) {
+          inFlight += 1; peak = Math.max(peak, inFlight)
+          await wait(delayMs)
+          inFlight -= 1
+          return JSON.stringify(issue(Number(path.split('/')[1])))
+        }
+        return JSON.stringify(args.includes('--slurp') ? [[]] : [])
+      })
+      const sequential = numbers.length * delayMs
+      const started = Date.now()
+      const round = pollRound(h)
+      let done = false
+      void round.then(() => { done = true }, () => { done = true })
+      while (!done && Date.now() - started < sequential) await vi.advanceTimersByTimeAsync(delayMs)
+      await round
+      const elapsed = Date.now() - started
+      expect(peak).toBe(POLL_CONCURRENCY)
+      // Twelve 50 ms reads at concurrency four finish in three waves (150 ms), against 600 ms one after another.
+      expect(elapsed).toBe(3 * delayMs)
+      expect(elapsed / sequential).toBeLessThan(0.5)
+      expect(h.receive.mock.calls.map(([trigger]) => Number(trigger.meta.number)).sort((a, b) => a - b)).toEqual(numbers)
+      expect(Date.parse(h.store.get<string>('github-since')!)).toBeGreaterThan(Date.parse('2026-09-08T00:00:00.000Z'))
+      h.store.close()
+    } finally { vi.useRealTimers() }
+  })
+  it('records each failed notification independently and advances only the cursors of completed reads', async () => {
+    const h = host()
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    const numbers = [12, 13, 14, 15]
+    for (const number of numbers) {
+      h.store.threads.save({ key: `github:acme/widgets#${number}`, ref: { source: 'github', id: `acme/widgets#${number}` },
+        createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {} })
+    }
+    const failed = new Set([12, 14])
+    vi.spyOn(h.commands, 'run').mockImplementation(async (_program, args) => {
+      const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
+      if (path === 'notifications')
+        return `HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n${JSON.stringify(numbers.map(number => notification(number)))}`
+      if (/^issues\/\d+$/.test(path)) {
+        const number = Number(path.split('/')[1])
+        if (failed.has(number!)) throw refused(502, `Bad Gateway ${number}`)
+        return JSON.stringify(issue(number!))
+      }
+      return JSON.stringify(args.includes('--slurp') ? [[]] : [])
+    })
+    const error = await rejected(pollRound(h))
+    expect(error).toBeInstanceOf(Error)
+    expect(error.message).toMatch(/^2 GitHub reads failed:/)
+    expect(error.message).toContain('#acme/widgets#12')
+    expect(error.message).toContain('#acme/widgets#14')
+    expect(error.message).not.toContain('#acme/widgets#13')
+    expect(h.receive.mock.calls.map(([trigger]) => Number(trigger.meta.number)).sort((a, b) => a - b)).toEqual([13, 15])
+    expect(h.store.get('github-retry')).toEqual({
+      'acme/widgets#12': expect.objectContaining({ pr: false, attempts: 1 }),
+      'acme/widgets#14': expect.objectContaining({ pr: false, attempts: 1 }),
+    })
+    for (const number of [13, 15]) {
+      expect(Date.parse(h.store.get<string>(`github-cursor:acme/widgets#${number}`)!)).toBeGreaterThan(Date.parse('2026-09-08T00:00:00.000Z'))
+      expect(h.store.threads.get(`github:acme/widgets#${number}`)!.meta).not.toHaveProperty('pollError')
+    }
+    for (const number of [12, 14]) {
+      expect(h.store.get(`github-cursor:acme/widgets#${number}`)).toBeUndefined()
+      expect(h.store.threads.get(`github:acme/widgets#${number}`)!.meta.pollError).toContain('Bad Gateway')
+    }
+    expect(Date.parse(h.store.get<string>('github-since')!)).toBeGreaterThan(Date.parse('2026-09-08T00:00:00.000Z'))
+    h.store.close()
+  })
+  it('advances each subscribed thread cursor only after its reads finish, and isolates a failing thread', async () => {
+    const h = host()
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    const old = '2026-09-02T00:00:00.000Z'
+    for (const number of [21, 22, 23]) {
+      h.store.threads.save({ key: `github:acme/widgets#${number}`, ref: { source: 'github', id: `acme/widgets#${number}` },
+        createdAt: '2026-09-01T00:00:00.000Z', lastAt: new Date().toISOString(), subscriptions: ['t'], correlated: [], pending: [],
+        meta: { number, isPr: false, title: `Issue ${number}` } })
+      h.store.set(`github-cursor:acme/widgets#${number}`, old)
+    }
+    const gate = deferred<void>()
+    let gateStarted = false
+    const comment = (id: number, body: string) => ({ id, body, user: { login: 'bob', type: 'User' },
+      created_at: '2026-09-03T00:00:00Z', updated_at: '2026-09-03T00:00:00Z' })
+    vi.spyOn(h.commands, 'run').mockImplementation(async (_program, args) => {
+      const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
+      if (path === 'notifications') return 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n[]'
+      if (path === 'issues/21/comments') return JSON.stringify([[comment(1, 'one')]])
+      if (path === 'issues/22/comments') throw refused(502, 'Bad Gateway')
+      if (path === 'issues/23/comments') {
+        gateStarted = true
+        await gate.promise
+        return JSON.stringify([[comment(2, 'three')]])
+      }
+      return JSON.stringify(args.includes('--slurp') ? [[]] : [])
+    })
+    const failure = rejected(pollRound(h))
+    await vi.waitFor(() => {
+      expect(gateStarted).toBe(true)
+      expect(Date.parse(h.store.get<string>('github-cursor:acme/widgets#21')!)).toBeGreaterThan(Date.parse(old))
+      expect(h.store.threads.get('github:acme/widgets#22')!.meta.pollError).toContain('Bad Gateway')
+    })
+    // Thread 23's read is still in flight: neither its Trigger nor its cursor is recorded yet.
+    expect(h.store.get('github-cursor:acme/widgets#23')).toBe(old)
+    expect(h.receive.mock.calls.map(([trigger]) => trigger.meta.number)).toEqual([21])
+    gate.resolve()
+    const error = await failure
+    expect(error.message).toMatch(/^1 GitHub reads failed:/)
+    expect(error.message).toContain('github:acme/widgets#22')
+    expect(h.receive.mock.calls.map(([trigger]) => Number(trigger.meta.number)).sort((a, b) => a - b)).toEqual([21, 23])
+    expect(Date.parse(h.store.get<string>('github-cursor:acme/widgets#23')!)).toBeGreaterThan(Date.parse(old))
+    expect(h.store.threads.get('github:acme/widgets#23')!.meta).not.toHaveProperty('pollError')
+    expect(h.store.get('github-cursor:acme/widgets#22')).toBe(old)
+    expect(h.store.threads.get('github:acme/widgets#22')!.meta.pollError).toContain('Bad Gateway')
+    h.store.close()
+  })
+  it('records a failed ticket pull without stopping the other pull requests', async () => {
+    const h = host()
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    for (const number of [31, 32]) {
+      h.store.threads.save({ key: `github:acme/widgets#${number}`, ref: { source: 'github', id: `acme/widgets#${number}` },
+        createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {} })
+    }
+    h.store.tickets.save({ ...openTicket('t31'), ...pulled(31) })
+    h.store.tickets.save({ ...openTicket('t32'), ...pulled(32) })
+    const reads = github(h, { notifications: [], 'pulls/31': refused(502, 'Bad Gateway'), 'pulls/32': openPull(32) })
+    await expect(pollRound(h)).rejects.toThrow(/#acme\/widgets#31: .*502/)
+    expect(bare(reads)).toContain('pulls/32')
+    expect(bare(reads)).toContain('commits/abc/check-runs')
+    expect(h.store.threads.get('github:acme/widgets#31')!.meta.pollError).toContain('502')
+    expect(h.store.get('github-ci:acme/widgets#32')).toBeDefined()
+    expect(h.store.threads.get('github:acme/widgets#32')!.meta).not.toHaveProperty('pollError')
+    h.store.close()
+  })
+  it('stops starting queued notification reads once aborted and records no cursors or failures for in-flight reads', async () => {
+    const h = host()
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    const numbers = [12, 13, 14, 15, 16, 17]
+    for (const number of numbers) {
+      h.store.threads.save({ key: `github:acme/widgets#${number}`, ref: { source: 'github', id: `acme/widgets#${number}` },
+        createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {} })
+    }
+    const gate = deferred<void>()
+    let started = 0, comments = 0
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
+      if (path === 'notifications')
+        return `HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n${JSON.stringify(numbers.map(number => notification(number)))}`
+      if (/^issues\/\d+$/.test(path)) {
+        started += 1
+        await gate.promise
+        return JSON.stringify(issue(Number(path.split('/')[1])))
+      }
+      if (/\/comments$/.test(path)) comments += 1
+      return JSON.stringify(args.includes('--slurp') ? [[]] : [])
+    })
+    const controller = new AbortController()
+    const round = pollRound(h, controller.signal)
+    await vi.waitFor(() => expect(started).toBe(POLL_CONCURRENCY))
+    controller.abort()
+    gate.resolve()
+    await expect(round).resolves.toBe(60)
+    expect(started).toBe(POLL_CONCURRENCY)
+    expect(comments).toBe(0)
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(h.store.get('github-since')).toBe('2026-09-08T00:00:00.000Z')
+    expect(h.store.get('github-retry')).toBeUndefined()
+    for (const number of numbers) {
+      expect(h.store.get(`github-cursor:acme/widgets#${number}`)).toBeUndefined()
+      expect(h.store.threads.get(`github:acme/widgets#${number}`)!.meta).not.toHaveProperty('pollError')
+    }
+    h.store.close()
+  })
+  it('keeps a thread cursor and records no failure when the round stops during its read', async () => {
+    const h = host()
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    const old = '2026-09-02T00:00:00.000Z'
+    h.store.threads.save({ key: 'github:acme/widgets#26', ref: { source: 'github', id: 'acme/widgets#26' },
+      createdAt: '2026-09-01T00:00:00.000Z', lastAt: new Date().toISOString(), subscriptions: ['t'], correlated: [], pending: [],
+      meta: { number: 26, isPr: false, title: 'Issue 26' } })
+    h.store.set('github-cursor:acme/widgets#26', old)
+    const gate = deferred<void>()
+    let started = false
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
+      if (path === 'notifications') return 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n[]'
+      if (path === 'issues/26/comments') {
+        started = true
+        await gate.promise
+        return JSON.stringify([[{ id: 1, body: 'more', user: { login: 'bob', type: 'User' },
+          created_at: '2026-09-03T00:00:00Z', updated_at: '2026-09-03T00:00:00Z' }]])
+      }
+      return JSON.stringify(args.includes('--slurp') ? [[]] : [])
+    })
+    const controller = new AbortController()
+    const round = pollRound(h, controller.signal)
+    await vi.waitFor(() => expect(started).toBe(true))
+    controller.abort()
+    gate.resolve()
+    await expect(round).resolves.toBe(60)
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(h.store.get('github-cursor:acme/widgets#26')).toBe(old)
+    expect(h.store.threads.get('github:acme/widgets#26')!.meta).not.toHaveProperty('pollError')
+    h.store.close()
+  })
+  it('does not observe a fetched PR after the round stopped during its read', async () => {
+    const h = host()
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    h.store.tickets.save({ ...openTicket('t41'), ...pulled(41) })
+    const facts = { autoMerge: { label: { zh: '自动合并', en: 'Auto-merge' }, value: { zh: '已开启', en: 'on' } } }
+    h.store.threads.save({ key: 'github:acme/widgets#41', ref: { source: 'github', id: 'acme/widgets#41' },
+      createdAt: '', subscriptions: [], correlated: [], pending: [], meta: { number: 41, isPr: true, title: 'PR 41', facts } })
+    const gate = deferred<void>()
+    let started = false
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
+      if (path === 'notifications') return 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n[]'
+      if (path === 'pulls/41') {
+        started = true
+        await gate.promise
+        return JSON.stringify({ ...openPull(41), state: 'closed', merged: true, merged_at: '2026-09-09T00:00:00Z' })
+      }
+      return JSON.stringify(args.includes('--slurp') ? [[]] : [])
+    })
+    const controller = new AbortController()
+    const round = pollRound(h, controller.signal)
+    await vi.waitFor(() => expect(started).toBe(true))
+    controller.abort()
+    gate.resolve()
+    await expect(round).resolves.toBe(60)
+    // observePull() must not end the ticket or clear the PR thread's auto-merge fact after the stop.
+    expect(h.store.tickets.get('t41')!.ended).toBeUndefined()
+    expect(h.store.threads.get('github:acme/widgets#41')!.meta.facts).toEqual(facts)
+    h.store.close()
   })
 })
 
