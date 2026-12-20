@@ -98,8 +98,8 @@ const DecisionRecordSchema = z.strictObject({
   strength: StrengthSchema,
   policyVersion: nonEmpty,
   actor: ActorRefSchema,
-  triggerIds: z.array(nonEmpty).min(1),
-  triggers: z.array(TriggerReferenceSchema).min(1),
+  triggerIds: z.array(nonEmpty),
+  triggers: z.array(TriggerReferenceSchema),
   reason: z.array(ReasonSchema),
   ticketId: nonEmpty.optional(),
   mandate: MandateSchema.optional(),
@@ -330,15 +330,28 @@ export async function consumeExport(source: AsyncIterable<string | Uint8Array>, 
       await handleLine(line)
     }
   }
+  const iterator = source[Symbol.asyncIterator]()
+  const readError = (error: unknown): ConsumerError => error instanceof ConsumerError ? error
+    : new ConsumerError(`failed while reading the export stream: ${reasonOf(error)}`)
   try {
-    for await (const chunk of source) {
-      await processText(typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true }))
+    while (true) {
+      let next: IteratorResult<string | Uint8Array>
+      try { next = await iterator.next() } catch (error) { throw readError(error) }
+      if (next.done) break
+      let text: string
+      try { text = typeof next.value === 'string' ? next.value : decoder.decode(next.value, { stream: true }) }
+      catch (error) { throw readError(error) }
+      await processText(text)
     }
-    await processText(decoder.decode())
+    let tail: string
+    try { tail = decoder.decode() } catch (error) { throw readError(error) }
+    await processText(tail)
     if (buffer.length > 0) await handleLine(buffer)
   } catch (error) {
-    if (error instanceof ExportContractError || error instanceof ConsumerError) throw error
-    throw new ConsumerError(`failed while reading the export stream: ${reasonOf(error)}`)
+    if (iterator.return !== undefined) {
+      try { await iterator.return() } catch { /* Keep the original failure. */ }
+    }
+    throw error
   }
   return { summary, matched }
 }
@@ -393,6 +406,7 @@ export function readManagementToken(stateDir: string): string {
   if (typeof process.getuid === 'function' && stats.uid !== process.getuid())
     throw new ConsumerError(`Management token at ${path} is not owned by this user`)
   if ((stats.mode & 0o077) !== 0) throw new ConsumerError(`Management token at ${path} has insecure permissions`)
+  if (stats.size > TOKEN_READ_LIMIT) throw new ConsumerError(`Management token at ${path} is malformed`)
   let bytes: Buffer
   try { bytes = readFileSync(path) } catch (error) { // NOSONAR
     throw new ConsumerError(`Cannot read management token at ${path}: ${reasonOf(error)}`)

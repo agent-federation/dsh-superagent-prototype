@@ -8,7 +8,7 @@ import { expect, it } from 'vitest'
 import { registerHttp } from '../src/app/http.ts'
 import { ManagementToken } from '../src/app/token.ts'
 import { Store } from '../src/app/store.ts'
-import { consumeExport, EXPORT_SCHEMA_VERSION, ExportContractError, exportUrl, formatSummary, matchesLookup, parseExportLine,
+import { consumeExport, ConsumerError, EXPORT_SCHEMA_VERSION, ExportContractError, exportUrl, formatSummary, matchesLookup, parseExportLine,
   readManagementToken, recordIdentifiers, recordOwnId, type ExportRecord } from '../scripts/decision-export-consumer.ts'
 
 const CONSUMER = join(import.meta.dirname, '..', 'scripts', 'decision-export-consumer.ts')
@@ -230,8 +230,12 @@ it('requires Decision triggerIds and triggers to align by length and position', 
   const lengthFailure = rejectedLine(JSON.stringify(shortTriggers))
   expect(lengthFailure.kind).toBe('contract-violation')
   expect(lengthFailure.message).toContain('triggers: must have the same length as triggerIds (2)')
+  const noTriggers = { ...base, triggerIds: [], triggers: [] }
+  expect(parseExportLine(JSON.stringify(noTriggers), 1)).toMatchObject({ triggerIds: [], triggers: [] })
   const shortIds = { ...base, triggerIds: [] }
-  expect(() => parseExportLine(JSON.stringify(shortIds), 1)).toThrow(ExportContractError)
+  const shortIdsFailure = rejectedLine(JSON.stringify(shortIds))
+  expect(shortIdsFailure.kind).toBe('contract-violation')
+  expect(shortIdsFailure.message).toContain('triggers: must have the same length as triggerIds (0)')
 })
 
 it('validates linked disposition metadata as a complete/absent group and the filtered case', () => {
@@ -278,6 +282,26 @@ it('validates linked disposition metadata as a complete/absent group and the fil
   expect(filteredDecisionFailure.message).toContain('outcome: must be "filtered" when filtered is present')
 })
 
+it('enforces canonical timestamps on embedded trigger and hand-back timestamps too', () => {
+  const decision = JSON.parse(fixture('decisions.jsonl').split('\n')[0]!) as {
+    triggers: Array<Record<string, unknown>>
+  }
+  const looseTriggerTime = { ...decision, triggers: [{ ...decision.triggers[0]!, at: '2026-09-10T00:00:00Z' }] }
+  const triggerTimeFailure = rejectedLine(JSON.stringify(looseTriggerTime))
+  expect(triggerTimeFailure.kind).toBe('contract-violation')
+  expect(triggerTimeFailure.message).toContain('triggers.0.at: must be a canonical ISO 8601 UTC timestamp')
+  const unparseableTriggerTime = { ...decision, triggers: [{ ...decision.triggers[0]!, at: 'not-a-date' }] }
+  expect(rejectedLine(JSON.stringify(unparseableTriggerTime)).message).toContain('triggers.0.at: must be a canonical ISO 8601 UTC timestamp')
+
+  const disposition = JSON.parse(fixture('optional-linked.jsonl').split('\n')[2]!) as {
+    handbacks: Array<Record<string, unknown>>
+  }
+  const looseHandback = { ...disposition, handbacks: [{ ...disposition.handbacks[0]!, at: '2026-09-10 00:04:05' }] }
+  const handbackFailure = rejectedLine(JSON.stringify(looseHandback))
+  expect(handbackFailure.kind).toBe('contract-violation')
+  expect(handbackFailure.message).toContain('handbacks.0.at: must be a canonical ISO 8601 UTC timestamp')
+})
+
 it('validates records incrementally and bounds per-line memory', async () => {
   const [first, second] = fixture('decisions.jsonl').trimEnd().split('\n') as [string, string]
   const events: string[] = []
@@ -290,6 +314,33 @@ it('validates records incrementally and bounds per-line memory', async () => {
   // The first record is processed before the next chunk is requested: the stream is not buffered as a whole.
   expect(events).toEqual(['processed-record', 'requested-second-chunk', 'processed-record'])
   expect(result.summary.total).toBe(2)
+
+  // A callback failure propagates unchanged and still closes the source iterator.
+  let sourceClosed = false
+  const callbackFailure = new Error('stdout write failed')
+  const callbackSource = (async function* () {
+    try {
+      yield `${first}\n`
+      yield `${second}\n`
+    } finally { sourceClosed = true }
+  })()
+  const observedCallbackError = await consumeExport(callbackSource, { onRecord: () => { throw callbackFailure } })
+    .then(() => undefined, error => error as unknown)
+  expect(observedCallbackError).toBe(callbackFailure)
+  expect((observedCallbackError as Error).message).toBe('stdout write failed')
+  expect(sourceClosed).toBe(true)
+
+  // Source/decoder failures are still wrapped as export stream read errors.
+  const sourceFailure = await consumeExport((async function* () {
+    yield `${first}\n`
+    throw new Error('socket reset')
+  })()).then(() => undefined, error => error as unknown)
+  expect(sourceFailure).toBeInstanceOf(ConsumerError)
+  expect((sourceFailure as ConsumerError).message).toContain('failed while reading the export stream: socket reset')
+  const decoderFailure = await consumeExport((async function* () { yield Uint8Array.from([0xff]) })())
+    .then(() => undefined, error => error as unknown)
+  expect(decoderFailure).toBeInstanceOf(ConsumerError)
+  expect((decoderFailure as ConsumerError).message).toContain('failed while reading the export stream')
 
   const tooLong = await rejection(consumeExport(chunks('12345'), { maxLineChars: 4 }))
   expect(tooLong.kind).toBe('line-too-long')
@@ -341,6 +392,11 @@ it('builds loopback export URLs and reads the existing management token with fai
     expect(readManagementToken(stateDir)).toBe(token)
     chmodSync(path, 0o644)
     expect(() => readManagementToken(stateDir)).toThrow('insecure permissions')
+    chmodSync(path, 0o600)
+    writeFileSync(path, 'a'.repeat(129), { mode: 0o600 })
+    chmodSync(path, 0o600)
+    expect(() => readManagementToken(stateDir)).toThrow('malformed')
+    writeFileSync(path, token, { mode: 0o600 })
     chmodSync(path, 0o600)
     chmodSync(stateDir, 0o755)
     expect(() => readManagementToken(stateDir)).toThrow(/state directory .*insecure permissions/i)
@@ -443,6 +499,48 @@ it('streams and validates the real export endpoint over HTTP with the existing t
       server.closeAllConnections()
       await new Promise<void>(resolve => server!.close(() => resolve()))
     }
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+it('fails closed from the CLI on redirects and unexpected media types', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'decision-export-http-errors-'))
+  const stateDir = join(directory, 'state')
+  mkdirSync(stateDir, { mode: 0o700 })
+  const token = Buffer.alloc(32, 4).toString('base64url')
+  writeFileSync(join(stateDir, 'management-token'), token, { mode: 0o600 })
+  chmodSync(join(stateDir, 'management-token'), 0o600)
+  let mode: 'redirect' | 'json' = 'redirect'
+  let requests = 0
+  const server = createServer((req, res) => {
+    expect(req.headers.authorization).toBe(`Bearer ${token}`)
+    requests += 1
+    if (mode === 'redirect') {
+      res.writeHead(302, { location: '/elsewhere' })
+      res.end()
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+    res.end('{}')
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  try {
+    const redirected = await runCli(['--url', url, '--state-dir', stateDir])
+    expect(redirected.code).toBe(1)
+    expect(redirected.stdout).toBe('')
+    expect(redirected.stderr).toContain('was redirected (HTTP 302); refusing to follow')
+    expect(requests).toBe(1)
+    mode = 'json'
+    requests = 0
+    const wrongType = await runCli(['--url', url, '--state-dir', stateDir])
+    expect(wrongType.code).toBe(1)
+    expect(wrongType.stdout).toBe('')
+    expect(wrongType.stderr).toContain('Unexpected response content type "application/json"; expected application/x-ndjson')
+    expect(requests).toBe(1)
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
     rmSync(directory, { recursive: true, force: true })
   }
 })

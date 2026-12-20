@@ -42,7 +42,11 @@ A missing, malformed, or insecure token fails closed.
   inclusive range. Nothing is aggregated or deduplicated, and no record is silently skipped.
 - Timestamps are canonical ISO 8601 UTC strings in `Date#toISOString` form
   (`YYYY-MM-DDTHH:mm:ss.sssZ`). Because all timestamps are in this one form, they compare
-  lexicographically.
+  lexicographically. This rule applies to every timestamp field in v1, including a trigger
+  reference's `at` and `handbacks[].at`: the host normalizes Trigger times on intake and migration
+  (`isoTime`) and writes Decisions, dispositions and hand-backs with `new Date().toISOString()`, so
+  a non-canonical or unparseable timestamp is a contract violation. It is not guessed at or
+  silently accepted as a legacy variant.
 
 Every line carries the versioned contract fields below. Unknown fields at schemaVersion 1 are a
 contract violation rather than a hint of a newer shape; a field change that cannot be validated by
@@ -83,8 +87,8 @@ The contract does not invent missing provenance or infer authority from any iden
 | `strength` | required | `"explicit"` or `"inferred"` | Admission strength recorded on the Decision |
 | `policyVersion` | required | non-empty string | Policy version in force |
 | `actor` | required | `{source: string, id: string}` | Actor attributed by the Decision |
-| `triggerIds` | required | non-empty string array | Triggers the Decision concerns, in order |
-| `triggers` | required | non-empty array of trigger references | Same length and order as `triggerIds` (`triggerIds[i] === triggers[i].id`); each has required `id` and optional `source`, `at`, `actor`, `human`, `text`, `url`, `threads` when the Trigger record is present |
+| `triggerIds` | required | string array | Triggers the Decision concerns, in order; it may be empty when `triggers` is also empty, as in legacy records with no retained trigger batch |
+| `triggers` | required | array of trigger references | Same length and order as `triggerIds` (`triggerIds[i] === triggers[i].id`); each has required `id` and optional `source`, `at`, `actor`, `human`, `text`, `url`, `threads` when the Trigger record is present |
 | `reason` | required | array of `{code, values?, triggerId?}` | Structured reason codes; `code` is a non-empty string, `values` a string map |
 | `ticketId` | optional | non-empty string | Ticket started or affected by the Decision |
 | `mandate` | optional | `{strength, policyVersion, basis, actor, scope}` | Immutable local authorization; `basis.via` is a required non-empty string and additional basis keys are allowed |
