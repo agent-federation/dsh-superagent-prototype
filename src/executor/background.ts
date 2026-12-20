@@ -16,10 +16,10 @@ interface Jobs {
 }
 /**
  * What the Executor uses of DSH's subagents, taken from DSH's real service type so an API change fails typecheck instead of
- * surfacing only as a runtime `TypeError`: joining a worker tree's progress, counting its live activations, and draining
- * the whole tree.
+ * surfacing only as a runtime `TypeError`: joining a worker tree's progress, counting its live activations, listing its
+ * descendants, and interrupting them.
  */
-export type SubagentService = Pick<SubagentRuntime, 'waitForTreeWork' | 'capacityOf' | 'drainDescendants'>
+export type SubagentService = Pick<SubagentRuntime, 'waitForTreeWork' | 'capacityOf' | 'listDescendants' | 'interrupt'>
 /** How long a stop waits for a killed job to end, collecting its end so the worker is not woken to hear of it. */
 const KILL_WAIT_MS = 10_000
 /** How long a release of subagents may take; it can hold up a shutdown, so DSH's own callers bound it too. */
@@ -135,22 +135,48 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
 }
 
 /**
- * Drain the worker's live subagents, for a bounded time: DSH drains a whole subagent tree by its root, releasing every
- * child and nested descendant and closing the tree to new subagents. The worker Session stays loaded (it is not
- * unloaded), but until DSH recreates or resumes its Agent it admits no new subagents. A worker with no live subagents is
- * left untouched so its tree stays open. DSH delivers each released subagent's end to the worker before the drain returns,
- * which wakes it, so the worker's turn is cancelled after, keeping its inbox when `keepInbox`, and the stop ends with that
- * turn.
+ * Stop the worker's live subagents, for a bounded time, without permanently closing its subagent tree's admission. The
+ * worker Session stays loaded and can delegate again in a later turn or Assignment. DSH's `drainDescendants(root)` closes
+ * admission for the root Agent until that root leaves the registry, so instead each descendant is interrupted: external
+ * executions stop, while a live local child's parked inbox is cleared so its activation settles and disposes instead of
+ * remaining resident. `waitForTreeWork` joins that cleanup. A child's settlement notice can wake the worker while its
+ * tree stops, so its turn is cancelled as soon as it runs, keeping its inbox when `keepInbox`, and the stop ends with that
+ * turn. A worker with no live subagents is left untouched.
  */
 export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false): Promise<void> {
   const subagents = subagentsOf(ctx)
   if (!subagents || subagents.capacityOf(agent).running === 0) return
-  try { await until(subagents.drainDescendants([agent]), undefined, DRAIN_LIMIT_MS) }
-  finally {
+  const cancel = () => {
+    if (agent.status === 'idle') return
+    cancelled.add(agent)
+    agent.cancel({ kind: 'user' }, { keepInbox })
+  }
+  const failures: unknown[] = []
+  // Cancel a turn that a child's settlement notice wakes while its tree is still stopping, before it can start subagents.
+  const unwatch = ctx.on('agent/status', ({ agent: subject, status }) => {
+    if (subject !== agent || status !== 'running') return
+    try { cancel() } catch (error: unknown) { failures.push(error) }
+  })
+  try {
+    cancel()
+    // Interrupt every descendant, then clear a live local child's parked inbox so its activation settles and releases.
+    const descendants = await subagents.listDescendants(agent.id)
+    for (const entry of descendants) {
+      try { subagents.interrupt(entry.id, { kind: 'ancestor', agent }) } catch (error: unknown) { failures.push(error) }
+    }
+    for (const entry of descendants) {
+      const child = ctx.agents.get(entry.id)
+      if (child && child !== agent) try { child.inbox.clear() } catch (error: unknown) { failures.push(error) }
+    }
+    cancel()
+    await until(subagents.waitForTreeWork(agent), undefined, DRAIN_LIMIT_MS)
+  } finally {
+    unwatch()
     if (agent.status !== 'idle') cancelled.add(agent)
     agent.cancel({ kind: 'user' }, { keepInbox })
     await until(agent.whenIdle(), undefined, DRAIN_LIMIT_MS)
   }
+  if (failures.length) throw failures.length === 1 ? failures[0] : new AggregateError(failures, `Stopping the subagents of ${agent.id} failed`)
 }
 
 /**
