@@ -65,6 +65,9 @@ describe('Worker capability checks', () => {
     expect(capabilityRefusal('read', { file_path: '' }, check())).toMatch(/needs a valid path/)
     expect(capabilityRefusal('read', { file_path: 'a\0b' }, check())).toMatch(/needs a valid path/)
     expect(capabilityRefusal('read', {}, check())).toMatch(/needs a valid path/)
+    // An unresolvable path (symlink loop) fails closed rather than falling back to its spelling.
+    symlinkSync('loop', join(ticket, 'loop'))
+    expect(capabilityRefusal('read', { file_path: join(ticket, 'loop', 'x') }, check())).toMatch(/needs a valid path/)
   })
 
   it('checks the search base and refuses escaping glob patterns', () => {
@@ -83,6 +86,7 @@ describe('Worker capability checks', () => {
     expect(capabilityRefusal('orchestrator_read', { resource: 'trigger/abc' }, check())).toBeUndefined()
     expect(capabilityRefusal('orchestrator_read', { resource: 'ticket/ticket-2' }, check())).toMatch(/another Ticket/)
     expect(capabilityRefusal('orchestrator_read', { resource: 'settings' }, check())).toMatch(/may not read/)
+    expect(capabilityRefusal('orchestrator_read', { resource: `ticket/${TICKET}/../../settings` }, check())).toMatch(/traversal segments/)
     expect(capabilityRefusal('orchestrator_read', {}, check())).toMatch(/needs a resource/)
   })
 

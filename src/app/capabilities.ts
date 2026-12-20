@@ -98,8 +98,9 @@ export function capabilityRoots(ticket: Pick<Ticket, 'execution'>, stateDir: str
 /** A path the model named, resolved against the Worker's working directory. */
 function pathOf(value: unknown, roots: CapabilityRoots): string | undefined {
   if (typeof value !== 'string' || value.trim() === '' || value.includes('\0')) return undefined
-  const target = resolve(roots.ticket, value)
-  return canonical(target) ?? target
+  // Fail closed: an unresolvable path (symlink loop, unreadable ancestor) is not assumed
+  // to stay under the Ticket just because its spelling does.
+  return canonical(resolve(roots.ticket, value))
 }
 
 /** Refuses a path outside the Ticket's workspace. */
@@ -153,6 +154,7 @@ export function capabilityRefusal(tool: string, args: unknown, check: Capability
     case 'orchestrator_read': {
       const resource = field(args, 'resource')
       if (typeof resource !== 'string' || resource.trim() === '') return 'Capability denied: orchestrator_read needs a resource'
+      if (resource.split('/').includes('..')) return `Capability denied: orchestrator_read resource may not contain traversal segments (${resource})`
       if (resource.startsWith('ticket/')) {
         const id = resource.split('/')[1]
         if (id !== check.ticketId) return `Capability denied: orchestrator_read may not read another Ticket (${resource})`

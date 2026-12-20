@@ -310,12 +310,16 @@ export class Sessions {
     const store = this.host.store
     const parent = scopeParentOf(agent)
     const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
+    // The Ticket directory and the deployment roots do not change for a live Ticket: resolve
+    // them once instead of doing synchronous filesystem work on every tool call.
+    let roots: ReturnType<typeof capabilityRoots>
+    let rootsResolved = false
     const guard = (execution?: { name: string; arguments: unknown }) => {
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
       if (!execution) return undefined
-      return capabilityRefusal(execution.name, execution.arguments,
-        { ticketId, depth, roots: capabilityRoots(current, this.host.machine.stateDir) })
+      if (!rootsResolved) { roots = capabilityRoots(current, this.host.machine.stateDir); rootsResolved = roots !== undefined }
+      return capabilityRefusal(execution.name, execution.arguments, { ticketId, depth, roots })
     }
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(guard)]
   }
