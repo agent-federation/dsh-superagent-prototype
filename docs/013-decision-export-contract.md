@@ -86,7 +86,9 @@ first. A Ticket counter keeps only the tool name and a fixed refusal class (`too
 other arguments. Each Ticket retains at most 32 distinct tool entries; further distinct tool names
 increment an `overflow` tally (`count`, `reasons`, `lastAt`) instead of growing the record, and
 repeated refusals only increment counters, so no per-call history is kept. Because of `overflow`,
-`total` can exceed the sum of the named tool counts.
+`total` can exceed the sum of the named tool counts. The frequently polled `GET state` route
+exposes only this compact `total` and aggregate `tools` from a separate bounded aggregate record,
+not the per-Ticket counters; `GET tickets/:id` and this aggregate retain the per-Ticket detail.
 
 ## Transport and ordering
 

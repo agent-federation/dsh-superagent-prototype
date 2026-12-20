@@ -329,7 +329,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/versions.ts` | `Versions`: a record kept as numbered snapshots with a pointer to the current one, for the settings and the prompts |
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
 | `src/app/capabilities.ts` | The Worker capability checks: the paths its in-process file tools may touch, the resources it may read, the inter-agent tools it may not use, its subagent depth, and the tool guard that applies them to the Worker and every descendant |
-| `src/app/capability-denials.ts` | Bounded per-Ticket Worker capability-denial counters: tool name and fixed refusal class counts, overflow past the per-Ticket tool bound, and the summary the panel state and aggregate export read |
+| `src/app/capability-denials.ts` | Bounded per-Ticket Worker capability-denial counters: tool name and fixed refusal class counts, overflow past the per-Ticket tool bound, the compact aggregate record that keeps `GET state` polling to one key, and the summary the aggregate export reads |
 | `src/app/settings.ts` | Settings |
 | `src/app/settings-history.ts` | `policyHistory`: each saved settings revision with what it changed from the one before |
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
@@ -494,7 +494,7 @@ A generated column is computed from its row's JSON and is empty outside its set,
 | Prompt versions | `prompt-revision`, `prompt-version:<n>` |
 | Main Session | `master-id` |
 | Session prompt history | `session-prompts:<session id>` |
-| Worker capability denials | `capability-denied:<ticket id>`: bounded per-Ticket tool and refusal-class counts, never paths or arguments; grows only with Tickets |
+| Worker capability denials | `capability-denied:<ticket id>`: bounded per-Ticket tool and refusal-class counts, never paths or arguments; grows only with Tickets. `capability-denied-aggregate`: one bounded total and per-tool aggregate that `GET state` reads without scanning historical Ticket counters |
 | Source state | Read positions such as `github-cursor:<number>`, PR CI fingerprints and seen Feishu-topic messages; keys begin with the kind or `thread-` plus a Thread key |
 | Display names | `source-labels:<source id>` |
 

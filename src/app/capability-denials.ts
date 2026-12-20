@@ -25,13 +25,21 @@ export interface CapabilityDeniedCounter {
   overflow?: CapabilityDeniedTally
   updatedAt: string
 }
-/** All Tickets' counters as the panel state and aggregate export expose them. */
-export interface CapabilityDeniedSummary {
+/** The compact denial totals for frequently polled panel state: no per-Ticket counters. */
+export interface CapabilityDeniedState {
   total: number
   tools: { tool: string; count: number }[]
+  /** Denials of further distinct tool names once the aggregate `tools` reached its bound. */
+  other?: number
+}
+/** The bounded aggregate record kept alongside per-Ticket counters, so state polls read one key. */
+export interface CapabilityDeniedAggregate extends CapabilityDeniedState { updatedAt: string }
+/** All Tickets' counters as the aggregate export exposes them. */
+export interface CapabilityDeniedSummary extends CapabilityDeniedState {
   tickets: CapabilityDeniedCounter[]
 }
 type DenialReader = Pick<Store, 'get' | 'keys'>
+type DenialStateReader = Pick<Store, 'get'>
 type DenialWriter = Pick<Store, 'get' | 'set' | 'atomic'>
 
 const normalizeTool = (tool: string): string => {
@@ -58,16 +66,18 @@ export function readCapabilityDenial(store: DenialReader, ticketId: string): Cap
   return counter && counter.total > 0 ? counter : undefined
 }
 
-/** Aggregates all Tickets' bounded denial counters across tools for the panel state and aggregate export. */
+/** Reads the compact aggregate record alone; GET state polling never scans historical Ticket counters. */
+export function readCapabilityDeniedState(store: DenialStateReader): CapabilityDeniedState {
+  const aggregate = store.get(KV.capability.deniedAggregate)
+  if (!aggregate) return { total: 0, tools: [] }
+  return { total: aggregate.total,
+    tools: aggregate.tools.slice().sort((a, b) => a.tool.localeCompare(b.tool)),
+    ...(aggregate.other ? { other: aggregate.other } : {}) }
+}
+
+/** Aggregates all Tickets' denial counters into the compact state totals plus each Ticket's counter for the export. */
 export function capabilityDeniedSummary(store: DenialReader): CapabilityDeniedSummary {
-  const tickets = listCapabilityDenials(store)
-  const byTool = new Map<string, number>()
-  for (const counter of tickets) for (const tool of counter.tools) byTool.set(tool.tool, (byTool.get(tool.tool) ?? 0) + tool.count)
-  return {
-    total: tickets.reduce((sum, counter) => sum + counter.total, 0),
-    tools: [...byTool].map(([tool, count]) => ({ tool, count })).sort((a, b) => a.tool.localeCompare(b.tool)),
-    tickets,
-  }
+  return { ...readCapabilityDeniedState(store), tickets: listCapabilityDenials(store) }
 }
 
 /**
@@ -77,9 +87,13 @@ export function capabilityDeniedSummary(store: DenialReader): CapabilityDeniedSu
  */
 export class CapabilityDenials {
   constructor(private readonly store: DenialWriter) {}
-  /** Increments one Ticket's counter for `tool` and `reason`, keeping the record bounded. */
+  /**
+   * Increments one Ticket's counter and the compact aggregate record for `tool` and `reason`,
+   * keeping both records bounded.
+   */
   record(ticketId: string, tool: string, reason: CapabilityDenialReason, at = new Date().toISOString()): void {
     const key = KV.capability.denied(ticketId)
+    const aggregateKey = KV.capability.deniedAggregate
     this.store.atomic(() => {
       const current = this.store.get(key)
       const counter: CapabilityDeniedCounter = current ?? { ticketId, total: 0, tools: [], updatedAt: at }
@@ -87,14 +101,31 @@ export class CapabilityDenials {
       const index = counter.tools.findIndex(item => item.tool === name)
       let tools = counter.tools
       let overflow = counter.overflow
+      let named = false
       if (index >= 0) {
+        named = true
         tools = counter.tools.map((item, position) => position === index ? { ...item, ...tally(item, reason, at), tool: item.tool } : item)
       } else if (counter.tools.length < CAPABILITY_DENIED_MAX_TOOLS) {
+        named = true
         tools = [...counter.tools, { tool: name, count: 1, reasons: { [reason]: 1 }, lastAt: at }]
       } else {
         overflow = tally(overflow, reason, at)
       }
+      const aggregate: CapabilityDeniedAggregate = this.store.get(aggregateKey) ?? { total: 0, tools: [], updatedAt: at }
+      let aggregateTools = aggregate.tools
+      let other = aggregate.other
+      if (named) {
+        const position = aggregate.tools.findIndex(item => item.tool === name)
+        if (position >= 0) {
+          aggregateTools = aggregate.tools.map((item, atPosition) => atPosition === position ? { ...item, count: item.count + 1 } : item)
+        } else if (aggregate.tools.length < CAPABILITY_DENIED_MAX_TOOLS) {
+          aggregateTools = [...aggregate.tools, { tool: name, count: 1 }]
+        } else {
+          other = (other ?? 0) + 1
+        }
+      }
       this.store.set(key, { ticketId, total: counter.total + 1, tools, ...(overflow ? { overflow } : {}), updatedAt: at })
+      this.store.set(aggregateKey, { total: aggregate.total + 1, tools: aggregateTools, ...(other ? { other } : {}), updatedAt: at })
     })
   }
 }

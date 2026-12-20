@@ -1620,11 +1620,10 @@ it('observes refused Worker tool calls per Ticket and tool, never the denied pat
       expect.objectContaining({ tool: 'read', count: 2, reasons: { outsideTicket: 2 } }),
       expect.objectContaining({ tool: 'web_search', count: 1, reasons: { toolNotAllowed: 1 } }),
     ]) })
-  const state = (await api('GET', 'state')).body as { capabilityDenied: { total: number; tools: { tool: string; count: number }[];
-    tickets: { ticketId: string; total: number }[] } }
-  expect(state.capabilityDenied).toMatchObject({ total: 3,
-    tools: [{ tool: 'read', count: 2 }, { tool: 'web_search', count: 1 }],
-    tickets: [expect.objectContaining({ ticketId: ticket.id, total: 3 })] })
+  const state = (await api('GET', 'state')).body as { capabilityDenied: { total: number; tools: { tool: string; count: number }[] } }
+  expect(state.capabilityDenied).toEqual({ total: 3,
+    tools: [{ tool: 'read', count: 2 }, { tool: 'web_search', count: 1 }] })
+  expect(state.capabilityDenied).not.toHaveProperty('tickets')
   const stored = JSON.stringify(runtime.store.get(KV.capability.denied(ticket.id)))
   expect(stored).not.toContain(secret)
   expect(stored).not.toContain('management-token')

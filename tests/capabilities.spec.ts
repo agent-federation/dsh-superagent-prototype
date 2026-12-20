@@ -1,11 +1,11 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RESOURCES } from '../src/app/resources.ts'
 import { EXECUTOR_RESOURCES, MAX_SUBAGENT_DEPTH, capabilityDenial, capabilityRefusal, capabilityRoots, type CapabilityRoots }
   from '../src/app/capabilities.ts'
-import { CAPABILITY_DENIED_MAX_TOOLS, CapabilityDenials, capabilityDeniedSummary, readCapabilityDenial }
+import { CAPABILITY_DENIED_MAX_TOOLS, CapabilityDenials, capabilityDeniedSummary, readCapabilityDenial, readCapabilityDeniedState }
   from '../src/app/capability-denials.ts'
 import { Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
@@ -198,6 +198,29 @@ describe('Worker capability denial observation', () => {
     expect(stored).not.toContain('outside this Ticket')
   })
 
+  it('serves the compact state aggregate from one key without scanning historical Ticket counters', () => {
+    const denials = new CapabilityDenials(store)
+    denials.record('t1', 'read', 'outsideTicket', '2026-09-10T00:00:01.000Z')
+    denials.record('t1', 'read', 'outsideTicket', '2026-09-10T00:00:02.000Z')
+    denials.record('t2', 'web_search', 'toolNotAllowed', '2026-09-10T00:00:03.000Z')
+    const keys = vi.spyOn(store, 'keys')
+    const get = vi.spyOn(store, 'get')
+    expect(readCapabilityDeniedState(store)).toEqual({ total: 3,
+      tools: [{ tool: 'read', count: 2 }, { tool: 'web_search', count: 1 }] })
+    expect(keys).not.toHaveBeenCalled()
+    expect(get).toHaveBeenCalledTimes(1)
+    expect(get).toHaveBeenCalledWith(KV.capability.deniedAggregate)
+    // The aggregate export still carries every Ticket's complete detail.
+    expect(capabilityDeniedSummary(store)).toEqual({ total: 3,
+      tools: [{ tool: 'read', count: 2 }, { tool: 'web_search', count: 1 }],
+      tickets: expect.arrayContaining([expect.objectContaining({ ticketId: 't1', total: 2 }),
+        expect.objectContaining({ ticketId: 't2', total: 1 })]) })
+    expect(keys).toHaveBeenCalled()
+    // An aggregate record absent on a fresh database reads as empty.
+    store.delete(KV.capability.deniedAggregate)
+    expect(readCapabilityDeniedState(store)).toEqual({ total: 0, tools: [] })
+  })
+
   it('keeps repeated and distinct denials within a fixed-size per-Ticket record', () => {
     const denials = new CapabilityDenials(store)
     const at = '2026-09-10T00:00:01.000Z'
@@ -220,6 +243,10 @@ describe('Worker capability denial observation', () => {
     expect(stillBounded.tools).toHaveLength(CAPABILITY_DENIED_MAX_TOOLS)
     expect(stillBounded.total).toBe(400)
     expect(JSON.stringify(stillBounded).length).toBeLessThan(16_384)
+    const aggregate = store.get(KV.capability.deniedAggregate)!
+    expect(aggregate.tools).toHaveLength(CAPABILITY_DENIED_MAX_TOOLS)
+    expect(aggregate.total).toBe(400)
+    expect(JSON.stringify(aggregate).length).toBeLessThan(16_384)
     // A very long model-supplied tool name is not kept: past the tool bound it only increments the overflow tally.
     denials.record('t1', 'x'.repeat(10_000), 'toolNotAllowed', at)
     const afterLongName = store.get(KV.capability.denied('t1'))!

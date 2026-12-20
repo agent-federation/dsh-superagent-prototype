@@ -174,7 +174,7 @@ const stateView = (): StateView => ({
   setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
   masterId: 'master', paused: server.settings.paused, versions: server.versions,
   // The panel does not read health; the service script does.
-  health: {}, capabilityDenied: { total: 0, tools: [], tickets: [] },
+  health: {}, capabilityDenied: { total: 0, tools: [] },
 })
 const settingsView = (): ApiResponse<'GET settings'> => ({
   policyVersion: 'abcdef1234567890', panelUrl: server.panelUrl,
