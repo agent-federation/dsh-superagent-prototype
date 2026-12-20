@@ -94,7 +94,7 @@ export class CapabilityDenials {
       } else {
         overflow = tally(overflow, reason, at)
       }
-      this.store.set(key, { ticketId, total: counter.total + 1, tools, ...overflow ? { overflow } : {}, updatedAt: at })
+      this.store.set(key, { ticketId, total: counter.total + 1, tools, ...(overflow ? { overflow } : {}), updatedAt: at })
     })
   }
 }
