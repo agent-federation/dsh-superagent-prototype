@@ -1824,6 +1824,36 @@ describe('bounded poll concurrency', () => {
     expect(h.store.threads.get('github:acme/widgets#26')!.meta).not.toHaveProperty('pollError')
     h.store.close()
   })
+  it('does not observe a fetched PR after the round stopped during its read', async () => {
+    const h = host()
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    h.store.tickets.save({ ...openTicket('t41'), ...pulled(41) })
+    const facts = { autoMerge: { label: { zh: '自动合并', en: 'Auto-merge' }, value: { zh: '已开启', en: 'on' } } }
+    h.store.threads.save({ key: 'github:acme/widgets#41', ref: { source: 'github', id: 'acme/widgets#41' },
+      createdAt: '', subscriptions: [], correlated: [], pending: [], meta: { number: 41, isPr: true, title: 'PR 41', facts } })
+    const gate = deferred<void>()
+    let started = false
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
+      if (path === 'notifications') return 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n[]'
+      if (path === 'pulls/41') {
+        started = true
+        await gate.promise
+        return JSON.stringify({ ...openPull(41), state: 'closed', merged: true, merged_at: '2026-09-09T00:00:00Z' })
+      }
+      return JSON.stringify(args.includes('--slurp') ? [[]] : [])
+    })
+    const controller = new AbortController()
+    const round = pollRound(h, controller.signal)
+    await vi.waitFor(() => expect(started).toBe(true))
+    controller.abort()
+    gate.resolve()
+    await expect(round).resolves.toBe(60)
+    // observePull() must not end the ticket or clear the PR thread's auto-merge fact after the stop.
+    expect(h.store.tickets.get('t41')!.ended).toBeUndefined()
+    expect(h.store.threads.get('github:acme/widgets#41')!.meta.facts).toEqual(facts)
+    h.store.close()
+  })
 })
 
 describe('source context', () => {

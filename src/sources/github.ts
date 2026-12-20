@@ -532,7 +532,11 @@ function pull(ctx: SourceContext, round: Round, ref: string): Promise<Pull> {
   const parsed = assertWatched(ctx, ref)
   let read = round.pulls.get(ref)
   if (!read) {
-    read = readPull(ctx, parsed, round.signal).then(async pr => { await observePull(ctx, pr); return pr })
+    read = readPull(ctx, parsed, round.signal).then(async pr => {
+      stillRunning(ctx, round)
+      await observePull(ctx, pr)
+      return pr
+    })
     round.pulls.set(ref, read)
   }
   return read
