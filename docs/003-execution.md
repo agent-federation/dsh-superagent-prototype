@@ -36,11 +36,11 @@ After each turn, background work has at most 30 minutes to finish. At that limit
 
 A handoff to a person frees the slot immediately and leaves the Report in effect. This applies after a `ready` Report or a question, unless another Input arrived since, and after any `blocked` or `failed` Report.
 
-At handoff, subagents stop. Shell jobs, such as a server offered for review, may continue until the Assignment ends. They hold no slot and are exempt from the 30-minute limit, including after later turns. Their completion does not wake the Executor; it reads the results on its next turn.
+At handoff, subagents stop through the whole-tree drain below. Shell jobs, such as a server offered for review, may continue until the Assignment ends. They hold no slot and are exempt from the 30-minute limit, including after later turns. Their completion does not wake the Executor; it reads the results on its next turn.
 
 A person can also start a turn by writing directly in the Executor Session. Its background work follows the same rules.
 
-When an Assignment ends, its shell jobs are killed without waking the Session. Its subagents are released, and any completion turns they wake are dropped. The replacement Assignment and its waiting Inputs start after that shutdown finishes.
+When an Assignment ends, its shell jobs are killed without waking the Session. Its subagents are drained as the worker's whole subagent tree (`drainDescendants` on the worker Agent): DSH closes the tree to new subagents and releases every child and nested descendant, and any completion turns their ends wake are dropped. DSH cannot release a single child while keeping the rest of the tree open. The worker Session stays loaded and is not unloaded; it admits no new subagents until DSH recreates or resumes its Agent, as after a process restart. A stop that finds no live subagents does not drain the tree, so its admission stays open. The replacement Assignment and its waiting Inputs start after that shutdown finishes.
 
 Stopping or restarting the plugin inside the DeepSeek Harness process uses the same shutdown path. Inputs not yet taken into Session history are retained. Shutdown waits up to 10 seconds for each worker's background work; a process restart ends that work outright. An Assignment interrupted while busy restarts with a recovery note.
 

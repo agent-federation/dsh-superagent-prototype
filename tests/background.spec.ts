@@ -1,20 +1,29 @@
 /** A worker's background work in DSH: waiting for its shell jobs and subagents, and stopping them. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { expect, it, vi } from 'vitest'
-import { stopSubagents, untilQuiet } from '../src/executor/background.ts'
+import type { SubagentRuntime } from '@deepseek-ai/dsh-subagent'
+import { expect, expectTypeOf, it, vi } from 'vitest'
+import { stopSubagents, untilQuiet, type SubagentService } from '../src/executor/background.ts'
 import { jobRegistry } from './fixtures/host.ts'
 
-/** A context with DSH's job registry and subagents, and an idle worker agent with one live subagent, `child-1`. */
-function setup(waitForChildren: (agent: Agent) => Promise<boolean>, drainChildren: () => Promise<void> = async () => {}) {
+/** A context with DSH's job registry and subagents, and an idle worker agent with `running` live subagents. */
+function setup(waitForTreeWork: (root: Agent) => Promise<boolean>, drainDescendants: (roots: readonly Agent[]) => Promise<void> = async () => {}, running = 1) {
   const jobs = jobRegistry()
   const agent = { id: 'worker-t1', status: 'idle', whenIdle: async () => {}, inbox: { nextTurn: [], nextStep: [] }, cancel: vi.fn() } as unknown as
     Agent & { status: string; cancel: ReturnType<typeof vi.fn> }
-  const subagents = { waitForChildren: vi.fn(waitForChildren), listChildren: async () => [{ id: 'child-1' }], drainChildren: vi.fn(drainChildren) }
+  const subagents = {
+    waitForTreeWork: vi.fn(waitForTreeWork),
+    capacityOf: vi.fn(() => ({ running, limit: 8 })),
+    drainDescendants: vi.fn(drainDescendants),
+  }
   const services: Record<string, unknown> = { jobs: jobs.service, subagents }
   const ctx = { get: (name: string) => services[name], agents: { get: () => agent } } as unknown as Context
   return { ctx, agent, jobs, subagents }
 }
+
+it('derives its subagent calls from the pinned DSH service type', () => {
+  expectTypeOf<SubagentService>().toEqualTypeOf<Pick<SubagentRuntime, 'waitForTreeWork' | 'capacityOf' | 'drainDescendants'>>()
+})
 
 it('is not quiet when an end during the subagent check woke the worker, whose own idle looks again', async () => {
   const { ctx, agent, jobs } = setup(async () => {
@@ -59,11 +68,11 @@ it('joins a worker\'s subagents once for the looks that wait on them, as DSH can
     stop.abort()
     expect(await quiet).toBe(false)
   }
-  expect(subagents.waitForChildren).toHaveBeenCalledTimes(1)
+  expect(subagents.waitForTreeWork).toHaveBeenCalledTimes(1)
 })
 
-it('gives up a release of subagents that does not end within 10 seconds, and cancels the turn their ends woke', async () => {
-  const { ctx, agent } = setup(async () => false, () => new Promise(() => {}))
+it('gives up a drain of subagents that does not end within 10 seconds, and cancels the turn their ends woke', async () => {
+  const { ctx, agent, subagents } = setup(async () => false, () => new Promise(() => {}))
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
     let stopped = false
@@ -73,5 +82,21 @@ it('gives up a release of subagents that does not end within 10 seconds, and can
     await vi.advanceTimersByTimeAsync(1)
     await stopping
   } finally { vi.useRealTimers() }
+  expect(subagents.drainDescendants).toHaveBeenCalledWith([agent])
   expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
+})
+
+it('drains the worker\'s whole subagent tree by its root, leaving its Session loaded', async () => {
+  const { ctx, agent, subagents } = setup(async () => false)
+  await stopSubagents(ctx, agent)
+  expect(subagents.drainDescendants).toHaveBeenCalledWith([agent])
+  expect(ctx.agents.get(agent.id)).toBe(agent)
+})
+
+it('does not drain a worker with no live subagents, keeping its tree open', async () => {
+  const { ctx, agent, subagents } = setup(async () => false, async () => {}, 0)
+  await stopSubagents(ctx, agent)
+  expect(subagents.capacityOf).toHaveBeenCalledWith(agent)
+  expect(subagents.drainDescendants).not.toHaveBeenCalled()
+  expect(agent.cancel).not.toHaveBeenCalled()
 })

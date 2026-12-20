@@ -87,14 +87,31 @@ export function jobRegistry(owner: (sessionId: string) => FakeAgent | undefined 
 }
 
 /**
- * DSH's subagents as the Executor uses them. `spawn` starts a child of a Session, an agent while it lives, which a drain of
- * the Session's descendants refuses from then on; `settle` ends one, whose end wakes its idle parent or steers a running one
- * before a wait for the parent's children returns. Releasing or interrupting a child settles it; a drain of descendants
- * injects their ends. The catalog lists every child a Session had.
+ * DSH 0.3's subagents as the Executor uses them. `spawn` starts a child of a Session or of a live child, which a drain of
+ * its tree root refuses from then on; `settle` ends one, whose end wakes its idle parent or steers a running one before a
+ * wait for the tree's work returns. `capacityOf` reports the tree's live children; `drainDescendants` closes a root's tree
+ * and releases every live descendant, injecting their ends. `listDescendants` lists the tree's children, with whether
+ * each is live. The catalog lists every child a Session had.
  */
 export function subagentRuntime(agents: Map<string, FakeAgent>) {
   const children = new Map<string, { parent: string; live: boolean; settled: PromiseWithResolvers<void> }>()
   const closed = new Set<string>()
+  const rootOf = (id: string) => {
+    let root = id
+    for (let child = children.get(root); child !== undefined; child = children.get(root)) root = child.parent
+    return root
+  }
+  const descendants = (root: string) => {
+    const found: [string, { parent: string; live: boolean; settled: PromiseWithResolvers<void> }][] = []
+    const queue = [root]
+    for (let parent = queue.shift(); parent !== undefined; parent = queue.shift()) {
+      for (const entry of children) {
+        if (entry[1].parent !== parent) continue
+        found.push(entry); queue.push(entry[0])
+      }
+    }
+    return found
+  }
   const settle = (id: string, wake = true) => {
     const child = children.get(id)
     if (!child?.live) return
@@ -107,23 +124,32 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
     child.settled.resolve()
   }
   const service = {
-    waitForChildren: vi.fn(async (parent: { id: string }) => {
-      const live = [...children.values()].filter(child => child.parent === parent.id && child.live)
-      await Promise.all(live.map(child => child.settled.promise))
+    waitForTreeWork: vi.fn(async (root: { id: string }) => {
+      if (rootOf(root.id) !== root.id) return false
+      const live = descendants(root.id).filter(([, child]) => child.live)
+      await Promise.all(live.map(([, child]) => child.settled.promise))
       return live.length > 0
     }),
-    listChildren: vi.fn(async (id: string) => [...children].filter(([, child]) => child.parent === id).map(([childId]) => ({ id: childId }))),
-    drainChildren: vi.fn(async (_parent: { id: string }, ids: readonly string[]) => { for (const id of ids) settle(id) }),
-    drainDescendants: vi.fn(async (parents: readonly { id: string }[]) => {
-      for (const parent of parents) {
-        closed.add(parent.id)
-        for (const [id, child] of children) if (child.parent === parent.id) settle(id, false)
+    capacityOf: vi.fn((caller: { id: string }) => ({
+      running: descendants(rootOf(caller.id)).filter(([, child]) => child.live).length,
+      limit: 8,
+    })),
+    listDescendants: vi.fn(async (rootId: string) => descendants(rootId).map(([id, child]) => ({
+      kind: 'child' as const, id, parentId: child.parent, depth: rootOf(child.parent) === rootId ? 1 : 2,
+      activity: child.live ? 'running' as const : 'inactive' as const,
+      hasChildren: descendants(id).length > 0,
+    }))),
+    drainDescendants: vi.fn(async (roots: readonly { id: string }[]) => {
+      for (const root of roots) {
+        if (rootOf(root.id) !== root.id) continue
+        closed.add(root.id)
+        for (const [id, child] of descendants(root.id)) if (child.live) settle(id, false)
       }
     }),
     interrupt: vi.fn((id: string) => { settle(id) }),
   }
   const spawn = (parent: string) => {
-    if (closed.has(parent)) throw new Error('DRAINING: the Session admits no new subagents')
+    if (closed.has(rootOf(parent))) throw new Error('DRAINING: the Session admits no new subagents')
     const id = `child-${children.size + 1}`
     children.set(id, { parent, live: true, settled: Promise.withResolvers<void>() })
     agents.set(id, { id, status: 'running', session: { header: { parentSession: parent } } } as never)
