@@ -8,20 +8,13 @@
  * docs/003-execution.md).
  */
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { liveTicket, type Ticket } from '../core/index.ts'
 
 /** The canonical directories a Worker's capability checks are relative to. */
 export interface CapabilityRoots {
   /** The Ticket's own workspace, the only directory its file tools may read or write. */
   ticket: string
-  /** The instance state directory, which holds the database and the management token. */
-  stateDir: string
-  /** The operator's home directory, which holds credentials and other checkouts. */
-  home: string
-  /** The DeepSeek Harness home, which holds the profile and the credential store. */
-  dshHome: string
 }
 
 /** One in-process call to check, and the Ticket it speaks for. */
@@ -96,14 +89,10 @@ function within(target: string, root: string): boolean {
  * The capability roots of `ticket` at HEAD, or undefined when its workspace is not
  * established: without a canonical Ticket root every file-tool call is refused.
  */
-export function capabilityRoots(ticket: Pick<Ticket, 'execution'>, stateDir: string): CapabilityRoots | undefined {
+export function capabilityRoots(ticket: Pick<Ticket, 'execution'>): CapabilityRoots | undefined {
   const directory = ticket.execution?.directory
   const ticketRoot = directory ? canonical(directory) : undefined
-  if (!ticketRoot) return undefined
-  const home = resolve(homedir())
-  const state = resolve(stateDir)
-  return { ticket: ticketRoot, stateDir: canonical(state) ?? state, home: canonical(home) ?? home,
-    dshHome: canonical(process.env.DSH_HOME ?? join(home, '.dsh')) ?? join(home, '.dsh') }
+  return ticketRoot ? { ticket: ticketRoot } : undefined
 }
 
 /** A path the model named, resolved against the Worker's working directory. */
@@ -131,6 +120,23 @@ function outside(tool: string, path: string | undefined, roots: CapabilityRoots)
 function patternRefusal(tool: string, pattern: unknown): string | undefined {
   if (typeof pattern !== 'string' || pattern.trim() === '' || pattern.includes('\0')) return `Capability denied: ${tool} needs a valid pattern`
   if (isAbsolute(pattern) || pattern.split(/[\\/]/).includes('..')) return `Capability denied: ${tool} pattern "${pattern}" may not leave this Ticket`
+  return undefined
+}
+
+/**
+ * Refuses a glob whose literal leading segments resolve outside the Ticket, such as
+ * `link/**` where `link` is a symlink to the home directory. A wildcard ends the check:
+ * the backend's own traversal decides the rest.
+ */
+function patternPrefixRefusal(tool: string, pattern: string, base: string, roots: CapabilityRoots): string | undefined {
+  let prefix = base
+  for (const segment of pattern.split('/')) {
+    if (/[*?[\]{}!]/.test(segment)) break
+    prefix = resolve(prefix, segment)
+    const resolved = canonical(prefix)
+    if (!resolved) return `Capability denied: ${tool} pattern "${pattern}" does not resolve`
+    if (!within(resolved, roots.ticket)) return `Capability denied: ${tool} pattern "${pattern}" may not leave this Ticket`
+  }
   return undefined
 }
 
@@ -163,7 +169,9 @@ export function capabilityRefusal(tool: string, args: unknown, check: Capability
       const named = field(args, optional ? 'path' : 'file_path')
       if (named === undefined && !optional) return `Capability denied: ${tool} needs a valid path`
       const path = named === undefined ? roots.ticket : pathOf(named, roots)
-      return outside(tool, path, roots)
+      const refused = outside(tool, path, roots)
+      if (refused) return refused
+      return tool === 'glob' ? patternPrefixRefusal(tool, field(args, 'pattern') as string, path!, roots) : undefined
     }
     case 'orchestrator_read': {
       const resource = field(args, 'resource')
@@ -185,7 +193,3 @@ export function capabilityRefusal(tool: string, args: unknown, check: Capability
   }
 }
 
-/** Wraps {@link capabilityRefusal} as a DSH tool guard for one Worker Session. */
-export function capabilityGuard(check: CapabilityCheck): (execution: { name: string; arguments: unknown }) => string | undefined {
-  return execution => capabilityRefusal(execution.name, execution.arguments, check)
-}

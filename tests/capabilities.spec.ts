@@ -31,7 +31,7 @@ describe('Worker capability checks', () => {
     writeFileSync(join(stateDir, 'management-token'), 'token')
     writeFileSync(join(dshHome, '.credentials.yaml'), 'secret')
     writeFileSync(join(home, 'id_rsa'), 'secret')
-    roots = { ticket, stateDir, home, dshHome }
+    roots = { ticket }
   })
   afterEach(() => rmSync(root, { recursive: true, force: true }))
 
@@ -75,6 +75,11 @@ describe('Worker capability checks', () => {
 
   it('checks the search base and refuses escaping glob patterns', () => {
     expect(capabilityRefusal('glob', { pattern: '**/*.ts' }, check())).toBeUndefined()
+    // Literal leading segments are resolved too: a symlinked first segment may not escape.
+    symlinkSync(home, join(ticket, 'link'))
+    expect(capabilityRefusal('glob', { pattern: 'link/**' }, check())).toMatch(/may not leave this Ticket/)
+    mkdirSync(join(ticket, 'sub'))
+    expect(capabilityRefusal('glob', { pattern: 'sub/**' }, check())).toBeUndefined()
     expect(capabilityRefusal('glob', { pattern: '*.ts', path: ticket }, check())).toBeUndefined()
     expect(capabilityRefusal('glob', { pattern: '/etc/*' }, check())).toMatch(/may not leave this Ticket/)
     expect(capabilityRefusal('glob', { pattern: '../**' }, check())).toMatch(/may not leave this Ticket/)
@@ -119,8 +124,8 @@ describe('Worker capability checks', () => {
   })
 
   it('derives roots from the Ticket directory and fails closed without one', () => {
-    expect(capabilityRoots({ execution: { name: 'n', directory: ticket, assignment: '' } }, stateDir)).toMatchObject({ ticket })
-    expect(capabilityRoots({}, stateDir)).toBeUndefined()
+    expect(capabilityRoots({ execution: { name: 'n', directory: ticket, assignment: '' } })).toEqual({ ticket })
+    expect(capabilityRoots({})).toBeUndefined()
   })
 
   it('keeps the executor resource prefixes in sync with the resource table', () => {

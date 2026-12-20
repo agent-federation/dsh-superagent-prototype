@@ -8,7 +8,6 @@ import type {} from '@deepseek-ai/dsh-session-persistence'
 import { dirname, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
-import type { Machine } from '../deployment.ts'
 import { MAX_SUBAGENT_DEPTH, capabilityRefusal, capabilityRoots } from './capabilities.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -34,8 +33,6 @@ export interface SessionsHost {
   readonly health: HealthEntry
   readonly masterId: string
   readonly lifetime: AbortSignal
-  /** Deployment facts the Worker capability checks are relative to, such as the state directory. */
-  readonly machine: Pick<Machine, 'stateDir'>
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
@@ -318,7 +315,7 @@ export class Sessions {
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
       if (!execution) return undefined
-      if (!rootsResolved) { roots = capabilityRoots(current, this.host.machine.stateDir); rootsResolved = roots !== undefined }
+      if (!rootsResolved) { roots = capabilityRoots(current); rootsResolved = roots !== undefined }
       return capabilityRefusal(execution.name, execution.arguments, { ticketId, depth, roots })
     }
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(guard)]
@@ -376,7 +373,7 @@ export class Sessions {
   private ticketAt(cwd: string | undefined): string | undefined {
     if (!cwd) return undefined
     const target = resolve(cwd)
-    return this.host.store.tickets.open().find(ticket => {
+    return this.host.store.tickets.list().find(ticket => {
       const directory = ticket.execution?.directory
       if (!directory) return false
       const root = resolve(directory)
