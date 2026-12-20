@@ -87,14 +87,39 @@ export function jobRegistry(owner: (sessionId: string) => FakeAgent | undefined 
 }
 
 /**
- * DSH's subagents as the Executor uses them. `spawn` starts a child of a Session, an agent while it lives, which a drain of
- * the Session's descendants refuses from then on; `settle` ends one, whose end wakes its idle parent or steers a running one
- * before a wait for the parent's children returns. Releasing or interrupting a child settles it; a drain of descendants
- * injects their ends. The catalog lists every child a Session had.
+ * DSH 0.3's subagents as the Executor uses them. `spawn` starts a child of a Session or of a live child; `settle` ends
+ * one, whose end wakes its idle parent or steers a running one before a wait for the tree's work returns. `capacityOf`
+ * reports the tree's live children. `interrupt` cancels a live child's current work; a local activation stays resident
+ * while it has parked inbox input, and settles once its inbox is cleared, waking its parent. `drainDescendants` closes a
+ * root's tree permanently and releases every live descendant, injecting their ends. `listDescendants` lists the tree's
+ * children, with whether each is live. The catalog lists every child a Session had.
  */
 export function subagentRuntime(agents: Map<string, FakeAgent>) {
-  const children = new Map<string, { parent: string; live: boolean; settled: PromiseWithResolvers<void> }>()
+  type Child = {
+    parent: string
+    live: boolean
+    interrupted: boolean
+    settled: PromiseWithResolvers<void>
+    inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }
+  }
+  const children = new Map<string, Child>()
   const closed = new Set<string>()
+  const rootOf = (id: string) => {
+    let root = id
+    for (let child = children.get(root); child !== undefined; child = children.get(root)) root = child.parent
+    return root
+  }
+  const descendants = (root: string) => {
+    const found: [string, Child][] = []
+    const queue = [root]
+    for (let parent = queue.shift(); parent !== undefined; parent = queue.shift()) {
+      for (const entry of children) {
+        if (entry[1].parent !== parent) continue
+        found.push(entry); queue.push(entry[0])
+      }
+    }
+    return found
+  }
   const settle = (id: string, wake = true) => {
     const child = children.get(id)
     if (!child?.live) return
@@ -106,32 +131,91 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
     else parent?.steer(ended)
     child.settled.resolve()
   }
+  /** Release an interrupted local activation once its inbox holds no parked input, as DSH's settlement watcher does. */
+  const releaseIfIdle = (id: string) => {
+    const child = children.get(id)
+    if (!child?.live || !child.interrupted) return
+    if (child.inbox.nextTurn.length || child.inbox.nextStep.length) return
+    queueMicrotask(() => {
+      const current = children.get(id)
+      if (!current?.live || !current.interrupted) return
+      if (current.inbox.nextTurn.length || current.inbox.nextStep.length) return
+      settle(id)
+    })
+  }
+  const childAgent = (id: string, child: Child) => {
+    const inbox = {
+      get nextTurn() { return child.inbox.nextTurn },
+      get nextStep() { return child.inbox.nextStep },
+      remove: (messageId: string) => [child.inbox.nextTurn, child.inbox.nextStep].some(list => {
+        const at = list.findIndex(message => message.id === messageId)
+        if (at >= 0) list.splice(at, 1)
+        return at >= 0
+      }),
+      clear: () => {
+        const had = child.inbox.nextTurn.length > 0 || child.inbox.nextStep.length > 0
+        child.inbox.nextTurn.length = 0; child.inbox.nextStep.length = 0
+        if (had) releaseIfIdle(id)
+      },
+    }
+    return {
+      id, status: 'running', inbox,
+      cancel: vi.fn((_cause: unknown, options?: { keepInbox?: boolean }) => {
+        if (!options?.keepInbox) { child.inbox.nextTurn.length = 0; child.inbox.nextStep.length = 0 }
+      }),
+      followup: vi.fn((message: UserMessage) => { child.inbox.nextTurn.push(message) }),
+      steer: vi.fn((message: UserMessage) => { child.inbox.nextStep.push(message) }),
+      inject: vi.fn((message: UserMessage) => { child.inbox.nextStep.push(message) }),
+      whenIdle: async () => {},
+      session: { id, header: { parentSession: child.parent }, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() },
+    } as unknown as FakeAgent
+  }
   const service = {
-    waitForChildren: vi.fn(async (parent: { id: string }) => {
-      const live = [...children.values()].filter(child => child.parent === parent.id && child.live)
-      await Promise.all(live.map(child => child.settled.promise))
-      return live.length > 0
-    }),
-    listChildren: vi.fn(async (id: string) => [...children].filter(([, child]) => child.parent === id).map(([childId]) => ({ id: childId }))),
-    drainChildren: vi.fn(async (_parent: { id: string }, ids: readonly string[]) => { for (const id of ids) settle(id) }),
-    drainDescendants: vi.fn(async (parents: readonly { id: string }[]) => {
-      for (const parent of parents) {
-        closed.add(parent.id)
-        for (const [id, child] of children) if (child.parent === parent.id) settle(id, false)
+    waitForTreeWork: vi.fn(async (root: { id: string }) => {
+      if (rootOf(root.id) !== root.id) return false
+      let observed = false
+      for (;;) {
+        const live = descendants(root.id).filter(([, child]) => child.live)
+        if (!live.length) return observed
+        observed = true
+        await Promise.all(live.map(([, child]) => child.settled.promise))
       }
     }),
-    interrupt: vi.fn((id: string) => { settle(id) }),
+    capacityOf: vi.fn((caller: { id: string }) => ({
+      running: descendants(rootOf(caller.id)).filter(([, child]) => child.live).length,
+      limit: 8,
+    })),
+    listDescendants: vi.fn(async (rootId: string) => descendants(rootId).map(([id, child]) => ({
+      kind: 'child' as const, id, parentId: child.parent, depth: rootOf(child.parent) === rootId ? 1 : 2,
+      mode: 'continuable' as const, label: id, name: rootOf(child.parent) === rootId ? id : undefined,
+      activity: child.live ? 'running' as const : 'inactive' as const,
+      hasChildren: descendants(id).length > 0,
+    }))),
+    drainDescendants: vi.fn(async (roots: readonly { id: string }[]) => {
+      for (const root of roots) {
+        if (rootOf(root.id) !== root.id) continue
+        closed.add(root.id)
+        for (const [id, child] of descendants(root.id)) if (child.live) settle(id, false)
+      }
+    }),
+    interrupt: vi.fn((id: string) => {
+      const child = children.get(id)
+      if (!child?.live) return
+      child.interrupted = true
+      releaseIfIdle(id)
+    }),
   }
   const spawn = (parent: string) => {
-    if (closed.has(parent)) throw new Error('DRAINING: the Session admits no new subagents')
+    if (closed.has(rootOf(parent))) throw new Error('DRAINING: the Session admits no new subagents')
     const id = `child-${children.size + 1}`
-    children.set(id, { parent, live: true, settled: Promise.withResolvers<void>() })
-    agents.set(id, { id, status: 'running', session: { header: { parentSession: parent } } } as never)
+    const child: Child = { parent, live: true, interrupted: false, settled: Promise.withResolvers<void>(),
+      inbox: { nextTurn: [], nextStep: [] } }
+    children.set(id, child)
+    agents.set(id, childAgent(id, child))
     return id
   }
   return { service, settle, spawn, live: (id: string) => !!children.get(id)?.live }
 }
-
 /**
  * @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored.
  * @param before - runs with the provided host context just before the Runtime starts, for spies or seeded Sessions.
