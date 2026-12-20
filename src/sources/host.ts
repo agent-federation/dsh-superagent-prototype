@@ -16,6 +16,7 @@ export const HEALTH_TEXT = {
   telegramCredentialUnset: 'The Telegram Source is on, and its bot credential {ref} is not set',
   pollFailures: '{count} consecutive failed polls; last: {error}',
   rateLimit: 'GitHub rate limit exceeded: {error}',
+  budgetGuard: 'GitHub rate-limit headroom is low ({remaining} remaining); polling every {interval}s',
 } as const
 export type HealthCode = keyof typeof HEALTH_TEXT
 export type Health = { state: 'starting' | 'ready' | 'paused' | 'error'; detail: string; at?: string; code?: HealthCode; values?: Record<string, string> }

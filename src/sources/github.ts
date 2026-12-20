@@ -4,7 +4,7 @@ import { key, liveTicket, threadKey, type Thread } from '../core/index.ts'
 import { sameName } from '../infra/text.ts'
 import { GithubAccountsSchema } from '../deployment.ts'
 import { CliError, validItems, type Commands, type Tally } from '../infra/commands.ts'
-import { ciCounts, ciFact, ciFailures, ciSummary, githubThreadContext, pullChecks } from './github-read.ts'
+import { ciCounts, ciFact, ciFailures, ciSummary, githubThreadContext, includedResponse, pullChecksConditional, remainingRateLimit, type CiCache } from './github-read.ts'
 import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, githubRefId, issueTrigger, IssueSchema, mentions, parseGithubThread, pullTrigger, SOURCE }
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
@@ -155,6 +155,10 @@ export function apply(ctx: Context): void {
 function rateLimited(error: unknown): boolean {
   return error instanceof CliError && error.code === 403 && /rate limit/i.test(error.message)
 }
+/** Remaining GitHub requests below which the watcher doubles its round intervals to guard the account budget. */
+export const BUDGET_GUARD_THRESHOLD = 500
+/** Multiplier applied to the round interval while the budget guard is active. */
+export const BUDGET_GUARD_FACTOR = 2
 /** True once `failures` consecutive polls fail, or when a poll hit the rate limit; the latter is loud on the first hit, not after three. */
 export function pollFailure(failures: number, threshold: number, error: unknown): Health | undefined {
   if (rateLimited(error)) return health('error', 'rateLimit', { error: String(error) })
@@ -193,6 +197,8 @@ interface Round {
   /** Pulls cached per qualified Issue/PR ref (`owner/name#n`); `read`, `dropped` and `abandoned` hold the same refs. */
   pulls: Map<string, Promise<Pull>>; read: Set<string>; failures: string[]; dropped: string[]; abandoned: string[]
   tally: Tally
+  /** Latest GitHub `X-RateLimit-Remaining` observed during this round. */
+  remaining?: number
 }
 const newRound = (signal?: AbortSignal): Round => ({ started: new Date().toISOString(), signal, pulls: new Map(), read: new Set(),
   failures: [], dropped: [], abandoned: [], tally: { skipped: 0 } })
@@ -208,10 +214,17 @@ function failed(ctx: SourceContext, round: Round, ref: string, error: unknown, a
   else round.failures.push(`#${ref}: ${String(error)}`)
   ctx.threads.patch(`github:${ref}`, { pollError: String(error) })
 }
-function included(raw: string): { headers: string; body: string } {
-  const split = raw.search(/\r?\n\r?\n/)
-  if (split < 0) throw new Error('GitHub returned no HTTP headers')
-  return { headers: raw.slice(0, split), body: raw.slice(split).trim() }
+/** Records the lowest response rate-limit headroom observed in the round for the budget guard. */
+function observeRemaining(round: Round, headers: string): void {
+  const remaining = remainingRateLimit(headers)
+  if (remaining !== undefined) round.remaining = round.remaining === undefined ? remaining : Math.min(round.remaining, remaining)
+}
+/** Stores the head and per-page CI cache only when at least one page ETag can be sent on the next poll. */
+function cacheFields(cache: CiCache): Partial<CiCache> {
+  const hasEtag = (cache.checksPages ?? []).some(page => page.etag) || (cache.statusPages ?? []).some(page => page.etag)
+  if (!cache.head || !hasEtag) return {}
+  return { head: cache.head, ...cache.validatedAt !== undefined ? { validatedAt: cache.validatedAt } : {},
+    ...cache.checksPages ? { checksPages: cache.checksPages } : {}, ...cache.statusPages ? { statusPages: cache.statusPages } : {} }
 }
 const ListedSchema = CommentSchema.extend({ issue_url: z.string().nullish(), pull_request_url: z.string().nullish(),
   labels: z.array(z.looseObject({ name: z.string() })).nullish() })
@@ -264,7 +277,8 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
     if (error instanceof CliError && error.code === 304) return
     throw error
   }
-  const { headers, body } = included(raw)
+  const { headers, body } = includedResponse(raw)
+  observeRemaining(round, headers)
   const items = validItems(ListedSchema, z.array(z.unknown()).parse(JSON.parse(body)), round.tally)
   const { login } = ctx.deployment.github
   const fresh = (at: string | null | undefined, kind: string) =>
@@ -306,10 +320,19 @@ async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
   const commands = ctx.commands.withSignal(round.signal)
   const { default_branch: branch } = await commands.api(z.looseObject({ default_branch: z.string() }), '')
   const head = await commands.api(z.looseObject({ sha: z.string() }), `commits/${encodeURIComponent(branch)}`)
-  const snapshot = await pullChecks(commands, head.sha, round.tally)
   const previous = ctx.state.get(KV.github.branchCi)
   // The first observation after switching on, renaming the default branch, or changing the repository establishes the baseline.
-  const known = previous?.branch === branch && previous.repository === ctx.deployment.repository ? previous.failures : undefined
+  const current = previous?.branch === branch && previous.repository === ctx.deployment.repository ? previous : undefined
+  const cache: CiCache | undefined = current?.head === head.sha
+    ? { head: current.head, ...current.validatedAt !== undefined ? { validatedAt: current.validatedAt } : {},
+      ...current.checksPages ? { checksPages: current.checksPages } : {}, ...current.statusPages ? { statusPages: current.statusPages } : {} }
+    : undefined
+  const read = await pullChecksConditional(commands, head.sha, cache, round.tally)
+  if (read.remaining !== undefined) round.remaining = read.remaining
+  // An unchanged snapshot (both endpoints 304) leaves the stored baseline and its ETags as they are.
+  if (read.unchanged && current) return
+  const snapshot = read.snapshot
+  const known = current?.failures
   const failures = ciFailures(snapshot)
   const counts = ciCounts(snapshot)
   // Retain previous failures while checks are still running so recovery is reported only once all checks pass.
@@ -322,14 +345,14 @@ async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
     await ctx.receive(branchCiTrigger(branch, head.sha, revision, summary, url))
     ctx.threads.describe(`github:ci:${branch}`, { label: `CI on ${branch}`, facts: { ci: ciFact(counts) } })
   }
-  ctx.state.set(KV.github.branchCi, { repository: ctx.deployment.repository, branch, failures: now, revision })
+  ctx.state.set(KV.github.branchCi, { repository: ctx.deployment.repository, branch, failures: now, revision, ...cacheFields(read.cache) })
 }
 /**
  * One polling round: notifications, then observed repository streams, then the PRs of open tickets with their CI, then
  * subscribed Threads. Each step and each Issue, PR, or Thread fails independently so all steps run before the round fails.
  * Other read failures (including 404) fail the round toward the error threshold, whereas deleted (410) or abandoned
  * (24h+) threads are recorded only on the thread and in health detail.
- * @returns the polling interval requested by GitHub, in seconds.
+ * @returns the effective polling interval in seconds: GitHub's requested interval or `pollSeconds`, doubled while the budget guard is active.
  */
 export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promise<number> {
   const round = newRound(signal)
@@ -337,6 +360,7 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
   await pollRepository(ctx, round)
   await pollTicketPulls(ctx, signal, round)
   await pollThreads(ctx, signal, round)
+  if (round.remaining !== undefined) ctx.state.set(KV.github.budget, round.remaining)
   if ('error' in notified) throw notified.error
   const { count, interval } = notified.value
   if (signal?.aborted) return interval
@@ -345,8 +369,16 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
   const dropped = (round.dropped.length ? `; deleted on GitHub: ${named(round.dropped)}` : '')
     + (round.abandoned.length ? `; dropped after their reads kept failing: ${named(round.abandoned)}` : '')
     + (round.tally.skipped ? `; ${round.tally.skipped} unreadable items skipped` : '')
-  ctx.report('github', { state: 'ready', detail: `${count} notifications; next poll ≥ ${interval}s${dropped}`, at: round.started })
-  return interval
+  const base = Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60)
+  const remaining = round.remaining ?? ctx.state.get(KV.github.budget)
+  // Below the guard threshold, double the interval to slow the account's burn until headroom returns.
+  if (remaining !== undefined && remaining < BUDGET_GUARD_THRESHOLD) {
+    const effective = base * BUDGET_GUARD_FACTOR
+    ctx.report('github', { ...health('paused', 'budgetGuard', { remaining: String(remaining), interval: String(effective) }), at: round.started })
+    return effective
+  }
+  ctx.report('github', { state: 'ready', detail: `${count} notifications; next poll ≥ ${base}s${dropped}`, at: round.started })
+  return base
 }
 /** Reads notifications since the cursor and each Issue or PR they name, advancing the cursor atomically with the retry map for failed reads; deleted (410) Issues are dropped once their error is recorded. */
 /** How far back a fresh notification cursor reaches: requests made shortly before the Source went live are still read,
@@ -392,10 +424,8 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
   // in every watched repository reach (docs/009), and matches the owner segment plus the optional repository filter.
   const path = `notifications?all=true&per_page=50&since=${encodeURIComponent(since)}`
   const raw = await (organization ? commands.apiAccount(path, '--include') : commands.api(path, '--include'))
-  const split = raw.search(/\r?\n\r?\n/)
-  if (split < 0) throw new Error('GitHub returned no HTTP headers')
-  const headers = raw.slice(0, split)
-  const body = raw.slice(split).trim()
+  const { headers, body } = includedResponse(raw)
+  observeRemaining(round, headers)
   const asked = Number(/x-poll-interval:\s*(\d+)/i.exec(headers)?.[1] ?? 60)
   const interval = Math.max(60, Number.isFinite(asked) ? asked : 60)
   const notifications = /rel="next"/.test(headers)
@@ -532,15 +562,26 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
     } catch (error) { if (!stopped(ctx, round)) failed(ctx, round, id, error) }
   }
 }
-/** Polls a PR's CI checks; only changes after the first baseline observation become Triggers. */
+/** Polls a PR's CI checks conditionally; only changes after the first baseline observation become Triggers. */
 async function pollChecks(ctx: SourceContext, round: Round, ref: string, pr: Pull): Promise<void> {
-  const snapshot = await pullChecks(ctx.commands.at(pr.repository).withSignal(round.signal), pr.head.sha, round.tally)
-  const fingerprint = key(JSON.stringify(snapshot))
   const previous = ctx.state.get(KV.github.ci(ref))
-  if (previous?.fingerprint === fingerprint) return
+  const cache: CiCache | undefined = previous?.head === pr.head.sha
+    ? { head: previous.head, ...previous.validatedAt !== undefined ? { validatedAt: previous.validatedAt } : {},
+      ...previous.checksPages ? { checksPages: previous.checksPages } : {}, ...previous.statusPages ? { statusPages: previous.statusPages } : {} }
+    : undefined
+  const read = await pullChecksConditional(ctx.commands.at(pr.repository).withSignal(round.signal), pr.head.sha, cache, round.tally)
+  if (read.remaining !== undefined) round.remaining = read.remaining
+  if (read.unchanged) return
+  const snapshot = read.snapshot
+  const fingerprint = key(JSON.stringify(snapshot))
+  const cached = cacheFields(read.cache)
+  if (previous?.fingerprint === fingerprint) {
+    ctx.state.set(KV.github.ci(ref), { fingerprint, revision: previous.revision, ...cached })
+    return
+  }
   const revision = previous ? previous.revision + 1 : 0
   if (previous) await ctx.receive(ciTrigger(pr, revision, ciSummary(snapshot, `PR #${pr.number}`, `github/pulls/${pr.number}/checks`)))
-  ctx.state.set(KV.github.ci(ref), { fingerprint, revision })
+  ctx.state.set(KV.github.ci(ref), { fingerprint, revision, ...cached })
   ctx.threads.describe(`github:${ref}`, { facts: { ci: ciFact(ciCounts(snapshot)) } })
 }
 function nameThread(ctx: SourceContext, ref: string, title: string): void {

@@ -6,6 +6,7 @@ import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
+import type { CiCache } from './sources/github-read.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
@@ -44,14 +45,16 @@ export const KV = {
   poll: { at: family<number, [thread: string]>('poll-at:') },
   /**
    * GitHub Source: notification cursor and pending retries; per-Issue/PR read cursor shared by notification and polled reads;
-   * per-stream cursor, start times by kind, and ETag; default-branch CI state; and per-PR CI fingerprint and revision (`revision`
-   * counts reported CI changes so each produces a distinct Trigger ID).
+   * per-stream cursor, start times by kind, and ETag; default-branch CI state; per-PR CI fingerprint and revision (`revision`
+   * counts reported CI changes so each produces a distinct Trigger ID); per-page CI caches with their ETags, next links and topology validation time;
+   * and the last observed rate-limit remaining for the budget guard.
    */
   github: { since: record<string>('github-since'), retries: record<Record<string, Retry>>('github-retry'),
     cursor: family<string, [ref: string]>('github-cursor:'),
     stream: family<{ since: string; started: Record<string, string>; etag?: string }, [stream: string]>('github-stream:'),
-    branchCi: record<{ repository?: string; branch?: string; failures?: string[]; revision: number }>('github-branch-ci'),
-    ci: family<{ fingerprint: string; revision: number }, [ref: string]>('github-ci:') },
+    branchCi: record<{ repository?: string; branch?: string; failures?: string[]; revision: number } & CiCache>('github-branch-ci'),
+    ci: family<{ fingerprint: string; revision: number } & CiCache, [ref: string]>('github-ci:'),
+    budget: record<number>('github-rate-remaining') },
   /**
    * Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.
