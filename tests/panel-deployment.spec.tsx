@@ -30,6 +30,27 @@ it('saves this machine\'s settings in the Deployment settings through DSH\'s con
   expect(field<HTMLInputElement>(zh.deploymentContextTimeout).value).toBe('20000')
 })
 
+it('shows the running DSH, prototype commit, database schema and Node versions read-only on Deployment', async () => {
+  const versions = { dsh: '0.3.0-rc.4', commit: 'deadbee', schema: 13, node: '26.15.1' }
+  server.versions = versions
+  at({ page: 'settings', query: { group: 'deployment' } })
+  await mount()
+  expect(text()).toContain(zh.deploymentVersions)
+  expect(text()).not.toContain(zh.deploymentDshUnknown)
+  for (const [label, value] of [[zh.deploymentDsh, versions.dsh], [zh.deploymentCommit, versions.commit],
+    [zh.deploymentSchema, String(versions.schema)], [zh.deploymentNode, versions.node]] as const) {
+    expect(text()).toContain(label)
+    expect(text()).toContain(value)
+  }
+  const inputs = all('input').map(input => (input as HTMLInputElement).value)
+  for (const value of Object.values(versions)) expect(inputs).not.toContain(String(value))
+  // An unreadable DSH version tells the operator that the startup DSH check was skipped.
+  server.versions = { ...versions, dsh: null }
+  await remount()
+  expect(text()).toContain('unknown')
+  expect(text()).toContain(zh.deploymentDshUnknown)
+})
+
 it('keeps a refused Deployment change as a draft, and shows the settings read-only without a writable form', async () => {
   const refusing = fakeForm(true, false)
   server.form = refusing.form
@@ -82,7 +103,7 @@ it('renders the Deployment page with the derived accounts in the Plugin Manager,
   expect(container.textContent).toBe('')
   server.form = fakeForm().form
   await render('page')
-  for (const fact of ['acme/widgets', '@agent-bot', 'Widgets Bot', '账号在 dsh-superagent 面板的来源设置里修改。']) expect(text()).toContain(fact)
+  for (const fact of ['acme/widgets', '@agent-bot', 'Widgets Bot', '账号在 dsh-superagent 面板的来源设置里修改。', 'abc1234', '26.15.1']) expect(text()).toContain(fact)
   server.setup = { ...server.setup, problem: problemOf('scopeUnset'), accounts: null }
   await render('page')
   expect(text()).toContain('部署检查未通过：GitHub 来源没有设置监听的仓库或组织。')

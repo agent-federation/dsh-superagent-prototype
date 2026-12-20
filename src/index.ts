@@ -3,14 +3,16 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
 import { Runtime } from './app/runtime.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
-import { assertNodeVersion } from './node-version.ts'
+import { assertEngines, dshRuntimeVersion, readEngines } from './preflight.ts'
 
 export const name = 'dsh-superagent'
 export const inject = ['agents', 'sessionController', 'modelController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
 export { Config }
 export async function apply(ctx: Context, config: DeploymentConfig): Promise<void> {
-  // DSH 0.3.0 declares node ^24.22.3 || >=26.13.1; fail here, with the range, rather than deep inside a runtime call.
-  assertNodeVersion()
+  // Fail here, naming the required range and running version, instead of failing later inside a DSH or Node runtime call.
+  const dsh = dshRuntimeVersion(ctx)
+  if (!dsh) ctx.logger.warn('dsh-superagent could not determine the running DSH version; skipping the engines.dsh startup check')
+  assertEngines({ dsh, node: process.versions.node, engines: readEngines() })
   const machine = machineOf(config)
   // The management panel provides its own settings UI, so disable DSH's auto-generated settings page.
   ctx.inject(['settings'], child => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })

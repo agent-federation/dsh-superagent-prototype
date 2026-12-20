@@ -26,7 +26,8 @@ import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
-import { Store } from './store.ts'
+import { SCHEMA_VERSION, Store } from './store.ts'
+import { runtimeVersions, type RuntimeVersions } from '../preflight.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
@@ -76,6 +77,8 @@ export class Runtime extends Service implements SourceHost {
   readonly ready: Promise<void>
   /** Per-instance bearer secret for the management API, created atomically at plugin init and read per request. */
   readonly managementToken: ManagementToken
+  /** Running DSH, prototype commit, database schema and Node versions shown read-only on Deployment. */
+  readonly versions: RuntimeVersions
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   readonly masterId: string
@@ -104,6 +107,7 @@ export class Runtime extends Service implements SourceHost {
       this.managementToken.initialize()
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
+      this.versions = runtimeVersions(ctx, store.get(KV.store.schema) ?? SCHEMA_VERSION)
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
@@ -231,7 +235,7 @@ export class Runtime extends Service implements SourceHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
-      managementToken: this.managementToken,
+      managementToken: this.managementToken, versions: this.versions,
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),

@@ -87,7 +87,7 @@ dsh plugin --profile superagent add "link:$PWD"
 ```
 
 The pinned version above is public; other versions must satisfy `engines.dsh` in `package.json`.
-DSH 0.3.0 requires Node `^24.22.3 || >=26.13.1`; `engines.node` in `package.json` states the same range.
+DSH 0.3.0 requires Node `^24.22.3 || >=26.13.1`; `engines.node` in `package.json` states the same range. At startup, dsh-superagent compares the running DSH and Node versions with those ranges and refuses to start with one message naming the required range and the running version when either is outside it.
 
 The fourth command creates `~/.dsh/profiles/superagent` from the DeepSeek Harness Web template. The fifth installs this bundle. Set `DSH_HOME` to relocate the default `~/.dsh` directory.
 
@@ -103,6 +103,8 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
+
+The **Settings → Deployment** page also shows a read-only version block: the running DSH, the prototype's git commit, the database schema version and the Node version. If the running DSH version cannot be read, the block shows `unknown` with a note that the `engines.dsh` startup check was skipped, and startup logs a warning. The same facts are in `GET state` under `versions`.
 
 ## Start and stop
 
@@ -179,7 +181,7 @@ Agents may rely on these routes and fields. The other routes in `src/app/api.ts`
 
 | Request | Answer |
 | --- | --- |
-| `GET state` | What every page reads: `setup`, with `problem` and `feishuProblem`, each `null` or a setup problem with `place`, `code`, `values` and `detail`, and `accounts` once setup resolved them; `health`, an entry per part, below, with `state` (`starting`, `ready`, `paused` or `error`), `detail` and `at`; `load`, the Executor Sessions `running`, the Tickets `queued` and `maxWorkers`; `paused`; and `masterId` |
+| `GET state` | What every page reads: `setup`, with `problem` and `feishuProblem`, each `null` or a setup problem with `place`, `code`, `values` and `detail`, and `accounts` once setup resolved them; `health`, an entry per part, below, with `state` (`starting`, `ready`, `paused` or `error`), `detail` and `at`; `load`, the Executor Sessions `running`, the Tickets `queued` and `maxWorkers`; `paused`; `masterId`; and `versions`, with the running `dsh` (`null` when it could not be read and the DSH check was skipped), prototype `commit`, database `schema` and Node version |
 | `GET settings` | `blocks`: `policy`, `eval` and `executor`, each with its `value` and its `revision`; `sources`: the Source instances, each with `id`, `kind`, `installed`, its block's `value`, `{"enabled": …, "config": {…}}`, and `revision`, its kind's form, and its setup `problem` when it has one; `policyVersion`; and `environment`, the execution environment's `root` and `variables` |
 | `GET sources` | Each Source's status: `state` (`missing`, `off`, `error`, `setup`, `starting`, `paused` or `ready`), the `health` of its parts, its setup `problem`, the last day's `stats`, the Triggers it `filtered` in that day, and the messages it `dropped` in that day, newest drop first, each with its `channel`, `preview`, `ticket` (`id` and `title`) when it was for one, its `thread` when the store has it, and `dropped.at` and `dropped.reason`, `channelGone` or `channelIgnored` |
 | `PUT settings/<block>` with `{"value": …, "revision": n}` | Saves one block: `saved`, the block's new `revision`, `policy_changed` and `restarting`. `value` is the whole block, as `GET settings` holds it; a missing key takes its default |
@@ -257,7 +259,7 @@ A database migrated by a newer version cannot be opened by an older one. Rollbac
 
 ### Upgrading DeepSeek Harness itself
 
-`package.json` declares `engines.dsh` and `engines.node`; DSH 0.3.0 needs Node `^24.22.3 || >=26.13.1`. The plugin checks the Node version at startup and refuses to run outside the range with a message naming the required range and the running version.
+`package.json` declares `engines.dsh` and `engines.node`; DSH 0.3.0 needs Node `^24.22.3 || >=26.13.1`. The plugin checks the running DSH and Node versions at startup and refuses to run outside either range with a message naming the required range and the running version.
 
 1. **Install the new DSH beside the old one, not over it**:
    `npm install --prefix <new dsh prefix> @deepseek-ai/dsh@<version>`. A failed install leaves the running service untouched.
@@ -298,6 +300,7 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | The panel says dsh-superagent is not answering | It is restarting, or did not start because of its configuration; the DeepSeek Harness log names the cause |
 | `dsh-superagent configuration has keys it does not use` (log) | Remove the named keys; the message says where each value lives now |
 | `State directory … has insecure permissions` (log) | Make `stateDir` a `0700` directory owned by the service user (`chmod 700 <stateDir>`); the service never trusts or repairs a group- or world-accessible directory |
+| The log says `dsh-superagent requires DSH …` or `… requires Node …` (startup preflight) | Install the named DSH or Node version within the range in `package.json`; the message names both the required range and the running version |
 | The log says the plugin is incompatible with the running dsh | Install a DeepSeek Harness version within the `engines.dsh` range |
 | The panel shows "Failed to load plugins" after a DeepSeek Harness upgrade | Restart the running instance |
 | Nothing happens after a mention | Check that the author is on the Source's allowed list, the Source is on, and processing is not paused. On GitHub, a mention added by editing an Issue's body is not received; mention the agent in a comment |

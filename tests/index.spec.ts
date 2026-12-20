@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { Config, type Machine } from '../src/deployment.ts'
 import { apply } from '../src/index.ts'
@@ -22,8 +25,8 @@ function context() {
     inject: vi.fn((_services: string[], callback: (child: unknown) => void) => { callback({ effect: (effect: () => unknown) => effect(), settings: { configure } }) }),
     effect: vi.fn(),
     fiber: { restart: vi.fn(async () => {}) },
-    get: vi.fn((name: string) => name === 'settings' ? { describe } : undefined),
-    logger: { info: vi.fn(), error: vi.fn() },
+    get: vi.fn((name: string): unknown => name === 'settings' ? { describe } : undefined),
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   }
   return { ctx, handlers, configure, describe }
 }
@@ -59,4 +62,21 @@ it('refuses keys of the previous configuration before registering anything', asy
   await expect(apply(ctx as never, Config({ stateDir: '/srv/state', github: { cli: 'gh' } } as never))).rejects.toThrow('github (now on the GitHub Source)')
   expect(ctx.on).not.toHaveBeenCalled()
   expect(ctx.inject).not.toHaveBeenCalled()
+})
+
+it('refuses to start when the running DSH is outside engines.dsh, naming the range and version before constructing a Runtime', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'preflight-index-'))
+  try {
+    const manifest = join(dir, 'package.json')
+    writeFileSync(manifest, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.0' }))
+    const { ctx } = context()
+    ctx.get.mockImplementation((name: string) => name === 'profileContext' ? { installAnchor: manifest } : name === 'settings' ? { describe: vi.fn() } : undefined)
+    const before = runtimes.length
+    await expect(apply(ctx as never, Config({ stateDir: '/srv/state' })))
+      .rejects.toThrow('dsh-superagent requires DSH ^0.3.0-rc.4; this process runs DSH 0.2.0')
+    expect(runtimes).toHaveLength(before)
+    expect(ctx.inject).not.toHaveBeenCalled()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
