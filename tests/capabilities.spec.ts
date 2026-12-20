@@ -65,6 +65,9 @@ describe('Worker capability checks', () => {
     expect(capabilityRefusal('read', { file_path: '' }, check())).toMatch(/needs a valid path/)
     expect(capabilityRefusal('read', { file_path: 'a\0b' }, check())).toMatch(/needs a valid path/)
     expect(capabilityRefusal('read', {}, check())).toMatch(/needs a valid path/)
+    // The filesystem backend expands a leading tilde; the guard must not treat it as Ticket-relative.
+    expect(capabilityRefusal('read', { file_path: '~/.dsh/.credentials.yaml' }, check())).toMatch(/needs a valid path/)
+    expect(capabilityRefusal('read', { file_path: '~' }, check())).toMatch(/needs a valid path/)
     // An unresolvable path (symlink loop) fails closed rather than falling back to its spelling.
     symlinkSync('loop', join(ticket, 'loop'))
     expect(capabilityRefusal('read', { file_path: join(ticket, 'loop', 'x') }, check())).toMatch(/needs a valid path/)
@@ -90,9 +93,16 @@ describe('Worker capability checks', () => {
     expect(capabilityRefusal('orchestrator_read', {}, check())).toMatch(/needs a resource/)
   })
 
-  it('refuses inter-agent tools and unknown tools', () => {
-    for (const tool of ['send_message', 'list_agents', 'interrupt_agent', 'mystery'])
+  it('refuses inter-agent tools, web fetch and unknown tools', () => {
+    for (const tool of ['send_message', 'list_agents', 'interrupt_agent', 'web_fetch', 'mystery'])
       expect(capabilityRefusal(tool, {}, check())).toMatch(/Capability denied/)
+    expect(capabilityRefusal('web_search', {}, check())).toBeUndefined()
+  })
+
+  it('allows the Worker\'s own Ticket-scoped tools', () => {
+    for (const tool of ['orchestrator_ack', 'orchestrator_report', 'orchestrator_thread_unrelated',
+      'orchestrator_thread_follow', 'orchestrator_trigger_handback'])
+      expect(capabilityRefusal(tool, {}, check())).toBeUndefined()
   })
 
   it('caps subagent depth', () => {

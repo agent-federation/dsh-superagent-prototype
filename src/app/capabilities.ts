@@ -45,9 +45,20 @@ export const MAX_SUBAGENT_DEPTH = 3
 /** Tools that reach other Sessions or agents, which a v1 Worker does not need. */
 const DENIED_TOOLS = new Set(['send_message', 'list_agents', 'interrupt_agent'])
 
-/** Tools with no caller-controlled filesystem path, checked for name only. */
+/**
+ * The Worker's own Ticket-scoped tools, registered by src/app/tools/executor.ts: their
+ * implementation already acts only on the Session's Ticket.
+ */
+const SELF_TOOLS = new Set(['orchestrator_ack', 'orchestrator_report', 'orchestrator_thread_unrelated',
+  'orchestrator_thread_follow', 'orchestrator_trigger_handback'])
+
+/**
+ * Tools with no caller-controlled filesystem path, checked for name only. `web_fetch` is
+ * deliberately absent: the Worker preset disables web fetch, and a subagent under the
+ * standard preset must not regain it without an explicit egress grant.
+ */
 const UNPATHED_TOOLS = new Set(['bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'todo_write', 'skill',
-  'web_search', 'web_fetch', 'list_subagent_models'])
+  'web_search', 'list_subagent_models'])
 
 /** Resolves a path through the symlinks that exist, appending the components that do not. */
 function canonical(path: string): string | undefined {
@@ -98,6 +109,9 @@ export function capabilityRoots(ticket: Pick<Ticket, 'execution'>, stateDir: str
 /** A path the model named, resolved against the Worker's working directory. */
 function pathOf(value: unknown, roots: CapabilityRoots): string | undefined {
   if (typeof value !== 'string' || value.trim() === '' || value.includes('\0')) return undefined
+  // The filesystem backend expands a leading `~` to the operator's home before resolving,
+  // while resolve() here would treat it as a Ticket-relative name: refuse it instead.
+  if (value.startsWith('~')) return undefined
   // Fail closed: an unresolvable path (symlink loop, unreadable ancestor) is not assumed
   // to stay under the Ticket just because its spelling does.
   return canonical(resolve(roots.ticket, value))
@@ -166,7 +180,8 @@ export function capabilityRefusal(tool: string, args: unknown, check: Capability
     case 'subagent':
       return (check.depth ?? 0) >= MAX_SUBAGENT_DEPTH ? `Capability denied: subagent depth limit (${MAX_SUBAGENT_DEPTH}) reached` : undefined
     default:
-      return UNPATHED_TOOLS.has(tool) ? undefined : `Capability denied: ${tool} is not part of this Ticket's capability set`
+      return UNPATHED_TOOLS.has(tool) || SELF_TOOLS.has(tool) ? undefined
+        : `Capability denied: ${tool} is not part of this Ticket's capability set`
   }
 }
 

@@ -5,11 +5,11 @@ import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
-import { dirname } from 'node:path'
+import { dirname, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
-import { capabilityRefusal, capabilityRoots } from './capabilities.ts'
+import { MAX_SUBAGENT_DEPTH, capabilityRefusal, capabilityRoots } from './capabilities.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
@@ -254,7 +254,7 @@ export class Sessions {
     const host = this.host
     const master = agent.id === host.masterId
     const ticket = master ? undefined : this.ticketOf(agent)
-    if (!master && !ticket) { this.limitSubagent(agent); return }
+    if (!master && !ticket) { await this.limitSubagent(agent); return }
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
@@ -328,16 +328,60 @@ export class Sessions {
    * permissions, gets the same work tools as the worker, and none once the worker's ticket ended. Any other agent is left as
    * it is.
    */
-  private limitSubagent(agent: Agent): void {
-    let parent = agent.session.header.parentSession
-    // Up the subagents' parents to the worker, which are loaded while their subagents run.
-    let depth = 0
-    for (; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {
-      parent = this.ctx.agents.get(parent)?.session.header.parentSession
+  private async limitSubagent(agent: Agent): Promise<void> {
+    if (agent.session.header.parentSession === undefined) return
+    const lineage = await this.lineage(agent)
+    if (lineage === 'other') return
+    // A cold parent chain may be unresolvable: the child inherits its parent's working
+    // directory, so a Ticket workspace there still identifies the Ticket. Without one,
+    // leave the agent as it is rather than restricting an unrelated Session's subagent.
+    const ticketId = lineage === 'unresolved' ? this.ticketAt(agent.session.header.cwd) : lineage.ticketId
+    if (ticketId === undefined) return
+    if (!this.host.store.tickets.get(ticketId)) {
+      this.bindings.set(agent, { disposers: [agent.ctx.tools.restrict({ allow: [] }),
+        agent.ctx.tools.guard(() => 'Capability denied: this subagent\'s Worker lineage could not be resolved')], subagent: true })
+      return
     }
-    const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
-    if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, depth + 1), subagent: true })
+    // A chain recovered from the directory cannot be counted: keep the tools, refuse deeper subagents.
+    const depth = lineage === 'unresolved' ? MAX_SUBAGENT_DEPTH : lineage.depth
+    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, depth), subagent: true })
+  }
+  /**
+   * Where a subagent's parent chain leads: the Worker Ticket with the number of hops,
+   * another Session tree, or an unresolved chain when a parent Session is neither loaded
+   * nor readable from persistence.
+   */
+  private async lineage(agent: Agent): Promise<{ ticketId: string; depth: number } | 'other' | 'unresolved'> {
+    let parent = agent.session.header.parentSession
+    let depth = 0
+    while (parent !== undefined && depth < 64) {
+      if (parent === this.host.masterId) return 'other'
+      const ticketId = ticketOfSession(parent)
+      if (ticketId !== undefined) return { ticketId, depth: depth + 1 }
+      const loaded = this.ctx.agents.get(parent)
+      if (loaded) { parent = loaded.session.header.parentSession; depth++; continue }
+      const persistence = this.ctx.get('sessionPersistence') as
+        { stat?: (id: SessionId) => Promise<{ header?: { parentSession?: string } } | undefined> } | undefined
+      if (typeof persistence?.stat !== 'function') return 'unresolved'
+      try {
+        const snapshot = await persistence.stat(parent as SessionId)
+        if (!snapshot) return 'unresolved'
+        parent = snapshot.header?.parentSession as SessionId | undefined
+      } catch { return 'unresolved' }
+      depth++
+    }
+    return parent === undefined ? 'other' : 'unresolved'
+  }
+  /** The open Ticket whose workspace contains `cwd`, when one does. */
+  private ticketAt(cwd: string | undefined): string | undefined {
+    if (!cwd) return undefined
+    const target = resolve(cwd)
+    return this.host.store.tickets.open().find(ticket => {
+      const directory = ticket.execution?.directory
+      if (!directory) return false
+      const root = resolve(directory)
+      return target === root || target.startsWith(`${root}${sep}`)
+    })?.id
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {
