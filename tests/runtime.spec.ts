@@ -1579,6 +1579,45 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
 })
 
+it('bounds a worker\'s in-process tools to its own Ticket, and its subagents too', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const guard = guards.get(sessionId)!
+  const ticketDir = ticket.execution!.directory
+  const call = (name: string, args: unknown) => guard({ name, arguments: args })
+  expect(call('read', { file_path: join(ticketDir, 'AGENTS.md') })).toBeUndefined()
+  expect(call('read', { file_path: join(directory, 'management-token') })).toMatch(/outside this Ticket/)
+  expect(call('read', { file_path: '/proc/self/environ' })).toMatch(/outside this Ticket/)
+  expect(call('read', { file_path: join(ticketDir, '..', '..', 'orchestrator.sqlite') })).toMatch(/outside this Ticket/)
+  expect(call('mystery', {})).toMatch(/Capability denied/)
+  expect(call('send_message', {})).toMatch(/Capability denied/)
+  expect(call('web_fetch', { url: 'http://127.0.0.1:3082/' })).toMatch(/Capability denied/)
+  expect(call('web_search', { query: 'ticket content' })).toMatch(/Capability denied/)
+  // The Worker's own Ticket-scoped tools stay available.
+  expect(call('orchestrator_report', { state: 'ready', summary: 'done' })).toBeUndefined()
+  expect(call('orchestrator_ack', { trigger_id: 't', text: 'ok' })).toBeUndefined()
+  // bash is not confined in this revision; the guard makes no isolation claim for it.
+  expect(call('bash', { command: 'id' })).toBeUndefined()
+  // A subagent gets the same guard, one depth further.
+  await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-1' })
+  const child = agents.get('child-1')! as unknown as { session: { header: { parentSession?: string } } }
+  child.session.header = { parentSession: sessionId }
+  await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
+  expect(guards.get('child-1')!({ name: 'read', arguments: { file_path: join(directory, 'management-token') } })).toMatch(/outside this Ticket/)
+})
+
+it('fails closed for a subagent whose parent chain cannot be resolved', async () => {
+  const { ticket } = await acceptedTicket()
+  await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'grandchild-1' })
+  const grandchild = agents.get('grandchild-1')! as unknown as { session: { header: { parentSession?: string; cwd?: string } } }
+  grandchild.session.header = { parentSession: 'child-missing', cwd: ticket.execution!.directory }
+  await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: grandchild } as never)
+  const guard = guards.get('grandchild-1')!
+  expect(guard({ name: 'read', arguments: { file_path: join(directory, 'management-token') } })).toMatch(/outside this Ticket/)
+  // The recovered depth refuses further subagents but keeps the Worker's ordinary tools.
+  expect(guard({ name: 'subagent', arguments: {} })).toMatch(/depth limit/)
+  expect(guard({ name: 'orchestrator_report', arguments: { state: 'ready', summary: 'done' } })).toBeUndefined()
+})
+
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {
   const { sessionId } = await acceptedTicket()
   await runtime.idle()
