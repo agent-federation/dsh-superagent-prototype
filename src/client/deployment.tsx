@@ -6,7 +6,7 @@ import { useCallback, useMemo, useSyncExternalStore } from 'react'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { ConfigPageForm } from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import { LIMITS } from '../limits.ts'
-import type { SetupView } from './api.ts'
+import type { SetupView, StateView } from './api.ts'
 import { InfoTip, Input } from './controls.tsx'
 import { SaveBar, useDraft } from './draft.tsx'
 import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
@@ -30,7 +30,9 @@ export function usePageForm(form: ConfigForm<Record<string, unknown>> | undefine
 }
 
 /** Deployment configuration form; falls back to read-only display when DSH config forms are unavailable or read-only. */
-export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup: SetupView; form: DeploymentForm; accounts?: boolean }) {
+export function DeploymentPage({ setup, versions, form, accounts: showAccounts }: {
+  setup: SetupView; versions: StateView['versions']; form: DeploymentForm; accounts?: boolean
+}) {
   const { t, notify } = usePanel()
   const snapshot = form?.state
   const editable = snapshot?.status === 'ready' && snapshot.writable
@@ -55,6 +57,7 @@ export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup:
   </Field>
   const feishu = accounts?.feishu ? accounts.feishu.name || accounts.feishu.botId
     : setup.feishuProblem ? setupText(t, setup.feishuProblem) : t('deploymentFeishuNone')
+  const shown = (value: string): string => value || '—'
   return <form className="dt-form" onSubmit={event => { void draft.submit(event) }}>
     <Fields disabled={draft.busy}>
       <Hint>{t('deploymentIntro')}</Hint>
@@ -78,6 +81,14 @@ export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup:
         {limit('admissionContextMaxPages', t('deploymentContextPages'))}
         {limit('admissionContextTimeoutMs', t('deploymentContextTimeout'))}
       </Section>
+      <Section title={t('deploymentVersions')} hint={t('deploymentVersionsHint')}>
+        <KeyValues rows={[
+          [t('deploymentDsh'), <span className="dt-mono">{shown(versions.dsh)}</span>],
+          [t('deploymentCommit'), <span className="dt-mono">{shown(versions.commit)}</span>],
+          [t('deploymentSchema'), <span className="dt-mono">{shown(String(versions.schema))}</span>],
+          [t('deploymentNode'), <span className="dt-mono">{shown(versions.node)}</span>],
+        ]} />
+      </Section>
     </Fields>
     {editable && <SaveBar {...draft} onDiscard={draft.discard} />}
   </form>
@@ -88,7 +99,7 @@ function PluginPage({ form }: { form: DeploymentForm }) {
   const { t } = usePanel()
   const { state, error } = usePanelData()
   return <div className="dt-embedded">
-    {state ? <DeploymentPage setup={state.setup} form={form} accounts />
+    {state ? <DeploymentPage setup={state.setup} versions={state.versions} form={form} accounts />
       : error ? <p className="dt-error" role="alert">{error.message}</p> : <p className="dt-hint">{t('loading')}</p>}
   </div>
 }

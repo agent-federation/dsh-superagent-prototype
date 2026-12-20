@@ -58,6 +58,7 @@
   "packageManager": "pnpm@11.7.0",
   "dependencies": {
     "proper-lockfile": "4.1.2",
+    "semver": "7.8.5",
     "zod": "4.4.3"
   },
   "peerDependencies": {
@@ -122,6 +123,7 @@
     "@types/proper-lockfile": "4.1.4",
     "@types/react": "18.3.28",
     "@types/react-dom": "18.3.7",
+    "@types/semver": "7.8.0",
     "jsdom": "29.1.1",
     "react": "18.3.1",
     "react-dom": "18.3.1",
