@@ -1646,6 +1646,35 @@ describe('read claims review: restarts', () => {
     expect(ticket().undelivered).toEqual([inputOf('2')])
   })
 })
+describe('regret facts', () => {
+  const fact = (ticketId: string, sha: string, at: string, pr = 12) => ({ at, ticketId, repository: 'acme/widgets', pr, sha,
+    url: `https://github.com/acme/widgets/commit/${sha}`, message: `Reverts #${pr}` })
+  it('records a revert on the Ticket\'s disposition without creating anything, emitting an event or sending a message', () => {
+    const events: { type: string; data: Record<string, unknown> }[] = []
+    const h = harness({}, { emit: event => events.push(event) })
+    const ticketId = accepted(h).ticketId!
+    const outbox = h.outbox.length
+    const triggers = h.repo.triggers.disposition('1')
+    const tickets = h.repo.tickets.list()
+    const emitted = events.length
+    h.tick(1)
+    h.engine.recordRegret(ticketId, fact(ticketId, 'a'.repeat(40), '2026-09-10T00:00:00Z'))
+    expect(h.repo.triggers.disposition('1')?.regret).toEqual(fact(ticketId, 'a'.repeat(40), '2026-09-10T00:00:00.000Z'))
+    // The original disposition fields stay, and nothing else in the domain or its messages changed.
+    expect(h.repo.triggers.disposition('1')).toMatchObject({ ...triggers, regret: expect.objectContaining({ pr: 12 }) })
+    expect(h.repo.tickets.list()).toEqual(tickets)
+    expect(h.outbox).toHaveLength(outbox)
+    expect(events).toHaveLength(emitted)
+    // Repeating the same revert changes nothing; an earlier revert wins over a later one.
+    h.engine.recordRegret(ticketId, fact(ticketId, 'a'.repeat(40), '2026-09-10T00:00:00Z'))
+    h.engine.recordRegret(ticketId, fact(ticketId, 'b'.repeat(40), '2026-09-11T00:00:00Z'))
+    expect(h.repo.triggers.disposition('1')?.regret?.sha).toBe('a'.repeat(40))
+    h.engine.recordRegret(ticketId, fact(ticketId, 'c'.repeat(40), '2026-09-09T00:00:00Z', 13))
+    expect(h.repo.triggers.disposition('1')?.regret).toMatchObject({ sha: 'c'.repeat(40), at: '2026-09-09T00:00:00.000Z', pr: 13 })
+    expect(() => h.engine.recordRegret('missing', fact('missing', 'd'.repeat(40), '2026-09-10T00:00:00Z')))
+      .toThrow(new UserError('unknownTicket'))
+  })
+})
 describe('ignores from the card', () => {
   const said = (text: string) => ({ code: 'said', values: { text } })
   it('marks the ignore of an inferred candidate that no assessment judged, unlike an assessed one or an explicit candidate\'s', () => {

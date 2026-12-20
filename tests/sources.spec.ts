@@ -10,6 +10,7 @@ import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
 import { apply as applyGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
 import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
+import { revertReferences } from '../src/sources/github-regret.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { ACTIVE_POLL_MS, ACTIVE_WINDOW_MS, cursorAt, DORMANT_POLL_MS, POLL_CONCURRENCY, POLL_HORIZON_MS } from '../src/sources/poll.ts'
 import { deferred } from './fixtures/async.ts'
@@ -84,7 +85,7 @@ function github(h: ReturnType<typeof host>, routes: Record<string, unknown>): st
   vi.spyOn(h.commands, 'run').mockImplementation(async (_program, args) => {
     reads.push(args[1]!.replace(/^repos\/acme\/widgets\//, ''))
     const path = reads.at(-1)!.split('?')[0]!
-    const list = /\/(comments|reviews|statuses)$/.test(path) ? [] : refused(404, 'Not Found')
+    const list = /\/(comments|reviews|statuses)$/.test(path) || path === 'commits' ? [] : refused(404, 'Not Found')
     const route = routes[path] ?? (path.endsWith('/check-runs') ? { check_runs: [] } : list)
     const value: unknown = typeof route === 'function' ? (route as () => unknown)() : route
     if (value instanceof Error) throw value
@@ -379,6 +380,63 @@ describe('github source', () => {
       'https://github.com/acme/widgets/pull/7/files', '']) {
       expect(githubAddress(url, 'acme/widgets')).toBeUndefined()
     }
+  })
+  it('recognizes all three revert reference forms and ignores ordinary commit mentions', () => {
+    expect(revertReferences('Revert "Fix the margin" #12', 'acme/widgets')).toEqual([{ repository: 'acme/widgets', number: 12 }])
+    expect(revertReferences('Revert "Fix the margin (#12)"', 'acme/widgets')).toEqual([{ repository: 'acme/widgets', number: 12 }])
+    expect(revertReferences('Reverts #12', 'acme/widgets')).toEqual([{ repository: 'acme/widgets', number: 12 }])
+    expect(revertReferences('Revert "Fix the margin"\n\nThis reverts https://github.com/acme/widgets/pull/12', 'acme/widgets'))
+      .toEqual([{ repository: 'acme/widgets', number: 12 }])
+    expect(revertReferences('Reverts acme/widgets#12 and https://api.github.com/repos/acme/widgets/pulls/12', 'acme/widgets'))
+      .toEqual([{ repository: 'acme/widgets', number: 12 }])
+    expect(revertReferences('Reverts https://github.com/acme/widgets/pull/12', 'acme/other'))
+      .toEqual([{ repository: 'acme/widgets', number: 12 }])
+    expect(revertReferences('Fix the margin #12', 'acme/widgets')).toEqual([])
+    expect(revertReferences('See https://github.com/acme/widgets/pull/12', 'acme/widgets')).toEqual([])
+  })
+  it('records a regret fact on each Ticket\'s disposition for revert commits, with no Trigger, Ticket or message', async () => {
+    const h = host()
+    const commit = (sha: string, date: string, message: string) => ({ sha, html_url: `https://github.com/acme/widgets/commit/${sha}`,
+      commit: { message, author: { date } } })
+    const closed = (number: number) => [{ thread: `github:acme/widgets#${number}`, own: true,
+      closed: { at: '2026-09-09T00:00:00.000Z', outcome: 'merged' as const } }]
+    const addTicket = (number: number) => {
+      const id = `t${number}`
+      h.store.tickets.save({ ...openTicket(id), ended: { at: '2026-09-09T00:00:00.000Z', by: 'executor', outcome: 'merged' },
+        follows: closed(number) })
+      h.store.triggers.save({ id: `source-${id}`, source: 'github', threads: [{ source: 'github', id: `acme/widgets#${number}` }],
+        actor: { source: 'github', id: 'alice' }, human: true, at: '2026-09-08T00:00:00.000Z', text: `Fix ${number}`, meta: {} })
+      h.store.triggers.saveDisposition(`source-${id}`, { fanout: [id], at: '2026-09-08T00:00:01.000Z' })
+    }
+    for (const number of [12, 13, 14]) addTicket(number)
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    const routes: Record<string, unknown> = { notifications: [], commits: [
+      commit('a'.repeat(40), '2026-09-10T00:00:00Z', 'Revert "Fix 12" #12'),
+      commit('b'.repeat(40), '2026-09-10T00:01:00Z', 'Reverts #13'),
+      commit('c'.repeat(40), '2026-09-10T00:02:00Z', 'Revert "Fix 14"\n\nThis reverts https://github.com/acme/widgets/pull/14'),
+      commit('d'.repeat(40), '2026-09-10T00:03:00Z', 'docs: mention #12'),
+    ] }
+    const reads = github(h, routes)
+    const message = vi.spyOn(h.store.receipts, 'add')
+    await pollRound(h)
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(message).not.toHaveBeenCalled()
+    expect(h.store.tickets.list()).toHaveLength(3)
+    expect(h.store.triggers.disposition('source-t12')?.regret).toEqual({ at: '2026-09-10T00:00:00.000Z', ticketId: 't12',
+      repository: 'acme/widgets', pr: 12, sha: 'a'.repeat(40), url: `https://github.com/acme/widgets/commit/${'a'.repeat(40)}`,
+      message: 'Revert "Fix 12" #12' })
+    expect(h.store.triggers.disposition('source-t13')?.regret).toMatchObject({ at: '2026-09-10T00:01:00.000Z', ticketId: 't13',
+      pr: 13, sha: 'b'.repeat(40) })
+    expect(h.store.triggers.disposition('source-t14')?.regret).toMatchObject({ at: '2026-09-10T00:02:00.000Z', ticketId: 't14',
+      pr: 14, sha: 'c'.repeat(40) })
+    expect(h.store.get('github-commits:acme/widgets')).toEqual({ since: '2026-09-10T00:03:00.000Z' })
+    // A later revert for the same PR does not replace the earliest fact, and the read resumes from the stored cursor.
+    routes.commits = [commit('e'.repeat(40), '2026-09-10T00:04:00Z', 'Reverts #12')]
+    await pollRound(h)
+    expect(reads.some(path => path === 'commits?per_page=100&since=2026-09-10T00%3A03%3A00.000Z')).toBe(true)
+    expect(h.store.triggers.disposition('source-t12')?.regret?.sha).toBe('a'.repeat(40))
+    expect(h.receive).not.toHaveBeenCalled()
+    h.store.close()
   })
   it('matches a branch to a ticket by its short name as the last path segment', () => {
     expect(ticketBranch({ execution: execution('fix-title-1a2b3c') }, 'agent/fix-title-1a2b3c')).toBe(true)

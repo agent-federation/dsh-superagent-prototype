@@ -5,6 +5,7 @@ import type { TextCache } from '../cache.ts'
 import type { Store } from '../store.ts'
 import { awaitingEval, channelLink, dayAgo, decisionOutcome, decisionView, newestFirst, page, snapshot, threadSummary, threadTitle, ticketLine,
   ticketSummary, triggerView, type ViewHost } from './records.ts'
+import { ticketRegret } from './regret.ts'
 import { attribute } from './text.ts'
 
 export function threadList(host: ViewHost, filter: ThreadFilter, offset: number, limit: number) {
@@ -74,7 +75,8 @@ export function search(host: ViewHost, query: string, links: Pick<TextCache, 'en
   const reaches = (ticket: Ticket) => [...(ticket.follows ?? []).map(follow => follow.thread),
     ...view.threadsOf(ticket.id).map(thread => thread.key)]
   const matches = (ticket: Ticket) => reaches(ticket).some(key => named.threads.includes(key)) || ticket.title.toLowerCase().includes(lower)
-  const tickets = store.tickets.list().filter(matches).sort(newestFirst).slice(0, 10).map(ticketSummary)
+  const tickets = store.tickets.list().filter(matches).sort(newestFirst).slice(0, 10)
+    .map(ticket => ticketSummary(ticket, ticketRegret(store, ticket)))
   // Omit automated triggers from threads already included in `threads`.
   const shownThreads = new Set(threads.map(thread => thread.key))
   const item = (trigger: Trigger) => {
@@ -94,7 +96,8 @@ export function decisionList(host: ViewHost, kinds: string[], offset: number, li
   return { items: items.map(decision => decisionView(view, decision)), next_offset: more ? offset + limit : null }
 }
 export type DecisionListView = ReturnType<typeof decisionList>
-export const DECISION_EXPORT_SCHEMA_VERSION = 1
+/** Contract version of the streamed decision export: v2 adds the optional `regret` fact on disposition records. */
+export const DECISION_EXPORT_SCHEMA_VERSION = 2
 const triggerReference = (trigger: Trigger) => ({
   id: trigger.id, source: trigger.source, at: trigger.at, actor: trigger.actor, human: trigger.human, text: trigger.text,
   ...trigger.url ? { url: trigger.url } : {}, threads: trigger.threads.map(threadKey),

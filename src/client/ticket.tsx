@@ -141,6 +141,11 @@ export function TicketPage({ id }: { id: string }) {
       <LabelValue label={t('ticketUpdatedLabel')} value={when(data.updatedAt, t('lang'))} />
     </div>
     {ended && <Hint>{ended}</Hint>}
+    {data.regret && <div className="dt-banner" title={data.regret.message}>
+      <span className="dt-banner-label">{t('regretTag')}</span> {t('regretBanner', { pr: data.regret.pr,
+        sha: data.regret.sha.slice(0, 7) })}
+      {data.regret.url && <div className="dt-banner-actions"><ExternalLink href={data.regret.url}>{t('regretCommit')}</ExternalLink></div>}
+    </div>}
     {data.attention && <div className="dt-banner"><span className="dt-banner-label">{t('attentionPrefix')}</span><MarkdownLite
       text={data.attention.question} />
       {channel && <div className="dt-banner-actions">

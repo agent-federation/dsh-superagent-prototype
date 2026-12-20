@@ -22,6 +22,8 @@ function triggerTags(t: T, trigger: TriggerRow, subscribed?: Set<string>): React
   if (d.delivered) tags.push(<Tag key="o" tone="info" title={t('dispositionDeliveredHint')}>{t('dispositionDelivered')}</Tag>)
   else if (d.fanout.length && !(subscribed && d.fanout.every(id => subscribed.has(id)))) tags.push(<Tag key="o"
     tone="info">{t('dispositionFanout', { count: d.fanout.length })}</Tag>)
+  if (d.regret) tags.push(<Tag key="r" tone="warning" title={t('regretTagHint', { pr: d.regret.pr,
+    sha: d.regret.sha.slice(0, 7) })}>{t('regretTag')}</Tag>)
   return tags
 }
 

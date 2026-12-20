@@ -30,6 +30,7 @@ import { overview } from './views/overview.ts'
 import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionExport, decisionList, search, threadDetail, threadList } from './views/threads.ts'
+import { regretAggregate } from './views/regret.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 
 export interface HttpHost {
@@ -208,6 +209,7 @@ function routes(runtime: HttpHost, panelOrigin: () => string): Routes {
       const { since, until } = ExportQuery.parse(query)
       return { jsonl: decisionExport(store, { since: timeBound(since, 'since'), until: timeBound(until, 'until') }) }
     },
+    'GET decisions/aggregate': () => regretAggregate(store),
     'POST decisions/:id/dismiss': ({ params }) => { runtime.engine.dismiss(params.id); return { dismissed: true } },
     'GET tickets': ({ query }) => {
       const { state, offset, limit } = TicketsQuery.parse(query)

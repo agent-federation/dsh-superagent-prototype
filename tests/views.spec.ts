@@ -11,6 +11,7 @@ import { githubKind } from '../src/sources/github.ts'
 import { snapshot, threadSummary, ticketSummary, triggerView } from '../src/app/views/records.ts'
 import { basisFacts, ticketDetail } from '../src/app/views/tickets.ts'
 import { decisionExport, threadDetail } from '../src/app/views/threads.ts'
+import { regretAggregate } from '../src/app/views/regret.ts'
 import { droppedReplies, sourcesStatus } from '../src/app/views/sources.ts'
 import { overview } from '../src/app/views/overview.ts'
 import { markdown, plain } from '../src/app/views/text.ts'
@@ -325,7 +326,9 @@ it('exports decisions and dispositions as timestamped records with trigger text,
   const alice = { source: 'github', id: 'alice' }
   store.triggers.save({ id: 't1', source: 'github', threads: [{ source: 'github', id: 'acme/widgets#1' }], actor: alice, human: true,
     at: '2026-09-01T00:00:00.000Z', text: 'Please fix the build', url: 'https://github.com/acme/widgets/issues/1', meta: {} })
-  store.triggers.saveDisposition('t1', { evalId: 'e1', decisionId: 'd1', fanout: ['ticket1'], at: '2026-09-01T00:00:10.000Z' })
+  store.triggers.saveDisposition('t1', { evalId: 'e1', decisionId: 'd1', fanout: ['ticket1'], at: '2026-09-01T00:00:10.000Z',
+    regret: { at: '2026-09-01T00:01:30.000Z', ticketId: 'ticket1', repository: 'acme/widgets', pr: 10, sha: 'a'.repeat(40),
+      url: 'https://github.com/acme/widgets/commit/' + 'a'.repeat(40), message: 'Revert "Fix the header" (#10)' } })
   store.decisions.save({ id: 'd1', evalId: 'e1', threadKey: 'github:acme/widgets#1', triggerIds: ['t1'], policyVersion: 'v1',
     at: '2026-09-01T00:01:00.000Z', kind: 'accept', reason: [{ code: 'said', values: { text: 'please' } }], strength: 'explicit',
     ticketId: 'ticket1', mandate: { strength: 'explicit', policyVersion: 'v1', basis: { via: 'addressed', addressed: 'mention' }, actor: alice,
@@ -335,17 +338,57 @@ it('exports decisions and dispositions as timestamped records with trigger text,
   store.triggers.saveDisposition('t2', { filtered: { code: 'not_a_member' }, fanout: [], at: '2026-09-02T00:00:01.000Z' })
   const lines = [...decisionExport(store, {})]
   expect(lines).toEqual([
-    expect.objectContaining({ schemaVersion: 1, type: 'disposition', at: '2026-09-01T00:00:10.000Z', triggerId: 't1', actor: alice, outcome: 'accept',
+    expect.objectContaining({ schemaVersion: 2, type: 'disposition', at: '2026-09-01T00:00:10.000Z', triggerId: 't1', actor: alice, outcome: 'accept',
       strength: 'explicit', policyVersion: 'v1', decisionId: 'd1', evalId: 'e1', fanout: ['ticket1'],
+      regret: expect.objectContaining({ ticketId: 'ticket1', pr: 10, sha: 'a'.repeat(40) }),
       trigger: expect.objectContaining({ id: 't1', text: 'Please fix the build', url: 'https://github.com/acme/widgets/issues/1' }) }),
-    expect.objectContaining({ schemaVersion: 1, type: 'decision', id: 'd1', kind: 'accept', outcome: 'accept', at: '2026-09-01T00:01:00.000Z', actor: alice,
+    expect.objectContaining({ schemaVersion: 2, type: 'decision', id: 'd1', kind: 'accept', outcome: 'accept', at: '2026-09-01T00:01:00.000Z', actor: alice,
       strength: 'explicit', policyVersion: 'v1', triggerIds: ['t1'],
       triggers: [expect.objectContaining({ id: 't1', text: 'Please fix the build' })], reason: [{ code: 'said', values: { text: 'please' } }],
       ticketId: 'ticket1', mandate: expect.objectContaining({ scope: 'Acme widgets' }) }),
-    expect.objectContaining({ schemaVersion: 1, type: 'disposition', at: '2026-09-02T00:00:01.000Z', triggerId: 't2', actor: { source: 'github', id: 'bob' },
+    expect.objectContaining({ schemaVersion: 2, type: 'disposition', at: '2026-09-02T00:00:01.000Z', triggerId: 't2', actor: { source: 'github', id: 'bob' },
       outcome: 'filtered', filtered: { code: 'not_a_member' }, trigger: expect.objectContaining({ id: 't2', text: 'unrelated' }) }),
   ])
   expect([...decisionExport(store, { since: '2026-09-01T00:00:10.000Z', until: '2026-09-01T00:01:00.000Z' })].map(line => line.type))
     .toEqual(['disposition', 'decision'])
   expect([...decisionExport(store, { since: '2026-09-03T00:00:00.000Z' })]).toEqual([])
+})
+
+it('shows a regret fact on its Ticket and on the disposition in its Thread timeline', () => {
+  const host = views()
+  live('t1')
+  store.triggers.save(message('e0', { source: 'github', id: 'alice' }))
+  const regret = { at: '2026-09-10T00:00:00.000Z', ticketId: 't1', repository: 'acme/widgets', pr: 12, sha: 'b'.repeat(40),
+    url: `https://github.com/acme/widgets/commit/${'b'.repeat(40)}`, message: 'Reverts #12' }
+  store.triggers.saveDisposition('e0', { fanout: ['t1'], at, regret })
+  expect(ticketDetail(host, 't1')?.regret).toEqual(regret)
+  expect(triggerView(snapshot(host), store.triggers.get('e0')!).disposition.regret).toEqual(regret)
+})
+
+it('aggregates accepted Tickets and regret facts per matched admission rule', () => {
+  const host = views()
+  store.saveSettings(SettingsSchema.parse({ policy: { rules: [
+    { id: 'copy', name: 'Copy fixes', enabled: true, instruction: 'Fix copy' },
+    { id: 'visual', name: 'Visual fixes', enabled: true, instruction: 'Fix visuals' },
+    { id: 'idle', name: 'Unused rule', enabled: true, instruction: 'Unused' },
+  ] } }))
+  const add = (id: string, rules?: string[], regret = false) => {
+    store.tickets.save({ id, title: id, decisionId: `d-${id}`, channels: [], undelivered: [], createdAt: at, updatedAt: at,
+      mandate: { strength: 'explicit', policyVersion: 'v', basis: { via: 'admission', cell: 'unlistedAddressed',
+        ...rules ? { rules } : {} }, actor: { source: 'github', id: 'alice' }, scope: '' },
+      origin: { triggerId: `e-${id}`, triggerIds: [`e-${id}`] }, assignments: [], inputs: [] })
+    store.triggers.saveDisposition(`e-${id}`, { fanout: [id], at, ...regret ? { regret: { at, ticketId: id, repository: 'acme/widgets',
+      pr: 1, sha: 'c'.repeat(40), message: 'Reverts #1' } } : {} })
+  }
+  add('t1', ['copy'], true)
+  add('t2', ['copy', 'visual', 'copy'])
+  add('t3', ['visual'])
+  add('t4', ['removed'])
+  add('t5')
+  expect(regretAggregate(store)).toEqual({ schemaVersion: 1, rules: [
+    { ruleId: 'copy', ruleName: 'Copy fixes', accepted: 2, regrets: 1 },
+    { ruleId: 'visual', ruleName: 'Visual fixes', accepted: 2, regrets: 0 },
+    { ruleId: 'idle', ruleName: 'Unused rule', accepted: 0, regrets: 0 },
+    { ruleId: 'removed', ruleName: 'removed', accepted: 1, regrets: 0 },
+  ] })
 })

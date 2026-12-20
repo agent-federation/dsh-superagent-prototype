@@ -339,6 +339,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET decisions': { query: ['kind', 'window', 'offset', 'limit'], answer: ({ query }) =>
     ({ items: query.kind === 'ignore' ? [] : [acceptDecision()], next_offset: null }) },
   'GET decisions/export': { query: ['since', 'until'], answer: () => ({ jsonl: [] }) },
+  'GET decisions/aggregate': { answer: () => ({ schemaVersion: 1, rules: [] }) },
   'POST decisions/:id/dismiss': { answer: ({ params }) => params.id === 'u1' ? { dismissed: true } : refuse(404,
     'Unavailable Eval not found') },
   'GET tickets': { query: ['state', 'offset', 'limit'], answer: ({ query }) => page(server.tickets[query.state === 'ended' ? 'ended'

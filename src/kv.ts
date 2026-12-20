@@ -47,11 +47,13 @@ export const KV = {
    * GitHub Source: notification cursor and pending retries; per-Issue/PR read cursor shared by notification and polled reads;
    * per-stream cursor, start times by kind, and ETag; default-branch CI state; per-PR CI fingerprint and revision (`revision`
    * counts reported CI changes so each produces a distinct Trigger ID); per-page CI caches with their ETags, next links and topology validation time;
-   * and the last observed rate-limit remaining for the budget guard.
+   * and the last observed rate-limit remaining for the budget guard; per-repository default-branch commit read position for
+   * revert detection.
    */
   github: { since: record<string>('github-since'), retries: record<Record<string, Retry>>('github-retry'),
     cursor: family<string, [ref: string]>('github-cursor:'),
     stream: family<{ since: string; started: Record<string, string>; etag?: string }, [stream: string]>('github-stream:'),
+    commits: family<{ since: string }, [repository: string]>('github-commits:'),
     branchCi: record<{ repository?: string; branch?: string; failures?: string[]; revision: number } & CiCache>('github-branch-ci'),
     ci: family<{ fingerprint: string; revision: number } & CiCache, [ref: string]>('github-ci:'),
     budget: record<number>('github-rate-remaining') },
