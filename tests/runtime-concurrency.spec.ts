@@ -602,6 +602,16 @@ describe('a worker whose work runs in the background', () => {
     await vi.waitFor(() => expect(h.jobs.service.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String)))
     expect(h.runtime.store.tickets.get(one.ticket.id)!.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
   })
+  it('reports the inner cause of a failed background stop in the worker health detail', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    h.subagents.spawn(one.sessionId)
+    h.subagents.service.drainChildren.mockRejectedValueOnce(new Error('ACTIVATION_TEARDOWN_FAILED'))
+    h.runtime.engine.stopTicket(one.ticket.id)
+    await vi.waitFor(() => expect(h.runtime.health.worker?.state).toBe('error'))
+    const detail = h.runtime.health.worker!.detail
+    expect(detail).toContain('Stopping the background work of')
+    expect(detail).toContain('ACTIVATION_TEARDOWN_FAILED')
+  })
   it('stops a ticket whose worker Session was never created without a health error, and goes on past a failing kill', async () => {
     const settings = h.runtime.store.settings()
     h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 1 } })
