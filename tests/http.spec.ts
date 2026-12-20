@@ -294,10 +294,10 @@ it('streams the decision log as JSON Lines within the requested inclusive date r
     expect(range.text).not.toContain('old request')
     expect(range.text).not.toContain('later request')
     expect(range.text.trimEnd().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)).toEqual([
-      expect.objectContaining({ type: 'disposition', at: '2026-09-10T00:00:01.000Z', triggerId: 'mid', actor: alice, outcome: 'accept',
+      expect.objectContaining({ schemaVersion: 1, type: 'disposition', at: '2026-09-10T00:00:01.000Z', triggerId: 'mid', actor: alice, outcome: 'accept',
         strength: 'explicit', policyVersion: 'p1', decisionId: 'd-mid', fanout: ['t1'],
         trigger: expect.objectContaining({ id: 'mid', text: 'fix the header', url: 'https://github.com/acme/widgets/issues/mid' }) }),
-      expect.objectContaining({ type: 'decision', id: 'd-mid', at: '2026-09-10T00:01:00.000Z', outcome: 'accept', strength: 'explicit',
+      expect.objectContaining({ schemaVersion: 1, type: 'decision', id: 'd-mid', at: '2026-09-10T00:01:00.000Z', outcome: 'accept', strength: 'explicit',
         policyVersion: 'p1', actor: alice, triggerIds: ['mid'], triggers: [expect.objectContaining({ id: 'mid', text: 'fix the header' })],
         ticketId: 't1' }),
     ])

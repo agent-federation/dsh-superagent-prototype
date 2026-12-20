@@ -335,14 +335,14 @@ it('exports decisions and dispositions as timestamped records with trigger text,
   store.triggers.saveDisposition('t2', { filtered: { code: 'not_a_member' }, fanout: [], at: '2026-09-02T00:00:01.000Z' })
   const lines = [...decisionExport(store, {})]
   expect(lines).toEqual([
-    expect.objectContaining({ type: 'disposition', at: '2026-09-01T00:00:10.000Z', triggerId: 't1', actor: alice, outcome: 'accept',
+    expect.objectContaining({ schemaVersion: 1, type: 'disposition', at: '2026-09-01T00:00:10.000Z', triggerId: 't1', actor: alice, outcome: 'accept',
       strength: 'explicit', policyVersion: 'v1', decisionId: 'd1', evalId: 'e1', fanout: ['ticket1'],
       trigger: expect.objectContaining({ id: 't1', text: 'Please fix the build', url: 'https://github.com/acme/widgets/issues/1' }) }),
-    expect.objectContaining({ type: 'decision', id: 'd1', kind: 'accept', outcome: 'accept', at: '2026-09-01T00:01:00.000Z', actor: alice,
+    expect.objectContaining({ schemaVersion: 1, type: 'decision', id: 'd1', kind: 'accept', outcome: 'accept', at: '2026-09-01T00:01:00.000Z', actor: alice,
       strength: 'explicit', policyVersion: 'v1', triggerIds: ['t1'],
       triggers: [expect.objectContaining({ id: 't1', text: 'Please fix the build' })], reason: [{ code: 'said', values: { text: 'please' } }],
       ticketId: 'ticket1', mandate: expect.objectContaining({ scope: 'Acme widgets' }) }),
-    expect.objectContaining({ type: 'disposition', at: '2026-09-02T00:00:01.000Z', triggerId: 't2', actor: { source: 'github', id: 'bob' },
+    expect.objectContaining({ schemaVersion: 1, type: 'disposition', at: '2026-09-02T00:00:01.000Z', triggerId: 't2', actor: { source: 'github', id: 'bob' },
       outcome: 'filtered', filtered: { code: 'not_a_member' }, trigger: expect.objectContaining({ id: 't2', text: 'unrelated' }) }),
   ])
   expect([...decisionExport(store, { since: '2026-09-01T00:00:10.000Z', until: '2026-09-01T00:01:00.000Z' })].map(line => line.type))

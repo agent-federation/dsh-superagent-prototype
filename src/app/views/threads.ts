@@ -94,6 +94,7 @@ export function decisionList(host: ViewHost, kinds: string[], offset: number, li
   return { items: items.map(decision => decisionView(view, decision)), next_offset: more ? offset + limit : null }
 }
 export type DecisionListView = ReturnType<typeof decisionList>
+export const DECISION_EXPORT_SCHEMA_VERSION = 1
 const triggerReference = (trigger: Trigger) => ({
   id: trigger.id, source: trigger.source, at: trigger.at, actor: trigger.actor, human: trigger.human, text: trigger.text,
   ...trigger.url ? { url: trigger.url } : {}, threads: trigger.threads.map(threadKey),
@@ -113,7 +114,7 @@ export function decisionExport(store: Pick<Store, 'read' | 'triggers' | 'decisio
         const references = stored.map(({ id, trigger }) => trigger ? triggerReference(trigger) : { id })
         const first = stored.find(item => item.trigger)?.trigger
         yield {
-          type: 'decision', id: decision.id, evalId: decision.evalId, at: decision.at, thread: decision.threadKey,
+          schemaVersion: DECISION_EXPORT_SCHEMA_VERSION, type: 'decision', id: decision.id, evalId: decision.evalId, at: decision.at, thread: decision.threadKey,
           kind: decision.kind, outcome: decisionOutcome(decision), strength: decision.strength, policyVersion: decision.policyVersion,
           actor: decision.mandate?.actor ?? first?.actor ?? { source: decision.threadKey.split(':')[0] ?? '', id: '' },
           triggerIds: decision.triggerIds, triggers: references, reason: decision.reason,
@@ -130,7 +131,7 @@ export function decisionExport(store: Pick<Store, 'read' | 'triggers' | 'decisio
       const outcome = decision ? decisionOutcome(decision) : disposition.filtered ? 'filtered' : undefined
       yield {
         ...disposition,
-        type: 'disposition', triggerId: entry.id,
+        schemaVersion: DECISION_EXPORT_SCHEMA_VERSION, type: 'disposition', triggerId: entry.id,
         ...trigger ? { actor: trigger.actor, trigger: triggerReference(trigger) } : {},
         ...outcome ? { outcome } : {},
         ...decision ? { strength: decision.strength, policyVersion: decision.policyVersion } : {},
