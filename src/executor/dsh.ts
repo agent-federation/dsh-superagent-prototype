@@ -53,6 +53,20 @@ export function transient(error: unknown): boolean {
   const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
   return PASSING.test(text)
 }
+/**
+ * Formats `error` for the `worker` health detail, expanding each `AggregateError` wrapper to its inner errors so the
+ * underlying cause is visible. Guards against cyclic `errors` arrays.
+ */
+function errorDetail(error: unknown): string {
+  const seen = new Set<unknown>()
+  const format = (value: unknown): string => {
+    if (!(value instanceof AggregateError) || seen.has(value)) return String(value)
+    seen.add(value)
+    const inner = value.errors.map(format)
+    return inner.length ? `${String(value)}: ${inner.join('; ')}` : String(value)
+  }
+  return format(error)
+}
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
 /** Host dependencies used by `DshExecutor`. */
@@ -569,7 +583,7 @@ export class DshExecutor implements Executor {
   private background(work: Promise<void>): Promise<void> {
     const { health } = this.host
     return work.then(() => { if (health.get()?.state === 'error') health.set({ state: 'ready', detail: 'Worker events are handled', at: now() }) },
-      (error: unknown) => { health.set({ state: 'error', detail: String(error), at: now() }) })
+      (error: unknown) => { health.set({ state: 'error', detail: errorDetail(error), at: now() }) })
   }
   /**
    * Checks whether `error` is a transient failure with retry attempts remaining under `key`, mutating `this.transient`:
