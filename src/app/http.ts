@@ -167,7 +167,7 @@ const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 
-function routes(runtime: HttpHost): Routes {
+function routes(runtime: HttpHost, panelOrigin: () => string): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
@@ -177,7 +177,8 @@ function routes(runtime: HttpHost): Routes {
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),
     'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),
     'GET sources': () => sourcesStatus(views(runtime), runtime.health, setupState(runtime)),
-    'GET settings': () => settingsView(store, runtime.sources, runtime.health, setupState(runtime), runtime.machine.stateDir),
+    'GET settings': () => settingsView({ store, sources: runtime.sources, health: runtime.health, setup: setupState(runtime),
+      stateDir: runtime.machine.stateDir, panelUrl: panelOrigin() }),
     'POST sources/:id/labels': ({ params }) => runtime.settings.refreshLabels(params.id),
     'GET threads': ({ query }) => {
       const { filter, offset, limit } = ThreadsQuery.parse(query)
@@ -258,7 +259,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   // The management API stays anonymous at DSH's layer because the launcher and other non-browser callers present the
   // capability token directly; registerHttp verifies that token before dispatch. The loopback bind, Host, Origin and
   // x-orchestrator-request checks remain defense in depth (docs/010-management-api.md).
-  const table = routes(runtime)
+  const table = routes(runtime, () => ctx.webServer.getOrigin())
   const disposers = [
     ctx.webServer.register({ kind: 'exact', path: '/orchestrator/capability', auth: 'required', handler: async (req, res) => {
       if ((req.method ?? 'GET') !== 'GET') {

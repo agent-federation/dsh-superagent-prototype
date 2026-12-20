@@ -15,7 +15,8 @@ it('shows each Source\'s state on the Source status and opens its settings from 
   expect(all('.dt-form > .dt-list > .dt-row')[0]!.querySelector('.dt-row-meta')?.textContent).toBe('24 小时到达 12被过滤 2最近 ' + document.querySelector('.dt-row-meta time, .dt-row-meta .dt-lv:last-child .dt-lv-value')?.textContent)
   expect(text()).toContain(zh['sourceState.error'])
   expect(text()).toContain('socket closed')
-  expect(all('.dt-card')).toHaveLength(0)
+  expect(all('.dt-card')).toHaveLength(1)
+  expect(all('.dt-card')[0]!.textContent).toContain(zh.scopeTitle)
   server.setup = { ...server.setup, problem: problemOf('agentCliUnset') }
   await remount()
   await click(zh['tab.source'])
@@ -23,6 +24,106 @@ it('shows each Source\'s state on the Source status and opens its settings from 
   expect(tab(zh['tab.settings']).getAttribute('aria-selected')).toBe('true')
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
   expect(all('.dt-card')[1]!.textContent).toContain('部署检查未通过：没有设置智能体的 GitHub CLI。')
+})
+
+it('shows the instance\'s effective scope read-only on the Source page in both locales', async () => {
+  server.panelUrl = 'http://127.0.0.1:3099'
+  server.settings = {
+    ...server.settings,
+    policy: { ...server.settings.policy, sources: { ...server.settings.policy.sources, github: {
+      ...server.settings.policy.sources.github!, allowed: [{ id: 'alice' }, { id: 'bob' }] } } },
+    sources: { ...server.settings.sources, github: { enabled: true, config: { repository: '', organization: 'acme',
+      cli: 'gh-agent', repositories: [{ repository: 'acme/api' }, { repository: 'acme/web' }],
+      excludedRepositories: [{ repository: 'acme/legacy' }],
+      labels: [{ label: 'agent-ready' }, { label: 'ready-for-agent' }] } } },
+  }
+  const scope = () => document.querySelector('#dt-scope-title')!.closest('section')!
+  const rows = () => Object.fromEntries([...scope().querySelectorAll('.dt-kv > div')].map(row =>
+    [row.querySelector('dt')!.textContent, row.querySelector('dd')!.textContent]))
+  const check = async (dictionary: Record<string, string>, separator: string) => {
+    await remount(dictionary)
+    await click(dictionary['tab.source']!)
+    expect(rows()).toEqual({
+      [dictionary.scopeMode!]: dictionary.scopeModeOrganization,
+      [dictionary.scopeTarget!]: 'acme',
+      [dictionary.scopeRepositories!]: ['acme/api', 'acme/web'].join(separator),
+      [dictionary.scopeExcludedRepositories!]: 'acme/legacy',
+      [dictionary.scopeAllowedSenders!]: ['alice', 'bob'].join(separator),
+      [dictionary.scopeAdmissionLabels!]: `${['agent-ready', 'ready-for-agent'].join(separator)} — ${dictionary.scopeLabelsNotAppliedOrg}`,
+      // The browser origin wins over the host's loopback origin supplied by GET settings.
+      [dictionary.scopePanelUrl!]: window.location.origin,
+    })
+    const link = scope().querySelector<HTMLAnchorElement>('.dt-kv a')!
+    expect([link.textContent, link.getAttribute('href')]).toEqual([window.location.origin, window.location.origin])
+    // The admission note is visible copy, and an enabled Source shows no disabled tag.
+    expect(scope().querySelector('.dt-hint')?.textContent).toBe(dictionary.scopeAdmissionNote)
+    expect(scope().querySelector('.dt-tag')).toBeNull()
+    // The card is read-only: no settings form controls, only the explanation tooltip.
+    expect(scope().querySelectorAll('form, input, select, textarea')).toHaveLength(0)
+    expect(scope().querySelector('.dt-card-head button')?.className).toContain('dt-info')
+  }
+  await check(zh, zh.listSeparator)
+  await check(en, en.listSeparator)
+})
+
+it('shows the repository mode and empty-list meanings in the scope card', async () => {
+  await mount()
+  await click(zh['tab.source'])
+  const rows = Object.fromEntries([...document.querySelectorAll('#dt-scope-title')].map(title => {
+    const scope = title.closest('section')!
+    return [title.textContent, Object.fromEntries([...scope.querySelectorAll('.dt-kv > div')].map(row =>
+      [row.querySelector('dt')!.textContent, row.querySelector('dd')!.textContent]))]
+  }))
+  expect(rows[zh.scopeTitle]).toEqual({
+    [zh.scopeMode]: zh.scopeModeRepository,
+    [zh.scopeTarget]: 'acme/widgets',
+    [zh.scopeRepositories]: zh.scopeNone,
+    [zh.scopeExcludedRepositories]: zh.scopeNone,
+    [zh.scopeAllowedSenders]: 'alice',
+    [zh.scopeAdmissionLabels]: 'ready-for-agent、agent-ready',
+    [zh.scopePanelUrl]: window.location.origin,
+  })
+  server.settings = { ...server.settings, sources: { ...server.settings.sources, github: { enabled: true,
+    config: { repository: '', organization: 'acme', cli: 'gh-agent' } } } }
+  await remount()
+  await click(zh['tab.source'])
+  const scope = () => document.querySelector('#dt-scope-title')!.closest('section')!
+  const values = Object.fromEntries([...scope().querySelectorAll('.dt-kv > div')].map(row =>
+    [row.querySelector('dt')!.textContent, row.querySelector('dd')!.textContent]))
+  expect(values[zh.scopeMode]).toBe(zh.scopeModeOrganization)
+  expect(values[zh.scopeRepositories]).toBe(zh.scopeAllRepositories)
+  expect(values[zh.scopeAdmissionLabels]).toBe(`ready-for-agent、agent-ready — ${zh.scopeLabelsNotAppliedOrg}`)
+  server.settings = { ...server.settings, sources: { ...server.settings.sources, github: { enabled: false,
+    config: { repository: 'acme/widgets', cli: 'gh-agent' } } } }
+  await remount()
+  await click(zh['tab.source'])
+  const disabled = document.querySelector('#dt-scope-title')!.closest('section')!
+  expect(disabled.querySelector('.dt-tag')?.textContent).toBe(zh.scopeSourceDisabled)
+  expect(disabled.querySelector('.dt-tag')?.getAttribute('data-tone')).toBe('warning')
+})
+
+it('updates the scope card from a settings change without a restart', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  onTestFinished(() => { vi.useRealTimers() })
+  await mount()
+  await click(zh['tab.source'])
+  const rows = () => Object.fromEntries([...document.querySelector('#dt-scope-title')!.closest('section')!
+    .querySelectorAll('.dt-kv > div')].map(row => [row.querySelector('dt')!.textContent, row.querySelector('dd')!.textContent]))
+  expect(rows()[zh.scopeAllowedSenders]).toBe('alice')
+  expect(rows()[zh.scopeAdmissionLabels]).toBe('ready-for-agent、agent-ready')
+  server.settings = {
+    ...server.settings,
+    policy: { ...server.settings.policy, sources: { ...server.settings.policy.sources, github: {
+      ...server.settings.policy.sources.github!, allowed: [{ id: 'alice' }, { id: 'carol' }] } } },
+    sources: { ...server.settings.sources, github: { enabled: true, config: { repository: 'acme/widgets', cli: 'gh-agent',
+      labels: [{ label: 'scope-change' }], repositories: [{ repository: 'acme/other' }] } } },
+  }
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000) }); await settle()
+  expect(rows()).toMatchObject({
+    [zh.scopeRepositories]: 'acme/other',
+    [zh.scopeAllowedSenders]: 'alice、carol',
+    [zh.scopeAdmissionLabels]: 'scope-change',
+  })
 })
 
 it('folds more than six chats into a line of their names', async () => {

@@ -453,7 +453,7 @@ it('streams and validates the real export endpoint over HTTP with the existing t
     })
     await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
     const port = (server.address() as AddressInfo).port
-    const ctx = { webServer: { host: '127.0.0.1', port, register: (route: MountedRoute) => { routes.push(route); return () => {} } } }
+    const ctx = { webServer: { host: '127.0.0.1', port, getOrigin: () => `http://127.0.0.1:${port}`, register: (route: MountedRoute) => { routes.push(route); return () => {} } } }
     registerHttp(ctx as never, { ready: Promise.resolve(), managementToken, store } as never)
     const url = `http://127.0.0.1:${port}`
     const range = ['--since', '2026-09-01T00:00:00.000Z', '--until', '2026-10-01T00:00:00.000Z']

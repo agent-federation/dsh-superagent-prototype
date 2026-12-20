@@ -18,9 +18,10 @@ type Headers = Record<string, string | undefined>
 type MountedRoute = { kind: string; path: string; auth?: unknown; handler: Handler }
 const TEST_TOKEN = Buffer.alloc(32, 7).toString('base64url')
 /** Mount management HTTP routes on a fake web server and return a request helper that records status, headers and written chunks. */
-function mount(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
+function mount(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1', panelOrigin = () => `http://${host}:3082`) {
   const routes: MountedRoute[] = []
-  const ctx = { webServer: { host, port: 3082, register: (route: MountedRoute) => { routes.push(route); return () => {} } } }
+  const ctx = { webServer: { host, port: 3082, getOrigin: panelOrigin,
+    register: (route: MountedRoute) => { routes.push(route); return () => {} } } }
   const fakeToken = { read: () => TEST_TOKEN, verify: (presented: string | undefined) => presented === TEST_TOKEN }
   registerHttp(ctx as never, { ready: Promise.resolve(), managementToken: fakeToken, ...runtime } as unknown as HttpHost)
   const call = async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
@@ -49,8 +50,8 @@ function mount(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
   return Object.assign(call, { routes })
 }
 /** Return a request helper that also parses the JSON response body for ordinary routes. */
-function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
-  const send = mount(runtime, host)
+function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1', panelOrigin?: () => string) {
+  const send = mount(runtime, host, panelOrigin)
   return async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
     const { status, text } = await send(method, path, body, headers)
     return { status, body: JSON.parse(text) as Record<string, unknown> }
@@ -97,6 +98,18 @@ it('decodes path parameters and parses each route\'s query', async () => {
   // Invalid offsets default to 0, and limits above the route maximum are clamped.
   expect(await call('GET', 'decisions?kind=accept%2Creopen&limit=500&offset=x&window=24h')).toEqual({ status: 200, body: { items: [], next_offset: null } })
   expect(seen).toEqual(['feishu:oc_1:om/root', { filter: { kinds: ['accept', 'reopen'], since: expect.any(String) }, offset: 0, limit: 200 }])
+})
+
+it('reports the panel origin lazily in GET settings, not at route registration', async () => {
+  let calls = 0
+  const call = serve({
+    store: { settings: () => SettingsSchema.parse({}), blockRevision: () => 0 },
+    sources: { instances: () => [], environments: () => [], declarations: () => [] },
+    health: {}, machine: { stateDir: '/srv/dsh-superagent' }, configured: () => false,
+  }, '127.0.0.1', () => { calls++; return 'http://127.0.0.1:4000' })
+  expect(calls).toBe(0)
+  expect(await call('GET', 'settings')).toMatchObject({ status: 200, body: { panelUrl: 'http://127.0.0.1:4000' } })
+  expect(calls).toBe(1)
 })
 
 it('answers only a same-origin request from the panel on the loopback address', async () => {

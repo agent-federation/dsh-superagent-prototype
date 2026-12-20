@@ -1,7 +1,7 @@
 /** Source status view (health, filtered Triggers, dropped replies) and Source settings cards. */
 import { useEffect, useState } from 'react'
 import type { FieldSpec } from '../sources/kind.ts'
-import { usePoll, type DroppedReply, type SourceStatusRow, type SourceView } from './api.ts'
+import { usePoll, type DroppedReply, type SettingsView, type SourceStatusRow, type SourceView } from './api.ts'
 import { DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { sourceMark } from './marks.ts'
@@ -9,7 +9,7 @@ import { usePanel, usePanelData } from './provider.tsx'
 import { setupPage, settingsRoute, type Route } from './route.ts'
 import { ConfigHistory, Fields, SourceField, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { actorName, healthText, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
-import { CheckSetupButton, Hint, LabelValue, LoadState, SetupMessage, StatusHead, When } from './widgets.tsx'
+import { CheckSetupButton, ExternalLink, Hint, KeyValues, LabelValue, LoadState, SetupMessage, StatusHead, When } from './widgets.tsx'
 
 function SourceCard({ source }: { source: SourceView }) {
   const { t, call } = usePanel()
@@ -92,6 +92,59 @@ function DroppedReplies({ items }: { items: DroppedReply[] }) {
     </div>
   </DisclosureRow>
 }
+/** Reads the string column of a rows field from stored Source configuration, ignoring malformed entries. */
+function scopeColumn(value: unknown, key: string): string[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap(item => {
+    if (typeof item !== 'object' || item === null) return []
+    const field = (item as Record<string, unknown>)[key]
+    return typeof field === 'string' && field.trim() ? [field.trim()] : []
+  })
+}
+/** Read-only summary of this instance's effective GitHub scope, policy senders, and panel URL from current settings. */
+function ScopeCard({ settings }: { settings: SettingsView }) {
+  const { t } = usePanel()
+  const github = settings.sources.find(source => source.id === 'github')
+  if (!github) return null
+  const config = github.value.config
+  const repository = typeof config.repository === 'string' ? config.repository.trim() : ''
+  const organization = typeof config.organization === 'string' ? config.organization.trim() : ''
+  const mode = repository && organization ? 'ambiguous' : organization ? 'organization' : repository ? 'repository' : 'unset'
+  const modeLabel = t(mode === 'ambiguous' ? 'scopeModeAmbiguous' : mode === 'organization' ? 'scopeModeOrganization'
+    : mode === 'repository' ? 'scopeModeRepository' : 'scopeModeUnset')
+  const target = repository && organization ? `${repository} · ${organization}` : repository || organization
+  const allow = scopeColumn(config.repositories, 'repository')
+  const deny = scopeColumn(config.excludedRepositories, 'repository')
+  const labels = scopeColumn(config.labels, 'label')
+  const senders = (settings.blocks.policy.value.sources.github?.allowed ?? []).map(entry => entry.name || entry.id).filter(Boolean)
+  const joined = (items: string[]) => items.join(t('listSeparator'))
+  // Prefer where the person opened the panel; fall back to the host's loopback origin when the browser has none.
+  const origin = window.location.origin
+  const panelUrl = origin && origin !== 'null' ? origin : settings.panelUrl
+  // In organization mode, observed streams are off, so configured labels do not admit organization notifications.
+  const labelValue = labels.length ? mode === 'organization' ? `${joined(labels)} — ${t('scopeLabelsNotAppliedOrg')}` : joined(labels)
+    : t('scopeNoLabelFilter')
+  return <section className="dt-card" aria-labelledby="dt-scope-title">
+    <div className="dt-card-head">
+      <div className="dt-row-main">
+        <div className="dt-row-title">
+          <span className="dt-card-title" id="dt-scope-title">{t('scopeTitle')}</span><InfoTip text={t('scopeHint')} />
+          {!(github.installed && github.value.enabled) && <Tag tone="warning">{t('scopeSourceDisabled')}</Tag>}
+        </div>
+      </div>
+    </div>
+    <KeyValues rows={[
+      [t('scopeMode'), modeLabel],
+      [t('scopeTarget'), target || t('empty')],
+      [t('scopeRepositories'), allow.length ? joined(allow) : mode === 'organization' ? t('scopeAllRepositories') : t('scopeNone')],
+      [t('scopeExcludedRepositories'), deny.length ? joined(deny) : t('scopeNone')],
+      [t('scopeAllowedSenders'), senders.length ? joined(senders) : t('scopeNone')],
+      [t('scopeAdmissionLabels'), labelValue],
+      [t('scopePanelUrl'), <ExternalLink href={panelUrl}>{panelUrl}</ExternalLink>],
+    ]} />
+    <Hint>{t('scopeAdmissionNote')}</Hint>
+  </section>
+}
 function SourceRow({ source }: { source: SourceStatusRow }) {
   const { t, navigate } = usePanel()
   const { setup } = usePanelData()
@@ -142,6 +195,7 @@ export function SourceStatus() {
   const { t, call, navigate } = usePanel()
   const { setup } = usePanelData()
   const { data, error } = usePoll(() => call('GET sources'), [])
+  const { data: settings, error: settingsError } = usePoll(() => call('GET settings'), [])
   // Global deployment setup problems halt all Sources and show at the top; Source-specific setup problems show on that Source's row.
   const elsewhere = setup?.problem?.place === 'deployment' ? setup.problem : undefined
   return <div className="dt-form">
@@ -150,6 +204,7 @@ export function SourceStatus() {
       <SetupMessage problem={elsewhere} lead /> <button type="button" className="dt-textlink"
         onClick={() => navigate(setupPage(elsewhere.place))}>{t('setupFixLink')}</button>
     </p>}
+    {settings ? <ScopeCard settings={settings} /> : settingsError && !error && <LoadState error={settingsError} loading={false} />}
     <LoadState error={error} loading={!data} />
     {data && <ul className="dt-list">{data.map(source => <SourceRow key={source.id} source={source} />)}</ul>}
   </div>
