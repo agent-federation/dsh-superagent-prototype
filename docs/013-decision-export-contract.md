@@ -179,7 +179,8 @@ Options:
   `scripts/dsh-superagent profile-port` profile resolver.
 - `--url <origin>` defaults to `$DSH_SUPERAGENT_URL` or the profile port; it must be `http://` on
   `127.0.0.1` or `localhost`, with no credentials or path.
-- `--state-dir <dir>` holds `management-token`.
+- `--state-dir <dir>` holds `management-token`; it must be an absolute path without `..` segments, and its own
+  permissions are checked as the launcher does. Profile names use the launcher's `[A-Za-z0-9_][A-Za-z0-9_.-]*` form.
 - `--since` and `--until` are forwarded unchanged to the endpoint; the endpoint owns boundary
   semantics.
 - `--record-id <id>` matches a record's own id; `--related-id <id>` matches any identifier present

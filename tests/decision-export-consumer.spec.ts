@@ -238,6 +238,8 @@ it('builds loopback export URLs and reads the existing management token with fai
     const stateDir = join(directory, 'state')
     mkdirSync(stateDir, { mode: 0o700 })
     const token = Buffer.alloc(32, 5).toString('base64url')
+    expect(() => readManagementToken('relative/state')).toThrow('absolute path')
+    expect(() => readManagementToken(`${stateDir}/../state`)).toThrow('..')
     expect(() => readManagementToken(stateDir)).toThrow('missing')
     const path = join(stateDir, 'management-token')
     writeFileSync(path, token, { mode: 0o600 })
@@ -369,6 +371,9 @@ it('fails clearly from the CLI on malformed or unsupported records without print
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
   try {
+    const badProfile = await runCli(['--profile', 'bad/name', '--url', url, '--state-dir', stateDir])
+    expect(badProfile.code).toBe(1)
+    expect(badProfile.stderr).toContain('Invalid profile name')
     const malformed = await runCli(['--url', url, '--state-dir', stateDir])
     expect(malformed.code).toBe(1)
     expect(malformed.stdout).toBe('')

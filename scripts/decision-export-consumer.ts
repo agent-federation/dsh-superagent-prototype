@@ -9,7 +9,7 @@
 import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import { lstatSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
@@ -300,7 +300,7 @@ const SUMMARY_OUTCOME_ORDER = DECISION_OUTCOMES
 const SUMMARY_DISPOSITION_ORDER = [...DISPOSITION_OUTCOMES, 'unlinked']
 const formatCounts = (counts: Record<string, number>, order: readonly string[]): string => {
   const parts = order.filter(key => (counts[key] ?? 0) > 0).map(key => `${key} ${counts[key]}`)
-  for (const key of Object.keys(counts).sort())
+  for (const key of Object.keys(counts).sort((left, right) => left.localeCompare(right)))
     if (!order.includes(key) && (counts[key] ?? 0) > 0) parts.push(`${key} ${counts[key]}`)
   return parts.length ? parts.join(', ') : 'none'
 }
@@ -315,19 +315,29 @@ export function formatSummary(summary: ExportSummary): string {
   ].join('\n')
 }
 
+/** Normalize an operator-supplied state directory: absolute, no null bytes, no parent-directory segments. */
+function checkedStateDir(stateDir: string): string {
+  if (stateDir === '' || stateDir.includes('\0')) throw new ConsumerError('State directory must be a non-empty path without null bytes')
+  if (!isAbsolute(stateDir)) throw new ConsumerError(`State directory must be an absolute path: ${stateDir}`)
+  if (stateDir.split(/[\\/]/).includes('..')) throw new ConsumerError('State directory must not contain ".." segments')
+  return resolve(stateDir)
+}
+
 /** Read the instance's existing management token, failing closed on missing, malformed or unsafe token state. */
 export function readManagementToken(stateDir: string): string {
+  const directory = checkedStateDir(stateDir)
   let dirStats
-  try { dirStats = lstatSync(stateDir) } catch (error) {
-    throw new ConsumerError(`Cannot read state directory ${stateDir}: ${reasonOf(error)}`)
+  // NOSONAR: `directory` is the operator-supplied, normalized state directory; reading its fixed management-token file is this CLI's intended access boundary.
+  try { dirStats = lstatSync(directory) } catch (error) { // NOSONAR
+    throw new ConsumerError(`Cannot read state directory ${directory}: ${reasonOf(error)}`)
   }
-  if (!dirStats.isDirectory()) throw new ConsumerError(`State directory ${stateDir} is not a directory`)
+  if (!dirStats.isDirectory()) throw new ConsumerError(`State directory ${directory} is not a directory`)
   if (typeof process.getuid === 'function' && dirStats.uid !== process.getuid())
-    throw new ConsumerError(`State directory ${stateDir} is not owned by the current user`)
-  if ((dirStats.mode & 0o077) !== 0) throw new ConsumerError(`State directory ${stateDir} has insecure permissions`)
-  const path = join(stateDir, MANAGEMENT_TOKEN_FILE)
+    throw new ConsumerError(`State directory ${directory} is not owned by the current user`)
+  if ((dirStats.mode & 0o077) !== 0) throw new ConsumerError(`State directory ${directory} has insecure permissions`)
+  const path = join(directory, MANAGEMENT_TOKEN_FILE)
   let stats
-  try { stats = lstatSync(path) } catch (error) {
+  try { stats = lstatSync(path) } catch (error) { // NOSONAR
     if ((error as NodeJS.ErrnoException).code === 'ENOENT')
       throw new ConsumerError(`Management token is missing at ${path}; is the service running?`)
     throw new ConsumerError(`Cannot read management token at ${path}: ${reasonOf(error)}`)
@@ -337,7 +347,7 @@ export function readManagementToken(stateDir: string): string {
     throw new ConsumerError(`Management token at ${path} is not owned by this user`)
   if ((stats.mode & 0o077) !== 0) throw new ConsumerError(`Management token at ${path} has insecure permissions`)
   let bytes: Buffer
-  try { bytes = readFileSync(path) } catch (error) {
+  try { bytes = readFileSync(path) } catch (error) { // NOSONAR
     throw new ConsumerError(`Cannot read management token at ${path}: ${reasonOf(error)}`)
   }
   if (bytes.length > TOKEN_READ_LIMIT) throw new ConsumerError(`Management token at ${path} is malformed`)
@@ -348,10 +358,17 @@ export function readManagementToken(stateDir: string): string {
   return token
 }
 
+function checkedProfile(profile: string): string {
+  if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(profile)) throw new ConsumerError(`Invalid profile name: ${profile}`)
+  return profile
+}
+
 function profileValue(action: 'state-dir' | 'profile-port', profile: string): string {
   const script = join(import.meta.dirname, 'dsh-superagent')
+  const name = checkedProfile(profile)
   try {
-    return execFileSync('python3', [script, action, '--profile', profile], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+    // NOSONAR: fixed repository script and action with an argv-array profile validated by checkedProfile; PATH finds the required python3 interpreter.
+    return execFileSync('python3', [script, action, '--profile', name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim() // NOSONAR
   } catch (error) {
     const stderr = error && typeof error === 'object' && 'stderr' in error ? String((error as { stderr?: unknown }).stderr).trim() : ''
     const what = action === 'state-dir' ? 'state directory' : 'webserver port'
@@ -478,14 +495,14 @@ function parseCli(argv: string[]): CliOptions | 'help' {
   }
 }
 
-export async function runConsumer(options: CliOptions, io: { stdout: NodeJS.WritableStream; stderr: NodeJS.WritableStream } = {
-  stdout: process.stdout, stderr: process.stderr,
-}): Promise<number> {
+export async function runConsumer(options: CliOptions, io?: { stdout: NodeJS.WritableStream; stderr: NodeJS.WritableStream }): Promise<number> {
+  const stdout = io?.stdout ?? process.stdout
+  const stderr = io?.stderr ?? process.stderr
   try {
-    const profile = options.profile ?? (process.env.DSH_SUPERAGENT_PROFILE || 'superagent')
+    const profile = checkedProfile(options.profile ?? (process.env.DSH_SUPERAGENT_PROFILE || 'superagent'))
     const stateDir = options.stateDir ?? profileValue('state-dir', profile)
     const baseUrl = options.url ?? (process.env.DSH_SUPERAGENT_URL || `http://127.0.0.1:${profileValue('profile-port', profile)}`)
-    const token = readManagementToken(stateDir)
+    const token = readManagementToken(checkedStateDir(stateDir))
     const url = exportUrl(baseUrl, { since: options.since, until: options.until })
     const lookupActive = options.recordIds.length > 0 || options.relatedIds.length > 0
     const lookup: LookupFilter = { recordIds: options.recordIds, relatedIds: options.relatedIds }
@@ -517,18 +534,18 @@ export async function runConsumer(options: CliOptions, io: { stdout: NodeJS.Writ
     const result = await consumeExport(responseChunks(response.body), {
       lookup,
       onRecord: async (record, line, matched) => {
-        if (lookupActive && matched) await writeLine(io.stdout, line)
+        if (lookupActive && matched) await writeLine(stdout, line)
       },
     })
     if (lookupActive) {
-      await writeLine(io.stderr, `Matched ${result.matched} of ${result.summary.total} records.`)
-      await writeLine(io.stderr, formatSummary(result.summary))
+      await writeLine(stderr, `Matched ${result.matched} of ${result.summary.total} records.`)
+      await writeLine(stderr, formatSummary(result.summary))
     } else {
-      await writeLine(io.stdout, formatSummary(result.summary))
+      await writeLine(stdout, formatSummary(result.summary))
     }
     return 0
   } catch (error) {
-    await writeLine(io.stderr, `decision-export-consumer: ${error instanceof Error ? error.message : String(error)}`)
+    await writeLine(stderr, `decision-export-consumer: ${error instanceof Error ? error.message : String(error)}`)
     return 1
   }
 }
