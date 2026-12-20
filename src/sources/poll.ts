@@ -47,13 +47,36 @@ export function pollDue(ctx: SourceContext, thread: Thread, lastPolled: number |
 }
 /** Steps a poll start timestamp back by 5 seconds so late-arriving remote events are not missed; deterministic trigger IDs deduplicate overlaps. */
 export const cursorAt = (started: string): string => new Date(Date.parse(started) - 5000).toISOString()
+/** Maximum independent per-reference reads in flight during one poll round (four, like the Effects delivery queue). */
+export const POLL_CONCURRENCY = 4
 /**
- * Polls each subscribed Thread of `source` within its tier pace independently; records failures on the Thread as
- * `pollError` (unless `stopped()`) and clears `pollError` on success. Each poll attempt, including a failed one, is
- * timestamped so active and dormant Threads are not read again before their interval passes.
+ * Runs independent reads with at most `limit` in flight, checking `stopped()` before starting each one. Tasks that fail
+ * are expected to record their own failure; an unexpected rejection stops new work, waits for the in-flight reads, and
+ * is rethrown once they settle.
+ */
+export async function bounded<T>(items: readonly T[], limit: number, stopped: () => boolean, run: (item: T) => Promise<void>): Promise<void> {
+  let next = 0
+  let failure: { error: unknown } | undefined
+  const worker = async (): Promise<void> => {
+    while (!stopped() && !failure) {
+      const index = next
+      if (index >= items.length) return
+      next += 1
+      try { await run(items[index]!) }
+      catch (error) { failure ??= { error } }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker))
+  if (failure) throw failure.error
+}
+/**
+ * Polls each subscribed Thread of `source` within its tier pace independently, with at most `concurrency` reads in
+ * flight; records failures on the Thread as `pollError` (unless `stopped()`) and clears `pollError` on success. Each
+ * poll attempt, including a failed one, is timestamped so active and dormant Threads are not read again before their
+ * interval passes.
  */
 export async function pollThreads(ctx: SourceContext, source: string, stopped: () => boolean, poll: (thread: Thread) => Promise<void>,
-  skip: (thread: Thread) => boolean = () => false, now: () => number = Date.now): Promise<void> {
+  skip: (thread: Thread) => boolean = () => false, now: () => number = Date.now, concurrency = 1): Promise<void> {
   const threads = ctx.threads.subscribed(source)
   if (stopped()) return
   const subscribed = new Set(threads.map(thread => thread.key))
@@ -65,23 +88,22 @@ export async function pollThreads(ctx: SourceContext, source: string, stopped: (
     if (subscribed.has(record)) recorded.add(record)
     else ctx.state.set(key, undefined)
   }
-  for (const thread of threads) {
-    if (stopped()) return
+  await bounded(threads, concurrency, stopped, async thread => {
     const at = now()
     const tier = pollTier(ctx, thread, at)
     if (!tier) {
       // Forget a Thread's pace once it leaves the horizon; a later resubscription starts fresh.
       if (recorded.has(thread.key)) ctx.state.set(KV.poll.at(thread.key), undefined)
-      continue
+      return
     }
-    if (skip(thread)) continue
+    if (skip(thread)) return
     if (tier !== 'live') {
       const last = ctx.state.get(KV.poll.at(thread.key))
-      if (!due(tier, last, at)) continue
+      if (!due(tier, last, at)) return
     }
     try {
       await poll(thread)
-      ctx.threads.patch(thread.key, { pollError: undefined })
+      if (!stopped()) ctx.threads.patch(thread.key, { pollError: undefined })
     } catch (error) {
       if (stopped()) return
       ctx.threads.patch(thread.key, { pollError: String(error) })
@@ -89,7 +111,7 @@ export async function pollThreads(ctx: SourceContext, source: string, stopped: (
       // Live Tickets poll every round and ignore the pace, so recording them would only add writes.
       if (!stopped() && tier !== 'live') ctx.state.set(KV.poll.at(thread.key), at)
     }
-  }
+  })
 }
 /** Waits `ms` or until `signal` aborts using global `setTimeout` so test fake timers can drive polling loops. */
 export function pause(ms: number, signal: AbortSignal): Promise<void> {
