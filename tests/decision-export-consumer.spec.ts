@@ -30,6 +30,13 @@ function rejection(promise: Promise<unknown>): Promise<ExportContractError> {
     return error as ExportContractError
   })
 }
+function rejectedLine(line: string, recordNumber = 1): ExportContractError {
+  try { parseExportLine(line, recordNumber) } catch (error) {
+    expect(error).toBeInstanceOf(ExportContractError)
+    return error as ExportContractError
+  }
+  throw new Error(`expected record ${recordNumber} to violate the contract`)
+}
 
 it('validates decision fixtures and counts outcomes descriptively', async () => {
   const { records, lines, summary } = await readExport('decisions.jsonl')
@@ -204,6 +211,73 @@ it('fails on unsupported record types, unsupported schema versions and contract 
   }
 })
 
+it('requires Decision triggerIds and triggers to align by length and position', () => {
+  const base = JSON.parse(fixture('decisions.jsonl').split('\n')[0]!) as Record<string, unknown> & {
+    triggerIds: string[]; triggers: Array<{ id: string }>
+  }
+  expect(parseExportLine(JSON.stringify(base), 1)).toMatchObject({ type: 'decision', triggerIds: ['mid'] })
+  const mismatched = { ...base, triggers: [{ ...base.triggers[0]!, id: 'other' }] }
+  const mismatchedFailure = rejectedLine(JSON.stringify(mismatched))
+  expect(mismatchedFailure.kind).toBe('contract-violation')
+  expect(mismatchedFailure.message).toContain('triggers.0.id: must equal triggerIds[0] ("mid")')
+  const second = { ...base.triggers[0]!, id: 'second' }
+  const swapped = { ...base, triggerIds: ['mid', 'second'], triggers: [second, base.triggers[0]!] }
+  const swappedFailure = rejectedLine(JSON.stringify(swapped))
+  expect(swappedFailure.kind).toBe('contract-violation')
+  expect(swappedFailure.message).toContain('triggers.0.id: must equal triggerIds[0] ("mid")')
+  expect(swappedFailure.message).toContain('triggers.1.id: must equal triggerIds[1] ("second")')
+  const shortTriggers = { ...base, triggerIds: ['mid', 'second'] }
+  const lengthFailure = rejectedLine(JSON.stringify(shortTriggers))
+  expect(lengthFailure.kind).toBe('contract-violation')
+  expect(lengthFailure.message).toContain('triggers: must have the same length as triggerIds (2)')
+  const shortIds = { ...base, triggerIds: [] }
+  expect(() => parseExportLine(JSON.stringify(shortIds), 1)).toThrow(ExportContractError)
+})
+
+it('validates linked disposition metadata as a complete/absent group and the filtered case', () => {
+  const complete = JSON.parse(fixture('dispositions.jsonl').split('\n')[0]!) as Record<string, unknown>
+  const filtered = JSON.parse(fixture('dispositions.jsonl').split('\n')[1]!) as Record<string, unknown>
+  const absent = JSON.parse(fixture('optional-linked.jsonl').split('\n')[1]!) as Record<string, unknown>
+  expect(parseExportLine(JSON.stringify(complete), 1)).toMatchObject({ outcome: 'accept', strength: 'explicit', policyVersion: 'p1' })
+  expect(parseExportLine(JSON.stringify(filtered), 1)).toMatchObject({ outcome: 'filtered', filtered: { code: 'not_a_member' } })
+  expect(parseExportLine(JSON.stringify(absent), 1)).not.toHaveProperty('outcome')
+
+  // Every non-empty proper subset of outcome/strength/policyVersion is a partial group and must fail.
+  for (let mask = 1; mask < 7; mask += 1) {
+    const partial = { ...complete }
+    if (!(mask & 1)) delete partial.outcome
+    if (!(mask & 2)) delete partial.strength
+    if (!(mask & 4)) delete partial.policyVersion
+    const failure = rejectedLine(JSON.stringify(partial))
+    expect(failure.kind).toBe('contract-violation')
+    expect(failure.message).toContain('record 1:')
+  }
+  const partialOutcomeOnly = { ...complete }
+  delete partialOutcomeOnly.strength
+  delete partialOutcomeOnly.policyVersion
+  const partialFailure = rejectedLine(JSON.stringify(partialOutcomeOnly))
+  expect(partialFailure.message).toContain('strength: is required')
+  expect(partialFailure.message).toContain('policyVersion: is required')
+
+  const filteredWithoutOutcome = { ...filtered }
+  delete filteredWithoutOutcome.outcome
+  const noOutcomeFailure = rejectedLine(JSON.stringify(filteredWithoutOutcome))
+  expect(noOutcomeFailure.kind).toBe('contract-violation')
+  expect(noOutcomeFailure.message).toContain('outcome: must be "filtered" when filtered is present')
+  const outcomeFilteredWithoutReason = { ...filtered }
+  delete outcomeFilteredWithoutReason.filtered
+  const noReasonFailure = rejectedLine(JSON.stringify(outcomeFilteredWithoutReason))
+  expect(noReasonFailure.kind).toBe('contract-violation')
+  expect(noReasonFailure.message).toContain('filtered: is required when outcome is "filtered"')
+  const filteredWithMetadata = { ...filtered, strength: 'explicit', policyVersion: 'p1' }
+  const metadataFailure = rejectedLine(JSON.stringify(filteredWithMetadata))
+  expect(metadataFailure.message).toContain('strength: must be absent when outcome is "filtered"')
+  expect(metadataFailure.message).toContain('policyVersion: must be absent when outcome is "filtered"')
+  const filteredWithDecisionOutcome = { ...complete, filtered: { code: 'not_a_member' } }
+  const filteredDecisionFailure = rejectedLine(JSON.stringify(filteredWithDecisionOutcome))
+  expect(filteredDecisionFailure.message).toContain('outcome: must be "filtered" when filtered is present')
+})
+
 it('validates records incrementally and bounds per-line memory', async () => {
   const [first, second] = fixture('decisions.jsonl').trimEnd().split('\n') as [string, string]
   const events: string[] = []
@@ -220,9 +294,29 @@ it('validates records incrementally and bounds per-line memory', async () => {
   const tooLong = await rejection(consumeExport(chunks('12345'), { maxLineChars: 4 }))
   expect(tooLong.kind).toBe('line-too-long')
   expect(tooLong.message).toContain('line exceeds 4 characters')
+  const tooLongWithNewline = await rejection(consumeExport(chunks('1234567890\n{}'), { maxLineChars: 4 }))
+  expect(tooLongWithNewline.kind).toBe('line-too-long')
+  expect(tooLongWithNewline.message).toContain('record 1')
   const multiChunk = await rejection(consumeExport(chunks('123', '456'), { maxLineChars: 4 }))
   expect(multiChunk.kind).toBe('line-too-long')
   expect(multiChunk.message).toContain('record 1')
+})
+
+it('bounds retained line buffering for one oversized chunk of many short records', async () => {
+  const lineFor = (index: number): string => JSON.stringify({ schemaVersion: 1, type: 'disposition', triggerId: `t-${index}`,
+    at: '2026-09-10T00:00:00.000Z', fanout: [] })
+  const recordCount = 2000
+  const lineLength = lineFor(0).length
+  const maxLineChars = lineLength + 8
+  const body = `${Array.from({ length: recordCount }, (_, index) => lineFor(index)).join('\n')}\n`
+  // The chunk is far larger than the line limit, but every individual record fits the limit.
+  expect(body.length).toBeGreaterThan(maxLineChars * 100)
+  const seen: string[] = []
+  const result = await consumeExport(chunks(body), { maxLineChars, onRecord: (record) => { seen.push(recordOwnId(record)) } })
+  expect(result.summary.total).toBe(recordCount)
+  expect(result.summary.records).toEqual({ decision: 0, disposition: recordCount })
+  expect(seen[0]).toBe('t-0')
+  expect(seen.at(-1)).toBe(`t-${recordCount - 1}`)
 })
 
 it('builds loopback export URLs and reads the existing management token with fail-closed checks', () => {

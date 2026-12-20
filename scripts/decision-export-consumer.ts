@@ -105,6 +105,18 @@ const DecisionRecordSchema = z.strictObject({
   mandate: MandateSchema.optional(),
   audit: z.record(z.string(), z.unknown()).optional(),
   dismissed: z.literal(true).optional(),
+}).superRefine((decision, ctx) => {
+  if (decision.triggerIds.length !== decision.triggers.length) {
+    ctx.addIssue({ code: 'custom', path: ['triggers'],
+      message: `must have the same length as triggerIds (${decision.triggerIds.length})` })
+    return
+  }
+  decision.triggers.forEach((trigger, index) => {
+    const expected = decision.triggerIds[index]
+    if (trigger.id !== expected)
+      ctx.addIssue({ code: 'custom', path: ['triggers', index, 'id'],
+        message: `must equal triggerIds[${index}] (${JSON.stringify(expected)})` })
+  })
 })
 const HandbackSchema = z.strictObject({ ticketId: nonEmpty, reason: z.string(), at: IsoTimestamp })
 const DispositionRecordSchema = z.strictObject({
@@ -125,6 +137,31 @@ const DispositionRecordSchema = z.strictObject({
   outcome: z.enum(DISPOSITION_OUTCOMES).optional(),
   strength: StrengthSchema.optional(),
   policyVersion: nonEmpty.optional(),
+}).superRefine((disposition, ctx) => {
+  if (disposition.filtered !== undefined) {
+    if (disposition.outcome !== 'filtered')
+      ctx.addIssue({ code: 'custom', path: ['outcome'], message: 'must be "filtered" when filtered is present' })
+  } else if (disposition.outcome === 'filtered') {
+    ctx.addIssue({ code: 'custom', path: ['filtered'], message: 'is required when outcome is "filtered"' })
+  }
+  if (disposition.outcome === 'filtered') {
+    if (disposition.strength !== undefined)
+      ctx.addIssue({ code: 'custom', path: ['strength'], message: 'must be absent when outcome is "filtered"' })
+    if (disposition.policyVersion !== undefined)
+      ctx.addIssue({ code: 'custom', path: ['policyVersion'], message: 'must be absent when outcome is "filtered"' })
+    return
+  }
+  if (disposition.outcome !== undefined) {
+    if (disposition.strength === undefined)
+      ctx.addIssue({ code: 'custom', path: ['strength'], message: 'is required when outcome is present' })
+    if (disposition.policyVersion === undefined)
+      ctx.addIssue({ code: 'custom', path: ['policyVersion'], message: 'is required when outcome is present' })
+  } else {
+    if (disposition.strength !== undefined)
+      ctx.addIssue({ code: 'custom', path: ['strength'], message: 'requires outcome and policyVersion' })
+    if (disposition.policyVersion !== undefined)
+      ctx.addIssue({ code: 'custom', path: ['policyVersion'], message: 'requires outcome and strength' })
+  }
 })
 
 export type DecisionRecord = z.infer<typeof DecisionRecordSchema>
@@ -272,22 +309,32 @@ export async function consumeExport(source: AsyncIterable<string | Uint8Array>, 
     if (isMatched) matched += 1
     await options.onRecord?.(record, line, isMatched)
   }
+  // Scan each incoming chunk incrementally; `buffer` only ever holds the unfinished current line.
+  const processText = async (text: string): Promise<void> => {
+    let start = 0
+    while (start < text.length) {
+      const newline = text.indexOf('\n', start)
+      if (newline === -1) {
+        const remaining = text.length - start
+        if (buffer.length + remaining > maxLineChars)
+          throw new ExportContractError('line-too-long', recordNumber + 1, `line exceeds ${maxLineChars} characters`)
+        buffer += text.slice(start)
+        return
+      }
+      const segmentLength = newline - start
+      if (buffer.length + segmentLength > maxLineChars)
+        throw new ExportContractError('line-too-long', recordNumber + 1, `line exceeds ${maxLineChars} characters`)
+      const line = buffer + text.slice(start, newline)
+      buffer = ''
+      start = newline + 1
+      await handleLine(line)
+    }
+  }
   try {
     for await (const chunk of source) {
-      buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
-      let newline = buffer.indexOf('\n')
-      while (newline !== -1) {
-        const line = buffer.slice(0, newline)
-        buffer = buffer.slice(newline + 1)
-        await handleLine(line)
-        newline = buffer.indexOf('\n')
-      }
-      if (buffer.length > maxLineChars)
-        throw new ExportContractError('line-too-long', recordNumber + 1, `line exceeds ${maxLineChars} characters`)
+      await processText(typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true }))
     }
-    buffer += decoder.decode()
-    if (buffer.length > maxLineChars)
-      throw new ExportContractError('line-too-long', recordNumber + 1, `line exceeds ${maxLineChars} characters`)
+    await processText(decoder.decode())
     if (buffer.length > 0) await handleLine(buffer)
   } catch (error) {
     if (error instanceof ExportContractError || error instanceof ConsumerError) throw error

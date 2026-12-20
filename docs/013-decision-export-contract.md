@@ -84,7 +84,7 @@ The contract does not invent missing provenance or infer authority from any iden
 | `policyVersion` | required | non-empty string | Policy version in force |
 | `actor` | required | `{source: string, id: string}` | Actor attributed by the Decision |
 | `triggerIds` | required | non-empty string array | Triggers the Decision concerns, in order |
-| `triggers` | required | non-empty array of trigger references | Aligned with `triggerIds`; each has required `id` and optional `source`, `at`, `actor`, `human`, `text`, `url`, `threads` when the Trigger record is present |
+| `triggers` | required | non-empty array of trigger references | Same length and order as `triggerIds` (`triggerIds[i] === triggers[i].id`); each has required `id` and optional `source`, `at`, `actor`, `human`, `text`, `url`, `threads` when the Trigger record is present |
 | `reason` | required | array of `{code, values?, triggerId?}` | Structured reason codes; `code` is a non-empty string, `values` a string map |
 | `ticketId` | optional | non-empty string | Ticket started or affected by the Decision |
 | `mandate` | optional | `{strength, policyVersion, basis, actor, scope}` | Immutable local authorization; `basis.via` is a required non-empty string and additional basis keys are allowed |
@@ -109,9 +109,16 @@ the export was produced. That is absent optional linked data, not a malformed re
 | `acked` | optional | string array | Tickets that acknowledged or answered the Trigger |
 | `actor` | optional | `{source: string, id: string}` | Trigger actor, present only when the Trigger record exists |
 | `trigger` | optional | trigger reference | Trigger projection, present only when the Trigger record exists |
-| `outcome` | optional | Decision outcomes or `"filtered"` | Linked Decision's outcome, or `"filtered"` for a filtered disposition |
-| `strength` | optional | `"explicit"` or `"inferred"` | Linked Decision's strength |
-| `policyVersion` | optional | non-empty string | Linked Decision's policy version |
+| `outcome` | optional group | Decision outcomes or `"filtered"` | Linked Decision's outcome, or `"filtered"` for a filtered disposition |
+| `strength` | optional group | `"explicit"` or `"inferred"` | Linked Decision's strength |
+| `policyVersion` | optional group | non-empty string | Linked Decision's policy version |
+
+`outcome`, `strength` and `policyVersion` form one coherent linked-decision group: for a linked
+Decision either all three are present (`outcome` is a Decision outcome) or all three are absent.
+Partial groups are contract violations, including `outcome: "filtered"` with `strength` or
+`policyVersion`. The filtered case is separate and consistent: `filtered` requires
+`outcome: "filtered"` and no linked-decision metadata, while `outcome: "filtered"` requires
+`filtered`.
 
 Optional linked data is validated distinctly from malformed records: a disposition with no
 `actor`/`trigger` (Trigger absent) or no `outcome`/`strength`/`policyVersion` (no linked Decision and
@@ -127,7 +134,8 @@ type. It fails immediately, with a non-zero exit status and a record-numbered er
 - an unsupported record type (`type` not `decision` or `disposition`);
 - a missing, non-integer, or unsupported `schemaVersion` (this consumer supports only `1`);
 - any contract violation: missing required field, wrong type, invalid enum, unknown field (outside
-  the open `audit`/`mandate.basis` objects), invalid timestamp, or an oversized line (default
+  the open `audit`/`mandate.basis` objects), invalid timestamp, `triggerIds`/`triggers` length or
+  position mismatch, a partial or inconsistent linked-decision group, or an oversized line (default
   4 MiB of characters, bounding the single-line buffer);
 - an HTTP non-2xx/redirect response or a response whose media type is not
   `application/x-ndjson`.
@@ -137,7 +145,8 @@ mode earlier matching lines may already have been written to stdout before a lat
 because the export is processed incrementally.
 
 The consumer keeps only the current line buffer, parser state, counters, and the lookup filter in
-memory; it never buffers the complete export.
+memory; it processes each incoming chunk incrementally, retains only the unfinished line (never more
+than the configured line limit), and never buffers the complete export or a whole chunk as a line.
 
 ## Summary
 
