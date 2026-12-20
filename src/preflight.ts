@@ -13,7 +13,8 @@ export interface EngineRanges {
 
 /** Running versions displayed read-only on the Deployment page. */
 export interface RuntimeVersions {
-  dsh: string
+  /** Running DSH version, or `null` when it could not be read and the engines.dsh startup check was skipped. */
+  dsh: string | null
   commit: string
   schema: number
   node: string
@@ -188,5 +189,5 @@ export function prototypeCommit(root = packageRoot()): string {
 
 /** Read the version facts shown on the Deployment page for this running instance. */
 export function runtimeVersions(ctx: unknown, schema: number): RuntimeVersions {
-  return { dsh: dshRuntimeVersion(ctx) ?? 'unknown', commit: prototypeCommit(), schema, node: process.versions.node }
+  return { dsh: dshRuntimeVersion(ctx) ?? null, commit: prototypeCommit(), schema, node: process.versions.node }
 }

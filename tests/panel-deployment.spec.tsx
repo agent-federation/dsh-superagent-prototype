@@ -31,17 +31,24 @@ it('saves this machine\'s settings in the Deployment settings through DSH\'s con
 })
 
 it('shows the running DSH, prototype commit, database schema and Node versions read-only on Deployment', async () => {
-  server.versions = { dsh: '0.3.0-rc.4', commit: 'deadbee', schema: 13, node: '26.15.1' }
+  const versions = { dsh: '0.3.0-rc.4', commit: 'deadbee', schema: 13, node: '26.15.1' }
+  server.versions = versions
   at({ page: 'settings', query: { group: 'deployment' } })
   await mount()
   expect(text()).toContain(zh.deploymentVersions)
-  for (const [label, value] of [[zh.deploymentDsh, server.versions.dsh], [zh.deploymentCommit, server.versions.commit],
-    [zh.deploymentSchema, String(server.versions.schema)], [zh.deploymentNode, server.versions.node]] as const) {
+  expect(text()).not.toContain(zh.deploymentDshUnknown)
+  for (const [label, value] of [[zh.deploymentDsh, versions.dsh], [zh.deploymentCommit, versions.commit],
+    [zh.deploymentSchema, String(versions.schema)], [zh.deploymentNode, versions.node]] as const) {
     expect(text()).toContain(label)
     expect(text()).toContain(value)
   }
   const inputs = all('input').map(input => (input as HTMLInputElement).value)
-  for (const value of Object.values(server.versions)) expect(inputs).not.toContain(String(value))
+  for (const value of Object.values(versions)) expect(inputs).not.toContain(String(value))
+  // An unreadable DSH version tells the operator that the startup DSH check was skipped.
+  server.versions = { ...versions, dsh: null }
+  await remount()
+  expect(text()).toContain('unknown')
+  expect(text()).toContain(zh.deploymentDshUnknown)
 })
 
 it('keeps a refused Deployment change as a draft, and shows the settings read-only without a writable form', async () => {

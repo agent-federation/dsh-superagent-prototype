@@ -565,6 +565,7 @@ const TEXT = {
   deploymentVersions: ['版本', 'Versions'],
   deploymentVersionsHint: ['这个实例当前运行的程序与数据库版本，只读。', 'The programs and database schema this instance runs, read-only.'],
   deploymentDsh: ['DSH 版本', 'DSH version'],
+  deploymentDshUnknown: ['读不到正在运行的 DSH 版本，启动时已跳过 engines.dsh 版本检查。', 'The running DSH version could not be read, so the engines.dsh startup check was skipped.'],
   deploymentCommit: ['原型提交', 'Prototype commit'],
   deploymentSchema: ['数据库 schema', 'Database schema'],
   deploymentNode: ['Node 版本', 'Node version'],

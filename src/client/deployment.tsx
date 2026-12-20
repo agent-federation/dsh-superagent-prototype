@@ -58,6 +58,7 @@ export function DeploymentPage({ setup, versions, form, accounts: showAccounts }
   const feishu = accounts?.feishu ? accounts.feishu.name || accounts.feishu.botId
     : setup.feishuProblem ? setupText(t, setup.feishuProblem) : t('deploymentFeishuNone')
   const shown = (value: string): string => value || '—'
+
   return <form className="dt-form" onSubmit={event => { void draft.submit(event) }}>
     <Fields disabled={draft.busy}>
       <Hint>{t('deploymentIntro')}</Hint>
@@ -83,11 +84,12 @@ export function DeploymentPage({ setup, versions, form, accounts: showAccounts }
       </Section>
       <Section title={t('deploymentVersions')} hint={t('deploymentVersionsHint')}>
         <KeyValues rows={[
-          [t('deploymentDsh'), <span className="dt-mono">{shown(versions.dsh)}</span>],
+          [t('deploymentDsh'), <span className="dt-mono">{versions.dsh === null ? 'unknown' : shown(versions.dsh)}</span>],
           [t('deploymentCommit'), <span className="dt-mono">{shown(versions.commit)}</span>],
           [t('deploymentSchema'), <span className="dt-mono">{shown(String(versions.schema))}</span>],
           [t('deploymentNode'), <span className="dt-mono">{shown(versions.node)}</span>],
         ]} />
+        {versions.dsh === null && <Hint>{t('deploymentDshUnknown')}</Hint>}
       </Section>
     </Fields>
     {editable && <SaveBar {...draft} onDiscard={draft.discard} />}
