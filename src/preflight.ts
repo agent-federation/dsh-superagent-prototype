@@ -1,8 +1,7 @@
 /** Startup engine preflight against the package's `engines` and the running version facts shown on Deployment. */
-import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import * as semver from 'semver'
 import { packagePath, packageRoot } from './infra/paths.ts'
 
@@ -133,16 +132,58 @@ export function dshRuntimeVersion(ctx?: unknown): string | undefined {
   return peerVersion('@deepseek-ai/dsh-agent') ?? peerVersion('@deepseek-ai/dsh-session')
 }
 
-/** Short commit hash of the prototype checkout, or `unknown` when it is not a git checkout or git is unavailable. */
-export function prototypeCommit(root = packageRoot()): string {
+const isCommit = (value: string): boolean => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(value)
+
+function readTrimmed(path: string): string | undefined {
   try {
-    const commit = execFileSync('git', ['-C', root, 'rev-parse', '--short', 'HEAD'], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000,
-    }).trim()
-    return commit || 'unknown'
+    const value = readFileSync(path, 'utf8').trim()
+    return value || undefined
   } catch {
-    return 'unknown'
+    return undefined
   }
+}
+
+/** The `.git` directory of a checkout or linked worktree, or undefined when the directory has no git metadata. */
+function gitDirOf(root: string): string | undefined {
+  const dotGit = join(root, '.git')
+  try {
+    if (statSync(dotGit).isDirectory()) return dotGit
+  } catch {
+    return undefined
+  }
+  const pointer = readTrimmed(dotGit)
+  const match = pointer ? /^gitdir:\s*(.+)$/.exec(pointer) : undefined
+  return match?.[1] ? resolve(root, match[1].trim()) : undefined
+}
+
+/** Resolve HEAD through loose refs or packed-refs without spawning git or consulting PATH. */
+function gitCommit(gitDir: string): string | undefined {
+  const common = resolve(gitDir, readTrimmed(join(gitDir, 'commondir')) ?? '.')
+  const head = [gitDir, common].map(dir => readTrimmed(join(dir, 'HEAD'))).find(value => value !== undefined)
+  if (!head) return undefined
+  if (isCommit(head)) return head
+  const ref = /^ref:\s*(\S+)$/.exec(head)?.[1]
+  if (!ref) return undefined
+  for (const dir of [common, gitDir]) {
+    const direct = readTrimmed(join(dir, ref))
+    if (direct && isCommit(direct)) return direct
+  }
+  for (const dir of [common, gitDir]) {
+    const packed = readTrimmed(join(dir, 'packed-refs'))
+    if (!packed) continue
+    for (const line of packed.split(/\r?\n/)) {
+      const [sha, name] = line.trim().split(/\s+/)
+      if (name === ref && sha && isCommit(sha)) return sha
+    }
+  }
+  return undefined
+}
+
+/** Short commit hash of the prototype checkout, or `unknown` outside a git checkout. */
+export function prototypeCommit(root = packageRoot()): string {
+  const dir = gitDirOf(root)
+  const commit = dir ? gitCommit(dir) : undefined
+  return commit ? commit.slice(0, 7) : 'unknown'
 }
 
 /** Read the version facts shown on the Deployment page for this running instance. */

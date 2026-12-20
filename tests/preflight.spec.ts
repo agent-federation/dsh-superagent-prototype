@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
@@ -54,4 +54,11 @@ it('reads the running DSH version from the profile anchor or a resolved DSH pack
   })
   expect(prototypeCommit()).toMatch(/^[0-9a-f]{7,}$/)
   expect(prototypeCommit(temp())).toBe('unknown')
+  const checkout = temp()
+  mkdirSync(join(checkout, '.git'))
+  writeFileSync(join(checkout, '.git', 'HEAD'), '0123456789abcdef0123456789abcdef01234567\n')
+  expect(prototypeCommit(checkout)).toBe('0123456')
+  writeFileSync(join(checkout, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+  writeFileSync(join(checkout, '.git', 'packed-refs'), '# pack-refs with: peeled fully-peeled sorted\nfedcba9876543210fedcba9876543210fedcba98 refs/heads/main\n')
+  expect(prototypeCommit(checkout)).toBe('fedcba9')
 })
