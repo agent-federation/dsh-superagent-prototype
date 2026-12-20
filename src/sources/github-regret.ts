@@ -17,16 +17,28 @@ export type GithubCommit = z.infer<typeof CommitSchema>
 export interface PullReference { repository: string; number: number }
 
 const REVERT_START = /^\s*reverts?\b/i
-const REVERTS_REFERENCE = /\breverts\s+(?:#\d+|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+|https?:\/\/\S+)/i
+const REVERTS_REFERENCE = /\breverts?\s+(?:#\d+|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+|https?:\/\/\S+)/i
+const QUOTED_TITLE = /^\s*reverts?\s+"((?:[^"\\]|\\.)*)"\s*(?:\(#(\d+)\)|#(\d+))?\s*$/i
+const QUOTED_TRAILING_PR = /\(#(\d+)\)\s*$/
+const EXPLICIT_REVERTS = /\breverts?\s+#(\d+)(?!\d)/gi
 const PR_URL = /https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?!\d)/gi
 const API_PR_URL = /https?:\/\/api\.github\.com\/repos\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pulls\/(\d+)(?!\d)/gi
 const QUALIFIED_REF = /(?<![A-Za-z0-9_.\/-])([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#(\d+)(?!\d)/g
-const BARE_REF = /#(\d+)(?!\d)/g
+
+function addExplicit(text: string, repository: string, add: (repo: string, raw: string) => void): void {
+  let rest = text
+  rest = rest.replace(PR_URL, (_match, owner: string, repo: string, number: string) => { add(`${owner}/${repo}`, number); return ' ' })
+  rest = rest.replace(API_PR_URL, (_match, owner: string, repo: string, number: string) => { add(`${owner}/${repo}`, number); return ' ' })
+  rest = rest.replace(QUALIFIED_REF, (_match, owner: string, repo: string, number: string) => { add(`${owner}/${repo}`, number); return ' ' })
+  for (const match of rest.matchAll(EXPLICIT_REVERTS)) add(repository, match[1]!)
+}
 
 /**
  * The pull requests a commit message reverts. A revert commit is one whose message starts with `Revert`/`Reverts`, or
- * states `Reverts #N` (or a qualified reference or pull request link) anywhere. References are deduplicated: a link to a
- * pull request page (web or API), a qualified `owner/name#N`, or a bare `#N` in the commit's repository.
+ * uses an explicit `Reverts #N` (or qualified reference or pull request link) anywhere. A quoted revert title is parsed
+ * structurally, so an issue number in the original title is not mistaken for a pull request: the trailing `(#N)` or
+ * `#N` is taken as the reverted pull request, else a trailing `(#N)` inside the quotes (GitHub's squash form). Other
+ * references are recognised only as links to pull request pages, qualified `owner/name#N`, or explicit `Reverts #N`.
  */
 export function revertReferences(message: string, repository: string): PullReference[] {
   if (!REVERT_START.test(message) && !REVERTS_REFERENCE.test(message)) return []
@@ -40,11 +52,21 @@ export function revertReferences(message: string, repository: string): PullRefer
     seen.add(id)
     found.push({ repository: repo, number })
   }
-  let rest = message
-  rest = rest.replace(PR_URL, (_match, owner: string, repo: string, number: string) => { add(`${owner}/${repo}`, number); return ' ' })
-  rest = rest.replace(API_PR_URL, (_match, owner: string, repo: string, number: string) => { add(`${owner}/${repo}`, number); return ' ' })
-  rest = rest.replace(QUALIFIED_REF, (_match, owner: string, repo: string, number: string) => { add(`${owner}/${repo}`, number); return ' ' })
-  for (const match of rest.matchAll(BARE_REF)) add(repository, match[1]!)
+  const lineEnd = message.search(/\r?\n/)
+  const firstLine = lineEnd < 0 ? message : message.slice(0, lineEnd)
+  const body = lineEnd < 0 ? '' : message.slice(lineEnd)
+  const quoted = QUOTED_TITLE.exec(firstLine)
+  if (quoted) {
+    const trailing = quoted[2] ?? quoted[3]
+    // An outer trailing reference names the reverted pull request; only the quoted title's own GitHub PR suffix is
+    // considered when there is no outer reference, never arbitrary issue numbers inside the title.
+    if (trailing) add(repository, trailing)
+    else {
+      const inside = QUOTED_TRAILING_PR.exec(quoted[1] ?? '')
+      if (inside) add(repository, inside[1]!)
+    }
+    addExplicit(body, repository, add)
+  } else addExplicit(message, repository, add)
   return found
 }
 

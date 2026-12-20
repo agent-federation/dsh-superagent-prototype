@@ -160,6 +160,8 @@ function rateLimited(error: unknown): boolean {
 export const BUDGET_GUARD_THRESHOLD = 500
 /** Multiplier applied to the round interval while the budget guard is active. */
 export const BUDGET_GUARD_FACTOR = 2
+/** How far back the first revert-commit scan of a repository reaches when no cursor is stored yet (24 hours). */
+export const REVERT_BOOTSTRAP_LOOKBACK_MS = 24 * 60 * 60_000
 /** True once `failures` consecutive polls fail, or when a poll hit the rate limit; the latter is loud on the first hit, not after three. */
 export function pollFailure(failures: number, threshold: number, error: unknown): Health | undefined {
   if (rateLimited(error)) return health('error', 'rateLimit', { error: String(error) })
@@ -593,7 +595,10 @@ export async function pollReverts(ctx: SourceContext, signal?: AbortSignal, roun
   await bounded([...repositories], POLL_CONCURRENCY, () => stopped(ctx, round), async repository => {
     try {
       const cursor = ctx.state.get(KV.github.commits(repository))
-      const query = `commits?per_page=100${cursor ? `&since=${encodeURIComponent(cursor.since)}` : ''}`
+      const started = Date.parse(round.started)
+      const bootstrap = new Date((Number.isFinite(started) ? started : Date.now()) - REVERT_BOOTSTRAP_LOOKBACK_MS).toISOString()
+      const since = cursor?.since ?? bootstrap
+      const query = `commits?per_page=100&since=${encodeURIComponent(since)}`
       const raw = await ctx.commands.at(repository).withSignal(round.signal).api(z.unknown(), query, '--paginate', '--slurp')
       if (stopped(ctx, round)) return
       const pages = Array.isArray(raw) ? raw : []
@@ -613,6 +618,7 @@ export async function pollReverts(ctx: SourceContext, signal?: AbortSignal, roun
         }
       }
       if (newest && newest !== cursor?.since) ctx.state.set(KV.github.commits(repository), { since: newest })
+      else if (!cursor) ctx.state.set(KV.github.commits(repository), { since: round.started })
     } catch (error) {
       if (!stopped(ctx, round)) round.failures.push(`${repository} commits: ${String(error)}`)
     }

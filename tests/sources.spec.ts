@@ -8,7 +8,7 @@ import { runFeishu } from '../src/sources/feishu-loops.ts'
 import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
 import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
-import { apply as applyGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
+import { apply as applyGithub, githubKind, pollFailure, pollRound, REVERT_BOOTSTRAP_LOOKBACK_MS } from '../src/sources/github.ts'
 import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
 import { revertReferences } from '../src/sources/github-regret.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
@@ -391,6 +391,13 @@ describe('github source', () => {
       .toEqual([{ repository: 'acme/widgets', number: 12 }])
     expect(revertReferences('Reverts https://github.com/acme/widgets/pull/12', 'acme/other'))
       .toEqual([{ repository: 'acme/widgets', number: 12 }])
+    // An issue number inside the quoted original title is not a pull request reference; only the trailing PR is.
+    expect(revertReferences('Revert "Fix issue #17" (#42)', 'acme/widgets')).toEqual([{ repository: 'acme/widgets', number: 42 }])
+    expect(revertReferences('Revert "Fix issue #17" #42', 'acme/widgets')).toEqual([{ repository: 'acme/widgets', number: 42 }])
+    expect(revertReferences('Revert "Fix issue #17 (#42)"', 'acme/widgets')).toEqual([{ repository: 'acme/widgets', number: 42 }])
+    expect(revertReferences('Revert "Fix issue #17"', 'acme/widgets')).toEqual([])
+    expect(revertReferences('Revert "Fix issue #17"\n\nThis reverts #42', 'acme/widgets'))
+      .toEqual([{ repository: 'acme/widgets', number: 42 }])
     expect(revertReferences('Fix the margin #12', 'acme/widgets')).toEqual([])
     expect(revertReferences('See https://github.com/acme/widgets/pull/12', 'acme/widgets')).toEqual([])
   })
@@ -408,10 +415,10 @@ describe('github source', () => {
         actor: { source: 'github', id: 'alice' }, human: true, at: '2026-09-08T00:00:00.000Z', text: `Fix ${number}`, meta: {} })
       h.store.triggers.saveDisposition(`source-${id}`, { fanout: [id], at: '2026-09-08T00:00:01.000Z' })
     }
-    for (const number of [12, 13, 14]) addTicket(number)
+    for (const number of [12, 13, 14, 17]) addTicket(number)
     h.store.set('github-since', '2026-09-08T00:00:00.000Z')
     const routes: Record<string, unknown> = { notifications: [], commits: [
-      commit('a'.repeat(40), '2026-09-10T00:00:00Z', 'Revert "Fix 12" #12'),
+      commit('a'.repeat(40), '2026-09-10T00:00:00Z', 'Revert "Fix issue #17" #12'),
       commit('b'.repeat(40), '2026-09-10T00:01:00Z', 'Reverts #13'),
       commit('c'.repeat(40), '2026-09-10T00:02:00Z', 'Revert "Fix 14"\n\nThis reverts https://github.com/acme/widgets/pull/14'),
       commit('d'.repeat(40), '2026-09-10T00:03:00Z', 'docs: mention #12'),
@@ -421,10 +428,12 @@ describe('github source', () => {
     await pollRound(h)
     expect(h.receive).not.toHaveBeenCalled()
     expect(message).not.toHaveBeenCalled()
-    expect(h.store.tickets.list()).toHaveLength(3)
+    expect(h.store.tickets.list()).toHaveLength(4)
     expect(h.store.triggers.disposition('source-t12')?.regret).toEqual({ at: '2026-09-10T00:00:00.000Z', ticketId: 't12',
       repository: 'acme/widgets', pr: 12, sha: 'a'.repeat(40), url: `https://github.com/acme/widgets/commit/${'a'.repeat(40)}`,
-      message: 'Revert "Fix 12" #12' })
+      message: 'Revert "Fix issue #17" #12' })
+    // The issue number #17 in the quoted title is not a pull request reference.
+    expect(h.store.triggers.disposition('source-t17')?.regret).toBeUndefined()
     expect(h.store.triggers.disposition('source-t13')?.regret).toMatchObject({ at: '2026-09-10T00:01:00.000Z', ticketId: 't13',
       pr: 13, sha: 'b'.repeat(40) })
     expect(h.store.triggers.disposition('source-t14')?.regret).toMatchObject({ at: '2026-09-10T00:02:00.000Z', ticketId: 't14',
@@ -436,6 +445,31 @@ describe('github source', () => {
     expect(reads.some(path => path === 'commits?per_page=100&since=2026-09-10T00%3A03%3A00.000Z')).toBe(true)
     expect(h.store.triggers.disposition('source-t12')?.regret?.sha).toBe('a'.repeat(40))
     expect(h.receive).not.toHaveBeenCalled()
+    h.store.close()
+  })
+  it('bounds the first revert commit scan to a lookback window and resumes from the persisted cursor', async () => {
+    const h = host()
+    const closed = [{ thread: 'github:acme/widgets#12', own: true,
+      closed: { at: '2026-09-09T00:00:00.000Z', outcome: 'merged' as const } }]
+    h.store.tickets.save({ ...openTicket('t12'), ended: { at: '2026-09-09T00:00:00.000Z', by: 'executor', outcome: 'merged' },
+      follows: closed })
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    const reads = github(h, { notifications: [], commits: [] })
+    const before = Date.now()
+    await pollRound(h)
+    const first = reads.find(path => path.startsWith('commits?per_page=100'))
+    expect(first).toBeDefined()
+    const firstSince = Date.parse(new URLSearchParams(first!.split('?')[1]).get('since')!)
+    expect(Number.isFinite(firstSince)).toBe(true)
+    expect(firstSince).toBeGreaterThanOrEqual(before - REVERT_BOOTSTRAP_LOOKBACK_MS - 1000)
+    expect(firstSince).toBeLessThanOrEqual(Date.now() - REVERT_BOOTSTRAP_LOOKBACK_MS + 1000)
+    const stored = h.store.get<{ since: string }>('github-commits:acme/widgets')
+    expect(stored?.since).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
+    // The next poll resumes from the stored cursor rather than starting a fresh lookback.
+    reads.length = 0
+    await pollRound(h)
+    const next = reads.find(path => path.startsWith('commits?per_page=100'))
+    expect(new URLSearchParams(next!.split('?')[1]).get('since')).toBe(stored!.since)
     h.store.close()
   })
   it('matches a branch to a ticket by its short name as the last path segment', () => {
