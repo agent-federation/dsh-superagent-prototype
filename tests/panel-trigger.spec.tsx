@@ -27,6 +27,20 @@ it('walks a Thread timeline newest first with dispositions as tags and its Decis
   expect(find(zh['threadFilter.subscribed'], '.dt-pill').getAttribute('aria-pressed')).toBe('true')
 })
 
+it('shows a regret tag on a Trigger disposition and its Ticket when the Ticket\'s pull request was reverted', async () => {
+  const regret = { at: '2026-09-23T00:00:00.000Z', ticketId: 't1', repository: 'acme/widgets', pr: 42, sha: 'abcdef1234567890',
+    url: 'https://github.com/acme/widgets/commit/abcdef1234567890', message: 'Revert "Fix login" (#42)' }
+  server.threadPages = () => ({ ...threadSummary(), tickets: [ticketSummary({ regret })], correlated: [], decisions: [], context: [],
+    earlier: null, timeline: [trigger('r1', '2026-09-23T00:00:00Z', { disposition: { fanout: ['t1'], regret } })] })
+  await mount()
+  await click(zh['tab.trigger'])
+  await click('这个文案好奇怪')
+  expect(all('.dt-event .dt-tag').map(tag => tag.textContent)).toContain(zh.regretTag)
+  expect(all('.dt-event .dt-tag').some(tag => tag.getAttribute('title')?.includes('#42')
+    && tag.getAttribute('title')?.includes('abcdef1'))).toBe(true)
+  expect(all('.dt-list .dt-ticket .dt-tag').map(tag => tag.textContent)).toContain(zh.regretTag)
+})
+
 it('offers to send a person\'s message that reached a ticket to Eval, for one its worker neither did nor handed back', async () => {
   await mount()
   await click(zh['tab.trigger'])

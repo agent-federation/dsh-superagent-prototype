@@ -73,7 +73,7 @@ it('validates disposition fixtures, including linked and filtered outcomes', asy
 it('handles an empty export without inventing records', async () => {
   const empty = await readExport('empty.jsonl')
   expect(empty.records).toEqual([])
-  expect(empty.summary).toEqual({ schemaVersion: 1, total: 0, records: { decision: 0, disposition: 0 },
+  expect(empty.summary).toEqual({ schemaVersion: 2, total: 0, records: { decision: 0, disposition: 0 },
     decisionOutcomes: {}, dispositionOutcomes: {} })
   const noChunks = await consumeExport((async function* () {})())
   expect(noChunks).toEqual({ summary: empty.summary, matched: 0 })
@@ -137,6 +137,26 @@ it('looks up records by stable record id and by related identifiers where presen
   expect(lookup({ recordIds: ['d-accept'], relatedIds: ['t1'] })).toEqual(['d-accept'])
 })
 
+it('validates the schemaVersion 2 regret fact on dispositions and rejects it in schemaVersion 1 records', async () => {
+  const { records, summary } = await readExport('regret.jsonl')
+  expect(records).toEqual([expect.objectContaining({ schemaVersion: 2, type: 'disposition', triggerId: 'reverted', fanout: ['t1'],
+    outcome: 'accept', regret: { at: '2026-09-11T00:00:00.000Z', ticketId: 't1', repository: 'acme/widgets', pr: 12,
+      sha: '1'.repeat(40), url: `https://github.com/acme/widgets/commit/${'1'.repeat(40)}`,
+      message: 'Revert "Fix the header" (#12)' } })])
+  expect(summary).toEqual({ schemaVersion: 2, total: 1, records: { decision: 0, disposition: 1 },
+    decisionOutcomes: {}, dispositionOutcomes: { accept: 1 } })
+  expect(recordIdentifiers(records[0]!)).toEqual(expect.arrayContaining(['reverted', 't1', 'acme/widgets', '1'.repeat(40)]))
+  const v2 = JSON.parse(fixture('regret.jsonl').trim()) as Record<string, unknown>
+  const regret = v2.regret as Record<string, unknown>
+  const v1Failure = rejectedLine(JSON.stringify({ ...v2, schemaVersion: 1 }))
+  expect(v1Failure.kind).toBe('contract-violation')
+  expect(v1Failure.message).toContain('regret: must be absent in schemaVersion 1')
+  expect(rejectedLine(JSON.stringify({ ...v2, regret: { ...regret, at: '2026-09-11T00:00:00Z' } })).message)
+    .toContain('regret.at: must be a canonical ISO 8601 UTC timestamp')
+  expect(rejectedLine(JSON.stringify({ ...v2, regret: { ...regret, pr: 0 } })).message).toContain('regret.pr')
+  expect(rejectedLine(JSON.stringify({ ...v2, regret: { ...regret, extra: true } })).message).toContain('extra')
+})
+
 it('fails clearly on malformed JSON, empty lines and non-object records instead of discarding them', async () => {
   const seen: string[] = []
   const malformed = await rejection(consumeExport(chunks(fixture('malformed.jsonl')), {
@@ -164,7 +184,7 @@ it('fails on unsupported record types, unsupported schema versions and contract 
   try { parseExportLine(versionLine, 1) } catch (error) {
     const failure = error as ExportContractError
     expect(failure.kind).toBe('unsupported-schema-version')
-    expect(failure.message).toContain('record 1: unsupported schemaVersion 2 (supported: 1)')
+    expect(failure.message).toContain('record 1: unsupported schemaVersion 3 (supported: 1, 2)')
   }
   const typeLine = fixture('unsupported-type.jsonl').trim()
   try { parseExportLine(typeLine, 1) } catch (error) {
@@ -433,7 +453,9 @@ it('streams and validates the real export endpoint over HTTP with the existing t
     store.triggers.save(trigger('early', '2026-08-01T00:00:00.000Z', 'early request'))
     store.triggers.saveDisposition('early', { filtered: { code: 'not_a_member' }, fanout: [], at: '2026-08-01T00:00:01.000Z' })
     store.triggers.save(trigger('mid', '2026-09-10T00:00:00.000Z', 'fix the header'))
-    store.triggers.saveDisposition('mid', { decisionId: 'd-mid', evalId: 'e-mid', fanout: ['t1'], at: '2026-09-10T00:00:01.000Z' })
+    store.triggers.saveDisposition('mid', { decisionId: 'd-mid', evalId: 'e-mid', fanout: ['t1'], at: '2026-09-10T00:00:01.000Z',
+      regret: { at: '2026-09-12T00:00:00.000Z', ticketId: 't1', repository: 'acme/widgets', pr: 10,
+        sha: 'a'.repeat(40), message: 'Revert "fix the header" (#10)' } })
     store.decisions.save({ id: 'd-mid', evalId: 'e-mid', threadKey: 'github:acme/widgets#mid', triggerIds: ['mid'],
       policyVersion: 'p1', at: '2026-09-10T00:01:00.000Z', kind: 'accept',
       reason: [{ code: 'said', values: { text: 'please' } }], strength: 'explicit', ticketId: 't1',
@@ -461,7 +483,7 @@ it('streams and validates the real export endpoint over HTTP with the existing t
     const summary = await runCli(['--url', url, '--state-dir', stateDir, ...range])
     expect(summary.stderr).toBe('')
     expect(summary.code).toBe(0)
-    expect(summary.stdout).toContain('Decision export summary (schemaVersion 1)')
+    expect(summary.stdout).toContain('Decision export summary (schemaVersion 2)')
     expect(summary.stdout).toContain('Records: 2 total (decision 1, disposition 1)')
     expect(summary.stdout).toContain('Decision outcomes: accept 1')
     expect(summary.stdout).toContain('Disposition outcomes: accept 1')
@@ -470,15 +492,17 @@ it('streams and validates the real export endpoint over HTTP with the existing t
     expect(recordLookup.code).toBe(0)
     const recordLines = recordLookup.stdout.trimEnd().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
     expect(recordLines).toHaveLength(1)
-    expect(recordLines[0]).toMatchObject({ schemaVersion: 1, type: 'decision', id: 'd-mid', outcome: 'accept' })
+    expect(recordLines[0]).toMatchObject({ schemaVersion: 2, type: 'decision', id: 'd-mid', outcome: 'accept' })
     expect(recordLookup.stderr).toContain('Matched 1 of 2 records.')
-    expect(recordLookup.stderr).toContain('Decision export summary (schemaVersion 1)')
+    expect(recordLookup.stderr).toContain('Decision export summary (schemaVersion 2)')
 
     const relatedLookup = await runCli(['--url', url, '--state-dir', stateDir, ...range, '--related-id', 't1'])
     expect(relatedLookup.code).toBe(0)
-    const relatedLines = relatedLookup.stdout.trimEnd().split('\n').map(line => JSON.parse(line) as { type: string; at: string })
+    const relatedLines = relatedLookup.stdout.trimEnd().split('\n').map(line => JSON.parse(line) as { type: string; at: string
+      regret?: Record<string, unknown> })
     expect(relatedLines.map(line => line.type)).toEqual(['disposition', 'decision'])
     expect(relatedLines[0]!.at <= relatedLines[1]!.at).toBe(true)
+    expect(relatedLines[0]!.regret).toMatchObject({ ticketId: 't1', pr: 10, sha: 'a'.repeat(40) })
     expect(relatedLookup.stderr).toContain('Matched 2 of 2 records.')
 
     // A wrong token is rejected by the existing endpoint boundary; the token itself never appears in the error.
@@ -572,7 +596,7 @@ it('fails clearly from the CLI on malformed or unsupported records without print
     expect(malformed.stderr).toContain('record 2: malformed JSON')
     const unsupportedVersion = await runCli(['--url', url, '--state-dir', stateDir])
     expect(unsupportedVersion.code).toBe(1)
-    expect(unsupportedVersion.stderr).toContain('record 1: unsupported schemaVersion 2 (supported: 1)')
+    expect(unsupportedVersion.stderr).toContain('record 1: unsupported schemaVersion 3 (supported: 1, 2)')
     const unsupportedType = await runCli(['--url', url, '--state-dir', stateDir])
     expect(unsupportedType.code).toBe(1)
     expect(unsupportedType.stderr).toContain('unsupported record type "audit"')

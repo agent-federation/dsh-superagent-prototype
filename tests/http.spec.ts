@@ -289,7 +289,9 @@ it('streams the decision log as JSON Lines within the requested inclusive date r
     store.triggers.save(trigger('old', '2026-08-01T00:00:00.000Z', 'old request'))
     store.triggers.saveDisposition('old', { filtered: { code: 'not_a_member' }, fanout: [], at: '2026-08-01T00:00:01.000Z' })
     store.triggers.save(trigger('mid', '2026-09-10T00:00:00.000Z', 'fix the header'))
-    store.triggers.saveDisposition('mid', { decisionId: 'd-mid', evalId: 'e-mid', fanout: ['t1'], at: '2026-09-10T00:00:01.000Z' })
+    store.triggers.saveDisposition('mid', { decisionId: 'd-mid', evalId: 'e-mid', fanout: ['t1'], at: '2026-09-10T00:00:01.000Z',
+      regret: { at: '2026-09-11T00:00:00.000Z', ticketId: 't1', repository: 'acme/widgets', pr: 10, sha: 'a'.repeat(40),
+        url: `https://github.com/acme/widgets/commit/${'a'.repeat(40)}`, message: 'Revert "fix the header" (#10)' } })
     store.decisions.save({ id: 'd-mid', evalId: 'e-mid', threadKey: 'github:acme/widgets#mid', triggerIds: ['mid'], policyVersion: 'p1',
       at: '2026-09-10T00:01:00.000Z', kind: 'accept', reason: [{ code: 'said', values: { text: 'please' } }], strength: 'explicit',
       ticketId: 't1', mandate: { strength: 'explicit', policyVersion: 'p1', basis: { via: 'addressed', addressed: 'mention' }, actor: alice,
@@ -307,10 +309,11 @@ it('streams the decision log as JSON Lines within the requested inclusive date r
     expect(range.text).not.toContain('old request')
     expect(range.text).not.toContain('later request')
     expect(range.text.trimEnd().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)).toEqual([
-      expect.objectContaining({ schemaVersion: 1, type: 'disposition', at: '2026-09-10T00:00:01.000Z', triggerId: 'mid', actor: alice, outcome: 'accept',
+      expect.objectContaining({ schemaVersion: 2, type: 'disposition', at: '2026-09-10T00:00:01.000Z', triggerId: 'mid', actor: alice, outcome: 'accept',
         strength: 'explicit', policyVersion: 'p1', decisionId: 'd-mid', fanout: ['t1'],
+        regret: expect.objectContaining({ ticketId: 't1', pr: 10, sha: 'a'.repeat(40) }),
         trigger: expect.objectContaining({ id: 'mid', text: 'fix the header', url: 'https://github.com/acme/widgets/issues/mid' }) }),
-      expect.objectContaining({ schemaVersion: 1, type: 'decision', id: 'd-mid', at: '2026-09-10T00:01:00.000Z', outcome: 'accept', strength: 'explicit',
+      expect.objectContaining({ schemaVersion: 2, type: 'decision', id: 'd-mid', at: '2026-09-10T00:01:00.000Z', outcome: 'accept', strength: 'explicit',
         policyVersion: 'p1', actor: alice, triggerIds: ['mid'], triggers: [expect.objectContaining({ id: 'mid', text: 'fix the header' })],
         ticketId: 't1' }),
     ])
@@ -333,4 +336,33 @@ it('requires the panel origin for the decision log export and rejects an invalid
   expect(bad.status).toBe(400)
   expect(JSON.parse(bad.text)).toEqual({ error: 'since must be an ISO 8601 timestamp' })
   expect(reads).toBe(0)
+})
+
+it('exports the per-admission-rule regret aggregate as JSON under the same management boundary', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-aggregate-'))
+  const store = new Store(join(directory, 'orchestrator.sqlite'))
+  try {
+    store.saveSettings(SettingsSchema.parse({ policy: { rules: [
+      { id: 'copy', name: 'Copy fixes', enabled: true, instruction: 'Fix copy' },
+      { id: 'visual', name: 'Visual fixes', enabled: true, instruction: 'Fix visuals' },
+    ] } }))
+    const at = '2026-09-10T00:00:00.000Z'
+    const add = (id: string, rules: string[], regret = false) => {
+      store.tickets.save({ id, title: id, decisionId: `d-${id}`, channels: [], assignments: [], inputs: [], undelivered: [],
+        createdAt: at, updatedAt: at, origin: { triggerId: `t-${id}`, triggerIds: [`t-${id}`] },
+        mandate: { strength: 'explicit', policyVersion: 'v', basis: { via: 'admission', cell: 'unlistedAddressed', rules },
+          actor: { source: 'github', id: 'alice' }, scope: '' } })
+      store.triggers.saveDisposition(`t-${id}`, { fanout: [id], at, ...regret ? { regret: { at, ticketId: id,
+        repository: 'acme/widgets', pr: 3, sha: 'b'.repeat(40), message: 'Reverts #3' } } : {} })
+    }
+    add('t1', ['copy'], true)
+    add('t2', ['copy', 'visual'])
+    const call = serve({ store })
+    expect(await call('GET', 'decisions/aggregate')).toEqual({ status: 200, body: { schemaVersion: 1, rules: [
+      { ruleId: 'copy', ruleName: 'Copy fixes', accepted: 2, regrets: 1 },
+      { ruleId: 'visual', ruleName: 'Visual fixes', accepted: 1, regrets: 0 },
+    ] } })
+    const denied = await mount({ store })('GET', 'decisions/aggregate', undefined, { 'x-orchestrator-request': undefined })
+    expect(denied.status).toBe(403)
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }) }
 })

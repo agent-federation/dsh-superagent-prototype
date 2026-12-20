@@ -99,7 +99,7 @@ A reference list of the terms this and the later documents use, with their Chine
 | Execution environment | 执行环境 | Where Executor Sessions and the prepare command run: variables that the Executor and the Sources register, each with a key, a value and a description |
 | Report | 报告 | The state an Assignment reports to its Ticket |
 | Attention | 待人工决定 | A question on a Ticket that waits for a person's answer |
-| Disposition | 去向 | The record of a Trigger being filtered, evaluated or fanned out |
+| Disposition | 去向 | The record of a Trigger being filtered, evaluated or fanned out; also carries a regret fact when the Ticket's pull request is reverted |
 | Input | 输入 | Context delivered to a Ticket: fanned-out Triggers, Policy changes, resumes and text |
 | Scope | 范围 | The work a Mandate allows |
 | Strength | 强度 | How strong the basis of a Mandate or an Eval is |

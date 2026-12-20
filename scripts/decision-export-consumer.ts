@@ -2,9 +2,10 @@
 /**
  * Independent consumer for the decision export (`GET /orchestrator/api/decisions/export`).
  *
- * It streams JSON Lines with bounded memory, validates every record against export contract schemaVersion 1, and fails
- * clearly on malformed or unsupported records instead of skipping them. It reads the instance's existing management
- * token and sends the same authenticated management request as the service launcher; it has no separate credentials.
+ * It streams JSON Lines with bounded memory, validates every record against the export contract (schemaVersion 1
+ * or the current schemaVersion 2), and fails clearly on malformed or unsupported records instead of skipping them.
+ * It reads the instance's existing management token and sends the same authenticated management request as the
+ * service launcher; it has no separate credentials.
  */
 import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
@@ -14,7 +15,9 @@ import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
 
-export const EXPORT_SCHEMA_VERSION = 1 as const
+export const EXPORT_SCHEMA_VERSION = 2 as const
+export const SUPPORTED_SCHEMA_VERSIONS = [1, 2] as const
+export type ExportSchemaVersion = typeof SUPPORTED_SCHEMA_VERSIONS[number]
 export const DECISION_KINDS = ['ignore', 'accept', 'reopen', 'stop', 'unavailable'] as const
 export const DECISION_OUTCOMES = [...DECISION_KINDS, 'wouldAccept'] as const
 export const DISPOSITION_OUTCOMES = [...DECISION_OUTCOMES, 'filtered'] as const
@@ -62,6 +65,7 @@ const reasonOf = (error: unknown): string => {
 const IsoTimestamp = z.string().refine(value => Number.isFinite(Date.parse(value)) && new Date(Date.parse(value)).toISOString() === value,
   { message: 'must be a canonical ISO 8601 UTC timestamp (YYYY-MM-DDTHH:mm:ss.sssZ)' })
 const nonEmpty = z.string().min(1)
+const SchemaVersionSchema = z.union([z.literal(1), z.literal(2)])
 const ActorRefSchema = z.strictObject({ source: z.string(), id: z.string() })
 const ReasonSchema = z.strictObject({
   code: nonEmpty,
@@ -87,7 +91,7 @@ const MandateSchema = z.strictObject({
   scope: z.string(),
 })
 const DecisionRecordSchema = z.strictObject({
-  schemaVersion: z.literal(EXPORT_SCHEMA_VERSION),
+  schemaVersion: SchemaVersionSchema,
   type: z.literal('decision'),
   id: nonEmpty,
   evalId: nonEmpty,
@@ -119,8 +123,18 @@ const DecisionRecordSchema = z.strictObject({
   })
 })
 const HandbackSchema = z.strictObject({ ticketId: nonEmpty, reason: z.string(), at: IsoTimestamp })
+const RegretSchema = z.strictObject({
+  at: IsoTimestamp,
+  ticketId: nonEmpty,
+  repository: nonEmpty,
+  pr: z.number().int().positive(),
+  sha: nonEmpty,
+  url: z.string().optional(),
+  message: z.string(),
+})
+export type RegretFact = z.infer<typeof RegretSchema>
 const DispositionRecordSchema = z.strictObject({
-  schemaVersion: z.literal(EXPORT_SCHEMA_VERSION),
+  schemaVersion: SchemaVersionSchema,
   type: z.literal('disposition'),
   at: IsoTimestamp,
   triggerId: nonEmpty,
@@ -132,12 +146,15 @@ const DispositionRecordSchema = z.strictObject({
   requeued: z.literal(true).optional(),
   handbacks: z.array(HandbackSchema).optional(),
   acked: z.array(nonEmpty).optional(),
+  regret: RegretSchema.optional(),
   actor: ActorRefSchema.optional(),
   trigger: TriggerReferenceSchema.optional(),
   outcome: z.enum(DISPOSITION_OUTCOMES).optional(),
   strength: StrengthSchema.optional(),
   policyVersion: nonEmpty.optional(),
 }).superRefine((disposition, ctx) => {
+  if (disposition.schemaVersion === 1 && disposition.regret !== undefined)
+    ctx.addIssue({ code: 'custom', path: ['regret'], message: 'must be absent in schemaVersion 1' })
   if (disposition.filtered !== undefined) {
     if (disposition.outcome !== 'filtered')
       ctx.addIssue({ code: 'custom', path: ['outcome'], message: 'must be "filtered" when filtered is present' })
@@ -179,9 +196,9 @@ export function parseExportRecord(value: unknown, recordNumber: number): ExportR
   if (version === undefined) throw new ExportContractError('contract-violation', recordNumber, 'missing required field schemaVersion')
   if (typeof version !== 'number' || !Number.isInteger(version))
     throw new ExportContractError('contract-violation', recordNumber, 'field schemaVersion must be an integer')
-  if (version !== EXPORT_SCHEMA_VERSION)
+  if (!(SUPPORTED_SCHEMA_VERSIONS as readonly number[]).includes(version))
     throw new ExportContractError('unsupported-schema-version', recordNumber,
-      `unsupported schemaVersion ${version} (supported: ${EXPORT_SCHEMA_VERSION})`)
+      `unsupported schemaVersion ${version} (supported: ${SUPPORTED_SCHEMA_VERSIONS.join(', ')})`)
   const type = object.type
   if (type === undefined) throw new ExportContractError('contract-violation', recordNumber, 'missing required field type')
   if (typeof type !== 'string')
@@ -207,7 +224,7 @@ export function parseExportLine(line: string, recordNumber: number): ExportRecor
 }
 
 export interface ExportSummary {
-  schemaVersion: typeof EXPORT_SCHEMA_VERSION
+  schemaVersion: ExportSchemaVersion
   total: number
   records: Record<RecordType, number>
   decisionOutcomes: Record<string, number>
@@ -271,6 +288,11 @@ export function recordIdentifiers(record: ExportRecord): string[] {
     for (const id of record.context ?? []) add(id)
     for (const id of record.acked ?? []) add(id)
     for (const handback of record.handbacks ?? []) add(handback.ticketId)
+    if (record.regret) {
+      add(record.regret.ticketId)
+      add(record.regret.repository)
+      add(record.regret.sha)
+    }
     add(record.trigger?.id)
     for (const thread of record.trigger?.threads ?? []) add(thread)
     addActor(record.trigger?.actor)
@@ -301,6 +323,7 @@ export async function consumeExport(source: AsyncIterable<string | Uint8Array>, 
     if (line.length > maxLineChars)
       throw new ExportContractError('line-too-long', recordNumber, `line exceeds ${maxLineChars} characters`)
     const record = parseExportLine(line, recordNumber)
+    if (summary.total === 0) summary.schemaVersion = record.schemaVersion
     summary.total += 1
     summary.records[record.type] += 1
     if (record.type === 'decision') increment(summary.decisionOutcomes, record.outcome)
@@ -498,7 +521,8 @@ async function writeLine(stream: NodeJS.WritableStream, line: string): Promise<v
 const USAGE = `Usage: node scripts/decision-export-consumer.ts [options]
 
 Streams GET /orchestrator/api/decisions/export as JSON Lines, validates every record against export contract
-schemaVersion 1, and prints a compact summary. Invalid records fail the run clearly; none are skipped.
+schemaVersion 1 or 2 (the current endpoint emits 2), and prints a compact summary. Invalid records fail the run
+clearly; none are skipped.
 
 Options:
   --profile <name>      DSH profile (default: $DSH_SUPERAGENT_PROFILE or superagent)

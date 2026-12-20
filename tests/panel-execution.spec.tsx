@@ -50,6 +50,24 @@ it('stops an open Ticket from its page after confirmation', async () => {
   expect(server.requests.some(request => request.path === 'tickets/t1/stop' && request.method === 'POST')).toBe(true)
 })
 
+it('shows a regret fact on the Ticket row and its page with a link to the revert commit', async () => {
+  const regret = { at: '2026-09-23T00:00:00.000Z', ticketId: 't1', repository: 'acme/widgets', pr: 42, sha: 'abcdef1234567890',
+    url: 'https://github.com/acme/widgets/commit/abcdef1234567890', message: 'Revert "Fix login" (#42)' }
+  server.tickets.open = [ticketSummary({ regret })]
+  server.ticketDetails.t1 = { ...server.ticketDetails.t1!, regret }
+  await mount()
+  await click(zh['tab.execution'])
+  expect(all('.dt-ticket .dt-tag').map(tag => tag.textContent)).toContain(zh.regretTag)
+  expect(all('.dt-ticket .dt-tag').some(tag => tag.getAttribute('title')?.includes('#42')
+    && tag.getAttribute('title')?.includes('abcdef1'))).toBe(true)
+  await click('修复回归')
+  expect(text()).toContain(zh.regretTag)
+  expect(text()).toContain('#42')
+  expect(text()).toContain('abcdef1')
+  expect(all('.dt-banner a').map(link => [link.textContent, link.getAttribute('href')]))
+    .toContainEqual([zh.regretCommit, regret.url])
+})
+
 it('shows a Ticket with its stage, its Mandate details with the Trigger and Decision behind it, its Threads, and the rest behind disclosures', async () => {
   await mount()
   await click(all('.dt-open').find(button => button.textContent === '修复回归')!)

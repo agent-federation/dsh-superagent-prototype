@@ -1,6 +1,6 @@
 /** GitHub source kind definition, notification and repository polling loops, and Cordis plugin entry. */
 import type { Context } from '@deepseek-ai/cordis'
-import { key, liveTicket, threadKey, type Thread } from '../core/index.ts'
+import { key, liveTicket, threadKey, type Thread, type Ticket } from '../core/index.ts'
 import { sameName } from '../infra/text.ts'
 import { GithubAccountsSchema } from '../deployment.ts'
 import { CliError, validItems, type Commands, type Tally } from '../infra/commands.ts'
@@ -9,7 +9,8 @@ import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddres
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, PullRef } from './github-trigger.ts'
-import { observePull, pullsOf, readPull, type Pull } from './github-pull.ts'
+import { CommitSchema, commitTime, regretFact, revertReferences } from './github-regret.ts'
+import { observePull, pullRef, pullsOf, readPull, type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
 import { KV, type Key } from '../kv.ts'
 import { bounded, cursorAt, pause, POLL_CONCURRENCY, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
@@ -159,6 +160,8 @@ function rateLimited(error: unknown): boolean {
 export const BUDGET_GUARD_THRESHOLD = 500
 /** Multiplier applied to the round interval while the budget guard is active. */
 export const BUDGET_GUARD_FACTOR = 2
+/** How far back the first revert-commit scan of a repository reaches when no cursor is stored yet (24 hours). */
+export const REVERT_BOOTSTRAP_LOOKBACK_MS = 24 * 60 * 60_000
 /** True once `failures` consecutive polls fail, or when a poll hit the rate limit; the latter is loud on the first hit, not after three. */
 export function pollFailure(failures: number, threshold: number, error: unknown): Health | undefined {
   if (rateLimited(error)) return health('error', 'rateLimit', { error: String(error) })
@@ -363,6 +366,7 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
   const notified = await pollNotifications(ctx, round).then(value => ({ value }), (error: unknown) => ({ error }))
   await pollRepository(ctx, round)
   await pollTicketPulls(ctx, signal, round)
+  await pollReverts(ctx, signal, round)
   await pollThreads(ctx, signal, round)
   if (round.remaining !== undefined) ctx.state.set(KV.github.budget, round.remaining)
   if ('error' in notified) throw notified.error
@@ -572,6 +576,52 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
       stillRunning(ctx, round)
       if (pr.state !== 'closed' && !pr.merged) await pollChecks(ctx, round, id, pr)
     } catch (error) { if (!stopped(ctx, round)) failed(ctx, round, id, error) }
+  })
+}
+/**
+ * Polls the default-branch commits of repositories with followed pull requests for revert commits that name one of them.
+ * A matching revert records a regret fact on that Ticket's disposition without creating a Trigger, Ticket or message.
+ */
+export async function pollReverts(ctx: SourceContext, signal?: AbortSignal, round = newRound(signal)): Promise<void> {
+  const repositories = new Set<string>()
+  const followed = new Map<string, { ticket: Ticket; repository: string; number: number }[]>()
+  for (const ticket of ctx.tickets.list()) for (const follow of ticket.follows ?? []) {
+    const ref = pullRef(follow.thread)
+    if (!ref) continue
+    repositories.add(ref.repository)
+    const id = `${ref.repository.toLowerCase()}#${ref.number}`
+    followed.set(id, [...followed.get(id) ?? [], { ticket, repository: ref.repository, number: ref.number }])
+  }
+  await bounded([...repositories], POLL_CONCURRENCY, () => stopped(ctx, round), async repository => {
+    try {
+      const cursor = ctx.state.get(KV.github.commits(repository))
+      const started = Date.parse(round.started)
+      const bootstrap = new Date((Number.isFinite(started) ? started : Date.now()) - REVERT_BOOTSTRAP_LOOKBACK_MS).toISOString()
+      const since = cursor?.since ?? bootstrap
+      const query = `commits?per_page=100&since=${encodeURIComponent(since)}`
+      const raw = await ctx.commands.at(repository).withSignal(round.signal).api(z.unknown(), query, '--paginate', '--slurp')
+      if (stopped(ctx, round)) return
+      const pages = Array.isArray(raw) ? raw : []
+      const items = pages.every(Array.isArray) ? pages.flat() : pages
+      const commits = validItems(CommitSchema, items, round.tally)
+      const ordered = [...commits].sort((a, b) => (commitTime(a) ?? '').localeCompare(commitTime(b) ?? ''))
+      let newest = cursor?.since
+      for (const commit of ordered) {
+        const at = commitTime(commit)
+        if (at && (!newest || at > newest)) newest = at
+        for (const pull of revertReferences(commit.commit.message, repository)) {
+          for (const item of followed.get(`${pull.repository.toLowerCase()}#${pull.number}`) ?? []) {
+            if (stopped(ctx, round)) return
+            const regret = regretFact(commit, item, item.ticket.id)
+            if (regret) ctx.tickets.recordRegret(item.ticket.id, regret)
+          }
+        }
+      }
+      if (newest && newest !== cursor?.since) ctx.state.set(KV.github.commits(repository), { since: newest })
+      else if (!cursor) ctx.state.set(KV.github.commits(repository), { since: round.started })
+    } catch (error) {
+      if (!stopped(ctx, round)) round.failures.push(`${repository} commits: ${String(error)}`)
+    }
   })
 }
 /** Polls a PR's CI checks conditionally; only changes after the first baseline observation become Triggers. */

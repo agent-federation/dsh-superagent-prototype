@@ -1,7 +1,7 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { ChannelRef, Decision, PolicyEffect, Regret, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
@@ -62,6 +62,13 @@ export class Engine {
   threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
     // Normalize source timestamps (such as GitHub whole seconds) to canonical ISO form.
     this.repo.atomic(() => { this.tickets.threadClosed(thread, outcome, isoTime(at)) })
+  }
+  /**
+   * A Source's fact that a revert commit named a Ticket's pull request: recorded on the Ticket's disposition as a regret,
+   * with no new Ticket, no notification and no other domain change.
+   */
+  recordRegret(ticketId: string, regret: Regret): void {
+    this.repo.atomic(() => { this.tickets.recordRegret(ticketId, regret) })
   }
 
   // The clock
@@ -275,7 +282,7 @@ export class Engine {
 }
 
 /** What Sources ask and tell the Engine. */
-export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
+export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed' | 'recordRegret'>
 /** What the main Session asks of the Engine. */
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
 /** What people ask of the Engine, through the panel or the main Session. */

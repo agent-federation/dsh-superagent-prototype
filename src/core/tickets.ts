@@ -1,8 +1,8 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { followsDone, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
-import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
+import { followsDone, isoTime, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
+import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, Regret, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
@@ -171,6 +171,20 @@ export class Tickets extends EnginePart {
     if (!liveTicket(ticket) || runningAssignment(ticket)?.report?.state !== 'waiting') return false
     this.addInput(ticket, { id: `status:${ticketId}:${ticket.updatedAt}`, kind: 'text', text: STATUS_REQUEST, at: this.now() })
     return true
+  }
+  /**
+   * Record a revert fact on a ticket's disposition (its origin Trigger's disposition), keeping the earliest revert when
+   * several are observed. This is purely observational: it ends no ticket, subscribes nothing, queues no message and
+   * emits no event.
+   */
+  recordRegret(ticketId: string, regret: Regret): void {
+    const ticket = this.require(ticketId)
+    const at = isoTime(regret.at)
+    const fact = { ...regret, ticketId, at }
+    const triggerId = ticket.origin.triggerId
+    const disposition = this.repo.triggers.disposition(triggerId) ?? { fanout: [], at }
+    if (disposition.regret && (disposition.regret.sha === fact.sha || disposition.regret.at <= fact.at)) return
+    this.repo.triggers.saveDisposition(triggerId, { ...disposition, regret: fact })
   }
   /**
    * Stops a ticket on behalf of a human, ending any active assignments.

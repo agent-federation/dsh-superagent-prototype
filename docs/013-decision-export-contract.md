@@ -7,7 +7,10 @@ management API boundary in [010 Management API](010-management-api.md), the endp
 in [006 Deployment](006-deployment.md), and the architecture in [007 Architecture](007-architecture.md).
 
 The export is a local audit trail of stored Decisions and Trigger dispositions. It is not a
-tamper-evident log, a trust score, or a measure of whether a decision was correct.
+tamper-evident log, a trust score, or a measure of whether a decision was correct. A companion
+endpoint, `GET /orchestrator/api/decisions/aggregate`, exports the descriptive per-admission-rule
+aggregation of Tickets and regret facts; it is a separate aggregate with its own `schemaVersion: 1`,
+not an additional record type in this stream (see the companion per-rule aggregate section below).
 
 ## Endpoint and access boundary
 
@@ -31,6 +34,37 @@ The consumer uses the same per-instance capability boundary as the launcher and 
 bearer token with `x-orchestrator-request: 1` to a loopback URL, and has no parallel authentication.
 A missing, malformed, or insecure token fails closed.
 
+### Companion per-rule aggregate endpoint
+
+Request:
+
+```http
+GET /orchestrator/api/decisions/aggregate
+Authorization: Bearer <management token>
+x-orchestrator-request: 1
+```
+
+The same loopback, same-origin and capability-token boundary protects this route. It returns HTTP
+`200` with `application/json; charset=utf-8`, `Cache-Control: no-store`, and one aggregate document:
+
+```json
+{
+  "schemaVersion": 1,
+  "rules": [
+    { "ruleId": "copy", "ruleName": "Copy fixes", "accepted": 2, "regrets": 1 },
+    { "ruleId": "visual", "ruleName": "Visual fixes", "accepted": 1, "regrets": 0 }
+  ]
+}
+```
+
+`rules` lists every configured Policy rule in configuration order, followed by any rule id still
+recorded on a Ticket's Mandate but no longer configured, in ascending `ruleId` order with
+`ruleName` equal to the id. `accepted` counts all Tickets whose `mandate.basis.rules` names the
+rule; a Ticket matching several rules counts under each of them once. `regrets` counts those
+Tickets whose disposition carries a `regret` fact. Tickets with no matched rule, such as explicit
+requests routed by the main Session, appear under no rule. The counts are descriptive only and are
+not a trust score or a measure of correctness.
+
 ## Transport and ordering
 
 - The response is UTF-8 JSON Lines: one JSON object per line, terminated by LF (`\n`). The final
@@ -39,7 +73,8 @@ A missing, malformed, or insecure token fails closed.
   before `disposition`; for equal `at` and type, by record id ascending (Decision `id`, disposition
   `triggerId`). The consumer preserves the source order and does not re-sort.
 - The export contains only Decisions and Trigger dispositions whose `at` is inside the requested
-  inclusive range. Nothing is aggregated or deduplicated, and no record is silently skipped.
+  inclusive range. Nothing is aggregated or deduplicated, and no record is silently skipped. The
+  current endpoint emits `schemaVersion: 2` records; dispositions in v2 may carry a `regret` fact.
 - Timestamps are canonical ISO 8601 UTC strings in `Date#toISOString` form
   (`YYYY-MM-DDTHH:mm:ss.sssZ`). Because all timestamps are in this one form, they compare
   lexicographically. This rule applies to every timestamp field in v1, including a trigger
@@ -48,9 +83,11 @@ A missing, malformed, or insecure token fails closed.
   a non-canonical or unparseable timestamp is a contract violation. It is not guessed at or
   silently accepted as a legacy variant.
 
-Every line carries the versioned contract fields below. Unknown fields at schemaVersion 1 are a
-contract violation rather than a hint of a newer shape; a field change that cannot be validated by
-this contract requires a new `schemaVersion`. The two deliberate open sub-objects are `audit`
+Every line carries the versioned contract fields below. Unknown fields at the record's
+`schemaVersion` are a contract violation rather than a hint of a newer shape; a field change that
+cannot be validated by this contract requires a new `schemaVersion`. The current endpoint emits
+`schemaVersion: 2`; the consumer also accepts `schemaVersion: 1` records, which are identical
+except that a v1 disposition cannot carry `regret`. The two deliberate open sub-objects are `audit`
 (assessor-supplied JSON, opaque to this contract) and `mandate.basis` (it must be an object with a
 string `via`, and may carry source-specific admission fields).
 
@@ -63,7 +100,8 @@ carry identifiers of related objects when those objects or fields are present:
   `ticketId` when present, actor ids (`source:id` and the bare `id` when non-empty), and
   `mandate.actor`.
 - Disposition: `evalId`, `decisionId`, trigger references `trigger.id` and `trigger.threads`, ticket
-  ids in `fanout`, `context`, `acked`, and `handbacks[].ticketId`, and actor ids where present.
+  ids in `fanout`, `context`, `acked`, `handbacks[].ticketId` and `regret.ticketId`,
+  `regret.repository` and `regret.sha`, and actor ids where present.
 
 The contract does not invent missing provenance or infer authority from any identifier or outcome.
 
@@ -71,7 +109,7 @@ The contract does not invent missing provenance or infer authority from any iden
 
 | Field | Presence | Type | Meaning |
 | --- | --- | --- | --- |
-| `schemaVersion` | required | integer `1` | Export record contract version |
+| `schemaVersion` | required | integer `2` (current; consumer also accepts `1`) | Export record contract version |
 | `type` | required | `"decision"` or `"disposition"` | Discriminator |
 | `at` | required | canonical ISO 8601 UTC string | Record time used for range filtering and ordering |
 
@@ -116,6 +154,11 @@ the export was produced. That is absent optional linked data, not a malformed re
 | `outcome` | optional group | Decision outcomes or `"filtered"` | Linked Decision's outcome, or `"filtered"` for a filtered disposition |
 | `strength` | optional group | `"explicit"` or `"inferred"` | Linked Decision's strength |
 | `policyVersion` | optional group | non-empty string | Linked Decision's policy version |
+| `regret` | optional (v2 only) | `{at, ticketId, repository, pr, sha, url?, message}` | Revert commit observed for the Ticket's pull request: canonical ISO commit time `at`, the Ticket id, the pull request's `repository` and positive integer `pr`, the revert commit `sha`, its optional web `url`, and its `message`. Purely observational: no Ticket, Decision or message results |
+
+A `regret` object is allowed only at `schemaVersion: 2`; carrying it in a `schemaVersion: 1` record
+is a contract violation. Each disposition has at most one regret, the earliest revert the watcher
+observed for that Ticket.
 
 `outcome`, `strength` and `policyVersion` form one coherent linked-decision group: for a linked
 Decision either all three are present (`outcome` is a Decision outcome) or all three are absent.
@@ -136,7 +179,7 @@ type. It fails immediately, with a non-zero exit status and a record-numbered er
 
 - malformed JSON, a blank line, invalid UTF-8, or a non-object record;
 - an unsupported record type (`type` not `decision` or `disposition`);
-- a missing, non-integer, or unsupported `schemaVersion` (this consumer supports only `1`);
+- a missing, non-integer, or unsupported `schemaVersion` (this consumer supports `1` and `2`);
 - any contract violation: missing required field, wrong type, invalid enum, unknown field (outside
   the open `audit`/`mandate.basis` objects), invalid timestamp, `triggerIds`/`triggers` length or
   position mismatch, a partial or inconsistent linked-decision group, or an oversized line (default
@@ -158,7 +201,7 @@ The default output is a compact summary on stdout. Counts are descriptive only a
 read as a trust score or a measure of decision correctness:
 
 ```text
-Decision export summary (schemaVersion 1)
+Decision export summary (schemaVersion 2)
 Records: 4 total (decision 2, disposition 2)
 Decision outcomes: accept 1, wouldAccept 1
 Disposition outcomes: accept 1, filtered 1
@@ -166,7 +209,8 @@ Disposition outcomes: accept 1, filtered 1
 
 `Decision outcomes` counts each Decision's `outcome`; `Disposition outcomes` counts each
 disposition's `outcome`, with `unlinked` when no outcome field is present. Only observed buckets
-are shown, in a fixed order.
+are shown, in a fixed order. The summary reports the `schemaVersion` of the records consumed, or
+the current contract version (`2`) for an empty stream.
 
 ## Consumer CLI
 
@@ -209,11 +253,15 @@ or transport failure exits `1` with a clear stderr message that never includes t
 
 ## Versioning
 
-`EXPORT_SCHEMA_VERSION` is `1` in both the endpoint (`src/app/views/threads.ts`) and the consumer.
-Adding, removing, or changing the meaning or requiredness of any field (other than content inside
-`audit` or extra keys inside `mandate.basis`) requires incrementing `schemaVersion` and adding a new
-record schema in the consumer; consumers that do not support a version must fail clearly instead of
-guessing.
+The export contract version is `2` in both the endpoint (`DECISION_EXPORT_SCHEMA_VERSION` in
+`src/app/views/threads.ts`) and the consumer (`EXPORT_SCHEMA_VERSION` in
+`scripts/decision-export-consumer.ts`). Schema version 2 adds the optional `regret` fact to
+disposition records; the consumer also validates version 1 exports for older records. Adding,
+removing, or changing the meaning or requiredness of any field (other than content inside `audit`
+or extra keys inside `mandate.basis`) requires incrementing `schemaVersion` and adding a new record
+schema in the consumer; consumers that do not support a version must fail clearly instead of
+guessing. The companion per-rule aggregate has its own `schemaVersion: 1`
+(`src/app/views/regret.ts`); changing its shape increments that schemaVersion independently.
 
 ## Out of scope
 

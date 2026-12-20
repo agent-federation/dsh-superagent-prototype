@@ -38,6 +38,26 @@ export interface Trigger {
   meta: Record<string, unknown>
 }
 
+/**
+ * A revert commit that names a Ticket's pull request, recorded on the Ticket's disposition as an observational fact:
+ * it starts no Ticket, changes no lifecycle state and sends no message.
+ */
+export interface Regret {
+  /** Canonical time of the revert commit. */
+  at: string
+  /** Ticket whose pull request was reverted. */
+  ticketId: string
+  /** Repository of the reverted pull request. */
+  repository: string
+  /** Number of the reverted pull request. */
+  pr: number
+  /** Revert commit SHA. */
+  sha: string
+  /** Web address of the revert commit, when GitHub supplies one. */
+  url?: string
+  /** The revert commit's message. */
+  message: string
+}
 /** Where a trigger went after intake; it grants nothing, but decides who decides a person's follow-up (see `followupOwners`). */
 export interface TriggerDisposition {
   /** Rejected by the source scope filter before entering the domain, for the Source's reason. */
@@ -57,6 +77,8 @@ export interface TriggerDisposition {
   handbacks?: { ticketId: string; reason: string; at: string }[]
   /** The tickets whose Executor acknowledged it or answered it, taking it up as within the ticket. */
   acked?: string[]
+  /** A revert of the pull request of the Ticket this Trigger's Eval accepted, when the Ticket has one. */
+  regret?: Regret
   at: string
 }
 /** What deciding a follow-up's owners reads: the stored tickets, Threads and dispositions, as the Store and the core keep them. */
