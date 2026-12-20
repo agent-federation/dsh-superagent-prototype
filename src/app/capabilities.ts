@@ -53,12 +53,12 @@ const SELF_TOOLS = new Set(['orchestrator_ack', 'orchestrator_report', 'orchestr
   'orchestrator_thread_follow', 'orchestrator_trigger_handback'])
 
 /**
- * Tools with no caller-controlled filesystem path, checked for name only. `web_fetch` is
- * deliberately absent: the Worker preset disables web fetch, and a subagent under the
- * standard preset must not regain it without an explicit egress grant.
+ * Tools with no caller-controlled filesystem path, checked for name only. `web_search` and
+ * `web_fetch` are deliberately absent: egress is default-deny, and a subagent under the
+ * standard preset must not regain either without an explicit, scoped egress grant.
  */
 const UNPATHED_TOOLS = new Set(['bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'todo_write', 'skill',
-  'web_search', 'list_subagent_models'])
+  'list_subagent_models'])
 
 /** Resolves a path through the symlinks that exist, appending the components that do not. */
 function canonical(path: string): string | undefined {

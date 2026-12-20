@@ -1591,6 +1591,7 @@ it('bounds a worker\'s in-process tools to its own Ticket, and its subagents too
   expect(call('mystery', {})).toMatch(/Capability denied/)
   expect(call('send_message', {})).toMatch(/Capability denied/)
   expect(call('web_fetch', { url: 'http://127.0.0.1:3082/' })).toMatch(/Capability denied/)
+  expect(call('web_search', { query: 'ticket content' })).toMatch(/Capability denied/)
   // The Worker's own Ticket-scoped tools stay available.
   expect(call('orchestrator_report', { state: 'ready', summary: 'done' })).toBeUndefined()
   expect(call('orchestrator_ack', { trigger_id: 't', text: 'ok' })).toBeUndefined()

@@ -80,6 +80,10 @@ describe('Worker capability checks', () => {
     expect(capabilityRefusal('glob', { pattern: '../**' }, check())).toMatch(/may not leave this Ticket/)
     expect(capabilityRefusal('glob', { pattern: '*.ts', path: stateDir }, check())).toMatch(/outside this Ticket/)
     expect(capabilityRefusal('grep', { pattern: 'x', path: stateDir }, check())).toMatch(/outside this Ticket/)
+    // A search root that is a symlink out of the Ticket is refused before the backend sees it.
+    symlinkSync(home, join(ticket, 'search-escape'))
+    expect(capabilityRefusal('glob', { pattern: '**/*', path: join(ticket, 'search-escape') }, check())).toMatch(/outside this Ticket/)
+    expect(capabilityRefusal('grep', { pattern: 'x', path: join(ticket, 'search-escape') }, check())).toMatch(/outside this Ticket/)
     expect(capabilityRefusal('grep', { pattern: 'x' }, check())).toBeUndefined()
   })
 
@@ -94,9 +98,8 @@ describe('Worker capability checks', () => {
   })
 
   it('refuses inter-agent tools, web fetch and unknown tools', () => {
-    for (const tool of ['send_message', 'list_agents', 'interrupt_agent', 'web_fetch', 'mystery'])
+    for (const tool of ['send_message', 'list_agents', 'interrupt_agent', 'web_search', 'web_fetch', 'mystery'])
       expect(capabilityRefusal(tool, {}, check())).toMatch(/Capability denied/)
-    expect(capabilityRefusal('web_search', {}, check())).toBeUndefined()
   })
 
   it('allows the Worker\'s own Ticket-scoped tools', () => {
