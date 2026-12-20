@@ -1605,6 +1605,39 @@ it('bounds a worker\'s in-process tools to its own Ticket, and its subagents too
   expect(guards.get('child-1')!({ name: 'read', arguments: { file_path: join(directory, 'management-token') } })).toMatch(/outside this Ticket/)
 })
 
+it('observes refused Worker tool calls per Ticket and tool, never the denied path, without changing the guard result', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const guard = guards.get(sessionId)!
+  const secret = join(directory, 'management-token')
+  const denied = (name: string, args: unknown) => guard({ name, arguments: args })
+  expect(denied('read', { file_path: secret })).toMatch(/outside this Ticket/)
+  expect(denied('read', { file_path: secret })).toMatch(/outside this Ticket/)
+  expect(denied('web_search', { query: 'ticket content' })).toMatch(/Capability denied/)
+  // An allowed call is not counted and keeps its result.
+  expect(denied('read', { file_path: join(ticket.execution!.directory, 'AGENTS.md') })).toBeUndefined()
+  expect(ticketDetail(viewsOf(runtime), ticket.id)!.capabilityDenied).toMatchObject({ ticketId: ticket.id, total: 3,
+    tools: expect.arrayContaining([
+      expect.objectContaining({ tool: 'read', count: 2, reasons: { outsideTicket: 2 } }),
+      expect.objectContaining({ tool: 'web_search', count: 1, reasons: { toolNotAllowed: 1 } }),
+    ]) })
+  const state = (await api('GET', 'state')).body as { capabilityDenied: { total: number; tools: { tool: string; count: number }[];
+    tickets: { ticketId: string; total: number }[] } }
+  expect(state.capabilityDenied).toMatchObject({ total: 3,
+    tools: [{ tool: 'read', count: 2 }, { tool: 'web_search', count: 1 }],
+    tickets: [expect.objectContaining({ ticketId: ticket.id, total: 3 })] })
+  const stored = JSON.stringify(runtime.store.get(KV.capability.denied(ticket.id)))
+  expect(stored).not.toContain(secret)
+  expect(stored).not.toContain('management-token')
+  // A subagent's denial counts for the same Ticket.
+  await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-denied' })
+  const child = agents.get('child-denied')! as unknown as { session: { header: { parentSession?: string } } }
+  child.session.header = { parentSession: sessionId }
+  await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
+  expect(guards.get('child-denied')!({ name: 'send_message', arguments: {} })).toMatch(/not available/)
+  expect(ticketDetail(viewsOf(runtime), ticket.id)!.capabilityDenied).toMatchObject({ total: 4,
+    tools: expect.arrayContaining([expect.objectContaining({ tool: 'send_message', count: 1, reasons: { toolDenied: 1 } })]) })
+})
+
 it('fails closed for a subagent whose parent chain cannot be resolved', async () => {
   const { ticket } = await acceptedTicket()
   await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'grandchild-1' })

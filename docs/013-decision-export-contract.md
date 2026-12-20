@@ -9,8 +9,9 @@ in [006 Deployment](006-deployment.md), and the architecture in [007 Architectur
 The export is a local audit trail of stored Decisions and Trigger dispositions. It is not a
 tamper-evident log, a trust score, or a measure of whether a decision was correct. A companion
 endpoint, `GET /orchestrator/api/decisions/aggregate`, exports the descriptive per-admission-rule
-aggregation of Tickets and regret facts; it is a separate aggregate with its own `schemaVersion: 1`,
-not an additional record type in this stream (see the companion per-rule aggregate section below).
+aggregation of Tickets and regret facts plus disposition-independent Worker capability-denial
+counters; it is a separate aggregate with its own `schemaVersion: 2`, not an additional record type
+in this stream (see the companion per-rule aggregate section below).
 
 ## Endpoint and access boundary
 
@@ -49,11 +50,22 @@ The same loopback, same-origin and capability-token boundary protects this route
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "rules": [
     { "ruleId": "copy", "ruleName": "Copy fixes", "accepted": 2, "regrets": 1 },
     { "ruleId": "visual", "ruleName": "Visual fixes", "accepted": 1, "regrets": 0 }
-  ]
+  ],
+  "capabilityDenied": {
+    "total": 3,
+    "tools": [{ "tool": "read", "count": 2 }, { "tool": "web_search", "count": 1 }],
+    "tickets": [
+      { "ticketId": "t1", "total": 3, "updatedAt": "2026-09-10T00:00:03.000Z",
+        "tools": [
+          { "tool": "read", "count": 2, "reasons": { "outsideTicket": 2 }, "lastAt": "2026-09-10T00:00:02.000Z" },
+          { "tool": "web_search", "count": 1, "reasons": { "toolNotAllowed": 1 }, "lastAt": "2026-09-10T00:00:03.000Z" }
+        ] }
+    ]
+  }
 }
 ```
 
@@ -64,6 +76,17 @@ rule; a Ticket matching several rules counts under each of them once. `regrets` 
 Tickets whose disposition carries a `regret` fact. Tickets with no matched rule, such as explicit
 requests routed by the main Session, appear under no rule. The counts are descriptive only and are
 not a trust score or a measure of correctness.
+
+`capabilityDenied` counts Worker capability-guard refusals independently of Decisions and
+dispositions. Its `total` sums every refusal; `tools` lists each named tool's count across
+Tickets, sorted by tool name; and `tickets` carries each Ticket's bounded counter, newest update
+first. A Ticket counter keeps only the tool name and a fixed refusal class (`toolDenied`,
+`toolNotAllowed`, `noTicketDirectory`, `invalidPath`, `invalidPattern`, `outsideTicket`,
+`invalidResource`, `resourceDenied` or `depthLimit`), never the denied path, pattern, resource or
+other arguments. Each Ticket retains at most 32 distinct tool entries; further distinct tool names
+increment an `overflow` tally (`count`, `reasons`, `lastAt`) instead of growing the record, and
+repeated refusals only increment counters, so no per-call history is kept. Because of `overflow`,
+`total` can exceed the sum of the named tool counts.
 
 ## Transport and ordering
 
@@ -260,7 +283,7 @@ disposition records; the consumer also validates version 1 exports for older rec
 removing, or changing the meaning or requiredness of any field (other than content inside `audit`
 or extra keys inside `mandate.basis`) requires incrementing `schemaVersion` and adding a new record
 schema in the consumer; consumers that do not support a version must fail clearly instead of
-guessing. The companion per-rule aggregate has its own `schemaVersion: 1`
+guessing. The companion per-rule aggregate has its own `schemaVersion: 2`
 (`src/app/views/regret.ts`); changing its shape increments that schemaVersion independently.
 
 ## Out of scope

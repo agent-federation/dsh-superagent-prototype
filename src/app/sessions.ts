@@ -8,7 +8,8 @@ import type {} from '@deepseek-ai/dsh-session-persistence'
 import { dirname, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
-import { MAX_SUBAGENT_DEPTH, capabilityRefusal, capabilityRoots } from './capabilities.ts'
+import { MAX_SUBAGENT_DEPTH, capabilityDenial, capabilityRoots } from './capabilities.ts'
+import { CapabilityDenials } from './capability-denials.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
@@ -26,7 +27,7 @@ import type { RegisterTool, Tool } from './tools/tool.ts'
 export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
   readonly context: Context
-  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
+  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys' | 'atomic'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
@@ -97,11 +98,13 @@ export class Sessions {
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
+  private readonly denials: CapabilityDenials
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
+    this.denials = new CapabilityDenials(host.store)
     // Deliver relays and notices to the main Session in the order they were queued.
     host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
@@ -316,7 +319,12 @@ export class Sessions {
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
       if (!execution) return undefined
       if (!rootsResolved) { roots = capabilityRoots(current); rootsResolved = roots !== undefined }
-      return capabilityRefusal(execution.name, execution.arguments, { ticketId, depth, roots })
+      const denial = capabilityDenial(execution.name, execution.arguments, { ticketId, depth, roots })
+      if (!denial) return undefined
+      // Observation only: a failed counter write never changes the guard's refusal.
+      try { this.denials.record(ticketId, execution.name, denial.reason) }
+      catch (error) { this.ctx.logger.warn('dsh-superagent could not record a capability denial: %s', String(error)) }
+      return denial.message
     }
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(guard)]
   }

@@ -34,6 +34,8 @@ An Executor Session and every subagent below it also get a host-enforced capabil
 
 The guard is a policy check in trusted code, not an OS boundary. It does not confine the shell, a symlink swapped between the check and the tool's own open is a residual risk, and until the execution sandbox lands the Worker's shell still runs with the host's authority. The deployment model states this limit; the guard is not described as isolation.
 
+Refused calls are counted for observation on the Ticket's bounded counter, by tool name and refusal class only: the denied path, pattern, resource and other arguments are never stored. Each Ticket keeps one counter record with at most 32 distinct tool entries, an overflow count for further names, and fixed refusal classes; repeated denials increment the counts without growing a history. A non-zero counter appears on the Ticket page, and `GET state` and `GET decisions/aggregate` include the counters. Recording is observational: it changes neither admission, decisions, nor the guard's allow/deny result or message.
+
 ### Background work and worker slots
 
 When a turn ends with shell jobs or subagents still running, the Ticket keeps its worker slot and stays working. It is not reported as waiting, and the main Session receives no waiting report. A completed job or subagent wakes the Executor with its result in the same slot. Once a turn ends with no background work, the Executor reports waiting normally.

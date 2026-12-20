@@ -9,6 +9,7 @@ import { PromptConflict } from '../src/app/prompts.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
 import type { HttpHost } from '../src/app/http.ts'
 import { Store } from '../src/app/store.ts'
+import { CapabilityDenials } from '../src/app/capability-denials.ts'
 import { ManagementToken } from '../src/app/token.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
@@ -358,10 +359,13 @@ it('exports the per-admission-rule regret aggregate as JSON under the same manag
     add('t1', ['copy'], true)
     add('t2', ['copy', 'visual'])
     const call = serve({ store })
-    expect(await call('GET', 'decisions/aggregate')).toEqual({ status: 200, body: { schemaVersion: 1, rules: [
+    new CapabilityDenials(store).record('t1', 'read', 'outsideTicket', '2026-09-10T00:00:05.000Z')
+    expect(await call('GET', 'decisions/aggregate')).toEqual({ status: 200, body: { schemaVersion: 2, rules: [
       { ruleId: 'copy', ruleName: 'Copy fixes', accepted: 2, regrets: 1 },
       { ruleId: 'visual', ruleName: 'Visual fixes', accepted: 1, regrets: 0 },
-    ] } })
+    ], capabilityDenied: { total: 1, tools: [{ tool: 'read', count: 1 }], tickets: [
+      expect.objectContaining({ ticketId: 't1', total: 1, tools: [expect.objectContaining({ tool: 'read', count: 1 })] }),
+    ] } } })
     const denied = await mount({ store })('GET', 'decisions/aggregate', undefined, { 'x-orchestrator-request': undefined })
     expect(denied.status).toBe(403)
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }) }

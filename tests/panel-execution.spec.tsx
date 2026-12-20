@@ -50,6 +50,24 @@ it('stops an open Ticket from its page after confirmation', async () => {
   expect(server.requests.some(request => request.path === 'tickets/t1/stop' && request.method === 'POST')).toBe(true)
 })
 
+it('shows a Ticket\'s Worker capability denials by tool name and refusal class', async () => {
+  const timestamp = '2026-09-23T00:00:00.000Z'
+  server.ticketDetails.t1 = { ...server.ticketDetails.t1!, capabilityDenied: { ticketId: 't1', total: 3, updatedAt: timestamp,
+    tools: [{ tool: 'read', count: 2, reasons: { outsideTicket: 2 }, lastAt: timestamp },
+      { tool: 'web_search', count: 1, reasons: { toolNotAllowed: 1 }, lastAt: timestamp }] } }
+  at({ page: 'execution', id: 't1' })
+  await mount()
+  expect(text()).toContain(zh.capabilityDeniedTitle)
+  expect(text()).toContain('read')
+  expect(text()).toContain(zh.capabilityDeniedCount.replace('{count}', '2'))
+  expect(text()).toContain(zh['capabilityDeniedReason.outsideTicket'])
+  expect(text()).toContain('web_search')
+  expect(text()).toContain(zh['capabilityDeniedReason.toolNotAllowed'])
+  await remount(en)
+  expect(text()).toContain(en.capabilityDeniedTitle)
+  expect(text()).toContain(en['capabilityDeniedReason.outsideTicket'])
+})
+
 it('shows a regret fact on the Ticket row and its page with a link to the revert commit', async () => {
   const regret = { at: '2026-09-23T00:00:00.000Z', ticketId: 't1', repository: 'acme/widgets', pr: 42, sha: 'abcdef1234567890',
     url: 'https://github.com/acme/widgets/commit/abcdef1234567890', message: 'Revert "Fix login" (#42)' }

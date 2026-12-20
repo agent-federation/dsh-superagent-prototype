@@ -3,8 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { RESOURCES } from '../src/app/resources.ts'
-import { EXECUTOR_RESOURCES, MAX_SUBAGENT_DEPTH, capabilityRefusal, capabilityRoots, type CapabilityRoots }
+import { EXECUTOR_RESOURCES, MAX_SUBAGENT_DEPTH, capabilityDenial, capabilityRefusal, capabilityRoots, type CapabilityRoots }
   from '../src/app/capabilities.ts'
+import { CAPABILITY_DENIED_MAX_TOOLS, CapabilityDenials, capabilityDeniedSummary, readCapabilityDenial }
+  from '../src/app/capability-denials.ts'
+import { Store } from '../src/app/store.ts'
+import { KV } from '../src/kv.ts'
 
 const TICKET = 'ticket-1'
 
@@ -131,5 +135,95 @@ describe('Worker capability checks', () => {
   it('keeps the executor resource prefixes in sync with the resource table', () => {
     const declared = new Set(RESOURCES.filter(resource => resource.executor).map(resource => `${resource.name.split('/')[0]}/`))
     expect(new Set(EXECUTOR_RESOURCES)).toEqual(declared)
+  })
+})
+
+describe('Worker capability denial observation', () => {
+  let root: string
+  let ticket: string
+  let roots: CapabilityRoots
+  let store: Store
+  const check = (extra: { depth?: number } = {}) => ({ ticketId: TICKET, roots, ...extra })
+
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'capability-denials-')))
+    ticket = join(root, 'ticket-a')
+    mkdirSync(ticket, { recursive: true })
+    roots = { ticket }
+    store = new Store(join(root, 'state.sqlite'))
+  })
+  afterEach(() => { store.close(); rmSync(root, { recursive: true, force: true }) })
+
+  it('classifies each refusal without keeping the denied path or resource in the reason', () => {
+    const secret = join(root, 'secret.txt')
+    expect(capabilityDenial('read', { file_path: secret }, check())).toEqual({ message: expect.stringContaining(secret), reason: 'outsideTicket' })
+    expect(capabilityDenial('read', { file_path: '' }, check())?.reason).toBe('invalidPath')
+    expect(capabilityDenial('read', { file_path: 'a.txt' }, { ticketId: TICKET })?.reason).toBe('noTicketDirectory')
+    expect(capabilityDenial('glob', { pattern: '/etc/*' }, check())?.reason).toBe('outsideTicket')
+    expect(capabilityDenial('glob', { pattern: '' }, check())?.reason).toBe('invalidPattern')
+    expect(capabilityDenial('send_message', {}, check())?.reason).toBe('toolDenied')
+    expect(capabilityDenial('mystery', {}, check())?.reason).toBe('toolNotAllowed')
+    expect(capabilityDenial('orchestrator_read', {}, check())?.reason).toBe('invalidResource')
+    expect(capabilityDenial('orchestrator_read', { resource: 'ticket/other' }, check())?.reason).toBe('resourceDenied')
+    expect(capabilityDenial('subagent', {}, check({ depth: MAX_SUBAGENT_DEPTH }))?.reason).toBe('depthLimit')
+    // The classes are fixed values and never include the model-supplied argument.
+    expect(capabilityDenial('read', { file_path: secret }, check())?.reason).not.toContain('secret')
+  })
+
+  it('counts denials per Ticket and tool name with reason classes, never arguments or paths', () => {
+    const denials = new CapabilityDenials(store)
+    const secret = '/home/operator/.dsh/.credentials.yaml'
+    const first = '2026-09-10T00:00:01.000Z', second = '2026-09-10T00:00:02.000Z', third = '2026-09-10T00:00:03.000Z'
+    denials.record('t1', 'read', capabilityDenial('read', { file_path: secret }, check())!.reason, first)
+    denials.record('t1', 'read', 'outsideTicket', second)
+    denials.record('t1', 'web_search', 'toolNotAllowed', third)
+    denials.record('t2', 'send_message', 'toolDenied', third)
+    expect(readCapabilityDenial(store, 't1')).toEqual({
+      ticketId: 't1', total: 3, updatedAt: third,
+      tools: [{ tool: 'read', count: 2, reasons: { outsideTicket: 2 }, lastAt: second },
+        { tool: 'web_search', count: 1, reasons: { toolNotAllowed: 1 }, lastAt: third }],
+    })
+    expect(readCapabilityDenial(store, 't2')).toMatchObject({ ticketId: 't2', total: 1,
+      tools: [{ tool: 'send_message', count: 1, reasons: { toolDenied: 1 } }] })
+    expect(readCapabilityDenial(store, 'missing')).toBeUndefined()
+    expect(capabilityDeniedSummary(store)).toEqual({
+      total: 4,
+      tools: [{ tool: 'read', count: 2 }, { tool: 'send_message', count: 1 }, { tool: 'web_search', count: 1 }],
+      tickets: [expect.objectContaining({ ticketId: 't1', total: 3 }), expect.objectContaining({ ticketId: 't2', total: 1 })],
+    })
+    // The stored record holds only the tool name and fixed class, not the denied path.
+    const stored = JSON.stringify(store.get(KV.capability.denied('t1')))
+    expect(stored).not.toContain(secret)
+    expect(stored).not.toContain('credentials')
+    expect(stored).not.toContain('outside this Ticket')
+  })
+
+  it('keeps repeated and distinct denials within a fixed-size per-Ticket record', () => {
+    const denials = new CapabilityDenials(store)
+    const at = '2026-09-10T00:00:01.000Z'
+    for (let index = 0; index < 50; index++) denials.record('t1', 'read', 'outsideTicket', at)
+    const repeated = store.get(KV.capability.denied('t1'))!
+    expect(repeated.total).toBe(50)
+    expect(repeated.tools).toEqual([{ tool: 'read', count: 50, reasons: { outsideTicket: 50 }, lastAt: at }])
+    const repeatedSize = JSON.stringify(repeated).length
+    for (let index = 0; index < 50; index++) denials.record('t1', 'read', 'outsideTicket', at)
+    expect(JSON.stringify(store.get(KV.capability.denied('t1'))).length).toBeLessThan(repeatedSize + 16)
+    // Distinct names past the per-Ticket bound fold into `overflow` instead of growing storage.
+    for (let index = 0; index < 200; index++) denials.record('t1', `tool-${index}`, index % 2 ? 'toolNotAllowed' : 'outsideTicket', at)
+    const bounded = store.get(KV.capability.denied('t1'))!
+    expect(bounded.total).toBe(300)
+    expect(bounded.tools).toHaveLength(CAPABILITY_DENIED_MAX_TOOLS)
+    expect(bounded.overflow).toEqual({ count: 169, reasons: { toolNotAllowed: 85, outsideTicket: 84 }, lastAt: at })
+    expect(JSON.stringify(bounded).length).toBeLessThan(16_384)
+    for (let index = 0; index < 100; index++) denials.record('t1', `extra-${index}`, 'toolNotAllowed', at)
+    const stillBounded = store.get(KV.capability.denied('t1'))!
+    expect(stillBounded.tools).toHaveLength(CAPABILITY_DENIED_MAX_TOOLS)
+    expect(stillBounded.total).toBe(400)
+    expect(JSON.stringify(stillBounded).length).toBeLessThan(16_384)
+    // A very long model-supplied tool name is not kept: past the tool bound it only increments the overflow tally.
+    denials.record('t1', 'x'.repeat(10_000), 'toolNotAllowed', at)
+    const afterLongName = store.get(KV.capability.denied('t1'))!
+    expect(afterLongName.total).toBe(401)
+    expect(JSON.stringify(afterLongName).length).toBeLessThan(16_384)
   })
 })
