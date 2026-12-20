@@ -323,7 +323,7 @@ export async function startRuntime(seed?: (store: Store) => void, before?: (ctx:
   }
   const reader = { read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} }
   const persistence = { flush: vi.fn(async () => {}), open: vi.fn(async () => reader) }
-  const webServer = { host: '127.0.0.1', port: 3082, register: (route: { path: string; handler: HttpHandler }) => {
+  const webServer = { host: '127.0.0.1', port: 3082, getOrigin: () => 'http://127.0.0.1:3082', register: (route: { path: string; handler: HttpHandler }) => {
     if (route.path === '/orchestrator') http = route.handler
     return () => {}
   } }

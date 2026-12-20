@@ -16,15 +16,26 @@ function policyOf(sources: SourceRegistry, id: string, health: HealthMap) {
   return { policy: { fields: policy.fields, explicit: policy.explicit, ...policy.rows ? { rows: policy.rows(config) } : {}, ...sync
     ? { sync } : {} } }
 }
+/** Inputs of the settings view: stored settings, installed Sources, health and setup, directory root, and loopback panel origin. */
+export interface SettingsViewInput {
+  store: Store
+  sources: SourceRegistry
+  health: HealthMap
+  setup: SetupState
+  /** Directory whose default `work` subdirectory is the ticket root; supplied by the caller's `stateDir`. */
+  stateDir: string
+  /** Loopback Web server origin this instance is served at. */
+  panelUrl: string
+}
 /**
  * Builds the settings view by block (`{ value, revision }`), per-Source configuration and restart-sensitive fields,
- * and execution environment details (`stateDir` provides the default ticket working directory root).
+ * execution environment details, and this instance's loopback panel origin.
  */
-export function settingsView(store: Store, sources: SourceRegistry, health: HealthMap, setup: SetupState, stateDir: string) {
+export function settingsView({ store, sources, health, setup, stateDir, panelUrl }: SettingsViewInput) {
   const settings = store.settings()
   const block = <V>(name: 'policy' | 'eval' | 'executor', value: V) => ({ value, revision: store.blockRevision(name) })
   return {
-    policyVersion: policyVersion(settings),
+    policyVersion: policyVersion(settings), panelUrl,
     blocks: { policy: block('policy', settings.policy), eval: block('eval', settings.eval), executor: block('executor',
       settings.executor) },
     sources: sources.instances(settings).map(instance => {

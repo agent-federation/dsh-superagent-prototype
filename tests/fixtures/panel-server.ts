@@ -119,6 +119,8 @@ export interface PanelServer {
   opened: string[]
   dropped: DroppedReply[]
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
+  /** Panel URL derived from the loopback Web server port. */
+  panelUrl: string
 }
 export let server: PanelServer
 
@@ -175,7 +177,7 @@ const stateView = (): StateView => ({
   health: {},
 })
 const settingsView = (): ApiResponse<'GET settings'> => ({
-  policyVersion: 'abcdef1234567890',
+  policyVersion: 'abcdef1234567890', panelUrl: server.panelUrl,
   blocks: { policy: { value: server.settings.policy, revision: server.revisions.policy ?? 0 },
     eval: { value: server.settings.eval, revision: server.revisions.eval ?? 0 },
     executor: { value: server.settings.executor, revision: server.revisions.executor ?? 0 } },
@@ -259,6 +261,7 @@ function initial(): PanelServer {
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
     health: {}, down: false, pending: 0, capabilityToken: CAPABILITY_TOKEN, capabilityRequests: 0, apiAuthorizations: [],
+    panelUrl: 'http://127.0.0.1:3082',
     opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', organization: undefined, agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
