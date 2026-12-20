@@ -1,0 +1,174 @@
+/**
+ * Host-enforced capability checks for a Ticket's Worker tool surface: which paths an
+ * in-process tool may touch and which resources a Worker may read.
+ *
+ * This is a policy check in trusted code over model-controlled arguments, not an OS
+ * boundary: the shell it does not confine can still act with the host's authority, and a
+ * symlink swapped between this check and the tool's own open is a residual risk (see
+ * docs/003-execution.md).
+ */
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { liveTicket, type Ticket } from '../core/index.ts'
+
+/** The canonical directories a Worker's capability checks are relative to. */
+export interface CapabilityRoots {
+  /** The Ticket's own workspace, the only directory its file tools may read or write. */
+  ticket: string
+  /** The instance state directory, which holds the database and the management token. */
+  stateDir: string
+  /** The operator's home directory, which holds credentials and other checkouts. */
+  home: string
+  /** The DeepSeek Harness home, which holds the profile and the credential store. */
+  dshHome: string
+}
+
+/** One in-process call to check, and the Ticket it speaks for. */
+export interface CapabilityCheck {
+  ticketId: string
+  roots?: CapabilityRoots
+  /** Hops from the Worker Session: 0 for the Worker itself, 1 for its direct subagent. */
+  depth?: number
+}
+
+/**
+ * Resource prefixes an Executor Session may read through orchestrator_read, one per
+ * executor entry of RESOURCES in src/app/resources.ts. tests/capabilities.spec.ts checks
+ * that this list matches that table.
+ */
+export const EXECUTOR_RESOURCES: readonly string[] = ['thread/', 'ticket/', 'trigger/', 'prompts/', 'feishu/', 'github/']
+
+/** How deep a Worker's subagent tree may go before the guard refuses another subagent. */
+export const MAX_SUBAGENT_DEPTH = 3
+
+/** Tools that reach other Sessions or agents, which a v1 Worker does not need. */
+const DENIED_TOOLS = new Set(['send_message', 'list_agents', 'interrupt_agent'])
+
+/** Tools with no caller-controlled filesystem path, checked for name only. */
+const UNPATHED_TOOLS = new Set(['bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'todo_write', 'skill',
+  'web_search', 'web_fetch', 'list_subagent_models'])
+
+/** Resolves a path through the symlinks that exist, appending the components that do not. */
+function canonical(path: string): string | undefined {
+  let current = resolve(path)
+  const rest: string[] = []
+  for (;;) {
+    try {
+      return resolve(realpathSync.native(current), ...rest.reverse())
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return undefined
+      // A dangling symlink fails realpath with ENOENT too: follow the link itself so a
+      // target that appears later cannot turn an in-Ticket path into an outside one.
+      try {
+        if (lstatSync(current).isSymbolicLink()) {
+          current = resolve(dirname(current), readlinkSync(current))
+          continue
+        }
+      } catch { /* The component does not exist; it is appended below. */ }
+      const parent = dirname(current)
+      if (parent === current) return undefined
+      rest.push(basename(current))
+      current = parent
+    }
+  }
+}
+
+/** Whether `target` is `root` or lies below it, after both are canonical. */
+function within(target: string, root: string): boolean {
+  const path = relative(root, target)
+  return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path))
+}
+
+/**
+ * The capability roots of `ticket` at HEAD, or undefined when its workspace is not
+ * established: without a canonical Ticket root every file-tool call is refused.
+ */
+export function capabilityRoots(ticket: Pick<Ticket, 'execution'>, stateDir: string): CapabilityRoots | undefined {
+  const directory = ticket.execution?.directory
+  const ticketRoot = directory ? canonical(directory) : undefined
+  if (!ticketRoot) return undefined
+  const home = resolve(homedir())
+  const state = resolve(stateDir)
+  return { ticket: ticketRoot, stateDir: canonical(state) ?? state, home: canonical(home) ?? home,
+    dshHome: canonical(process.env.DSH_HOME ?? join(home, '.dsh')) ?? join(home, '.dsh') }
+}
+
+/** A path the model named, resolved against the Worker's working directory. */
+function pathOf(value: unknown, roots: CapabilityRoots): string | undefined {
+  if (typeof value !== 'string' || value.trim() === '' || value.includes('\0')) return undefined
+  const target = resolve(roots.ticket, value)
+  return canonical(target) ?? target
+}
+
+/** Refuses a path outside the Ticket's workspace. */
+function outside(tool: string, path: string | undefined, roots: CapabilityRoots): string | undefined {
+  if (path === undefined) return `Capability denied: ${tool} needs a valid path`
+  if (within(path, roots.ticket)) return undefined
+  return `Capability denied: ${tool} may not access "${path}" outside this Ticket`
+}
+
+/**
+ * Refuses a glob pattern that could leave its search root: absolute patterns and
+ * patterns with a `..` segment are not relative to the validated base.
+ */
+function patternRefusal(tool: string, pattern: unknown): string | undefined {
+  if (typeof pattern !== 'string' || pattern.trim() === '' || pattern.includes('\0')) return `Capability denied: ${tool} needs a valid pattern`
+  if (isAbsolute(pattern) || pattern.split(/[\\/]/).includes('..')) return `Capability denied: ${tool} pattern "${pattern}" may not leave this Ticket`
+  return undefined
+}
+
+/** Reads one string field of a tool's arguments object without trusting its shape. */
+function field(args: unknown, name: string): unknown {
+  return typeof args === 'object' && args !== null ? (args as Record<string, unknown>)[name] : undefined
+}
+
+/**
+ * The refusal for one Worker tool call, or undefined when the call is within the Ticket's
+ * capability set. Unknown tools are refused; `bash` and `pwsh` are not path-checked here
+ * because their containment is the execution sandbox's job.
+ */
+export function capabilityRefusal(tool: string, args: unknown, check: CapabilityCheck): string | undefined {
+  if (DENIED_TOOLS.has(tool)) return `Capability denied: ${tool} is not available to this Ticket's Worker`
+  const roots = check.roots
+  switch (tool) {
+    case 'read':
+    case 'read_image':
+    case 'write':
+    case 'edit':
+    case 'glob':
+    case 'grep': {
+      if (!roots) return `Capability denied: ${tool} needs an established Ticket directory`
+      if (tool === 'glob') {
+        const bad = patternRefusal(tool, field(args, 'pattern'))
+        if (bad) return bad
+      }
+      const optional = tool === 'glob' || tool === 'grep'
+      const named = field(args, optional ? 'path' : 'file_path')
+      if (named === undefined && !optional) return `Capability denied: ${tool} needs a valid path`
+      const path = named === undefined ? roots.ticket : pathOf(named, roots)
+      return outside(tool, path, roots)
+    }
+    case 'orchestrator_read': {
+      const resource = field(args, 'resource')
+      if (typeof resource !== 'string' || resource.trim() === '') return 'Capability denied: orchestrator_read needs a resource'
+      if (resource.startsWith('ticket/')) {
+        const id = resource.split('/')[1]
+        if (id !== check.ticketId) return `Capability denied: orchestrator_read may not read another Ticket (${resource})`
+      } else if (!EXECUTOR_RESOURCES.some(prefix => resource.startsWith(prefix))) {
+        return `Capability denied: orchestrator_read may not read "${resource}"`
+      }
+      return undefined
+    }
+    case 'subagent':
+      return (check.depth ?? 0) >= MAX_SUBAGENT_DEPTH ? `Capability denied: subagent depth limit (${MAX_SUBAGENT_DEPTH}) reached` : undefined
+    default:
+      return UNPATHED_TOOLS.has(tool) ? undefined : `Capability denied: ${tool} is not part of this Ticket's capability set`
+  }
+}
+
+/** Wraps {@link capabilityRefusal} as a DSH tool guard for one Worker Session. */
+export function capabilityGuard(check: CapabilityCheck): (execution: { name: string; arguments: unknown }) => string | undefined {
+  return execution => capabilityRefusal(execution.name, execution.arguments, check)
+}

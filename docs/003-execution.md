@@ -28,6 +28,12 @@ Executor Sessions run commands without approval as the operator's OS user. Their
 
 The main Session uses `dsh-superagent-router`, with the same 5-second shell and job-wait limits and a smaller tool set for routing. Sessions retain the preset selected at creation. Worker subagents use DeepSeek Harness's `standard` preset.
 
+### What bounds a Worker's in-process tools
+
+An Executor Session and every subagent below it also get a host-enforced capability guard. Before an in-process tool runs, it checks the arguments: file tools may touch only paths inside the Ticket's directory (symlinks are followed first), `orchestrator_read` may read only this Ticket and the resources an Executor has, inter-agent tools are refused, and a subagent beyond the depth limit is refused. Unknown tools are refused.
+
+The guard is a policy check in trusted code, not an OS boundary. It does not confine the shell, a symlink swapped between the check and the tool's own open is a residual risk, and until the execution sandbox lands the Worker's shell still runs with the host's authority. The deployment model states this limit; the guard is not described as isolation.
+
 ### Background work and worker slots
 
 When a turn ends with shell jobs or subagents still running, the Ticket keeps its worker slot and stays working. It is not reported as waiting, and the main Session receives no waiting report. A completed job or subagent wakes the Executor with its result in the same slot. Once a turn ends with no background work, the Executor reports waiting normally.
