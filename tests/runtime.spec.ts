@@ -1976,4 +1976,10 @@ describe('Worker file-tool removal (O3)', () => {
     expect(restricts.get('leaf-b')).toEqual([{ allow: [] }])
   })
 
+  it('does not let the main Session erase signals gathered before it', async () => {
+    await spawn('mid-router', { parentSession: runtime.masterId, isSeeded: false, agentPreset: ROUTER_PRESET })
+    await spawn('leaf-master', { parentSession: 'mid-router' })
+    expect(restricts.get('leaf-master')).toEqual([{ allow: [] }])
+  })
+
 })

@@ -401,7 +401,11 @@ export class Sessions {
     let appSignal = false
     let seeded = false
     while (parent !== undefined) {
-      if (parent === this.host.masterId) return { kind: 'independent' }
+      // The main Session is a trusted root, but it does not erase signals gathered on the way
+      // to it: a Worker/router preset or fork prefix below it still fails closed.
+      if (parent === this.host.masterId) return appSignal || seeded
+        ? { kind: 'unresolved', reason: 'the chain is tied to dsh-superagent before the main Session' }
+        : { kind: 'independent' }
       const ticketId = ticketOfSession(parent)
       if (ticketId !== undefined) return { kind: 'worker', ticketId, depth }
       if (depth >= MAX_LINEAGE_DEPTH) return { kind: 'depth-exceeded' }
@@ -437,8 +441,8 @@ export class Sessions {
    * a fork prefix, a Worker-shaped id or a cwd inside a Ticket.
    */
   private rootOutcome(header: LineageHeader, id: SessionId, appSignal = false, seeded = false): Lineage {
-    if (id === this.host.masterId) return { kind: 'independent' }
     if (appSignal || seeded) return { kind: 'unresolved', reason: 'the chain is tied to dsh-superagent' }
+    if (id === this.host.masterId) return { kind: 'independent' }
     if (header.origin !== undefined) return { kind: 'unresolved', reason: `origin ${header.origin} without a parent` }
     if (header.isSeeded !== false) return { kind: 'unresolved', reason: 'fork-inherited prefix or unknown header' }
     if ((header.delegationDepth ?? 0) !== 0) return { kind: 'unresolved', reason: 'delegation depth' }
