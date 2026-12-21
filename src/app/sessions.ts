@@ -49,6 +49,7 @@ interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: 
 
 /** The header fields the lineage proof reads; a persisted snapshot may lack some of them. */
 interface LineageHeader {
+  cwd?: string
   parentSession?: SessionId
   origin?: 'subagent' | 'side' | 'rewind'
   isSeeded?: boolean
@@ -61,19 +62,7 @@ type Lineage = { kind: 'worker'; ticketId: string; depth: number } | { kind: 'in
 /** How far the lineage walk goes before it fails closed. */
 const MAX_LINEAGE_DEPTH = 64
 
-/**
- * Whether a header is a positively proven ordinary root: no parent, no derived origin, no
- * fork prefix, no delegation, and not a dsh-superagent preset. An incomplete header is
- * unresolved, never independent.
- */
-function rootOutcome(header: LineageHeader): Lineage {
-  if (header.origin !== undefined) return { kind: 'unresolved', reason: `origin ${header.origin} without a parent` }
-  if (header.isSeeded !== false) return { kind: 'unresolved', reason: 'fork-inherited prefix or unknown header' }
-  if ((header.delegationDepth ?? 0) !== 0) return { kind: 'unresolved', reason: 'delegation depth' }
-  if (header.agentPreset === WORKER_PRESET || header.agentPreset === ROUTER_PRESET)
-    return { kind: 'unresolved', reason: 'dsh-superagent preset' }
-  return { kind: 'independent' }
-}
+
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
@@ -404,31 +393,62 @@ export class Sessions {
   private async lineage(agent: Agent): Promise<Lineage> {
     if (agent.id === this.host.masterId) return { kind: 'independent' }
     let parent = agent.session.header.parentSession
+    if (parent === undefined) return this.rootOutcome(agent.session.header, agent.id)
     let depth = 1
-    if (parent === undefined) return rootOutcome(agent.session.header)
     let last: LineageHeader | undefined
+    let lastId: SessionId | undefined
+    // Signals observed anywhere in the chain, not only at its end.
+    let appSignal = false
+    let seeded = false
     while (parent !== undefined) {
       if (parent === this.host.masterId) return { kind: 'independent' }
       const ticketId = ticketOfSession(parent)
       if (ticketId !== undefined) return { kind: 'worker', ticketId, depth }
       if (depth >= MAX_LINEAGE_DEPTH) return { kind: 'depth-exceeded' }
       const loaded = this.ctx.agents.get(parent)
-      if (loaded) { last = loaded.session.header; parent = loaded.session.header.parentSession; depth++; continue }
+      if (loaded) {
+        const header = loaded.session.header
+        appSignal ||= header.agentPreset === WORKER_PRESET || header.agentPreset === ROUTER_PRESET
+        seeded ||= header.isSeeded === true
+        last = header; lastId = parent; parent = header.parentSession; depth++
+        continue
+      }
       const persistence = this.ctx.get('sessionPersistence') as
         { stat?: (id: SessionId) => Promise<{ header?: LineageHeader } | undefined> } | undefined
       if (typeof persistence?.stat !== 'function') return { kind: 'unresolved', reason: 'no persistence' }
       let snapshot: { header?: LineageHeader } | undefined
       try { snapshot = await persistence.stat(parent) } catch { return { kind: 'unresolved', reason: 'persistence error' } }
       if (!snapshot?.header) return { kind: 'unresolved', reason: 'no header' }
-      last = snapshot.header
+      const header = snapshot.header
+      appSignal ||= header.agentPreset === WORKER_PRESET || header.agentPreset === ROUTER_PRESET
+      seeded ||= header.isSeeded === true
+      last = header; lastId = parent
       // A present parentSession is followed whatever the origin says: historical ordinary
       // forks may retain it without one.
-      parent = snapshot.header.parentSession
+      parent = header.parentSession
       depth++
     }
     // The loop always assigns `last`: it starts with a defined parent and assigns before advancing.
-    return rootOutcome(last!)
+    return this.rootOutcome(last!, lastId!, appSignal, seeded)
   }
+  /**
+   * Whether the end of a fully followed chain is a positively proven ordinary root.
+   * A missing preset is not independence when the chain carried a dsh-superagent preset,
+   * a fork prefix, a Worker-shaped id or a cwd inside a Ticket.
+   */
+  private rootOutcome(header: LineageHeader, id: SessionId, appSignal = false, seeded = false): Lineage {
+    if (id === this.host.masterId) return { kind: 'independent' }
+    if (appSignal || seeded) return { kind: 'unresolved', reason: 'the chain is tied to dsh-superagent' }
+    if (header.origin !== undefined) return { kind: 'unresolved', reason: `origin ${header.origin} without a parent` }
+    if (header.isSeeded !== false) return { kind: 'unresolved', reason: 'fork-inherited prefix or unknown header' }
+    if ((header.delegationDepth ?? 0) !== 0) return { kind: 'unresolved', reason: 'delegation depth' }
+    if (header.agentPreset === WORKER_PRESET || header.agentPreset === ROUTER_PRESET)
+      return { kind: 'unresolved', reason: 'dsh-superagent preset' }
+    if (ticketOfSession(id) !== undefined || this.ticketAt(header.cwd) !== undefined)
+      return { kind: 'unresolved', reason: 'a Worker-shaped id or cwd' }
+    return { kind: 'independent' }
+  }
+
   /** The open Ticket whose workspace contains `cwd`, when one does. */
   private ticketAt(cwd: string | undefined): string | undefined {
     if (!cwd) return undefined

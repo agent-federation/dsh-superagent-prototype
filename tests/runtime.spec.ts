@@ -1962,4 +1962,18 @@ describe('Worker file-tool removal (O3)', () => {
     await spawn('depth-leaf', { parentSession: parent })
     expect(restricts.get('depth-leaf')).toEqual([{ allow: [] }])
   }, 30_000)
+
+  it('does not read a missing preset as independence when the chain or cwd ties it to the app', async () => {
+    // An intermediate Session carrying a dsh-superagent preset is enough, even when the root is ordinary.
+    persistedHeaders.set('plain-root', { isSeeded: false })
+    await spawn('mid-router', { parentSession: 'plain-root', isSeeded: false, agentPreset: ROUTER_PRESET })
+    await spawn('leaf-a', { parentSession: 'mid-router' })
+    expect(restricts.get('leaf-a')).toEqual([{ allow: [] }])
+    // A root without a preset but with a cwd inside a Ticket is not independent either.
+    const { ticket } = await acceptedTicket()
+    persistedHeaders.set('cwd-root', { isSeeded: false, cwd: ticket.execution!.directory })
+    await spawn('leaf-b', { parentSession: 'cwd-root' })
+    expect(restricts.get('leaf-b')).toEqual([{ allow: [] }])
+  })
+
 })
