@@ -160,10 +160,59 @@ describe('guarded DSH adapter', () => {
   it('checks all five identity fields and the brand', () => {
     expect(() => assertAdapterFor(adapter, identity)).not.toThrow()
     expect(() => assertAdapterFor({}, identity)).toThrow(/not a guarded/)
-    expect(() => assertAdapterFor({ [GUARDED_FS]: true }, identity)).toThrow(/no identity/)
+    expect(() => assertAdapterFor({ [GUARDED_FS]: true }, identity)).toThrow(/not a guarded/)
     for (const field of ['anchorId', 'ticketId', 'assignmentId', 'generation', 'workerSessionId'] as const) {
       const wrong = { ...identity, [field]: field === 'generation' ? 99 : 'other' }
       expect(() => assertAdapterFor(adapter, wrong)).toThrow(new RegExp(field))
     }
+  })
+
+  it('refuses a spoofed brand and identity', () => {
+    const fake = { [GUARDED_FS]: true, identity: { ...identity } }
+    expect(() => assertAdapterFor(fake, identity)).toThrow(/not a guarded/)
+  })
+
+  it('validates the budget and refuses impossible requests instead of deadlocking', async () => {
+    expect(() => new BufferBudget(0, 1)).toThrow(/positive integer/)
+    expect(() => new BufferBudget(10, 0)).toThrow(/positive integer/)
+    const budget = new BufferBudget(4, 1)
+    await expect(budget.reserve(8)).rejects.toMatchObject({ code: 'FS_TOO_LARGE' })
+  })
+
+  it('wakes every fitting waiter on release', async () => {
+    const budget = new BufferBudget(10, 4)
+    const holder = await budget.reserve(8)
+    const second = budget.reserve(4), third = budget.reserve(4)
+    holder()
+    const [releaseSecond, releaseThird] = await Promise.all([second, third])
+    expect(budget.inUse).toBe(8)
+    releaseSecond(); releaseThird()
+    expect(budget.inUse).toBe(0)
+  })
+
+  /** Starts a stream that holds the budget, then a second that waits; interrupts it and drains the first. */
+  async function waitingSecondStream(options: { signal?: AbortSignal; interrupt: () => void }): Promise<unknown> {
+    writeFileSync(join(root, 'eight.txt'), '12345678')
+    const bounded = new GuardedFileSystem(new Context(), { root: guarded, identity, maxBufferedReadBytes: 8, maxConcurrentBufferedReads: 4 })
+    const first = await bounded.streamText(await bounded.resolve('eight.txt'))
+    const iterator = first[Symbol.asyncIterator]()
+    await iterator.next()
+    const second = await bounded.streamText(await bounded.resolve('eight.txt'), options.signal)
+    const secondRun = (async () => { for await (const _chunk of second) { /* drain */ } })().then(() => undefined, (error: unknown) => error)
+    await new Promise(resolveWait => setTimeout(resolveWait, 25))
+    options.interrupt()
+    while (!(await iterator.next()).done) { /* drain the first and release */ }
+    return secondRun
+  }
+
+  it('maps a file that disappears while a stream waits for budget', async () => {
+    const failure = await waitingSecondStream({ interrupt: () => rmSync(join(root, 'eight.txt')) })
+    expect(failure).toMatchObject({ code: 'FS_NOT_FOUND' })
+  })
+
+  it('honors an abort while a stream waits for budget', async () => {
+    const controller = new AbortController()
+    const failure = await waitingSecondStream({ signal: controller.signal, interrupt: () => controller.abort() })
+    expect(failure).toMatchObject({ code: 'FS_ABORTED' })
   })
 })

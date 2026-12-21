@@ -16,8 +16,14 @@ import type { FsDirEntry, FsEditOutcome, FsEditRequest, FsInfo, FsMoveOutcome, F
   FsWriteOutcome } from '@deepseek-ai/dsh-fs'
 import { GuardedFsError, GuardedRoot, versionOf, type GuardedWriteIntent } from './guarded-fs.ts'
 
-/** Brand only this adapter sets; host code checks it together with the identity. */
-export const GUARDED_FS = Symbol.for('dsh-superagent.guarded-fs')
+/** Brand only this adapter sets; the authoritative check is the private instance registry below. */
+export const GUARDED_FS = Symbol('dsh-superagent.guarded-fs')
+
+/**
+ * Instances created by this module's constructor. A copied brand and identity cannot join it,
+ * so `assertAdapterFor` proves registration, not merely knowledge of public values.
+ */
+const GUARDED_INSTANCES = new WeakSet<object>()
 
 /** What an adapter is bound to. Anchor id is minted by the host when the trusted anchor opens. */
 export interface GuardedAdapterIdentity {
@@ -38,7 +44,7 @@ const IDENTITY_FIELDS = ['anchorId', 'ticketId', 'assignmentId', 'generation', '
  */
 export function assertAdapterFor(fs: unknown, expected: GuardedAdapterIdentity): void {
   const candidate = fs as { [GUARDED_FS]?: unknown; identity?: Partial<GuardedAdapterIdentity> } | undefined
-  if (candidate === undefined || candidate === null || candidate[GUARDED_FS] !== true)
+  if (candidate === undefined || candidate === null || !GUARDED_INSTANCES.has(candidate as object))
     throw new Error('The filesystem is not a guarded Worker filesystem')
   const identity = candidate.identity
   if (identity === undefined) throw new Error('The guarded filesystem has no identity')
@@ -152,6 +158,7 @@ export class GuardedFileSystem extends FileSystem {
     this.boundIdentity = Object.freeze({ ...options.identity })
     this.budget = new BufferBudget(options.maxBufferedReadBytes ?? 16 * 1024 * 1024, options.maxConcurrentBufferedReads ?? 4)
     Object.defineProperty(this, GUARDED_FS, { value: true, writable: false, enumerable: false, configurable: false })
+    GUARDED_INSTANCES.add(this)
   }
   /** The immutable Assignment and Worker Session identity this adapter is bound to. */
   get identity(): GuardedAdapterIdentity { return this.boundIdentity }
@@ -182,20 +189,17 @@ export class GuardedFileSystem extends FileSystem {
     if (signal?.aborted) throw new FsError('The operation was aborted', 'FS_ABORTED')
   }
 
-  /** Runs one operation, mapping containment refusals and raw errno failures to typed `FsError`s. */
+  /** Maps containment refusals and raw errno failures to typed `FsError`s. */
+  private failure(error: unknown, path: string): Error {
+    if (error instanceof GuardedFsError) return new FsError(error.message, CODE[error.code], { cause: error })
+    if (error instanceof FsError) return error
+    return fsErrorFromErrno('access', path, error) as Error
+  }
   private async guarded<T>(run: () => Promise<T> | T, path = 'the guarded root'): Promise<T> {
-    try { return await run() } catch (error) {
-      if (error instanceof GuardedFsError) throw new FsError(error.message, CODE[error.code], { cause: error })
-      if (error instanceof FsError) throw error
-      throw fsErrorFromErrno('access', path, error) as Error
-    }
+    try { return await run() } catch (error) { throw this.failure(error, path) }
   }
   private guardedSync<T>(run: () => T, path = 'the guarded root'): T {
-    try { return run() } catch (error) {
-      if (error instanceof GuardedFsError) throw new FsError(error.message, CODE[error.code], { cause: error })
-      if (error instanceof FsError) throw error
-      throw fsErrorFromErrno('access', path, error) as Error
-    }
+    try { return run() } catch (error) { throw this.failure(error, path) }
   }
 
   async resolve(path: string, options?: { cwd?: string; signal?: AbortSignal }): Promise<FsTarget> {
@@ -268,7 +272,11 @@ export class GuardedFileSystem extends FileSystem {
       if (measured === undefined) throw new FsError(`cannot read "${relative}": not found`, 'FS_NOT_FOUND')
       const release = await adapter.budget.reserve(measured, signal)
       try {
-        const { data } = await adapter.root.readBoundedAsync(relative, measured, async () => () => {})
+        // The abort may have arrived after the reservation, before any read.
+        adapter.aborted(signal)
+        let data: Buffer
+        try { ({ data } = await adapter.root.readBoundedAsync(relative, measured, async () => () => {})) }
+        catch (error) { throw adapter.failure(error, relative) }
         const { text } = decodeText(data)
         for (let offset = 0; offset < text.length; offset += 64 * 1024) {
           adapter.aborted(signal)
