@@ -18,7 +18,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { ROUTER_PRESET, Sessions, WORKER_PRESET } from '../src/app/sessions.ts'
 import type { TestAgent } from './helpers/session-persistence.ts'
 import { openPersistenceStack, readStoredSession, sessionsHost, testAgent, type PersistenceStack } from './helpers/session-persistence.ts'
@@ -35,6 +35,7 @@ const TICKET_ID = 'ticket-2c1'
 const WORKER_ID = `worker-${TICKET_ID}`
 const PLAIN_ROOT = 'plain-root'
 const ROUTER_SHAPED_ROOT = 'router-shaped-root'
+const MID_ROUTER_ROOT = 'mid-router-root'
 /** The exact first record of a top-level 0.3.0-rc.4 header with a preset. */
 const HEADER_KEYS = ['agentPreset', 'createdAt', 'cwd', 'delegationDepth', 'id', 'isSeeded', 'type', 'version']
 
@@ -82,6 +83,7 @@ describe('real Session persistence and cold recovery (2c-1)', () => {
       encoding: 'utf8',
       timeout: 120_000,
     })
+    if (child.error) throw child.error
     if (child.status !== 0) {
       throw new Error(`process A failed (status ${String(child.status)}):\n${child.stdout}\n${child.stderr}`)
     }
@@ -105,12 +107,14 @@ describe('real Session persistence and cold recovery (2c-1)', () => {
   })
 
   it('writes the Worker and main Sessions from a separate process that has exited', () => {
-    expect(status.masterId).toBe(MASTER_ID)
-    expect(status.workerId).toBe(WORKER_ID)
-    expect(status.workerPreset).toBe(WORKER_PRESET)
+    expect(status).toMatchObject({ masterId: MASTER_ID, workerId: WORKER_ID, workerPreset: WORKER_PRESET,
+      ticketId: TICKET_ID, ticketDir, outsideDir, stateDir, root })
     expect(status.pid).not.toBe(process.pid)
     let alive = true
-    try { process.kill(status.pid, 0) } catch { alive = false }
+    try { process.kill(status.pid, 0) } catch (error) {
+      // Only ESRCH means the process does not exist; EPERM means it exists but is not ours.
+      alive = (error as NodeJS.ErrnoException).code !== 'ESRCH'
+    }
     expect(alive).toBe(false)
     expect(status.closed).toBe(true)
     expect(status.writeOwnershipReleased).toBe(true)
@@ -118,11 +122,12 @@ describe('real Session persistence and cold recovery (2c-1)', () => {
   })
 
   it('persists the canonical headers through the real JSONL backend, with delegationDepth present and zero', async () => {
-    const expected: [string, { cwd: string; preset?: string }][] = [
+    const expected: [string, { cwd: string; preset?: string; parentSession?: string }][] = [
       [WORKER_ID, { cwd: ticketDir, preset: WORKER_PRESET }],
       [MASTER_ID, { cwd: stateDir, preset: ROUTER_PRESET }],
       [PLAIN_ROOT, { cwd: outsideDir }],
       [ROUTER_SHAPED_ROOT, { cwd: outsideDir, preset: ROUTER_PRESET }],
+      [MID_ROUTER_ROOT, { cwd: outsideDir, preset: ROUTER_PRESET, parentSession: PLAIN_ROOT }],
     ]
     for (const [id, want] of expected) {
       const snapshot = await ctx.sessionPersistence.stat(id as SessionId)
@@ -131,9 +136,11 @@ describe('real Session persistence and cold recovery (2c-1)', () => {
       const disk = JSON.parse(readFileSync(location.path, 'utf8').split('\n')[0]!) as Record<string, unknown>
       // The physical contract: the first record is the tagged header, and delegationDepth is an own
       // number checked before any normalization to zero.
-      expect(Object.keys(disk).sort(), id).toEqual(want.preset === undefined
-        ? HEADER_KEYS.filter(key => key !== 'agentPreset')
-        : HEADER_KEYS)
+      const expectedKeys = [
+        ...HEADER_KEYS.filter(key => key !== 'agentPreset' || want.preset !== undefined),
+        ...(want.parentSession === undefined ? [] : ['parentSession']),
+      ].sort()
+      expect(Object.keys(disk).sort(), id).toEqual(expectedKeys)
       expect(disk.type, id).toBe('session')
       expect(disk.id, id).toBe(id)
       expect(disk.cwd, id).toBe(want.cwd)
@@ -143,7 +150,8 @@ describe('real Session persistence and cold recovery (2c-1)', () => {
       expect(disk.delegationDepth, id).toBe(0)
       if (want.preset === undefined) expect(disk, id).not.toHaveProperty('agentPreset')
       else expect(disk.agentPreset, id).toBe(want.preset)
-      expect(disk, id).not.toHaveProperty('parentSession')
+      if (want.parentSession === undefined) expect(disk, id).not.toHaveProperty('parentSession')
+      else expect(disk.parentSession, id).toBe(want.parentSession)
       expect(disk, id).not.toHaveProperty('origin')
       // Disk header payload equals the adapter's stat header, with no field lost or normalized away.
       const { type: _type, ...payload } = disk
@@ -156,10 +164,13 @@ describe('real Session persistence and cold recovery (2c-1)', () => {
   })
 
   it('released the real write handles before process A exited', async () => {
+    const reopened: string[] = []
     for (const id of status.sessions) {
       const handle = await ctx.sessionPersistence.open(id as SessionId, 'write')
       await handle.close()
+      reopened.push(id)
     }
+    expect(reopened).toEqual(status.sessions)
   })
 
   it('restores the main Session as independent and installs the main restriction by identity', async () => {
@@ -171,13 +182,33 @@ describe('real Session persistence and cold recovery (2c-1)', () => {
     expect(agent.restricts).toEqual([{ allow: MAIN_ALLOW }])
     expect(agent.guards).toHaveLength(1)
     expect(agent.localTools.size).toBe(0)
-    // An ordinary root with the same router preset but another id is not independent by preset.
-    const shaped = await readStoredSession(ctx, ROUTER_SHAPED_ROOT)
-    const shapedAgent = testAgent(ROUTER_SHAPED_ROOT, shaped)
-    agents.set(ROUTER_SHAPED_ROOT, shapedAgent)
-    await ctx.parallel('agent/created', { agent: shapedAgent.agent } as never)
-    expect(shapedAgent.restricts).toEqual([{ allow: [] }])
-    expect(shapedAgent.guards[0]!({ name: 'read', arguments: {} })).toMatch(/could not be proven/)
+  })
+
+  it('classifies descendants of unloaded persisted router Sessions through sessionPersistence.stat', async () => {
+    // Neither root exists as an Agent in this process: both headers are read from persistence.
+    expect(agents.has(ROUTER_SHAPED_ROOT)).toBe(false)
+    expect(agents.has(MID_ROUTER_ROOT)).toBe(false)
+    const stat = vi.spyOn(ctx.sessionPersistence, 'stat')
+    try {
+      // A persisted root-shaped Session with the router preset under a non-main id.
+      const direct = testAgent('child-of-router-root', { header: { id: 'child-of-router-root', parentSession: ROUTER_SHAPED_ROOT, cwd: outsideDir, isSeeded: false } })
+      agents.set('child-of-router-root', direct)
+      await ctx.parallel('agent/created', { agent: direct.agent } as never)
+      expect(stat).toHaveBeenCalledWith(ROUTER_SHAPED_ROOT)
+      expect(direct.restricts).toEqual([{ allow: [] }])
+      expect(direct.guards[0]!({ name: 'bash', arguments: { command: 'id' } })).toMatch(/could not be proven/)
+      // A router-preset intermediate Session whose persisted parent is the ordinary plain root:
+      // the signal gathered from the intermediate header must survive to the root decision.
+      const indirect = testAgent('child-of-mid-router', { header: { id: 'child-of-mid-router', parentSession: MID_ROUTER_ROOT, cwd: outsideDir, isSeeded: false } })
+      agents.set('child-of-mid-router', indirect)
+      await ctx.parallel('agent/created', { agent: indirect.agent } as never)
+      expect(stat).toHaveBeenCalledWith(MID_ROUTER_ROOT)
+      expect(stat).toHaveBeenCalledWith(PLAIN_ROOT)
+      expect(indirect.restricts).toEqual([{ allow: [] }])
+      expect(indirect.guards[0]!({ name: 'bash', arguments: { command: 'id' } })).toMatch(/could not be proven/)
+    } finally {
+      stat.mockRestore()
+    }
   })
 
   it('keeps a Worker descendant restricted from persisted lineage without the parent Agent loaded', async () => {

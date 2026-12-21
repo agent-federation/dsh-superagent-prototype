@@ -9,7 +9,6 @@
  * stay outside this proof.
  */
 import { mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { buildSessionHeader, type SessionId } from '@deepseek-ai/dsh-session'
 import { createStoredSession, openPersistenceStack, sessionsHost, testAgent, type StoredSession } from './session-persistence.ts'
 import { WORKER_PRESET, Sessions } from '../../src/app/sessions.ts'
@@ -86,14 +85,17 @@ const sessions = new Sessions(host)
 await sessions.ensure(masterId, stateDir, 'dsh-superagent orchestrator', 'orchestrator')
 await sessions.ensure(workerId, ticketDir, 'O3 persistence proof', 'worker')
 
-// Two auxiliary roots for the recovery classification: an ordinary root, and a root-shaped
-// Session carrying the router preset under a non-main id.
+// Auxiliary Sessions for the recovery classification: an ordinary root, a Session carrying
+// the router preset under a non-main id, and a router-preset child of the ordinary root.
 const plain = await createStoredSession(ctx, buildSessionHeader('plain-root' as SessionId, { cwd: outsideDir, isSeeded: false }))
 const routerRoot = await createStoredSession(ctx, buildSessionHeader('router-shaped-root' as SessionId, {
   cwd: outsideDir, isSeeded: false, agentPreset: 'dsh-superagent-router',
 }))
-stored.push(plain, routerRoot)
-const sessionIds = [masterId, workerId, 'plain-root', 'router-shaped-root']
+const midRouter = await createStoredSession(ctx, buildSessionHeader('mid-router-root' as SessionId, {
+  cwd: outsideDir, parentSession: 'plain-root' as SessionId, isSeeded: false, agentPreset: 'dsh-superagent-router',
+}))
+stored.push(plain, routerRoot, midRouter)
+const sessionIds = [masterId, workerId, 'plain-root', 'router-shaped-root', 'mid-router-root']
 
 // The service-wide durability barrier, then each real handle's close.
 await ctx.sessionPersistence.flush()
