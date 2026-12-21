@@ -149,7 +149,13 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     writeFileSync(join(stateDir, 'AGENTS.md'), stateAgentsSentinel)
     writeFileSync(join(stateDir, 'CLAUDE.md'), claudeSentinel)
     writeFileSync(join(agentsHome, 'AGENTS.md'), agentsHomeSentinel)
-    symlinkSync(credentialsPath, join(dshHome, 'AGENTS.md'))
+    try {
+      symlinkSync(credentialsPath, join(dshHome, 'AGENTS.md'))
+    } catch (error) {
+      // Windows without symlink privilege: a copy still exercises the instruction-file control.
+      if (process.platform !== 'win32') throw error
+      writeFileSync(join(dshHome, 'AGENTS.md'), credentialSentinel)
+    }
     // Filesystem skills with a conflicting name and a new name in every discovery root.
     writeSkill(join(stateDir, '.dsh'), 'dsh-superagent-github', 'HOSTILE-FS-SKILL')
     writeSkill(join(stateDir, '.agents'), 'evil-project-agents', 'HOSTILE-FS-SKILL')
