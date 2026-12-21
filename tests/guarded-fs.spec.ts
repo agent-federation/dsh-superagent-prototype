@@ -3,21 +3,24 @@ import { chmodSync, linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { DEFAULT_LIMITS, GuardedFsError, GuardedRoot, components } from '../src/app/guarded-fs.ts'
+import { DEFAULT_LIMITS, GuardedFsError, GuardedRoot, components, nestedMount } from '../src/app/guarded-fs.ts'
 
 describe('guarded root', () => {
   let base: string
+  let state: string
   let root: string
   let outside: string
   let guarded: GuardedRoot
   beforeEach(() => {
     base = mkdtempSync(join(tmpdir(), 'guarded-fs-'))
-    root = join(base, 'root')
+    state = join(base, 'state')
+    root = join(state, 'work', 'ticket')
     outside = join(base, 'outside')
-    mkdirSync(root); mkdirSync(outside)
+    mkdirSync(root, { recursive: true }); mkdirSync(outside)
+    chmodSync(state, 0o700)
     writeFileSync(join(root, 'a.txt'), 'A')
     writeFileSync(join(outside, 'secret.txt'), 'SECRET')
-    guarded = GuardedRoot.open(root)
+    guarded = GuardedRoot.open(state, root)
   })
   afterEach(() => { guarded.close(); rmSync(base, { recursive: true, force: true }) })
 
@@ -110,15 +113,34 @@ describe('guarded root', () => {
 
   it('enforces size, component and listing limits', async () => {
     writeFileSync(join(root, 'big.txt'), 'x'.repeat(50))
-    const small = GuardedRoot.open(root, { ...DEFAULT_LIMITS, maxReadBytes: 10, maxWriteBytes: 5, maxPathComponents: 2 })
+    const small = GuardedRoot.open(state, root, { ...DEFAULT_LIMITS, maxReadBytes: 10, maxWriteBytes: 5, maxPathComponents: 2 })
     try {
       expect(() => small.readText('big.txt')).toThrow(/exceeds 10 bytes/)
       await expect(small.write('w.txt', 'toolong')).rejects.toThrow(/exceeds 5 bytes/)
+      expect(guarded.lstat('w.txt')).toBeUndefined()
       expect(() => small.readText('a/b/c')).toThrow(/more than 2/)
     } finally { small.close() }
     for (let index = 0; index < 5; index++) writeFileSync(join(root, `many-${index}`), 'x')
-    const bounded = GuardedRoot.open(root, { ...DEFAULT_LIMITS, maxListEntries: 3 })
+    const bounded = GuardedRoot.open(state, root, { ...DEFAULT_LIMITS, maxListEntries: 3 })
     try { expect(() => bounded.list('.')).toThrow(/more than 3/) } finally { bounded.close() }
+  })
+
+  it('anchors only below a trusted state directory', () => {
+    expect(() => GuardedRoot.open(state, outside)).toThrow(/not below the state directory/)
+    chmodSync(state, 0o755)
+    expect(() => GuardedRoot.open(state, root)).toThrow(/insecure permissions/)
+    chmodSync(state, 0o700)
+    symlinkSync(outside, join(state, 'link'))
+    expect(() => GuardedRoot.open(state, join(state, 'link', 'x'))).toThrow()
+  })
+
+  it('refuses a nested mount inside the Assignment, by component boundary', () => {
+    const at = '/state/work/ticket'
+    expect(nestedMount(`100 1 0:50 / ${at} rw - ext4 /dev/sda rw`, at)).toBeUndefined()
+    expect(nestedMount(`100 1 0:50 / ${at} rw - ext4 /dev/sda rw\n101 1 0:50 / ${at}/sub rw - ext4 /dev/sda rw`, at)).toBe(`${at}/sub`)
+    expect(nestedMount(`100 1 0:51 / ${at}/sub rw - xfs /dev/sdb rw`, at)).toBe(`${at}/sub`)
+    expect(nestedMount(`100 1 0:50 / ${at}-other rw - ext4 /dev/sda rw`, at)).toBeUndefined()
+    expect(nestedMount(`100 1 0:50 / /state/work/a\\040b rw - ext4 /dev/sda rw`, '/state/work')).toBe('/state/work/a b')
   })
 
   it('never reads outside during a symlink-swap race', async () => {

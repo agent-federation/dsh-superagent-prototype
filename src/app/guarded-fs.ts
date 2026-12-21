@@ -7,10 +7,10 @@
  * unrestricted shell remains a separate authority path, and the version guard is bounded
  * to operations serialized by this backend.
  */
-import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, opendirSync, readSync,
-  renameSync, unlinkSync, writeSync, type BigIntStats } from 'node:fs'
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync,
+  readSync, renameSync, unlinkSync, writeSync, type BigIntStats } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import { isAbsolute } from 'node:path'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 
 /** Fixed refusal codes the adapter maps to FsError codes. */
 export type GuardedFsCode = 'outside' | 'traversal' | 'invalidPath' | 'notRegular' | 'tooLarge' | 'staleVersion' | 'ambiguousEdit'
@@ -21,12 +21,43 @@ export class GuardedFsError extends Error {
   constructor(readonly code: GuardedFsCode, message: string) { super(message) }
 }
 
+/**
+ * A publication that succeeded but whose follow-up metadata read failed. The target is
+ * already committed; callers must not treat this as a pre-commit failure or retry blindly.
+ */
+export class GuardedCommitError extends GuardedFsError {
+  readonly committed = true
+  constructor(message: string, readonly cause?: unknown) { super('io', message) }
+}
+
 /** Enforceable limits; elapsed time is deliberately not one of them. */
 export interface GuardedLimits {
   maxReadBytes: number
   maxWriteBytes: number
   maxPathComponents: number
   maxListEntries: number
+}
+
+/** One decoded `/proc/self/mountinfo` row. */
+export interface MountEntry { mountPoint: string; fsType: string; source: string }
+
+/** Parses mountinfo, decoding its octal escapes (`\040` space, `\011` tab, `\012` newline, `\134` backslash). */
+export function parseMountInfo(text: string): MountEntry[] {
+  const decode = (value: string): string => value.replace(/\\([0-7]{3})/g, (_, code: string) => String.fromCharCode(Number.parseInt(code, 8)))
+  return text.split('\n').filter(Boolean).flatMap(line => {
+    const [left, right] = line.split(' - ')
+    if (!left || !right) return []
+    const mountPoint = left.split(' ')[4]
+    const [fsType, source] = right.split(' ')
+    return mountPoint === undefined ? [] : [{ mountPoint: decode(mountPoint), fsType: fsType ?? '', source: decode(source ?? '') }]
+  })
+}
+
+/** The first mount point strictly inside `root`, or undefined. Comparison is by path components. */
+export function nestedMount(mountInfo: string, root: string): string | undefined {
+  const anchored = resolve(root)
+  return parseMountInfo(mountInfo).map(entry => resolve(entry.mountPoint))
+    .find(point => point !== anchored && point.startsWith(`${anchored}${sep}`))
 }
 
 export const DEFAULT_LIMITS: GuardedLimits = { maxReadBytes: 8 * 1024 * 1024, maxWriteBytes: 8 * 1024 * 1024, maxPathComponents: 256, maxListEntries: 10_000 }
@@ -69,14 +100,39 @@ export class GuardedRoot {
   private readonly locks = new Map<string, Promise<unknown>>()
   private closed = false
   private constructor(private readonly anchor: number, private readonly limits: GuardedLimits,
-    private readonly directory: string) {}
+    private readonly directory: string, private readonly device: bigint) {}
 
-  /** Opens `directory` as the anchor without following a final symlink. */
-  static open(directory: string, limits: GuardedLimits = DEFAULT_LIMITS): GuardedRoot {
-    const anchor = openSync(directory, DIRECTORY)
-    const info = fstatSync(anchor, { bigint: true })
-    if (!info.isDirectory()) { closeSync(anchor); throw new GuardedFsError('notRegular', `${directory} is not a directory`) }
-    return new GuardedRoot(anchor, limits, directory)
+  /**
+   * Opens `assignmentDirectory` as the anchor by walking from the host-owned
+   * `stateDirectory`: the state directory must be this user's private `0700` directory,
+   * the Assignment must lie below it, every component is opened `O_NOFOLLOW`, and a
+   * nested mount inside the Assignment is refused.
+   */
+  static open(stateDirectory: string, assignmentDirectory: string, limits: GuardedLimits = DEFAULT_LIMITS): GuardedRoot {
+    const state = resolve(stateDirectory), assignment = resolve(assignmentDirectory)
+    const below = relative(state, assignment)
+    if (below === '' || below === '..' || below.startsWith(`..${sep}`) || isAbsolute(below))
+      throw new GuardedFsError('outside', `Assignment ${assignment} is not below the state directory`)
+    let directory = openSync(state, DIRECTORY)
+    try {
+      const info = fstatSync(directory, { bigint: true })
+      if (!info.isDirectory()) throw new GuardedFsError('notRegular', `${state} is not a directory`)
+      if (typeof process.getuid === 'function' && Number(info.uid) !== process.getuid())
+        throw new GuardedFsError('outside', `${state} is not owned by this user`)
+      if ((Number(info.mode) & 0o077) !== 0) throw new GuardedFsError('outside', `${state} has insecure permissions`)
+      const nested = nestedMount(readFileSync('/proc/self/mountinfo', 'utf8'), assignment)
+      if (nested) throw new GuardedFsError('outside', `Nested mount inside the Assignment: ${nested}`)
+      for (const part of below.split(sep).filter(Boolean)) {
+        const next = openSync(`/proc/self/fd/${directory}/${part}`, DIRECTORY)
+        closeSync(directory)
+        directory = next
+      }
+      const anchor = directory
+      directory = -1
+      return new GuardedRoot(anchor, limits, assignment, fstatSync(anchor, { bigint: true }).dev)
+    } finally {
+      if (directory >= 0) closeSync(directory)
+    }
   }
 
   /** The anchored directory, for display only. */
@@ -109,6 +165,10 @@ export class GuardedRoot {
       if (parts.length === 0) return last(directory, '.')
       for (const part of parts.slice(0, -1)) {
         const next = this.at(directory, part, DIRECTORY)
+        if (fstatSync(next, { bigint: true }).dev !== this.device) {
+          closeSync(next)
+          throw new GuardedFsError('outside', `Mount boundary crossed at ${part}`)
+        }
         closeSync(directory)
         directory = next
       }
@@ -144,7 +204,11 @@ export class GuardedRoot {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
       throw error
     }
-    try { return fstatSync(fd, { bigint: true }) } finally { closeSync(fd) }
+    try {
+      const stats = fstatSync(fd, { bigint: true })
+      if (stats.dev !== this.device) throw new GuardedFsError('outside', 'Mount boundary crossed at the target')
+      return stats
+    } finally { closeSync(fd) }
   }
 
   /** Whether `path` is a valid in-root relative path (no symlink is resolved here). */
@@ -200,6 +264,10 @@ export class GuardedRoot {
           offset += read
         }
         if (offset !== buffer.length) throw new GuardedFsError('io', 'Short read')
+        // A writer that changed the file after the size was read would otherwise yield a
+        // silently truncated snapshot: compare the identity before returning it.
+        const after = fstatSync(fd, { bigint: true })
+        if (versionOf(after) !== versionOf(stats)) throw new GuardedFsError('io', 'The file changed during the read')
         return buffer
       } finally { closeSync(fd) }
     })
@@ -259,19 +327,29 @@ export class GuardedRoot {
         // Match DSH: preserve the rwx bits only, never setuid/setgid/sticky.
         if (existing) fchmodSync(tempFd, Number(existing.mode & 0o777n))
         closeSync(tempFd)
-        if (intent?.kind === 'createIfAbsent') {
-          linkSync(`/proc/self/fd/${parent}/${temporary}`, `/proc/self/fd/${parent}/${name}`)
-          unlinkSync(`/proc/self/fd/${parent}/${temporary}`)
-        } else {
-          renameSync(`/proc/self/fd/${parent}/${temporary}`, `/proc/self/fd/${parent}/${name}`)
-        }
       } catch (error) {
         try { closeSync(tempFd) } catch { /* already closed */ }
         try { unlinkSync(`/proc/self/fd/${parent}/${temporary}`) } catch { /* already gone */ }
         throw error
       }
-      const after = this.statAt(parent, name)
-      if (!after) throw new GuardedFsError('io', 'The written target disappeared')
+      // Publication is the commit point. A failure before it leaves the target untouched;
+      // after it, cleanup and metadata errors must not read as "nothing happened".
+      try {
+        if (intent?.kind === 'createIfAbsent') {
+          linkSync(`/proc/self/fd/${parent}/${temporary}`, `/proc/self/fd/${parent}/${name}`)
+          try { unlinkSync(`/proc/self/fd/${parent}/${temporary}`) } catch { /* committed; a leftover staging name is harmless */ }
+        } else {
+          renameSync(`/proc/self/fd/${parent}/${temporary}`, `/proc/self/fd/${parent}/${name}`)
+        }
+      } catch (error) {
+        try { unlinkSync(`/proc/self/fd/${parent}/${temporary}`) } catch { /* already gone */ }
+        throw error
+      }
+      let after: BigIntStats | undefined
+      try { after = this.statAt(parent, name) } catch (error) {
+        throw new GuardedCommitError(`Published ${name} but could not read it back`, error)
+      }
+      if (!after) throw new GuardedCommitError(`Published ${name} but it is no longer readable`)
       return { operation: existing ? 'update' as const : 'create' as const, version: versionOf(after) }
     }))
   }
@@ -296,6 +374,8 @@ export class GuardedRoot {
 
   /** Write without taking the lock again (the caller already holds it). */
   private async writeLocked(path: string, content: string, expected?: string): Promise<{ operation: 'create' | 'update'; version: string }> {
+    const data = Buffer.from(content, 'utf8')
+    if (data.length > this.limits.maxWriteBytes) throw new GuardedFsError('limit', `Write exceeds ${this.limits.maxWriteBytes} bytes`)
     return this.walk(path, (parent, name) => {
       const existing = this.statAt(parent, name)
       if (!existing?.isFile()) throw new GuardedFsError('notRegular', 'The edit target must be an existing regular file')
@@ -304,21 +384,27 @@ export class GuardedRoot {
       const temporary = temporaryName(name)
       const tempFd = this.at(parent, temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | O_NOFOLLOW, 0o600)
       try {
-        const data = Buffer.from(content, 'utf8')
-        if (data.length > this.limits.maxWriteBytes) throw new GuardedFsError('limit', `Write exceeds ${this.limits.maxWriteBytes} bytes`)
         let written = 0
         while (written < data.length) written += writeSync(tempFd, data, written, data.length - written)
         fsyncSync(tempFd)
         fchmodSync(tempFd, Number(existing.mode & 0o777n))
         closeSync(tempFd)
-        renameSync(`/proc/self/fd/${parent}/${temporary}`, `/proc/self/fd/${parent}/${name}`)
       } catch (error) {
         try { closeSync(tempFd) } catch { /* already closed */ }
         try { unlinkSync(`/proc/self/fd/${parent}/${temporary}`) } catch { /* already gone */ }
         throw error
       }
-      const after = this.statAt(parent, name)
-      return { operation: 'update' as const, version: versionOf(after!) }
+      try { renameSync(`/proc/self/fd/${parent}/${temporary}`, `/proc/self/fd/${parent}/${name}`) } catch (error) {
+        try { unlinkSync(`/proc/self/fd/${parent}/${temporary}`) } catch { /* already gone */ }
+        throw error
+      }
+      let after: BigIntStats | undefined
+      try { after = this.statAt(parent, name) } catch (error) {
+        throw new GuardedCommitError(`Published ${name} but could not read it back`, error)
+      }
+      if (!after) throw new GuardedCommitError(`Published ${name} but it is no longer readable`)
+      return { operation: 'update' as const, version: versionOf(after) }
     })
   }
+
 }
