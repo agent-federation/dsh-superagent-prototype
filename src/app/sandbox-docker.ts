@@ -447,7 +447,7 @@ export class DockerSandbox {
           return
         }
       }
-      this.options.ledger.drop(latest.id)
+      this.options.ledger.discard(latest.id)
       this.removeReleaseDirectory(latest.releaseDirectory)
       return
     }
@@ -525,7 +525,22 @@ export class DockerSandbox {
       const observation = await this.observe(record)
       const plan = reconcilePlan(record, observation, this.options.generationOf)
       switch (plan) {
-        case 'drop-record': this.options.ledger.drop(record.id); break
+        case 'drop-record': {
+          const latest = this.options.ledger.get(record.id)
+          if (!latest) break
+          // A confirmed-absent intent never had a container; any later record is retired
+          // through its removal states before it is dropped.
+          if (latest.state === 'intent') this.options.ledger.discard(latest.id)
+          else {
+            if (latest.state !== 'removed') {
+              const stopping = latest.state === 'stopping' ? latest : this.options.ledger.advance(latest.id, 'stopping')
+              if (stopping.state !== 'removed') this.options.ledger.advance(stopping.id, 'removed')
+            }
+            this.options.ledger.drop(latest.id)
+            this.removeReleaseDirectory(latest.releaseDirectory)
+          }
+          break
+        }
         case 'remove': await this.stop(record, 'reconciled after restart'); break
         case 'quarantine': {
           const latest = this.options.ledger.get(record.id)!

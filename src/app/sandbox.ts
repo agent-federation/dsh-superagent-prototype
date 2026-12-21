@@ -134,10 +134,21 @@ export class SandboxLedger {
   drop(id: string): void {
     this.store.atomic(() => {
       const record = this.get(id)
-      // An intent never recorded a container: it may be discarded once reconciliation confirmed
-      // nothing exists under its name. Any later state keeps its record until removed.
-      if (record && record.state !== 'removed' && !(record.state === 'intent' && record.containerId === undefined))
-        throw new SandboxStateError(`Sandbox ${id} is ${record.state}, not removed`)
+      if (record && record.state !== 'removed') throw new SandboxStateError(`Sandbox ${id} is ${record.state}, not removed`)
+      this.store.delete(KV.sandbox.record(id))
+    })
+  }
+  /**
+   * Discards an `intent` that never recorded a container. Call only after reconciliation
+   * confirmed, by the deterministic name, that no container exists: the ledger cannot
+   * check that proof itself.
+   */
+  discard(id: string): void {
+    this.store.atomic(() => {
+      const record = this.get(id)
+      if (!record) return
+      if (record.state !== 'intent' || record.containerId !== undefined)
+        throw new SandboxStateError(`Sandbox ${id} is ${record.state} with ${record.containerId ? 'a container' : 'no container'}, not a discardable intent`)
       this.store.delete(KV.sandbox.record(id))
     })
   }

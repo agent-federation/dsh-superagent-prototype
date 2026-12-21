@@ -49,9 +49,12 @@ describe('sandbox lifecycle records', () => {
   it('drops only a removed record', () => {
     const ledger = new SandboxLedger(new MemoryKV() as never)
     const record = ledger.begin(generation(), 'spec', 'nonce', 'name', '/tmp/dsh-release-test')
-    expect(() => ledger.drop(record.id)).not.toThrow()
+    expect(() => ledger.drop(record.id)).toThrow(SandboxStateError)
+    ledger.discard(record.id)
+    expect(ledger.get(record.id)).toBeUndefined()
     const created = ledger.begin(generation(), 'spec', 'nonce', 'name', '/tmp/dsh-release-test')
     ledger.advance(created.id, 'created')
+    expect(() => ledger.discard(created.id)).toThrow(SandboxStateError)
     expect(() => ledger.drop(created.id)).toThrow(SandboxStateError)
     ledger.advance(created.id, 'stopping')
     ledger.advance(created.id, 'removed')

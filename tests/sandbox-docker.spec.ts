@@ -331,4 +331,23 @@ describe('sandbox ambiguous outcomes', () => {
   })
 })
 
+  it('retires a confirmed-absent stale created record through its removal states', async () => {
+    const calls: string[][] = []
+    const runner = { run: async (argv: string[]) => {
+      calls.push(argv)
+      return argv[1] === 'inspect'
+        ? { code: 1, stdout: '', stderr: 'Error: No such object: name' }
+        : { code: 0, stdout: '', stderr: '' }
+    } }
+    const ledger = new SandboxLedger(new MemoryKV() as never)
+    const record = ledger.begin({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 }, 'spec', 'nonce', 'name', '/tmp/dsh-release-stale')
+    ledger.advance(record.id, 'created', { containerId: 'cid' })
+    const sandbox = new DockerSandbox({ ledger, runner, spec: { image: `worker@sha256:${'a'.repeat(64)}`,
+      assignmentDirectory: '/tmp', bootstrapPath: '/tmp/bootstrap', bootstrapDigest: 'b'.repeat(64),
+      releaseDirectory: '/tmp/releases', releaseTimeoutSeconds: 10 }, generationOf: () => 2 })
+    await sandbox.reconcile()
+    expect(ledger.list()).toEqual([])
+    expect(calls.some(argv => argv[1] === 'rm')).toBe(false)
+  })
+
 })
