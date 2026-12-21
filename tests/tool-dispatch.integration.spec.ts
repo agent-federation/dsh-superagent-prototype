@@ -27,13 +27,11 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import ToolsService from '@deepseek-ai/dsh-tools'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { readCapabilityDenial } from '../src/app/capability-denials.ts'
-import { Effects } from '../src/app/effects.ts'
-import { Prompts } from '../src/app/prompts.ts'
 import { ROUTER_PRESET, Sessions, WORKER_PRESET } from '../src/app/sessions.ts'
-import { Store } from '../src/app/store.ts'
-import type { Ticket } from '../src/core/index.ts'
-import { HealthBoard } from '../src/infra/health.ts'
+import type { Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
+import { testTicket } from './fixtures/ticket.ts'
+import { sessionsHost } from './helpers/session-persistence.ts'
 
 const FILE_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep'] as const
 /** `WORK_TOOLS` after O3, in order. */
@@ -112,46 +110,12 @@ describe('production ToolsService dispatch for Worker file tools (2c-2)', () => 
     // The shipped native root plugin installs `ctx.tools.setRoot(new NativeToolRegistry())`.
     await root.plugin(nativeRegistry)
 
-    const ticket: Ticket = {
-      id: TICKET_ID,
-      title: '2c-2 dispatch proof',
-      decisionId: 'decision-2c2',
-      mandate: {
-        strength: 'explicit',
-        policyVersion: 'policy-2c2',
-        basis: { via: 'addressed', addressed: 'mention' },
-        actor: { source: 'github', id: 'alice' },
-        scope: 'test',
-      },
-      channels: [],
-      assignments: [],
-      inputs: [],
-      undelivered: [],
-      createdAt: '2026-01-01T00:00:00.000Z',
-      updatedAt: '2026-01-01T00:00:00.000Z',
-      origin: { triggerId: 'trigger-2c2', triggerIds: ['trigger-2c2'] },
-      execution: { name: '2c2-dispatch', directory: ticketDir, assignment: 'prove dispatch' },
-    }
-    store = new Store(join(stateDir, 'orchestrator.sqlite'))
-    store.tickets.save(ticket)
-
-    const board = new HealthBoard()
-    const prompts = new Prompts(store, () => 1_000_000, () => undefined, () => false)
-    const effects = new Effects(store, board)
+    const host = sessionsHost(root, stateDir, MASTER_ID)
+    store = host.store
+    store.tickets.save(testTicket(TICKET_ID, ticketDir, '2c-2 dispatch proof'))
     agents = new Map()
     root.reflect.provide('agents', { get: (id: string) => agents.get(id) })
-    sessions = new Sessions({
-      context: root,
-      store,
-      prompts,
-      effects,
-      health: board.claim('models'),
-      masterId: MASTER_ID,
-      lifetime: new AbortController().signal,
-      closing: () => false,
-      environment: () => [],
-      tools: () => [],
-    })
+    sessions = new Sessions(host.host)
     sessions.install()
 
     const scopedCtx = async (key: object, parent?: object, inject: string[] = ['tools', 'systemPrompt', 'skills']): Promise<Context> => {
