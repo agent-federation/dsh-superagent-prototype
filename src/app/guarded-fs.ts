@@ -211,7 +211,18 @@ export class GuardedRoot {
   /** Opens one component relative to a held directory fd, refusing symlinks. */
   private at(directory: number, name: string, flags: number, mode?: number): number {
     if (name === '..') throw new GuardedFsError('traversal', 'Traversal refused')
-    return openSync(`/proc/self/fd/${directory}/${name}`, flags, mode)
+    const path = `/proc/self/fd/${directory}/${name}`
+    try { return openSync(path, flags, mode) } catch (error) {
+      // A symlink component surfaces as ELOOP or (with O_DIRECTORY) ENOTDIR: classify it
+      // as a containment refusal, not as a generic errno.
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ELOOP' || code === 'ENOTDIR') {
+        try {
+          if (lstatSync(path).isSymbolicLink()) throw new GuardedFsError('outside', `Symlink component refused: ${name}`)
+        } catch (inner) { if (inner instanceof GuardedFsError) throw inner }
+      }
+      throw error
+    }
   }
 
   /** Runs `last` against the parent fd of a validated path, closing every intermediate fd. */
@@ -294,6 +305,24 @@ export class GuardedRoot {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
         throw error
       }
+    })
+  }
+
+  /** The size of an existing regular file, read from an opened fd without reading the file. */
+  measure(path: string, maxBytes = this.limits.maxReadBytes): number | undefined {
+    return this.walk(path, (parent, name) => {
+      let fd: number
+      try { fd = this.at(parent, name, READ_FILE) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+        throw error
+      }
+      try {
+        const stats = fstatSync(fd, { bigint: true })
+        if (!stats.isFile()) throw new GuardedFsError('notRegular', 'Only regular files are readable')
+        if (stats.nlink > 1n) throw new GuardedFsError('outside', 'Hardlinked file refused')
+        if (stats.size > BigInt(maxBytes)) throw new GuardedFsError('tooLarge', `File exceeds ${maxBytes} bytes`)
+        return Number(stats.size)
+      } finally { closeSync(fd) }
     })
   }
 

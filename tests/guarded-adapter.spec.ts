@@ -1,10 +1,10 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { GuardedRoot, TrustedAnchor } from '../src/app/guarded-fs.ts'
-import { GUARDED_FS, GuardedFileSystem, assertAdapterFor, type GuardedAdapterIdentity } from '../src/app/guarded-adapter.ts'
+import { BufferBudget, GUARDED_FS, GuardedFileSystem, assertAdapterFor, type GuardedAdapterIdentity } from '../src/app/guarded-adapter.ts'
 
 const identity: GuardedAdapterIdentity = { anchorId: 'anchor-1', ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1, workerSessionId: 'worker-ticket-1' }
 
@@ -56,7 +56,7 @@ describe('guarded DSH adapter', () => {
     expect(updated.operation).toBe('update')
     await expect(adapter.writeText(target, 'N3', { kind: 'replaceIfVersion', version: before!.version }))
       .rejects.toMatchObject({ code: 'FS_STALE_VERSION' })
-    await expect(adapter.writeText(target, 'N4', { kind: 'createIfAbsent' })).rejects.toMatchObject({ code: 'FS_ALREADY_EXISTS' })
+    await expect(adapter.writeText(target, 'N4', { kind: 'createIfAbsent' })).rejects.toMatchObject({ code: 'FS_NOT_OBSERVED' })
   })
 
   it('refuses to resolve a symlink, and refuses lstat as outside the v1 surface', async () => {
@@ -65,9 +65,48 @@ describe('guarded DSH adapter', () => {
     await expect(adapter.lstat('link')).rejects.toMatchObject({ code: 'FS_IO_ERROR' })
   })
 
-  it('resolves the Assignment root through "." and "./."', async () => {
+  it('resolves the Assignment root through ".", "./." and "./"', async () => {
     expect((await adapter.resolve('.')).displayPath).toBe(root)
     expect((await adapter.resolve('./.')).displayPath).toBe(root)
+    expect((await adapter.resolve('./')).displayPath).toBe(root)
+  })
+
+  it('maps raw errno failures to typed FsError codes', async () => {
+    await expect(adapter.resolve('missingdir/x.txt')).rejects.toMatchObject({ code: 'FS_NOT_FOUND' })
+    await expect(adapter.resolve('a.txt/x')).rejects.toMatchObject({ code: 'FS_NOT_FOUND' })
+    symlinkSync('/etc', join(root, 'link'))
+    await expect(adapter.resolve('link/passwd')).rejects.toMatchObject({ code: 'FS_PERMISSION_DENIED' })
+    await expect(adapter.readText(await adapter.resolve('missing.txt'))).rejects.toMatchObject({ code: 'FS_NOT_FOUND' })
+  })
+
+  it('applies DSH text rules to reads and edits, keeping CRLF', async () => {
+    writeFileSync(join(root, 'binary.bin'), Buffer.from([0, 1, 0xff, 0xfe, 0x41]))
+    await expect(adapter.readText(await adapter.resolve('binary.bin'))).rejects.toMatchObject({ code: 'FS_NOT_TEXT' })
+    writeFileSync(join(root, 'crlf.txt'), 'line1\r\nline2\r\n')
+    const edited = await adapter.editText(await adapter.resolve('crlf.txt'), { oldString: 'line1\nline2', newString: 'line1\nchanged', replaceAll: false })
+    expect(edited).toMatchObject({ before: 'line1\nline2\n', after: 'line1\nchanged\n' })
+    expect(readFileSync(join(root, 'crlf.txt'), 'utf8')).toBe('line1\r\nchanged\r\n')
+  })
+
+  it('honors an aborted signal', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    const target = await adapter.resolve('a.txt')
+    await expect(adapter.readText(target, controller.signal)).rejects.toMatchObject({ code: 'FS_ABORTED' })
+    await expect(adapter.writeText(target, 'X', undefined, controller.signal)).rejects.toMatchObject({ code: 'FS_ABORTED' })
+  })
+
+  it('treats an omitted write intent as unconditional under concurrency', async () => {
+    const target = await adapter.resolve('a.txt')
+    const results = await Promise.allSettled([adapter.writeText(target, 'one'), adapter.writeText(target, 'two')])
+    expect(results.map(result => result.status)).toEqual(['fulfilled', 'fulfilled'])
+  })
+
+  it('returns a null basis instead of failing on an oversized existing file', async () => {
+    writeFileSync(join(root, 'big.txt'), 'x'.repeat(8 * 1024 * 1024 + 1))
+    const outcome = await adapter.writeText(await adapter.resolve('big.txt'), 'small')
+    expect(outcome.before).toBeNull()
+    expect(await adapter.readText(await adapter.resolve('big.txt'))).toBe('small')
   })
 
   it('refuses the methods outside the v1 surface', async () => {
@@ -112,6 +151,24 @@ describe('guarded DSH adapter', () => {
     while (!(await iterator.next()).done) { /* drain */ }
     await secondRun
     expect(secondDone).toBe(true)
+  })
+
+  it('validates the budget and refuses impossible requests instead of deadlocking', async () => {
+    expect(() => new BufferBudget(0, 1)).toThrow(/positive integer/)
+    expect(() => new BufferBudget(10, 0)).toThrow(/positive integer/)
+    const budget = new BufferBudget(4, 1)
+    await expect(budget.reserve(8)).rejects.toMatchObject({ code: 'FS_TOO_LARGE' })
+  })
+
+  it('wakes every fitting waiter on release', async () => {
+    const budget = new BufferBudget(10, 4)
+    const holder = await budget.reserve(8)
+    const second = budget.reserve(4), third = budget.reserve(4)
+    holder()
+    const [releaseSecond, releaseThird] = await Promise.all([second, third])
+    expect(budget.inUse).toBe(8)
+    releaseSecond(); releaseThird()
+    expect(budget.inUse).toBe(0)
   })
 
   it('binds an immutable identity and a non-writable brand', () => {
