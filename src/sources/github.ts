@@ -21,6 +21,7 @@ export { commentTrigger, type GithubComment } from './github-trigger.ts'
 /** A notification of the agent account; `subject.url` is the API address of its Issue or PR. */
 const NotificationSchema = z.looseObject({
   repository: z.looseObject({ full_name: z.string() }), subject: z.looseObject({ url: z.string().nullish() }),
+  updated_at: z.string().nullish(),
 })
 
 const GithubConfigSchema = GithubAccountsSchema.extend({ pollSeconds: z.number().int().min(60).max(3600).default(60),
@@ -520,18 +521,34 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
 /** How far back a fresh notification cursor reaches: requests made shortly before the Source went live are still read,
  * so the onboarding smoke and restart gaps need no rewind (ownima-workspace#16). */
 const BOOT_CATCH_UP_MS = 60 * 60_000
+/** How far before a notification's `updated_at` its Issue or PR is read: GitHub can stamp a notification a few seconds
+ * after the comment it announces, so a read window starting at the cursor can land in between and skip that comment. */
+const NOTIFICATION_LAG_MS = 60_000
+/** Longest distance a notification lookback can step an already-advanced read window back, so an old notification
+ * cannot replay a Thread's history. */
+const NOTIFICATION_LOOKBACK_MS = 60 * 60_000
 /** Resolves the effective notification cursor: the stored one, clamped to the migration watermark (a rewind below the
  * upgrade cannot re-read references in their legacy identity), or a bounded catch-up seed on a fresh or invalid cursor.
  * The window is measured from the round's own start, so the catch-up stays deterministic within the round's timeline.
  * Every database at the current schema carries a valid watermark — a fresh one at creation, a migrated one at the
  * migration — so a missing or malformed watermark is corruption and fails the round loudly. */
-function notificationSince(state: StoreLike, round: Round): string {
+function notificationSince(state: StoreLike, round: Round): { since: string; floor: number } {
   const floor = parseInstant(state.get(KV.migration.watermark))
   if (floor === undefined)
     throw new Error('The migration watermark is missing or unreadable; the notification cursor cannot be resolved safely')
   const stored = parseInstant(state.get(KV.github.since))
   const candidate = stored ?? Math.max(Date.parse(round.started) - BOOT_CATCH_UP_MS, floor)
-  return new Date(Math.max(candidate, floor)).toISOString()
+  return { since: new Date(Math.max(candidate, floor)).toISOString(), floor }
+}
+/** Resolves the read window of one notified Issue or PR from its base cursor: steps back to at most
+ * `NOTIFICATION_LAG_MS` before the notification's own `updated_at`, bounded by `NOTIFICATION_LOOKBACK_MS` and the
+ * migration watermark. Without a readable `updated_at` the base cursor is kept. */
+function notificationReadSince(base: string, updatedAt: string | null | undefined, floor: number): string {
+  const notificationAt = parseInstant(updatedAt ?? undefined)
+  const baseAt = Date.parse(base)
+  if (notificationAt === undefined || !Number.isFinite(baseAt)) return base
+  const lookback = Math.max(notificationAt - NOTIFICATION_LAG_MS, baseAt - NOTIFICATION_LOOKBACK_MS, floor)
+  return new Date(Math.min(baseAt, lookback)).toISOString()
 }
 /** The store shape the cursor resolution reads; the SourceContext state and tests provide it. */
 interface StoreLike {
@@ -541,7 +558,7 @@ interface StoreLike {
 async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ count: number; interval: number }> {
   const { state } = ctx
   const commands = ctx.commands.withSignal(round.signal)
-  const since = notificationSince(state, round)
+  const { since, floor } = notificationSince(state, round)
   const config = ctx.config<GithubConfig>(SOURCE) ?? GithubConfigSchema.parse({})
   const { repository, organization } = ctx.deployment
   // The repository filter only narrows notification admission in organization mode; followed threads stay watched
@@ -563,6 +580,8 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
   const retries = { ...state.get(KV.github.retries) }
   // Failed items from the previous round run first, followed by newly notified items in chronological order; each is read once.
   // Retry-map keys and cursors are repository-qualified refs (`owner/name#n`), so each read names its repository.
+  // A read window follows the notification's own `updated_at` (bounded lookback) rather than only the global cursor, so a
+  // notification stamped after the comment it announces still reaches that comment.
   const items = new Map(Object.entries(retries))
   // Drop retries whose repository the filter no longer admits, so changing the filter takes effect without a restart.
   for (const ref of items.keys()) {
@@ -576,7 +595,8 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
     if (!address || address.discussion) continue
     const ref = githubRefId(repo, address.number)
     if (items.has(ref)) continue
-    items.set(ref, { since: [state.get(KV.github.cursor(ref)) ?? since, since].sort((a, b) => a.localeCompare(b)).at(-1)!, pr: address.pr })
+    const base = [state.get(KV.github.cursor(ref)) ?? since, since].sort((a, b) => a.localeCompare(b)).at(-1)!
+    items.set(ref, { since: notificationReadSince(base, notification.updated_at, floor), pr: address.pr })
   }
   await bounded([...items], POLL_CONCURRENCY, () => stopped(ctx, round), async ([ref, item]) => {
     round.read.add(ref)
