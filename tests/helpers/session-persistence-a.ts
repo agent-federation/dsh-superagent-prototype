@@ -10,9 +10,9 @@
  */
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { buildSessionHeader, type SessionId } from '@deepseek-ai/dsh-session'
-import { createStoredSession, openPersistenceStack, sessionsHost, testAgent, type StoredSession } from './session-persistence.ts'
-import { WORKER_PRESET, Sessions } from '../../src/app/sessions.ts'
 import { testTicket } from '../fixtures/ticket.ts'
+import { WORKER_PRESET } from '../../src/app/sessions.ts'
+import { createStoredSession, openPersistenceStack, openSessionsWriter } from './session-persistence.ts'
 
 const required = (name: string): string => {
   const value = process.env[name]
@@ -33,37 +33,10 @@ for (const directory of [root, stateDir, ticketDir, outsideDir]) mkdirSync(direc
 
 const stack = await openPersistenceStack(root)
 const { ctx } = stack
-const { host, store, close: closeStore } = sessionsHost(ctx, stateDir, masterId)
+const writer = await openSessionsWriter(ctx, { stateDir, masterId, ticket: testTicket(ticketId, ticketDir, 'O3 persistence proof') })
 
-store.tickets.save(testTicket(ticketId, ticketDir, 'O3 persistence proof'))
-
-const agents = new Map<string, ReturnType<typeof testAgent>>()
-const stored: StoredSession[] = []
-const controller = {
-  resolveAgent: async (id: string) => agents.has(id) ? { agent: agents.get(id)!.agent } : { error: { code: 'session/not-found' } },
-  create: async ({ sessionId, workspaceId, agentPreset }: { sessionId: string; workspaceId: string; agentPreset?: string }) => {
-    if (agents.has(sessionId)) return
-    // Same construction the production controller uses for a top-level Session: canonical header
-    // from the requested cwd and preset, then the real persistence write handle.
-    const header = buildSessionHeader(sessionId as SessionId, {
-      cwd: workspaceId,
-      ...(agentPreset === undefined ? {} : { agentPreset }),
-      isSeeded: false,
-    })
-    const created = await createStoredSession(ctx, header)
-    stored.push(created)
-    agents.set(sessionId, testAgent(sessionId, created.session))
-  },
-  rename: async () => {},
-}
-ctx.reflect.provide('sessionController', controller)
-ctx.reflect.provide('workspaceRegistry', { create: async (cwd: string) => ({ id: cwd }) })
-ctx.reflect.provide('permissionPresets', { set: () => {} })
-ctx.reflect.provide('agents', { get: (id: string) => agents.get(id)?.agent })
-
-const sessions = new Sessions(host)
-await sessions.ensure(masterId, stateDir, 'dsh-superagent orchestrator', 'orchestrator')
-await sessions.ensure(workerId, ticketDir, 'O3 persistence proof', 'worker')
+await writer.sessions.ensure(masterId, stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+await writer.sessions.ensure(workerId, ticketDir, 'O3 persistence proof', 'worker')
 
 // Auxiliary Sessions for the recovery classification: an ordinary root, a Session carrying
 // the router preset under a non-main id, and a router-preset child of the ordinary root.
@@ -74,12 +47,11 @@ const routerRoot = await createStoredSession(ctx, buildSessionHeader('router-sha
 const midRouter = await createStoredSession(ctx, buildSessionHeader('mid-router-root' as SessionId, {
   cwd: outsideDir, parentSession: 'plain-root' as SessionId, isSeeded: false, agentPreset: 'dsh-superagent-router',
 }))
-stored.push(plain, routerRoot, midRouter)
+writer.stored.push(plain, routerRoot, midRouter)
 const sessionIds = [masterId, workerId, 'plain-root', 'router-shaped-root', 'mid-router-root']
 
 // The service-wide durability barrier, then each real handle's close.
-await ctx.sessionPersistence.flush()
-for (const item of stored) await item.close()
+await writer.close()
 
 // Write ownership was released before the process exits: each Session can be opened
 // for writing again in this still-running process and closed cleanly.
@@ -88,7 +60,7 @@ for (const id of sessionIds) {
   await probe.close()
 }
 
-closeStore()
+writer.closeStore()
 await stack.dispose()
 // Cordis disposal removed the persistence services this process mounted.
 const disposed = ctx.get('sessionPersistence') === undefined && ctx.get('sessionData') === undefined
