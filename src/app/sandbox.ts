@@ -48,6 +48,8 @@ export interface SandboxRecord {
   nonce: string
   /** Deterministic container name derived from the id. */
   name: string
+  /** This record's own release FIFO directory, so concurrent sandboxes never share one. */
+  releaseDirectory: string
   /** Digest of the spec the container was created from. */
   specDigest: string
   containerId?: string
@@ -87,14 +89,14 @@ export class SandboxLedger {
   /** The record of one generation, if it exists. */
   of(generation: SandboxGeneration): SandboxRecord | undefined { return this.get(sandboxId(generation)) }
   /** Writes an `intent` record before any container exists. */
-  begin(generation: SandboxGeneration, specDigest: string, nonce: string, name: string,
+  begin(generation: SandboxGeneration, specDigest: string, nonce: string, name: string, releaseDirectory: string,
     fence?: (generation: SandboxGeneration) => boolean): SandboxRecord {
     return this.store.atomic(() => {
       if (fence && !fence(generation)) throw new SandboxStateError(`Assignment generation ${generation.generation} of ${generation.ticketId} is no longer current`)
       const id = sandboxId(generation)
       const existing = this.get(id)
       if (existing && existing.state !== 'removed') throw new SandboxStateError(`Sandbox ${id} already exists in state ${existing.state}`)
-      const record: SandboxRecord = { id, generation, state: 'intent', nonce, name, specDigest, revision: 0, at: this.now() }
+      const record: SandboxRecord = { id, generation, state: 'intent', nonce, name, releaseDirectory, specDigest, revision: 0, at: this.now() }
       this.store.set(KV.sandbox.record(id), record)
       return record
     })

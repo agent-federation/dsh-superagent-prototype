@@ -269,8 +269,8 @@ const LABEL = 'dsh-superagent.sandbox'
 /** Rootless Docker implementation of the sandbox lifecycle. */
 export class DockerSandbox {
   private readonly nonce: () => string
-  /** Host-held write ends of release FIFOs, by record id. Closing one delivers EOF to the bootstrap. */
-  private readonly releases = new Map<string, number>()
+  /** Host-held write ends of release FIFOs and their directories, by record id. Closing one delivers EOF. */
+  private readonly releases = new Map<string, { fd: number; directory: string }>()
   constructor(private readonly options: DockerSandboxOptions) { this.nonce = options.nonce ?? (() => randomBytes(16).toString('hex')) }
 
   private async docker(argv: string[], timeoutMs = 60_000): Promise<CommandResult> { return this.options.runner.run(['docker', ...argv], { timeoutMs }) }
@@ -308,9 +308,13 @@ export class DockerSandbox {
     const name = sandboxName(id)
     const nonce = this.nonce()
     const specDigest = sha256(JSON.stringify(this.options.spec))
-    let record = this.options.ledger.begin(generation, specDigest, nonce, name, candidate => this.fenceRecord(candidate))
-    mkdirSync(this.options.spec.releaseDirectory, { recursive: true, mode: 0o700 })
-    const fifo = join(this.options.spec.releaseDirectory, 'release')
+    // One release directory per record: concurrent Assignments never share a FIFO, and a
+    // teardown removes only its own.
+    const releaseDirectory = join(this.options.spec.releaseDirectory, id)
+    let record = this.options.ledger.begin(generation, specDigest, nonce, name, releaseDirectory,
+      candidate => this.fenceRecord(candidate))
+    mkdirSync(releaseDirectory, { recursive: true, mode: 0o700 })
+    const fifo = join(releaseDirectory, 'release')
     if (!existsSync(fifo)) {
       // A fixed executable path, not a PATH lookup that a writable directory could shadow.
       if (!MKFIFO) throw new SandboxStateError('mkfifo is not available at a fixed path')
@@ -319,7 +323,7 @@ export class DockerSandbox {
     // Opened before the container starts: the bootstrap's open() succeeds, and host death
     // closes the last writer so its read() sees EOF. O_RDWR never blocks on a FIFO.
     const releaseFd = openSync(fifo, constants.O_RDWR | constants.O_NONBLOCK)
-    this.releases.set(record.id, releaseFd)
+    this.releases.set(record.id, { fd: releaseFd, directory: releaseDirectory })
     const assignment = this.options.spec.assignmentDirectory
     const args = ['run', '--detach', '--name', name,
       '--label', `${LABEL}=1`, '--label', `${LABEL}.ticket=${generation.ticketId}`,
@@ -330,7 +334,7 @@ export class DockerSandbox {
       '--read-only', '--tmpfs', '/tmp', '--pids-limit', String(SANDBOX_LIMITS.pids), '--memory', String(SANDBOX_LIMITS.memoryBytes),
       '--cpus', String(SANDBOX_LIMITS.nanoCpus / 1_000_000_000),
       '--mount', `type=bind,source=${assignment},target=${assignment}`,
-      '--mount', `type=bind,source=${this.options.spec.releaseDirectory},target=/run/dsh-release,readonly`,
+      '--mount', `type=bind,source=${releaseDirectory},target=/run/dsh-release,readonly`,
       '--mount', `type=bind,source=${this.options.spec.bootstrapPath},target=/run/dsh-bootstrap/bootstrap,readonly`,
       '--entrypoint', '/run/dsh-bootstrap/bootstrap', this.options.spec.image,
       '/run/dsh-release/release', generation.ticketId, generation.assignmentId, String(generation.generation), nonce,
@@ -387,6 +391,7 @@ export class DockerSandbox {
     const image = await this.docker(['image', 'inspect', this.options.spec.image, '--format', '{{.Id}}'])
     const imageId = image.stdout.trim()
     if (image.code !== 0 || !imageId) throw new SandboxStateError(`Cannot resolve the pinned image ${this.options.spec.image}: ${image.stderr.trim()}`)
+    if (!inspect.State.Running || inspect.State.Pid <= 0) throw new SandboxStateError('Sandbox attestation failed: init process is not running')
     const pid = inspect.State.Pid
     const assignmentFd = openDirectory(this.options.spec.assignmentDirectory)
     try {
@@ -406,7 +411,7 @@ export class DockerSandbox {
           String(this.options.spec.releaseTimeoutSeconds)],
         labels: { [`${LABEL}.ticket`]: record.generation.ticketId, [`${LABEL}.assignment`]: record.generation.assignmentId,
           [`${LABEL}.generation`]: String(record.generation.generation), [`${LABEL}.nonce`]: record.nonce },
-        assignmentDirectory: this.options.spec.assignmentDirectory, releaseDirectory: this.options.spec.releaseDirectory,
+        assignmentDirectory: this.options.spec.assignmentDirectory, releaseDirectory: record.releaseDirectory,
         bootstrapPath: this.options.spec.bootstrapPath, bootstrapDigest: this.options.spec.bootstrapDigest,
         ...this.options.spec.containerUser ? { user: this.options.spec.containerUser } : {} } })
       if (refusal) throw new SandboxStateError(refusal)
@@ -416,10 +421,10 @@ export class DockerSandbox {
 
   /** Closes a held release write end, which the bootstrap reads as EOF. */
   private closeRelease(id: string): void {
-    const fd = this.releases.get(id)
-    if (fd === undefined) return
+    const held = this.releases.get(id)
+    if (held === undefined) return
     this.releases.delete(id)
-    try { closeSync(fd) } catch { /* already closed */ }
+    try { closeSync(held.fd) } catch { /* already closed */ }
   }
 
   /** Stops and removes a record's container, then records `removed`. Idempotent. */
@@ -429,11 +434,11 @@ export class DockerSandbox {
     if (!latest) return
     if (latest.state === 'released' || latest.state === 'attested' || latest.state === 'created' || latest.state === 'failed')
       latest = this.options.ledger.advance(latest.id, 'stopping', { detail: reason })
-    if (latest.state === 'intent') { this.options.ledger.drop(latest.id); this.removeReleaseDirectory(); return }
+    if (latest.state === 'intent') { this.options.ledger.drop(latest.id); this.removeReleaseDirectory(latest.releaseDirectory); return }
     // Quarantine is terminal for automatic cleanup: only an explicit operator resolution
     // may remove the container (resolveQuarantine). The host-side release directory is no
     // longer needed by a paused container and is removed here.
-    if (latest.state === 'quarantined') { this.removeReleaseDirectory(); return }
+    if (latest.state === 'quarantined') { this.removeReleaseDirectory(latest.releaseDirectory); return }
     if (latest.state !== 'stopping') return
     await this.finishRemoval(latest)
   }
@@ -447,11 +452,11 @@ export class DockerSandbox {
     }
     this.options.ledger.advance(record.id, 'removed')
     this.options.ledger.drop(record.id)
-    this.removeReleaseDirectory()
+    this.removeReleaseDirectory(record.releaseDirectory)
   }
-  /** Removes the host-owned FIFO directory once no record uses it. */
-  private removeReleaseDirectory(): void {
-    try { rmSync(this.options.spec.releaseDirectory, { recursive: true, force: true }) } catch { /* best effort */ }
+  /** Removes one record's host-owned FIFO directory. */
+  private removeReleaseDirectory(directory: string): void {
+    try { rmSync(directory, { recursive: true, force: true }) } catch { /* best effort */ }
   }
 
   /**
@@ -461,7 +466,7 @@ export class DockerSandbox {
   async resolveQuarantine(id: string, action: 'remove' | 'keep', note = ''): Promise<void> {
     const record = this.options.ledger.get(id)
     if (!record || record.state !== 'quarantined') throw new SandboxStateError(`Sandbox ${id} is not quarantined`)
-    if (action === 'keep') { this.options.ledger.patch(id, { detail: note || 'Kept by an operator' }); this.removeReleaseDirectory(); return }
+    if (action === 'keep') { const kept = this.options.ledger.patch(id, { detail: note || 'Kept by an operator' }); this.removeReleaseDirectory(kept.releaseDirectory); return }
     // Record the operator's decision first: a crash before or after the removal is then
     // completed by reconciliation, and the container is never removed without a record.
     const stopping = this.options.ledger.advance(id, 'stopping', { detail: note || 'Removal approved by an operator' })

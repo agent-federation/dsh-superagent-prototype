@@ -158,7 +158,7 @@ describe('sandbox backend decisions', () => {
     } }
     const ledger = new SandboxLedger(new MemoryKV() as never)
     const generation = { ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 }
-    const record = ledger.begin(generation, 'spec', 'nonce', 'name')
+    const record = ledger.begin(generation, 'spec', 'nonce', 'name', '/tmp/dsh-release-test')
     ledger.advance(record.id, 'created', { containerId: 'cid' })
     const quarantined = ledger.advance(record.id, 'quarantined', { detail: 'ambiguous' })
     const sandbox = new DockerSandbox({ ledger, runner,
@@ -212,7 +212,7 @@ describe('sandbox backend decisions', () => {
     } }
     const ledger = new SandboxLedger(new MemoryKV() as never)
     const generation = { ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 }
-    const record = ledger.begin(generation, 'spec', 'nonce', 'name')
+    const record = ledger.begin(generation, 'spec', 'nonce', 'name', '/tmp/dsh-release-test')
     const sandbox = new DockerSandbox({ ledger, runner, spec: { image: `worker@sha256:${'a'.repeat(64)}`,
       assignmentDirectory: '/tmp', bootstrapPath: '/tmp/bootstrap', bootstrapDigest: 'b'.repeat(64),
       releaseDirectory: '/tmp/sandbox-release', releaseTimeoutSeconds: 10 }, generationOf: () => 1 })
@@ -231,7 +231,7 @@ describe('sandbox backend decisions', () => {
     } }
     const ledger = new SandboxLedger(new MemoryKV() as never)
     const generation = { ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 }
-    const record = ledger.begin(generation, 'spec', 'nonce', 'name')
+    const record = ledger.begin(generation, 'spec', 'nonce', 'name', '/tmp/dsh-release-test')
     ledger.advance(record.id, 'created', { containerId: 'cid' })
     ledger.advance(record.id, 'quarantined', { detail: 'x' })
     const sandbox = new DockerSandbox({ ledger, runner, spec: { image: `worker@sha256:${'a'.repeat(64)}`,

@@ -22,7 +22,7 @@ describe('sandbox lifecycle records', () => {
   it('derives a stable id and name, and starts at intent', () => {
     const store = new MemoryKV()
     const ledger = new SandboxLedger(store as never, () => '2026-12-21T00:00:00.000Z')
-    const record = ledger.begin(generation(), 'spec-digest', 'nonce', sandboxName(sandboxId(generation())))
+    const record = ledger.begin(generation(), 'spec-digest', 'nonce', sandboxName(sandboxId(generation())), '/tmp/dsh-release-test')
     expect(record).toMatchObject({ id: sandboxId(generation()), state: 'intent', generation: generation() })
     expect(ledger.of(generation())).toEqual(record)
     expect(ledger.list()).toHaveLength(1)
@@ -31,13 +31,13 @@ describe('sandbox lifecycle records', () => {
 
   it('refuses a second begin for a live record', () => {
     const ledger = new SandboxLedger(new MemoryKV() as never)
-    ledger.begin(generation(), 'spec', 'nonce', 'name')
-    expect(() => ledger.begin(generation(), 'spec', 'nonce', 'name')).toThrow(SandboxStateError)
+    ledger.begin(generation(), 'spec', 'nonce', 'name', '/tmp/dsh-release-test')
+    expect(() => ledger.begin(generation(), 'spec', 'nonce', 'name', '/tmp/dsh-release-test')).toThrow(SandboxStateError)
   })
 
   it('advances only along legal transitions', () => {
     const ledger = new SandboxLedger(new MemoryKV() as never)
-    const record = ledger.begin(generation(), 'spec', 'nonce', 'name')
+    const record = ledger.begin(generation(), 'spec', 'nonce', 'name', '/tmp/dsh-release-test')
     expect(() => ledger.advance(record.id, 'released')).toThrow(SandboxStateError)
     ledger.advance(record.id, 'created', { containerId: 'abc' })
     ledger.advance(record.id, 'attested', { attestationDigest: 'digest' })
@@ -48,7 +48,7 @@ describe('sandbox lifecycle records', () => {
 
   it('drops only a removed record', () => {
     const ledger = new SandboxLedger(new MemoryKV() as never)
-    const record = ledger.begin(generation(), 'spec', 'nonce', 'name')
+    const record = ledger.begin(generation(), 'spec', 'nonce', 'name', '/tmp/dsh-release-test')
     expect(() => ledger.drop(record.id)).toThrow(SandboxStateError)
     ledger.advance(record.id, 'created')
     ledger.advance(record.id, 'stopping')
@@ -59,8 +59,8 @@ describe('sandbox lifecycle records', () => {
 
   it('serializes concurrent transitions with a revision check', () => {
     const ledger = new SandboxLedger(new MemoryKV() as never)
-    const first = ledger.begin(generation(), 'spec', 'nonce', 'name')
-    expect(() => ledger.begin(generation(), 'spec', 'other', 'name')).toThrow(SandboxStateError)
+    const first = ledger.begin(generation(), 'spec', 'nonce', 'name', '/tmp/dsh-release-test')
+    expect(() => ledger.begin(generation(), 'spec', 'other', 'name', '/tmp/dsh-release-test')).toThrow(SandboxStateError)
     expect(ledger.list()).toHaveLength(1)
     const created = ledger.advance(first.id, 'created', {}, { revision: first.revision })
     expect(() => ledger.advance(first.id, 'attested', {}, { revision: first.revision })).toThrow(/changed/)
@@ -69,7 +69,7 @@ describe('sandbox lifecycle records', () => {
 
   it('patches without a transition and refuses a failed fence', () => {
     const ledger = new SandboxLedger(new MemoryKV() as never)
-    const record = ledger.begin(generation(), 'spec', 'nonce', 'name')
+    const record = ledger.begin(generation(), 'spec', 'nonce', 'name', '/tmp/dsh-release-test')
     const patched = ledger.patch(record.id, { detail: 'note' })
     expect(patched).toMatchObject({ state: 'intent', detail: 'note', revision: record.revision + 1 })
     expect(() => ledger.patch(record.id, { detail: 'again' }, { fence: () => false })).toThrow(/no longer current/)
@@ -77,7 +77,7 @@ describe('sandbox lifecycle records', () => {
 
   it('fences by generation', () => {
     const ledger = new SandboxLedger(new MemoryKV() as never)
-    const record = ledger.begin(generation(2), 'spec', 'nonce', 'name')
+    const record = ledger.begin(generation(2), 'spec', 'nonce', 'name', '/tmp/dsh-release-test')
     expect(current(record, () => 2)).toBe(true)
     expect(current(record, () => 3)).toBe(false)
     expect(current(record, () => undefined)).toBe(false)
@@ -87,7 +87,7 @@ describe('sandbox lifecycle records', () => {
 describe('sandbox reconciliation', () => {
   const record = (state: Parameters<SandboxLedger['advance']>[1]) => {
     const ledger = new SandboxLedger(new MemoryKV() as never)
-    const started = ledger.begin(generation(), 'spec', 'nonce', 'name')
+    const started = ledger.begin(generation(), 'spec', 'nonce', 'name', '/tmp/dsh-release-test')
     const path: Record<string, string[]> = {
       intent: [],
       created: ['created'],
