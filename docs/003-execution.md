@@ -26,7 +26,7 @@ Each Ticket gets an Executor Session named `worker-<ticket id>` and a directory 
 
 Executor Sessions run commands without approval as the operator's OS user. Their `dsh-superagent-worker` preset contains the tools needed for work and moves foreground shell commands to background jobs after 5 seconds. This lets a worker receive new messages at the next step instead of waiting for a long command to finish.
 
-The main Session uses `dsh-superagent-router`, with the same 5-second shell and job-wait limits and a smaller tool set for routing. Sessions retain the preset selected at creation. Worker subagents use DeepSeek Harness's `standard` preset.
+The main Session uses `dsh-superagent-router`: no shell, filesystem, job, agent-instructions or filesystem skill discovery tools. It runs the application `orchestrator_*` tools and can load only runtime-registered `dsh-superagent-*` skills, so it has no local shell or file inspection. Sessions retain the preset selected at creation. Worker subagents use DeepSeek Harness's `standard` preset.
 
 ### What bounds a Worker's in-process tools
 
@@ -35,6 +35,8 @@ The Worker preset mounts no filesystem tools, and `WORK_TOOLS` excludes `read`, 
 Subagent lineage is classified as a Worker descendant, a positively proven independent root, unresolved, or depth-exceeded. Unresolved and depth-exceeded agents are never left unrestricted: they get a capped guard for a Ticket workspace when one is visible, and no tools otherwise. A chain that exceeds the walk bound is denied.
 
 The guard is a policy check in trusted code, not an OS boundary. It does not confine the shell, and until the execution sandbox lands the Worker's shell still runs with the host's authority. The deployment model states this limit; the guard is not described as isolation. Skill discovery keeps reading its host-configured roots, a bounded residual recorded in #35.
+
+The main Session has a separate tool-surface boundary (B1 partial remediation): its router preset mounts no shell, filesystem, job controls, `agent-instructions` or filesystem skill provider, and its allow list keeps only `skill`, which loads runtime-registered skills. This is not OS isolation: the Main Session process still runs as the operator's OS user, and U16/B1 remain open.
 
 Refused calls are counted for observation on the Ticket's bounded counter, by tool name and refusal class only: the denied path, pattern, resource and other arguments are never stored. Each Ticket keeps one counter record with at most 32 distinct tool entries, an overflow count for further names, and fixed refusal classes; repeated denials increment the counts without growing a history. A non-zero counter appears on the Ticket page; `GET state` includes only a compact total and per-tool aggregate from a bounded aggregate record that records every denial by tool name (up to 128 distinct tools, with further names counted in `other`, so `total` is the sum of tool counts plus `other`), while `GET tickets/:id` and `GET decisions/aggregate` include the per-Ticket counters. Recording is observational: it changes neither admission, decisions, nor the guard's allow/deny result or message.
 

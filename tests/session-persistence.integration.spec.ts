@@ -28,8 +28,8 @@ const FILE_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep']
 /** `WORK_TOOLS` after O3, in order. */
 const WORK_ALLOW = ['bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search', 'web_fetch', 'skill', 'todo_write',
   'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
-/** The main Session's allow list, as `Sessions.decorate()` installs it. */
-const MAIN_ALLOW = ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
+/** The main Session's allow list, as `Sessions.decorate()` installs it (B1-D2). */
+const MAIN_ALLOW = ['skill']
 const MASTER_ID = 'orchestrator-2c1'
 const TICKET_ID = 'ticket-2c1'
 const WORKER_ID = `worker-${TICKET_ID}`
@@ -178,7 +178,7 @@ describe('real Session persistence and cold recovery (2c-1)', () => {
     const agent = testAgent(MASTER_ID, main)
     agents.set(MASTER_ID, agent)
     await ctx.parallel('agent/created', { agent: agent.agent } as never)
-    // The main Session keeps the host tools, including read; it gets no Worker restriction.
+    // The main Session keeps only the runtime skill loader; it gets no Worker restriction.
     expect(agent.restricts).toEqual([{ allow: MAIN_ALLOW }])
     expect(agent.guards).toHaveLength(1)
     expect(agent.localTools.size).toBe(0)
