@@ -223,13 +223,18 @@ export function buildBaselineInventory(dbPath: string, options: BaselineCaptureO
     if (schemaVersion !== expected) throw new CutoverError('schema-mismatch')
     const tables: TableInventory[] = []
     for (const name of TABLE_NAMES) {
+      /* trigger_thread columns are declared TEXT: call octet_length() on the table
+       * columns directly (the metadata-only OP_Column fast path) and construct the
+       * composite identifier/value only inside CASE guards after byte bounds pass. */
       const query = name === 'trigger_thread'
-        ? `SELECT thread || ':' || id AS id,
-             (octet_length(CAST(thread AS TEXT)) + 1 + octet_length(CAST(id AS TEXT)) + 1
-              + octet_length(CAST(at AS TEXT)) + 1 + octet_length(CAST(human AS TEXT))) AS len,
-             CASE WHEN (octet_length(CAST(thread AS TEXT)) + 1 + octet_length(CAST(id AS TEXT)) + 1
-              + octet_length(CAST(at AS TEXT)) + 1 + octet_length(CAST(human AS TEXT))) <= ?
-              THEN thread || '|' || id || '|' || at || '|' || human ELSE NULL END AS value
+        ? `SELECT CASE WHEN (octet_length(thread) + 1 + octet_length(id)) <= ?
+              THEN thread || ':' || id ELSE NULL END AS id,
+             CASE WHEN (octet_length(thread) + 1 + octet_length(id) + 1 + octet_length(at)
+              + 1 + octet_length(CAST(human AS TEXT))) <= ?
+              THEN thread || '|' || id || '|' || at || '|' || human ELSE NULL END AS value,
+             (octet_length(thread) + 1 + octet_length(id)) AS id_len,
+             (octet_length(thread) + 1 + octet_length(id) + 1 + octet_length(at)
+              + 1 + octet_length(CAST(human AS TEXT))) AS len
              FROM trigger_thread ORDER BY thread, id`
         : name === 'thread'
           ? 'SELECT key AS id, octet_length(value) AS len, CASE WHEN octet_length(value) <= ? THEN value ELSE NULL END AS value FROM thread ORDER BY key'
@@ -238,7 +243,14 @@ export function buildBaselineInventory(dbPath: string, options: BaselineCaptureO
             : `SELECT id AS id, octet_length(value) AS len, CASE WHEN octet_length(value) <= ? THEN value ELSE NULL END AS value FROM ${name} ORDER BY id`
       const hash = createHash('sha256')
       let rowCount = 0
-      for (const row of db.prepare(query).iterate(maxValueBytes) as Iterable<{ id: unknown; value: unknown; len: unknown }>) {
+      const params = name === 'trigger_thread' ? [maxValueBytes, maxValueBytes] : [maxValueBytes]
+      for (const row of db.prepare(query).iterate(...params) as Iterable<{ id: unknown; value: unknown; len: unknown; id_len?: unknown }>) {
+        if (name === 'trigger_thread') {
+          const idBytes = Number(row.id_len)
+          if (!Number.isFinite(idBytes) || idBytes < 0) throw new CutoverError('baseline-capture-failed')
+          if (idBytes > maxValueBytes) throw new CutoverError('baseline-limit')
+          if (row.id === null) throw new CutoverError('baseline-capture-failed')
+        }
         const id = String(row.id)
         const value = checkValue(row)
         account(Buffer.byteLength(id, 'utf8') + Number(row.len) + 2)

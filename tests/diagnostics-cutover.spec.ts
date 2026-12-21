@@ -202,6 +202,50 @@ describe('baseline capture and cutover establishment', () => {
     } finally { rmSync(scratch, { recursive: true, force: true }) }
   })
 
+  it('bounds oversized trigger_thread.thread and trigger_thread.id without constructing the composite identifier', () => {
+    const scratch = join(dir, 'trigger-thread-oversized')
+    mkdirSync(scratch)
+    const dbFile = join(scratch, 'orchestrator.sqlite')
+    const db = new DatabaseSync(dbFile)
+    try {
+      db.exec(`
+        CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO kv VALUES ('schema', '${SCHEMA_VERSION}');
+        CREATE TABLE trigger (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE disposition (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE thread (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE ticket (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE decision (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE outbox (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE effect (kind TEXT, key TEXT, value TEXT);
+        CREATE TABLE trigger_thread (thread TEXT, id TEXT, at TEXT, human INTEGER);
+      `)
+      const insert = db.prepare('INSERT INTO trigger_thread (thread, id, at, human) VALUES (?, ?, ?, ?)')
+      const oversized = 'x'.repeat(2 * 1024 * 1024)
+      const expectLimit = (): void => {
+        try {
+          buildBaselineInventory(dbFile, { instanceId: 'instance-1', stateDir: scratch, maxValueBytes: 1024 })
+          throw new Error('expected oversized trigger_thread component to fail closed')
+        } catch (error) {
+          expect(error).toBeInstanceOf(CutoverError)
+          expect((error as CutoverError).code).toBe('baseline-limit')
+        }
+      }
+      insert.run(oversized, 'row-id', '2026', 1)
+      expectLimit()
+      db.prepare('DELETE FROM trigger_thread').run()
+      insert.run('thread-key', oversized, '2026', 1)
+      expectLimit()
+      db.prepare('DELETE FROM trigger_thread').run()
+      insert.run('thread-key', 'row-id', '2026', 1)
+      const inventory = buildBaselineInventory(dbFile, { instanceId: 'instance-1', stateDir: scratch, maxValueBytes: 1024 })
+      expect(inventory.tables.find(table => table.name === 'trigger_thread')?.rows).toBe(1)
+    } finally {
+      db.close()
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
   it('establishes C only after passing M1 evidence in the actual Worker context over a matching pre-C baseline and interval', () => {
     const record = cutoverAt()
     expect(record).toMatchObject({ instanceId: 'instance-1', cutoverAt: '2026-12-20T03:00:00.000Z',

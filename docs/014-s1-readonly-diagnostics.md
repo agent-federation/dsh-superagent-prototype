@@ -222,8 +222,14 @@ processed key/value **bytes**, 8 MiB per stored value measured with SQL
 oversized TEXT/BLOB payloads into JS, and a cooperative 30-second between-row deadline) and
 fails closed with `baseline-limit` when a bound is exceeded; operators can raise the bounds
 explicitly through `buildBaselineInventory` options. Composite `trigger_thread` rows are
-measured as the sum of each component's `octet_length(CAST(... AS TEXT))` plus the three
-separator bytes, never as `length()` of a concatenated expression.
+measured as `octet_length(thread) + octet_length(id) + octet_length(at)` directly on the
+declared TEXT table columns (preserving the metadata-only fast path) plus
+`octet_length(CAST(human AS TEXT))` for the small integer and the three separator bytes;
+they are never measured as `length()` of a concatenated expression. The composite
+`thread || ':' || id` identifier and `thread || '|' || id || '|' || at || '|' || human`
+value are constructed only inside `CASE WHEN ... <= ?` guards after the byte bounds pass,
+so oversized component rows return NULL and fail closed before composite construction or
+JS materialization.
 
 `octet_length()` requires SQLite >= 3.43.0; the package's Node engine range
 (`^24.22.3 || >=26.13.1`) includes `node:sqlite` with SQLite newer than that (verified in
