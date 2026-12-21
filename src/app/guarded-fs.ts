@@ -219,7 +219,8 @@ export class GuardedRoot {
           // Abort as soon as the bound is crossed: never materialize an unbounded listing.
           if (entries.length > this.limits.maxListEntries) throw new GuardedFsError('limit', `Directory has more than ${this.limits.maxListEntries} entries`)
         }
-        return entries.sort()
+        // A code-unit comparison, not the default sort and not locale-dependent.
+        return entries.sort((left, right) => left < right ? -1 : left > right ? 1 : 0)
       } finally { directory.closeSync(); closeSync(fd) }
     })
   }
