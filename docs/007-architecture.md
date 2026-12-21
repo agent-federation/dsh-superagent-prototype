@@ -338,7 +338,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
-| `src/app/sessions.ts` | Sessions |
+| `src/app/sessions.ts` | Sessions, including the positive `probe` existence result used by the optional diagnostics host Session probe |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
@@ -351,7 +351,22 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
 | `src/app/tools/main.ts` | The main Session's tools |
 | `src/app/tools/executor.ts` | An Executor Session's tools |
-| `src/app/http.ts` | The `/orchestrator/api` routes: the capability-token gate before dispatch, same-origin and loopback checks, request limits, one status per kind of failure, the streamed JSON Lines decision log export, the per-rule aggregate export with capability-denial counters, and the Peer-authenticated `/orchestrator/capability` bootstrap route |
+| `src/app/http.ts` | The `/orchestrator/api` routes: the capability-token gate before dispatch, same-origin and loopback checks, request limits, one status per kind of failure, the streamed JSON Lines decision log export, the per-rule aggregate export with capability-denial counters, the Peer-authenticated `/orchestrator/capability` bootstrap route, and optional host-mounted diagnostics binding plus `managementRouteKeys` for route-table tests |
+| `src/app/diagnostics/types.ts` | Closed S1 diagnostics schema: five query IDs, closed finding/truncation codes, fixed budgets/mode fields, result contract and closed parameter/health-code lists |
+| `src/app/diagnostics/params.ts` | Strict parameter schemas for the five closed diagnostics queries; rejects unknown, malformed, oversized and out-of-window parameters |
+| `src/app/diagnostics/budget.ts` | Shared logical row/byte budget (`RowBudget`) for one diagnostics request; source-value byte accounting, not physical I/O |
+| `src/app/diagnostics/privacy.ts` | Opaque identifier hashing, safe internal-ID references, built-in tool-name allowlist and fixed evidence source names |
+| `src/app/diagnostics/sql-catalog.ts` | Fixed reviewed SELECT/WITH SQL steps, parameter metadata and ordered query step lists; internal mode-probe steps |
+| `src/app/diagnostics/executor.ts` | `DiagnosticSqlExecutor` contract, execution limits/results/caps, `ModeUnavailableError`, `SourceReadError` and truncation mapping |
+| `src/app/diagnostics/queries.ts` | Field-by-field projections for the five closed queries into allowlisted, privacy-safe findings, sources and summaries |
+| `src/app/diagnostics/service.ts` | One diagnostics request: strict parameters, shared budget, optional health snapshot and host Session probe, ordering, pagination, response byte cap and partial/complete status |
+| `src/app/diagnostics/verifier.ts` | Consumer-side #35 M2 credential verifier contract only; no credential storage, issuance or rotation |
+| `src/app/diagnostics/gate.ts` | Fail-closed diagnostics gate: default disabled, startup verification and per-request rechecks of registry, dependencies, routes, tools, profile, mode, reader, isolation and cutover evidence |
+| `src/app/diagnostics/handler.ts` | GET-only host diagnostics handler, same-origin defense, gate/verifier consumption, generic errors, `no-store` private sink and the disabled-by-default HTTP binding |
+| `src/app/diagnostics/cutover.ts` | Operator cutover evidence, read-only baseline inventory/digests, conservative record classification and invalidation rules; never emits post-cutover/mitigated-by-m1 |
+| `src/app/diagnostics/harness.ts` | S1-owned I4 adversarial M1 probe catalogue/classification and host-held evidence writer/reader outside Worker reach |
+| `src/app/diagnostics/mode-a.ts` | Mode A (`instrumented-binding`) executor: verifies the host-built addon digest and runs fixed SQL on a dedicated Node worker thread with a dead-man termination |
+| `src/app/diagnostics/mode-b.ts` | Mode B (`subprocess-os-limits`) executor: per-request cgroup v2 limits, `RLIMIT_CPU`, namespaces/read-only WAL mount, helper protocol, termination/reaping/cleanup and fail-closed mode verification |
 | `src/app/token.ts` | `ManagementToken`: the `<stateDir>/management-token` capability secret, atomic `0600` creation at plugin init, cached per-request reads, constant-time verification, state-directory permission validation and fail-closed handling of malformed or insecure token state |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
@@ -470,6 +485,14 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
+| `tests/diagnostics-core.spec.ts` | The five closed diagnostics queries against a real Store database: every closed finding code, budgets/caps and partial completeness, pagination, optional health/probe behavior, privacy sentinels, corrupt-source 503 mapping and side-effect-free read-only execution |
+| `tests/diagnostics-gate.spec.ts` | DiagnosticsGate default-disabled startup/request behavior, no mounted route while disabled, fail-closed prerequisite and per-request fact injections, and route registration only after verification |
+| `tests/diagnostics-handler.spec.ts` | Host diagnostics handler authentication and generic errors, GET-only/no-store private sink, gate fail-closed before dispatch, mounted binding, and `diagnostics:read` credential rejection across every management/mutation route |
+| `tests/diagnostics-cutover.spec.ts` | Read-only baseline inventories/digests, cutover establishment refusals, conservative classification (never post-cutover/mitigated-by-m1) and invalidation/no-carryover rules |
+| `tests/diagnostics-harness.spec.ts` | M1 adversarial probe catalogue and fail-closed classification (host/mock/violation/unavailable/error never PASS), strict denied-vs-unavailable probe classification tests (ENOENT, EXDEV, absent sockets/processes, live sockets, EACCES), plus host-held evidence ownership, protected-path and tamper checks |
+| `tests/diagnostics-dependency.spec.ts` | Diagnostics handler dependency direction and forbidden-module checks, closed five-query/SQL allowlist and no diagnostic tool registration |
+| `tests/diagnostics-mode-a.spec.ts` | Mode A built N-API addon: real executed-VM-opcode counting and interruption, wall/row/byte caps including native oversized-single-cell rejection before JS materialization, worker fallback, read-only writes rejection and addon digest verification |
+| `tests/diagnostics-mode-b.spec.ts` | Mode B helper on Linux: user/mount/network/IPC/PID namespace bootstrap with PID 1 alone in the cgroup, seccomp process-control denial, separate wall vs 1 CPU-second limits, memory/pids cgroup events, bounded parent line memory with oversized-value truncation, reaping/cgroup cleanup, isolation/attestation, read-only WAL snapshot with concurrent writer and fail-closed missing/unreadable WAL/SHM |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
 
