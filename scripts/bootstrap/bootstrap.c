@@ -92,7 +92,7 @@ int main(int argc, char **argv) {
   sigaction(SIGALRM, &action, NULL);
   alarm((unsigned int)timeout);
   int descriptor = open(fifo, O_RDONLY);
-  if (descriptor < 0) return 3;
+  if (descriptor < 0) return (errno == EINTR && timed_out) ? 5 : 3;
   char line[MAX_LINE];
   size_t used = 0;
   int complete = 0;

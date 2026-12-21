@@ -8,7 +8,7 @@
  */
 import { execFile, execFileSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeSync } from 'node:fs'
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, readSync, rmSync, writeSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import type { SandboxGeneration, SandboxRecord } from './sandbox.ts'
@@ -90,6 +90,9 @@ export const BOOTSTRAP_DESTINATION = '/run/dsh-bootstrap/bootstrap'
 /** Fixed resource limits, applied at creation and attested on the running container. */
 export const SANDBOX_LIMITS = { pids: 512, memoryBytes: 2 * 1024 ** 3, nanoCpus: 2_000_000_000 } as const
 
+/** The FIFO creator at a fixed path; PATH is not trusted for host commands. */
+const MKFIFO = ['/usr/bin/mkfifo', '/bin/mkfifo'].find(candidate => existsSync(candidate))
+
 const sha256 = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex')
 
 /** Runs a host command with a timeout, never through a shell. */
@@ -122,8 +125,12 @@ function unescape(value: string): string { return value.replace(/\\([0-7]{3})/g,
 
 /** Whether `target` is `root` or lies below it. */
 export function within(root: string, target: string): boolean {
-  const path = relative(root, target)
-  return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !resolve(path).startsWith(`..${sep}`))
+  const path = relative(resolve(root), resolve(target))
+  return path === '' || (path !== '..' && !path.startsWith(`..${sep}`))
+}
+/** realpath when the path exists, else a resolved spelling: mount sources must compare by identity. */
+function canonicalOrResolved(path: string): string {
+  try { return realpathSync.native(path) } catch { return resolve(path) }
 }
 
 /**
@@ -159,7 +166,7 @@ export function attestationRefusal({ inspect, process, probe, expected, held, ho
   for (const mount of inspect.Mounts) {
     const wanted = expectedMounts.get(mount.Destination)
     if (wanted) {
-      if (resolve(mount.Source) !== resolve(wanted.source) || mount.RW !== wanted.rw) return refuse(`mount ${mount.Destination} differs`)
+      if (canonicalOrResolved(mount.Source) !== canonicalOrResolved(wanted.source) || mount.RW !== wanted.rw) return refuse(`mount ${mount.Destination} differs`)
       expectedMounts.delete(mount.Destination)
     } else if (!standardMounts.has(mount.Destination)) return refuse(`unexpected mount ${mount.Destination}`)
   }
@@ -204,7 +211,10 @@ export function processIdentity(pid: number): ProcessFacts {
   return { pid,
     starttime,
     cgroup: readFileSync(`/proc/${pid}/cgroup`, 'utf8').trim(),
-    nspid: (readFileSync(`/proc/${pid}/status`, 'utf8').match(/^NSpid:\s+(.*)$/m)?.[1] ?? '').trim(),
+    nspid: (() => {
+      const line = readFileSync(`/proc/${pid}/status`, 'utf8').split('\n').find(entry => entry.startsWith('NSpid:'))
+      return line === undefined ? '' : line.slice('NSpid:'.length).trim()
+    })(),
     uidMap: readFileSync(`/proc/${pid}/uid_map`, 'utf8').trim() }
 }
 
@@ -301,7 +311,11 @@ export class DockerSandbox {
     let record = this.options.ledger.begin(generation, specDigest, nonce, name, candidate => this.fenceRecord(candidate))
     mkdirSync(this.options.spec.releaseDirectory, { recursive: true, mode: 0o700 })
     const fifo = join(this.options.spec.releaseDirectory, 'release')
-    if (!existsSync(fifo)) execFileSync('mkfifo', ['-m', '600', fifo])
+    if (!existsSync(fifo)) {
+      // A fixed executable path, not a PATH lookup that a writable directory could shadow.
+      if (!MKFIFO) throw new SandboxStateError('mkfifo is not available at a fixed path')
+      execFileSync(MKFIFO, ['-m', '600', fifo])
+    }
     // Opened before the container starts: the bootstrap's open() succeeds, and host death
     // closes the last writer so its read() sees EOF. O_RDWR never blocks on a FIFO.
     const releaseFd = openSync(fifo, constants.O_RDWR | constants.O_NONBLOCK)
@@ -402,8 +416,9 @@ export class DockerSandbox {
       latest = this.options.ledger.advance(latest.id, 'stopping', { detail: reason })
     if (latest.state === 'intent') { this.options.ledger.drop(latest.id); this.removeReleaseDirectory(); return }
     // Quarantine is terminal for automatic cleanup: only an explicit operator resolution
-    // may remove the container (resolveQuarantine).
-    if (latest.state === 'quarantined') return
+    // may remove the container (resolveQuarantine). The host-side release directory is no
+    // longer needed by a paused container and is removed here.
+    if (latest.state === 'quarantined') { this.removeReleaseDirectory(); return }
     if (latest.state !== 'stopping') return
     await this.docker(['rm', '-f', latest.containerId ?? latest.name])
     this.options.ledger.advance(latest.id, 'removed')
@@ -422,7 +437,7 @@ export class DockerSandbox {
   async resolveQuarantine(id: string, action: 'remove' | 'keep', note = ''): Promise<void> {
     const record = this.options.ledger.get(id)
     if (!record || record.state !== 'quarantined') throw new SandboxStateError(`Sandbox ${id} is not quarantined`)
-    if (action === 'keep') { this.options.ledger.patch(id, { detail: note || 'Kept by an operator' }); return }
+    if (action === 'keep') { this.options.ledger.patch(id, { detail: note || 'Kept by an operator' }); this.removeReleaseDirectory(); return }
     await this.docker(['rm', '-f', record.containerId ?? record.name])
     this.options.ledger.advance(id, 'stopping', { detail: note || 'Removed by an operator' })
     this.options.ledger.advance(id, 'removed')
