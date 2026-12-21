@@ -60,6 +60,8 @@ Before the first Assignment, if the Ticket directory does not exist, the prepare
 
 A failed command fails the Ticket and records its output. A retry or a person's message on one of the Ticket's Threads tries preparation again. A typical command uses `git worktree` to create a checkout. A pull request belongs to the Ticket when its branch's last path segment matches the Ticket's short name.
 
+A prepare command must handle a Ticket without a GitHub repository, such as a Telegram or Feishu Ticket in organization scope: `DSH_SUPERAGENT_GITHUB_REPOSITORY` is empty then. Guard it before deriving a clone path or passing it to git, for example `r="$DSH_SUPERAGENT_GITHUB_REPOSITORY"; [ -n "$r" ] || exit 0`. Without the guard, a target such as `$HOME/src/${r#*/}` collapses to `$HOME/src` and cloning fails because that path exists. A no-repository Ticket keeps its Ticket directory as the workspace; the worker's file tools are bound to it, so it reaches repositories through `gh` or the shell. The prepare command stays operator-configured; the Executor supplies no repository.
+
 ### Concurrency
 
 A Ticket holds a worker slot from the start of a launch, including preparation, or from the delivery that wakes its idle Executor. It also holds the slot throughout an active turn.
@@ -81,7 +83,7 @@ The prepare command and Executor instructions receive the same execution variabl
 | `DSH_SUPERAGENT_GITHUB_NUMBER`, `DSH_SUPERAGENT_GITHUB_PR_HEAD` | GitHub | The Issue or pull request that started the Ticket, and its head ref when it is a pull request |
 | `DSH_SUPERAGENT_FEISHU_BOT`, `DSH_SUPERAGENT_FEISHU_CHAT` | Feishu | The bot, and the chat that started the Ticket |
 
-Ticket-specific values come from its directory and originating Trigger. Other values come from the current deployment settings. Only the panel can change execution environment settings; text sent to the main Session cannot change the configured shell command.
+Ticket-specific values come from its directory and originating Trigger. Other values come from the current deployment settings. A Ticket-specific variable can be empty: in organization scope `DSH_SUPERAGENT_GITHUB_REPOSITORY` is empty for a Ticket that did not start on a GitHub thread, so a prepare command must not assume it names a repository. Variables of a Source that is not enabled are absent. Only the panel can change execution environment settings; text sent to the main Session cannot change the configured shell command.
 
 Workers reach GitHub through the agent account's `gh` and Feishu through the bot's `lark-cli`. Blocked commands fail when invoked by name.
 

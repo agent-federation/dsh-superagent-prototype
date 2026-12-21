@@ -155,14 +155,16 @@ Setup must succeed before polling or work starts. Overview lists missing require
 
 1. **Sources.** Set the GitHub repository (`owner/name`) and agent CLI, for example `/home/me/.local/bin/gh-agent`. Requests normally arrive through the agent account's notifications. A new Issue or comment mentioning the account arrives on the next poll; adding a mention by editing an existing Issue body does not. Post a new comment instead. For Feishu, set the bot CLI, chats, each chat's receive-all or mentions-only mode, and whether to receive direct messages. For Telegram, enable its Source plugin, set the bot credential reference, chats (numeric chat ids with receive-all or mentions-only mode), other-chat handling and direct messages.
 2. **Policy.** The two example rules can be edited or removed. Under **On each Source**, add the GitHub accounts, Feishu users and Telegram numeric user ids who may ask for work; until a list has someone, no request can become a Ticket. With Feishu, a chat can be chosen to sync the list from, at startup and on **Sync now**.
-3. **Execution.** The directory root and a prepare command. To give each Ticket a checkout of the repository:
+3. **Execution.** The directory root and a prepare command. To give each Ticket with a GitHub repository a checkout of it, and leave other Tickets' workspace empty:
 
    ```sh
-   git -C /home/me/src/widgets fetch --no-tags "https://github.com/$DSH_SUPERAGENT_GITHUB_REPOSITORY.git" "${DSH_SUPERAGENT_GITHUB_PR_HEAD:-HEAD}:refs/dsh-superagent/$DSH_SUPERAGENT_TICKET" &&
+   r="$DSH_SUPERAGENT_GITHUB_REPOSITORY"
+   [ -n "$r" ] || exit 0
+   git -C /home/me/src/widgets fetch --no-tags "https://github.com/$r.git" "${DSH_SUPERAGENT_GITHUB_PR_HEAD:-HEAD}:refs/dsh-superagent/$DSH_SUPERAGENT_TICKET" &&
    git -C /home/me/src/widgets worktree add -b "agent/$DSH_SUPERAGENT_NAME" "$DSH_SUPERAGENT_DIR" "refs/dsh-superagent/$DSH_SUPERAGENT_TICKET"
    ```
 
-   List personal CLIs, such as one signed in to your own account, as blocked commands.
+   `DSH_SUPERAGENT_GITHUB_REPOSITORY` is empty for a Telegram, Feishu or other Ticket without a GitHub repository, which happens in organization mode; in repository mode it names the watched repository. Guard it before deriving a clone path or passing it to git: without the check, a target such as `$HOME/src/${DSH_SUPERAGENT_GITHUB_REPOSITORY#*/}` collapses to `$HOME/src`, and `git clone` fails because that path already exists. A no-repository Ticket keeps its Ticket directory as the workspace; the worker's file tools are bound to that directory, so it reaches repositories through `gh` or the shell. The prepare command stays operator-configured. List personal CLIs, such as one signed in to your own account, as blocked commands.
 4. **Prompts.** Set the team sections: the GitHub disclosure line, review bots, the commit author and the auto-merge condition.
 
 ### Management API
@@ -287,7 +289,7 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | `The agent GitHub CLI cannot read its account` | Sign the wrapper in with `auth login` |
 | `@… cannot read …` or `@… cannot push to …` | Give the agent account write access to the repository |
 | `The GitHub Source names no repository.` | Set the repository, `owner/name`, on the GitHub card |
-| A Ticket fails with `The prepare command failed: …` | The output names the cause, such as a wrong clone path; fix the command, then retry the Ticket |
+| A Ticket fails with `The prepare command failed: …` | The output names the cause, such as a wrong clone path, or a clone target that already exists because the command did not guard an empty `DSH_SUPERAGENT_GITHUB_REPOSITORY`; fix the command as in Settings, then retry the Ticket |
 | `git does not read the github.com credential configuration dsh-superagent writes` | Install git 2.32 or later |
 | A Ticket fails with `The git configuration of the repository in … sets …` | Remove the named credential or `http.*.extraheader` settings from the clone's `.git/config` |
 | `… was not written by dsh-superagent` | Move the named file out of `<stateDir>/worker-bin` or `<stateDir>/worker-gitconfig`, or choose another `stateDir` |
