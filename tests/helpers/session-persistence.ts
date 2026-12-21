@@ -209,7 +209,7 @@ export async function openSessionsWriter(ctx: Context, options: SessionWriterOpt
     ctx, store, agents, sessions, stored,
     close: async () => {
       await ctx.sessionPersistence.flush()
-      for (const item of stored) await item.close()
+      await Promise.all(stored.map(item => item.close()))
     },
     closeStore,
   }

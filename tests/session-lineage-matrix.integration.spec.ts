@@ -165,6 +165,7 @@ describe('adversarial lineage matrix on real persistence and dispatch (2c-4)', (
   })
 
   afterAll(async () => {
+    vi.restoreAllMocks()
     closeHost?.()
     await stack?.dispose()
     if (base) rmSync(base, { recursive: true, force: true })
@@ -268,8 +269,10 @@ describe('adversarial lineage matrix on real persistence and dispatch (2c-4)', (
     expect(status.pid).not.toBe(process.pid)
     let alive = true
     try { process.kill(status.pid, 0) } catch (error) {
-      // Only ESRCH means the process does not exist; EPERM means it exists but is not ours.
-      alive = (error as NodeJS.ErrnoException).code !== 'ESRCH'
+      // ESRCH means the process does not exist; EPERM means it exists but is not ours.
+      // EINVAL/ENOSYS are the Windows answer when signal 0 is unsupported.
+      const code = (error as NodeJS.ErrnoException).code
+      alive = code !== 'ESRCH' && code !== 'EINVAL' && code !== 'ENOSYS'
     }
     expect(alive).toBe(false)
     expect(status).toMatchObject({

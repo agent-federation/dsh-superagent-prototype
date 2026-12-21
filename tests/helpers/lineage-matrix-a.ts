@@ -91,7 +91,10 @@ const incomplete = await createStoredSession(ctx, buildSessionHeader(INCOMPLETE_
   cwd: outsideDir, isSeeded: false,
 }))
 const incompleteLocation = await ctx.sessionPersistence.stat(INCOMPLETE_PARENT as SessionId)
-const incompletePath = (incompleteLocation?.location as { kind: 'jsonl'; path: string }).path
+if (!incompleteLocation?.location || incompleteLocation.location.kind !== 'jsonl') {
+  throw new Error('Failed to resolve the incomplete parent JSONL path')
+}
+const incompletePath = incompleteLocation.location.path
 await incomplete.close()
 writeFileSync(incompletePath, '{"type":"session","id":"incomplete-parent"}\n')
 
