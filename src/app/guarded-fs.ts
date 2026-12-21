@@ -132,7 +132,8 @@ export class TrustedAnchor {
       if (!info.isDirectory()) throw new GuardedFsError('notRegular', `${resolved} is not a directory`)
       if (typeof process.getuid === 'function' && Number(info.uid) !== process.getuid())
         throw new GuardedFsError('outside', `${resolved} is not owned by this user`)
-      if ((Number(info.mode) & 0o077) !== 0) throw new GuardedFsError('outside', `${resolved} has insecure permissions`)
+      // The frozen contract names exactly 0700: 0500 or 0600 are also refused.
+      if ((Number(info.mode) & 0o777) !== 0o700) throw new GuardedFsError('outside', `${resolved} must be a 0700 directory`)
       return new TrustedAnchor(fd, resolved, readlinkSync(`/proc/self/fd/${fd}`))
     } catch (error) { closeSync(fd); throw error }
   }

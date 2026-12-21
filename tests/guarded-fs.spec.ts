@@ -129,8 +129,10 @@ describe('guarded root', () => {
 
   it('anchors only below a trusted state directory', () => {
     expect(() => GuardedRoot.open(anchor, outside)).toThrow(/not below the trusted anchor/)
-    chmodSync(state, 0o755)
-    expect(() => TrustedAnchor.open(state)).toThrow(/insecure permissions/)
+    for (const mode of [0o755, 0o500, 0o600]) {
+      chmodSync(state, mode)
+      expect(() => TrustedAnchor.open(state), mode.toString(8)).toThrow(/0700 directory/)
+    }
     chmodSync(state, 0o700)
     symlinkSync(outside, join(state, 'link'))
     expect(() => GuardedRoot.open(anchor, join(state, 'link', 'x'))).toThrow()
