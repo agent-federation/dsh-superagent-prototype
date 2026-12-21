@@ -8,6 +8,7 @@ import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
 import type { CiCache } from './sources/github-read.ts'
+import type { CapabilityDeniedAggregate, CapabilityDeniedCounter } from './app/capability-denials.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
@@ -37,6 +38,9 @@ export const KV = {
   runtime: { masterId: record<string>('master-id') },
   /** Sandbox: one durable lifecycle record per Worker execution container, keyed by its generation-derived id. */
   sandbox: { record: family<SandboxRecord, [id: string]>('sandbox-record:') },
+  /** Worker capability denials: one bounded tool and refusal-class counter per Ticket, and one bounded aggregate for state polls. */
+  capability: { denied: family<CapabilityDeniedCounter, [ticketId: string]>('capability-denied:'),
+    deniedAggregate: record<CapabilityDeniedAggregate>('capability-denied-aggregate') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */

@@ -159,6 +159,15 @@ export function TicketPage({ id }: { id: string }) {
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
     <MandateDetails ticket={data} actor={actor} />
+    {data.capabilityDenied && <Section title={t('capabilityDeniedTitle')} count={data.capabilityDenied.total}
+      hint={t('capabilityDeniedHint')}>
+      <KeyValues rows={data.capabilityDenied.tools.map(tool => [tool.tool, <>
+        <span>{t('capabilityDeniedCount', { count: tool.count })}</span>
+        {Object.keys(tool.reasons).length > 0 && <span className="dt-hint"> · {Object.entries(tool.reasons).map(([reason,
+          count]) => `${valueLabel(t, 'capabilityDeniedReason', reason)} ×${count}`).join(t('listSeparator'))}</span>}
+      </>])} />
+      {data.capabilityDenied.overflow && <Hint>{t('capabilityDeniedOther', { count: data.capabilityDenied.overflow.count })}</Hint>}
+    </Section>}
     {undelivered.length > 0 && <Section title={t('undeliveredInputs')} count={undelivered.length}>
       <Hint>{data.deliveryError ? t('inputRetryHint') : data.paused ? t('inputPausedHint') : t('inputWaitingHint')}</Hint>
       <InputList inputs={undelivered} />

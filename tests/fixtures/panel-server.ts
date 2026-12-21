@@ -174,7 +174,7 @@ const stateView = (): StateView => ({
   setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
   masterId: 'master', paused: server.settings.paused, versions: server.versions,
   // The panel does not read health; the service script does.
-  health: {},
+  health: {}, capabilityDenied: { total: 0, tools: [] },
 })
 const settingsView = (): ApiResponse<'GET settings'> => ({
   policyVersion: 'abcdef1234567890', panelUrl: server.panelUrl,
@@ -339,7 +339,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET decisions': { query: ['kind', 'window', 'offset', 'limit'], answer: ({ query }) =>
     ({ items: query.kind === 'ignore' ? [] : [acceptDecision()], next_offset: null }) },
   'GET decisions/export': { query: ['since', 'until'], answer: () => ({ jsonl: [] }) },
-  'GET decisions/aggregate': { answer: () => ({ schemaVersion: 1, rules: [] }) },
+  'GET decisions/aggregate': { answer: () => ({ schemaVersion: 2, rules: [], capabilityDenied: { total: 0, tools: [], tickets: [] } }) },
   'POST decisions/:id/dismiss': { answer: ({ params }) => params.id === 'u1' ? { dismissed: true } : refuse(404,
     'Unavailable Eval not found') },
   'GET tickets': { query: ['state', 'offset', 'limit'], answer: ({ query }) => page(server.tickets[query.state === 'ended' ? 'ended'

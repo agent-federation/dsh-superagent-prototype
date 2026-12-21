@@ -331,6 +331,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/sandbox.ts` | Sandbox records for Worker execution containers: the lifecycle ledger, generation fencing and the fail-closed reconciliation decisions |
 | `src/app/sandbox-docker.ts` | The rootless Docker backend: container creation, host-side attestation of the running init and its mount, the framed FIFO release, teardown and quarantine |
 | `src/app/capabilities.ts` | The Worker capability checks: the paths its in-process file tools may touch, the resources it may read, the inter-agent tools it may not use, its subagent depth, and the tool guard that applies them to the Worker and every descendant |
+| `src/app/capability-denials.ts` | Bounded per-Ticket Worker capability-denial counters: tool name and fixed refusal class counts, overflow past the per-Ticket tool bound, the compact aggregate record that keeps `GET state` polling to one key, and the summary the aggregate export reads |
 | `src/app/settings.ts` | Settings |
 | `src/app/settings-history.ts` | `policyHistory`: each saved settings revision with what it changed from the one before |
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
@@ -349,14 +350,14 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
 | `src/app/tools/main.ts` | The main Session's tools |
 | `src/app/tools/executor.ts` | An Executor Session's tools |
-| `src/app/http.ts` | The `/orchestrator/api` routes: the capability-token gate before dispatch, same-origin and loopback checks, request limits, one status per kind of failure, the streamed JSON Lines decision log export and the per-rule aggregate export, and the Peer-authenticated `/orchestrator/capability` bootstrap route |
+| `src/app/http.ts` | The `/orchestrator/api` routes: the capability-token gate before dispatch, same-origin and loopback checks, request limits, one status per kind of failure, the streamed JSON Lines decision log export, the per-rule aggregate export with capability-denial counters, and the Peer-authenticated `/orchestrator/capability` bootstrap route |
 | `src/app/token.ts` | `ManagementToken`: the `<stateDir>/management-token` capability secret, atomic `0600` creation at plugin init, cached per-request reads, constant-time verification, state-directory permission validation and fail-closed handling of malformed or insecure token state |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
 | `src/app/views/records.ts` | The rows the views share: Triggers, Tickets, Threads, Decisions and Channel links, and `ownersOf`, the owners of follow-ups as one request reads them |
-| `src/app/views/tickets.ts` | The Ticket lists by stage, a Ticket's page, the Mandate basis facts and the Executor's load |
+| `src/app/views/tickets.ts` | The Ticket lists by stage, a Ticket's page (including its bounded capability-denial counter), the Mandate basis facts and the Executor's load |
 | `src/app/views/threads.ts` | The Thread lists, a Thread's timeline, the search, the Decision list and its JSON Lines export |
-| `src/app/views/regret.ts` | A Ticket's regret fact on its disposition and the per-admission-rule aggregation export |
+| `src/app/views/regret.ts` | A Ticket's regret fact on its disposition and the per-admission-rule aggregation export with disposition-independent capability-denial counters |
 | `src/app/views/sources.ts` | The Source status: each Source instance's state, its last day's counts, and what it filtered and dropped in that day |
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
@@ -439,7 +440,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/sandbox-docker.spec.ts` | The Docker backend's pure checks: attestation matrix, mountinfo parsing, probe report and release line |
 | `tests/sandbox-docker.integration.spec.ts` | The Docker backend against real Docker (skipped unless `DSH_SANDBOX_DOCKER=1`): start, attest, release, stop, wrong bootstrap digest, restart reconciliation and generation fencing |
 | `tests/bootstrap.spec.ts` | The bootstrap release protocol on the built native executable: one valid line, wrong nonce, EOF, partial line and watchdog (skipped without a C compiler) |
-| `tests/capabilities.spec.ts` | The Worker capability checks: path containment, symlink and traversal escapes, glob patterns, resource scoping, subagent depth, and fail-closed defaults |
+| `tests/capabilities.spec.ts` | The Worker capability checks: path containment, symlink and traversal escapes, glob patterns, resource scoping, subagent depth, fail-closed defaults, and the bounded denial counters that observe them without paths |
 | `tests/queue.spec.ts` | The Runtime's work through the effect queue, and what earlier versions stored |
 | `tests/followups.spec.ts` | A person's follow-up on a Ticket's Thread: its notice to the main Session, the tools that act on it, what a burst costs; a worker's hand-back and context follow, and the main Session's note |
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
@@ -499,6 +500,7 @@ A generated column is computed from its row's JSON and is empty outside its set,
 | Prompt versions | `prompt-revision`, `prompt-version:<n>` |
 | Main Session | `master-id` |
 | Session prompt history | `session-prompts:<session id>` |
+| Worker capability denials | `capability-denied:<ticket id>`: bounded per-Ticket tool and refusal-class counts, never paths or arguments; grows only with Tickets. `capability-denied-aggregate`: one bounded total and per-tool aggregate that `GET state` reads without scanning historical Ticket counters |
 | Source state | Read positions such as `github-cursor:<number>`, PR CI fingerprints and seen Feishu-topic messages; keys begin with the kind or `thread-` plus a Thread key |
 | Display names | `source-labels:<source id>` |
 

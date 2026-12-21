@@ -35,6 +35,24 @@ export const EXECUTOR_RESOURCES: readonly string[] = ['thread/', 'ticket/', 'tri
 /** How deep a Worker's subagent tree may go before the guard refuses another subagent. */
 export const MAX_SUBAGENT_DEPTH = 3
 
+/**
+ * The reason class of a refused Worker tool call, safe to count and display: it names the
+ * policy that refused the call, never a path, pattern, resource or other model-supplied text.
+ */
+export type CapabilityDenialReason =
+  | 'toolDenied'
+  | 'toolNotAllowed'
+  | 'noTicketDirectory'
+  | 'invalidPath'
+  | 'invalidPattern'
+  | 'outsideTicket'
+  | 'invalidResource'
+  | 'resourceDenied'
+  | 'depthLimit'
+
+/** A structured capability refusal: the message the Worker sees and the reason class to observe. */
+export interface CapabilityDenial { message: string; reason: CapabilityDenialReason }
+
 /** Tools that reach other Sessions or agents, which a v1 Worker does not need. */
 const DENIED_TOOLS = new Set(['send_message', 'list_agents', 'interrupt_agent'])
 
@@ -107,19 +125,21 @@ function pathOf(value: unknown, roots: CapabilityRoots): string | undefined {
 }
 
 /** Refuses a path outside the Ticket's workspace. */
-function outside(tool: string, path: string | undefined, roots: CapabilityRoots): string | undefined {
-  if (path === undefined) return `Capability denied: ${tool} needs a valid path`
+function outside(tool: string, path: string | undefined, roots: CapabilityRoots): CapabilityDenial | undefined {
+  if (path === undefined) return { message: `Capability denied: ${tool} needs a valid path`, reason: 'invalidPath' }
   if (within(path, roots.ticket)) return undefined
-  return `Capability denied: ${tool} may not access "${path}" outside this Ticket`
+  return { message: `Capability denied: ${tool} may not access "${path}" outside this Ticket`, reason: 'outsideTicket' }
 }
 
 /**
  * Refuses a glob pattern that could leave its search root: absolute patterns and
  * patterns with a `..` segment are not relative to the validated base.
  */
-function patternRefusal(tool: string, pattern: unknown): string | undefined {
-  if (typeof pattern !== 'string' || pattern.trim() === '' || pattern.includes('\0')) return `Capability denied: ${tool} needs a valid pattern`
-  if (isAbsolute(pattern) || pattern.split(/[\\/]/).includes('..')) return `Capability denied: ${tool} pattern "${pattern}" may not leave this Ticket`
+function patternRefusal(tool: string, pattern: unknown): CapabilityDenial | undefined {
+  if (typeof pattern !== 'string' || pattern.trim() === '' || pattern.includes('\0'))
+    return { message: `Capability denied: ${tool} needs a valid pattern`, reason: 'invalidPattern' }
+  if (isAbsolute(pattern) || pattern.split(/[\\/]/).includes('..'))
+    return { message: `Capability denied: ${tool} pattern "${pattern}" may not leave this Ticket`, reason: 'outsideTicket' }
   return undefined
 }
 
@@ -128,14 +148,15 @@ function patternRefusal(tool: string, pattern: unknown): string | undefined {
  * `link/**` where `link` is a symlink to the home directory. A wildcard ends the check:
  * the backend's own traversal decides the rest.
  */
-function patternPrefixRefusal(tool: string, pattern: string, base: string, roots: CapabilityRoots): string | undefined {
+function patternPrefixRefusal(tool: string, pattern: string, base: string, roots: CapabilityRoots): CapabilityDenial | undefined {
   let prefix = base
   for (const segment of pattern.split('/')) {
     if (/[*?[\]{}!]/.test(segment)) break
     prefix = resolve(prefix, segment)
     const resolved = canonical(prefix)
-    if (!resolved) return `Capability denied: ${tool} pattern "${pattern}" does not resolve`
-    if (!within(resolved, roots.ticket)) return `Capability denied: ${tool} pattern "${pattern}" may not leave this Ticket`
+    if (!resolved) return { message: `Capability denied: ${tool} pattern "${pattern}" does not resolve`, reason: 'invalidPath' }
+    if (!within(resolved, roots.ticket))
+      return { message: `Capability denied: ${tool} pattern "${pattern}" may not leave this Ticket`, reason: 'outsideTicket' }
   }
   return undefined
 }
@@ -146,12 +167,13 @@ function field(args: unknown, name: string): unknown {
 }
 
 /**
- * The refusal for one Worker tool call, or undefined when the call is within the Ticket's
- * capability set. Unknown tools are refused; `bash` and `pwsh` are not path-checked here
- * because their containment is the execution sandbox's job.
+ * The structured refusal for one Worker tool call, or undefined when the call is within the
+ * Ticket's capability set. Unknown tools are refused; `bash` and `pwsh` are not path-checked
+ * here because their containment is the execution sandbox's job.
  */
-export function capabilityRefusal(tool: string, args: unknown, check: CapabilityCheck): string | undefined {
-  if (DENIED_TOOLS.has(tool)) return `Capability denied: ${tool} is not available to this Ticket's Worker`
+export function capabilityDenial(tool: string, args: unknown, check: CapabilityCheck): CapabilityDenial | undefined {
+  if (DENIED_TOOLS.has(tool))
+    return { message: `Capability denied: ${tool} is not available to this Ticket's Worker`, reason: 'toolDenied' }
   const roots = check.roots
   switch (tool) {
     case 'read':
@@ -160,14 +182,15 @@ export function capabilityRefusal(tool: string, args: unknown, check: Capability
     case 'edit':
     case 'glob':
     case 'grep': {
-      if (!roots) return `Capability denied: ${tool} needs an established Ticket directory`
+      if (!roots) return { message: `Capability denied: ${tool} needs an established Ticket directory`, reason: 'noTicketDirectory' }
       if (tool === 'glob') {
         const bad = patternRefusal(tool, field(args, 'pattern'))
         if (bad) return bad
       }
       const optional = tool === 'glob' || tool === 'grep'
       const named = field(args, optional ? 'path' : 'file_path')
-      if (named === undefined && !optional) return `Capability denied: ${tool} needs a valid path`
+      if (named === undefined && !optional)
+        return { message: `Capability denied: ${tool} needs a valid path`, reason: 'invalidPath' }
       const path = named === undefined ? roots.ticket : pathOf(named, roots)
       const refused = outside(tool, path, roots)
       if (refused) return refused
@@ -175,21 +198,33 @@ export function capabilityRefusal(tool: string, args: unknown, check: Capability
     }
     case 'orchestrator_read': {
       const resource = field(args, 'resource')
-      if (typeof resource !== 'string' || resource.trim() === '') return 'Capability denied: orchestrator_read needs a resource'
-      if (resource.split('/').includes('..')) return `Capability denied: orchestrator_read resource may not contain traversal segments (${resource})`
+      if (typeof resource !== 'string' || resource.trim() === '')
+        return { message: 'Capability denied: orchestrator_read needs a resource', reason: 'invalidResource' }
+      if (resource.split('/').includes('..'))
+        return { message: `Capability denied: orchestrator_read resource may not contain traversal segments (${resource})`, reason: 'invalidResource' }
       if (resource.startsWith('ticket/')) {
         const id = resource.split('/')[1]
-        if (id !== check.ticketId) return `Capability denied: orchestrator_read may not read another Ticket (${resource})`
+        if (id !== check.ticketId)
+          return { message: `Capability denied: orchestrator_read may not read another Ticket (${resource})`, reason: 'resourceDenied' }
       } else if (!EXECUTOR_RESOURCES.some(prefix => resource.startsWith(prefix))) {
-        return `Capability denied: orchestrator_read may not read "${resource}"`
+        return { message: `Capability denied: orchestrator_read may not read "${resource}"`, reason: 'resourceDenied' }
       }
       return undefined
     }
     case 'subagent':
-      return (check.depth ?? 0) >= MAX_SUBAGENT_DEPTH ? `Capability denied: subagent depth limit (${MAX_SUBAGENT_DEPTH}) reached` : undefined
+      return (check.depth ?? 0) >= MAX_SUBAGENT_DEPTH
+        ? { message: `Capability denied: subagent depth limit (${MAX_SUBAGENT_DEPTH}) reached`, reason: 'depthLimit' } : undefined
     default:
       return UNPATHED_TOOLS.has(tool) || SELF_TOOLS.has(tool) ? undefined
-        : `Capability denied: ${tool} is not part of this Ticket's capability set`
+        : { message: `Capability denied: ${tool} is not part of this Ticket's capability set`, reason: 'toolNotAllowed' }
   }
+}
+
+/**
+ * The refusal message for one Worker tool call, or undefined when the call is within the
+ * Ticket's capability set. Keeps the guard's allow/deny result and message unchanged.
+ */
+export function capabilityRefusal(tool: string, args: unknown, check: CapabilityCheck): string | undefined {
+  return capabilityDenial(tool, args, check)?.message
 }
 
