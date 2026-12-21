@@ -328,6 +328,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/effects.ts` | Effects |
 | `src/app/versions.ts` | `Versions`: a record kept as numbered snapshots with a pointer to the current one, for the settings and the prompts |
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
+| `src/app/sandbox.ts` | Sandbox records for Worker execution containers: the lifecycle ledger, generation fencing and the fail-closed reconciliation decisions |
+| `src/app/sandbox-docker.ts` | The rootless Docker backend: container creation, host-side attestation of the running init and its mount, the framed FIFO release, teardown and quarantine |
 | `src/app/capabilities.ts` | The Worker capability checks: the paths its in-process file tools may touch, the resources it may read, the inter-agent tools it may not use, its subagent depth, and the tool guard that applies them to the Worker and every descendant |
 | `src/app/capability-denials.ts` | Bounded per-Ticket Worker capability-denial counters: tool name and fixed refusal class counts, overflow past the per-Ticket tool bound, the compact aggregate record that keeps `GET state` polling to one key, and the summary the aggregate export reads |
 | `src/app/settings.ts` | Settings |
@@ -434,6 +436,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
 | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |
 | `tests/cache.spec.ts` | `TextCache` |
+| `tests/sandbox.spec.ts` | Sandbox lifecycle records: legal transitions, generation fencing and reconciliation decisions |
+| `tests/sandbox-docker.spec.ts` | The Docker backend's pure checks: attestation matrix, mountinfo parsing, probe report and release line |
+| `tests/sandbox-docker.integration.spec.ts` | The Docker backend against real Docker (skipped unless `DSH_SANDBOX_DOCKER=1`): start, attest, release, stop, wrong bootstrap digest, restart reconciliation and generation fencing |
+| `tests/bootstrap.spec.ts` | The bootstrap release protocol on the built native executable: one valid line, wrong nonce, EOF, partial line and watchdog (skipped without a C compiler) |
 | `tests/capabilities.spec.ts` | The Worker capability checks: path containment, symlink and traversal escapes, glob patterns, resource scoping, subagent depth, fail-closed defaults, and the bounded denial counters that observe them without paths |
 | `tests/queue.spec.ts` | The Runtime's work through the effect queue, and what earlier versions stored |
 | `tests/followups.spec.ts` | A person's follow-up on a Ticket's Thread: its notice to the main Session, the tools that act on it, what a burst costs; a worker's hand-back and context follow, and the main Session's note |

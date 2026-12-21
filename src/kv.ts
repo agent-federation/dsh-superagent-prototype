@@ -3,6 +3,7 @@
  * Readers and writers refer to a record by its entry here so each key is spelled once with its value type.
  */
 import type { PromptVersion } from './app/prompts.ts'
+import type { SandboxRecord } from './app/sandbox.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
@@ -35,6 +36,8 @@ export const KV = {
     builtIn: family<string, [base: string]>('prompt-built-in:') },
   /** Runtime: the main Session's ID. */
   runtime: { masterId: record<string>('master-id') },
+  /** Sandbox: one durable lifecycle record per Worker execution container, keyed by its generation-derived id. */
+  sandbox: { record: family<SandboxRecord, [id: string]>('sandbox-record:') },
   /** Worker capability denials: one bounded tool and refusal-class counter per Ticket, and one bounded aggregate for state polls. */
   capability: { denied: family<CapabilityDeniedCounter, [ticketId: string]>('capability-denied:'),
     deniedAggregate: record<CapabilityDeniedAggregate>('capability-denied-aggregate') },
