@@ -418,15 +418,16 @@ export class Sessions {
         { stat?: (id: SessionId) => Promise<{ header?: LineageHeader } | undefined> } | undefined
       if (typeof persistence?.stat !== 'function') return { kind: 'unresolved', reason: 'no persistence' }
       let snapshot: { header?: LineageHeader } | undefined
-      try { snapshot = await persistence.stat(parent as SessionId) } catch { return { kind: 'unresolved', reason: 'persistence error' } }
+      try { snapshot = await persistence.stat(parent) } catch { return { kind: 'unresolved', reason: 'persistence error' } }
       if (!snapshot?.header) return { kind: 'unresolved', reason: 'no header' }
       last = snapshot.header
       // A present parentSession is followed whatever the origin says: historical ordinary
       // forks may retain it without one.
-      parent = snapshot.header.parentSession as SessionId | undefined
+      parent = snapshot.header.parentSession
       depth++
     }
-    return last === undefined ? { kind: 'unresolved', reason: 'no header' } : rootOutcome(last)
+    // The loop always assigns `last`: it starts with a defined parent and assigns before advancing.
+    return rootOutcome(last!)
   }
   /** The open Ticket whose workspace contains `cwd`, when one does. */
   private ticketAt(cwd: string | undefined): string | undefined {
