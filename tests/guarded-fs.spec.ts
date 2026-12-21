@@ -3,7 +3,7 @@ import { chmodSync, linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { DEFAULT_LIMITS, GuardedCommitError, GuardedFsError, GuardedRoot, components, mountBoundary } from '../src/app/guarded-fs.ts'
+import { DEFAULT_LIMITS, GuardedCommitError, GuardedFsError, GuardedRoot, TrustedAnchor, components, mountBoundary } from '../src/app/guarded-fs.ts'
 
 describe('guarded root', () => {
   let base: string
@@ -11,6 +11,7 @@ describe('guarded root', () => {
   let root: string
   let outside: string
   let guarded: GuardedRoot
+  let anchor: TrustedAnchor
   beforeEach(() => {
     base = mkdtempSync(join(tmpdir(), 'guarded-fs-'))
     state = join(base, 'state')
@@ -20,9 +21,10 @@ describe('guarded root', () => {
     chmodSync(state, 0o700)
     writeFileSync(join(root, 'a.txt'), 'A')
     writeFileSync(join(outside, 'secret.txt'), 'SECRET')
-    guarded = GuardedRoot.open(state, root)
+    anchor = TrustedAnchor.open(state)
+    guarded = GuardedRoot.open(anchor, root)
   })
-  afterEach(() => { guarded.close(); rmSync(base, { recursive: true, force: true }) })
+  afterEach(() => { guarded.close(); anchor.close(); rmSync(base, { recursive: true, force: true }) })
 
   it('reads and lists inside the anchored root', () => {
     mkdirSync(join(root, 'sub'))
@@ -113,7 +115,7 @@ describe('guarded root', () => {
 
   it('enforces size, component and listing limits', async () => {
     writeFileSync(join(root, 'big.txt'), 'x'.repeat(50))
-    const small = GuardedRoot.open(state, root, { ...DEFAULT_LIMITS, maxReadBytes: 10, maxWriteBytes: 5, maxPathComponents: 2 })
+    const small = GuardedRoot.open(anchor, root, { ...DEFAULT_LIMITS, maxReadBytes: 10, maxWriteBytes: 5, maxPathComponents: 2 })
     try {
       expect(() => small.readText('big.txt')).toThrow(/exceeds 10 bytes/)
       await expect(small.write('w.txt', 'toolong', { kind: 'createIfAbsent' })).rejects.toThrow(/exceeds 5 bytes/)
@@ -121,17 +123,33 @@ describe('guarded root', () => {
       expect(() => small.readText('a/b/c')).toThrow(/more than 2/)
     } finally { small.close() }
     for (let index = 0; index < 5; index++) writeFileSync(join(root, `many-${index}`), 'x')
-    const bounded = GuardedRoot.open(state, root, { ...DEFAULT_LIMITS, maxListEntries: 3 })
+    const bounded = GuardedRoot.open(anchor, root, { ...DEFAULT_LIMITS, maxListEntries: 3 })
     try { expect(() => bounded.list('.')).toThrow(/more than 3/) } finally { bounded.close() }
   })
 
   it('anchors only below a trusted state directory', () => {
-    expect(() => GuardedRoot.open(state, outside)).toThrow(/not below the state directory/)
+    expect(() => GuardedRoot.open(anchor, outside)).toThrow(/not below the trusted anchor/)
     chmodSync(state, 0o755)
-    expect(() => GuardedRoot.open(state, root)).toThrow(/insecure permissions/)
+    expect(() => TrustedAnchor.open(state)).toThrow(/insecure permissions/)
     chmodSync(state, 0o700)
     symlinkSync(outside, join(state, 'link'))
-    expect(() => GuardedRoot.open(state, join(state, 'link', 'x'))).toThrow()
+    expect(() => GuardedRoot.open(anchor, join(state, 'link', 'x'))).toThrow()
+  })
+
+  it('keeps the opened anchor identity when an ancestor of the anchor path is swapped', () => {
+    const realParent = join(base, 'real-parent'), otherParent = join(base, 'other-parent'), alias = join(base, 'alias')
+    mkdirSync(join(realParent, 'state', 'work', 'ticket'), { recursive: true })
+    mkdirSync(join(otherParent, 'state'), { recursive: true })
+    chmodSync(join(realParent, 'state'), 0o700); chmodSync(join(otherParent, 'state'), 0o700)
+    writeFileSync(join(realParent, 'state', 'work', 'ticket', 'marker.txt'), 'REAL')
+    symlinkSync(realParent, alias)
+    // The anchor is opened once, through the configured path (its ancestors are a deployment assumption).
+    const anchored = TrustedAnchor.open(join(alias, 'state'))
+    try {
+      rmSync(alias); symlinkSync(otherParent, alias)
+      const rooted = GuardedRoot.open(anchored, join(alias, 'state', 'work', 'ticket'))
+      try { expect(rooted.readText('marker.txt')).toBe('REAL') } finally { rooted.close() }
+    } finally { anchored.close() }
   })
 
   it('refuses a mount anywhere from the state directory to the Assignment, by component boundary', () => {
@@ -149,12 +167,16 @@ describe('guarded root', () => {
   })
 
   it('requires a write intent at runtime too', async () => {
-    const untyped = guarded.write as unknown as (path: string, content: string) => Promise<unknown>
-    await expect(untyped('a.txt', 'X')).rejects.toThrow(/intent is required/)
+    const untyped = guarded.write as unknown as (path: string, content: string, intent?: unknown) => Promise<unknown>
+    await expect(untyped('a.txt', 'X')).rejects.toThrow(/valid write intent/)
+    for (const bad of [null, {}, { kind: 'unexpected' }, { kind: 'replaceIfVersion' }, { kind: 'replaceIfVersion', version: 42 },
+      { kind: 'replaceIfVersion', version: 'not-a-version' }, { kind: 'createIfAbsent', extra: 1 }])
+      await expect((guarded.write as unknown as (path: string, content: string, intent: unknown) => Promise<unknown>)('a.txt', 'X', bad))
+        .rejects.toThrow(/valid write intent/)
   })
 
   it('reports a publication whose metadata cannot be read back as committed', async () => {
-    const hooked = GuardedRoot.open(state, root, DEFAULT_LIMITS,
+    const hooked = GuardedRoot.open(anchor, root, DEFAULT_LIMITS,
       { afterPublish: () => { renameSync(join(root, 'a.txt'), join(root, 'vanished.txt')) } })
     try {
       const failure = await hooked.write('a.txt', 'X', { kind: 'replaceIfVersion', version: hooked.version('a.txt')! }).catch(error => error)
@@ -165,7 +187,7 @@ describe('guarded root', () => {
 
   it('refuses a file that changed between its first stat and the end of the read', () => {
     let appended = false
-    const hooked = GuardedRoot.open(state, root, DEFAULT_LIMITS,
+    const hooked = GuardedRoot.open(anchor, root, DEFAULT_LIMITS,
       { afterFirstStat: () => { if (!appended) { appended = true; writeFileSync(join(root, 'a.txt'), 'A and more') } } })
     try {
       expect(() => hooked.readText('a.txt')).toThrow(/changed during the read/)

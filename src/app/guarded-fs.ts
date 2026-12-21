@@ -8,7 +8,7 @@
  * to operations serialized by this backend.
  */
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync,
-  readSync, renameSync, unlinkSync, writeSync, type BigIntStats } from 'node:fs'
+  readlinkSync, readSync, renameSync, unlinkSync, writeSync, type BigIntStats } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 
@@ -79,6 +79,16 @@ export const DEFAULT_LIMITS: GuardedLimits = { maxReadBytes: 8 * 1024 * 1024, ma
 /** What a write asks about the target's prior state. */
 export type GuardedWriteIntent = { kind: 'createIfAbsent' } | { kind: 'replaceIfVersion'; version: string }
 
+/** Whether an untyped value is exactly one of the two intents, with a well-formed version. */
+export function isWriteIntent(value: unknown): value is GuardedWriteIntent {
+  if (typeof value !== 'object' || value === null) return false
+  const keys = Object.keys(value)
+  if ((value as { kind?: unknown }).kind === 'createIfAbsent') return keys.length === 1
+  const version = (value as { version?: unknown }).version
+  return (value as { kind?: unknown }).kind === 'replaceIfVersion' && keys.length === 2
+    && typeof version === 'string' && /^\d+:\d+:\d+:\d+:\d+$/.test(version)
+}
+
 /** A staging name that stays well below NAME_MAX even for a long target name. */
 const temporaryName = (name: string): string => `.${name.slice(0, 64)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
 
@@ -106,6 +116,35 @@ export function components(path: string, max: number): string[] {
 }
 
 /**
+ * The host-owned state directory, opened and checked once at startup. Everything below it
+ * is opened relative to this fd, so a later swap of the path cannot redirect the walk.
+ */
+export class TrustedAnchor {
+  private closed = false
+  private constructor(private readonly fd: number, readonly directory: string, readonly canonicalDirectory: string) {}
+
+  /** Opens `directory` without following its final symlink and requires this user's private directory. */
+  static open(directory: string): TrustedAnchor {
+    const resolved = resolve(directory)
+    const fd = openSync(resolved, DIRECTORY)
+    try {
+      const info = fstatSync(fd, { bigint: true })
+      if (!info.isDirectory()) throw new GuardedFsError('notRegular', `${resolved} is not a directory`)
+      if (typeof process.getuid === 'function' && Number(info.uid) !== process.getuid())
+        throw new GuardedFsError('outside', `${resolved} is not owned by this user`)
+      if ((Number(info.mode) & 0o077) !== 0) throw new GuardedFsError('outside', `${resolved} has insecure permissions`)
+      return new TrustedAnchor(fd, resolved, readlinkSync(`/proc/self/fd/${fd}`))
+    } catch (error) { closeSync(fd); throw error }
+  }
+  /** A private duplicate of the anchor fd for one consumer. */
+  duplicate(): number {
+    if (this.closed) throw new GuardedFsError('io', 'The trusted anchor is closed')
+    return openSync(`/proc/self/fd/${this.fd}`, constants.O_RDONLY | constants.O_DIRECTORY)
+  }
+  close(): void { if (!this.closed) { this.closed = true; closeSync(this.fd) } }
+}
+
+/**
  * One anchored Assignment root. The anchor fd is opened once; a later rename of the
  * configured path does not change what "inside" means. Every method is synchronous, so no
  * fd number can be reused between its use and its close.
@@ -122,24 +161,20 @@ export class GuardedRoot {
    * the Assignment must lie below it, every component is opened `O_NOFOLLOW`, and a
    * nested mount inside the Assignment is refused.
    */
-  static open(stateDirectory: string, assignmentDirectory: string, limits: GuardedLimits = DEFAULT_LIMITS,
+  static open(anchor: TrustedAnchor, assignmentDirectory: string, limits: GuardedLimits = DEFAULT_LIMITS,
     hooks: GuardedHooks = {}): GuardedRoot {
-    const state = resolve(stateDirectory), assignment = resolve(assignmentDirectory)
-    const below = relative(state, assignment)
+    const assignment = resolve(assignmentDirectory)
+    const below = relative(anchor.directory, assignment)
     if (below === '' || below === '..' || below.startsWith(`..${sep}`) || isAbsolute(below))
-      throw new GuardedFsError('outside', `Assignment ${assignment} is not below the state directory`)
-    let directory = openSync(state, DIRECTORY)
+      throw new GuardedFsError('outside', `Assignment ${assignment} is not below the trusted anchor`)
+    let directory = anchor.duplicate()
     try {
-      const info = fstatSync(directory, { bigint: true })
-      if (!info.isDirectory()) throw new GuardedFsError('notRegular', `${state} is not a directory`)
-      if (typeof process.getuid === 'function' && Number(info.uid) !== process.getuid())
-        throw new GuardedFsError('outside', `${state} is not owned by this user`)
-      if ((Number(info.mode) & 0o077) !== 0) throw new GuardedFsError('outside', `${state} has insecure permissions`)
-      const crossed = mountBoundary(readFileSync('/proc/self/mountinfo', 'utf8'), state, assignment)
+      const trustedDevice = fstatSync(directory, { bigint: true }).dev
+      const canonicalAssignment = resolve(anchor.canonicalDirectory, below)
+      const crossed = mountBoundary(readFileSync('/proc/self/mountinfo', 'utf8'), anchor.canonicalDirectory, canonicalAssignment)
       if (crossed) throw new GuardedFsError('outside', `Mount boundary on the way to the Assignment: ${crossed}`)
-      // Every component stays on the trusted state directory's device: a mount anywhere
-      // below it would change the device (a same-device bind is caught by mountinfo above).
-      const trustedDevice = info.dev
+      // Every component stays on the trusted anchor's device: a mount anywhere below it
+      // would change the device (a same-device bind is caught by mountinfo above).
       for (const part of below.split(sep).filter(Boolean)) {
         const next = openSync(`/proc/self/fd/${directory}/${part}`, DIRECTORY)
         if (fstatSync(next, { bigint: true }).dev !== trustedDevice) {
@@ -149,9 +184,9 @@ export class GuardedRoot {
         closeSync(directory)
         directory = next
       }
-      const anchor = directory
+      const anchorFd = directory
       directory = -1
-      return new GuardedRoot(anchor, limits, assignment, trustedDevice, hooks)
+      return new GuardedRoot(anchorFd, limits, assignment, trustedDevice, hooks)
     } finally {
       if (directory >= 0) closeSync(directory)
     }
@@ -332,8 +367,9 @@ export class GuardedRoot {
    * leaves the target untouched; a rename that succeeded is committed.
    */
   async write(path: string, content: string | Uint8Array, intent: GuardedWriteIntent): Promise<{ operation: 'create' | 'update'; version: string }> {
-    // The type requires it; the runtime check keeps a JavaScript caller honest too.
-    if (intent === undefined) throw new GuardedFsError('invalidPath', 'A write intent is required')
+    // The type requires it; the runtime check keeps a JavaScript caller honest too, and
+    // rejects null or an unknown shape, which would otherwise skip both guards.
+    if (!isWriteIntent(intent)) throw new GuardedFsError('invalidPath', 'A valid write intent is required')
     const data = typeof content === 'string' ? Buffer.from(content, 'utf8') : Buffer.from(content)
     if (data.length > this.limits.maxWriteBytes) throw new GuardedFsError('limit', `Write exceeds ${this.limits.maxWriteBytes} bytes`)
     return this.locked(this.lockKey(path), () => this.walk(path, (parent, name) => {
