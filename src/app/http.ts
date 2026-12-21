@@ -22,6 +22,7 @@ import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
+import type { DiagnosticsHttpBinding } from './diagnostics/handler.ts'
 import type { TextCache } from './cache.ts'
 import type { LinkTarget, ViewHost } from './views/records.ts'
 import type { Variable } from './execution-environment.ts'
@@ -47,6 +48,8 @@ export interface HttpHost {
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly managementToken: ManagementToken
+  /** Optional host diagnostics binding; absent or disabled mounts no diagnostics route. */
+  readonly diagnostics?: DiagnosticsHttpBinding
   /** Read-only version facts shown on the Deployment page. */
   readonly versions: RuntimeVersions
   readonly masterId: string
@@ -264,6 +267,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   // capability token directly; registerHttp verifies that token before dispatch. The loopback bind, Host, Origin and
   // x-orchestrator-request checks remain defense in depth (docs/010-management-api.md).
   const table = routes(runtime, () => ctx.webServer.getOrigin())
+  const diagnosticsDisposers = runtime.diagnostics ? runtime.diagnostics.mount(ctx.webServer, port) : []
   const disposers = [
     ctx.webServer.register({ kind: 'exact', path: '/orchestrator/capability', auth: 'required', handler: async (req, res) => {
       if ((req.method ?? 'GET') !== 'GET') {
@@ -316,5 +320,11 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         json(res, ...failure(error))
       }
     } })]
-  return () => { for (const dispose of disposers) dispose() }
+  const allDisposers = [...diagnosticsDisposers, ...disposers]
+  return () => { for (const dispose of allDisposers.reverse()) dispose() }
+}
+
+/** Every management route key (`METHOD path`) for route-table tests; building the table performs no operation. */
+export function managementRouteKeys(): string[] {
+  return Object.keys(routes({ store: {} } as unknown as HttpHost, () => ''))
 }

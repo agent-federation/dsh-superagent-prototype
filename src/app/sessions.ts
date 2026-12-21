@@ -159,19 +159,27 @@ export class Sessions {
     return result.agent
   }
   /**
+   * Positive existence probe of Session `sessionId`: loaded as an Agent, stored in DSH's session persistence, or resolvable.
+   * Only a definite not-found returns `not-found`; persistence or resolution failures return `unknown` (never a false not-found).
+   */
+  async probe(sessionId: string): Promise<'present' | 'not-found' | 'unknown'> {
+    if (this.ctx.agents.get(sessionId as SessionId)) return 'present'
+    const persistence = this.ctx.get('sessionPersistence') as { stat?: (id: SessionId) => Promise<unknown> } | undefined
+    if (typeof persistence?.stat === 'function') {
+      try { return await persistence.stat(sessionId as SessionId) !== undefined ? 'present' : 'not-found' } catch { return 'unknown' }
+    }
+    try {
+      const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
+      if (!('error' in result)) return 'present'
+      return result.error.code === 'session/not-found' ? 'not-found' : 'unknown'
+    } catch { return 'unknown' }
+  }
+  /**
    * Whether Session `sessionId` still exists: loaded as an Agent, stored in DSH's session persistence, or resolvable.
    * A persistence or resolution failure counts as existing so startup reconciliation does not end live work on an unknown.
    */
   async exists(sessionId: string): Promise<boolean> {
-    if (this.ctx.agents.get(sessionId as SessionId)) return true
-    const persistence = this.ctx.get('sessionPersistence') as { stat?: (id: SessionId) => Promise<unknown> } | undefined
-    if (typeof persistence?.stat === 'function') {
-      try { return await persistence.stat(sessionId as SessionId) !== undefined } catch { return true }
-    }
-    try {
-      const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
-      return !('error' in result) || result.error.code !== 'session/not-found'
-    } catch { return true }
+    return await this.probe(sessionId) !== 'not-found'
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
