@@ -246,6 +246,12 @@ const STREAMS = [
   { id: 'review-comments', observed: (config: GithubConfig) => config.observeComments, path: 'pulls/comments?' },
 ] as const
 const SUPPRESSING_LABEL = 'needs-human'
+/** Reads the ETag response header, if present. */
+function etagOf(headers: string): string | undefined {
+  const line = headers.split(/\r?\n/).find(item => /^etag:/i.test(item))
+  const value = line?.slice(line.indexOf(':') + 1).trim()
+  return value || undefined
+}
 /** Extracts the canonical `owner/name` from an organization issue list item. */
 function issueRepository(issue: GithubIssue): string | undefined {
   const nested = (issue as { repository?: { full_name?: unknown } }).repository?.full_name
@@ -333,7 +339,7 @@ async function readOrgIssues(ctx: SourceContext, round: Round, config: GithubCon
   const newest = Math.max(...items.map(item => Date.parse(item.updated_at ?? item.created_at ?? '')).filter(Number.isFinite))
   const moved = Number.isFinite(newest) ? cursorAt(new Date(newest).toISOString()) : since
   const next = Date.parse(moved) > Date.parse(since) ? moved : since
-  const etag = /^etag:\s*(.+)$/im.exec(headers)?.[1]?.trim()
+  const etag = etagOf(headers)
   // The ETag belongs to this request, which the next round repeats only while the cursor stays unchanged.
   ctx.state.set(name, { since: next, started, ...etag && next === since ? { etag } : {} })
 }
@@ -394,7 +400,7 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
   const newest = Math.max(...items.map(item => Date.parse(item.updated_at ?? '')).filter(Number.isFinite))
   const moved = Number.isFinite(newest) ? cursorAt(new Date(newest).toISOString()) : since
   const next = Date.parse(moved) > Date.parse(since) ? moved : since
-  const etag = /^etag:\s*(.+)$/im.exec(headers)?.[1]?.trim()
+  const etag = etagOf(headers)
   // The ETag belongs to this request, which the next round repeats only while the cursor stays unchanged.
   ctx.state.set(name, { since: next, started, ...etag && next === since ? { etag } : {} })
 }
