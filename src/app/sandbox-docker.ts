@@ -1,0 +1,425 @@
+/**
+ * Rootless Docker backend for Worker execution sandboxes.
+ *
+ * The container is never asked to attest itself: the host compares what Docker configured
+ * (inspection) with what is actually in effect for the started init process (`/proc`), and
+ * with the mounted target's identity. The bootstrap is released through a host-held FIFO,
+ * so host death closes the last writer and the bootstrap reads EOF.
+ */
+import { execFile, execFileSync } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeSync } from 'node:fs'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { promisify } from 'node:util'
+import type { SandboxGeneration, SandboxRecord } from './sandbox.ts'
+import { SandboxLedger, SandboxStateError, current, reconcilePlan, sandboxId, sandboxName } from './sandbox.ts'
+
+const exec = promisify(execFile)
+
+/** One completed command. A non-zero exit is a result, not a rejection. */
+export interface CommandResult { code: number; stdout: string; stderr: string }
+/** Runs a host command (the Docker CLI in production). */
+export interface SandboxRunner { run(argv: string[], options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<CommandResult> }
+/** What a container is created from. `image` is an immutable digest reference. */
+export interface SandboxSpec {
+  image: string
+  assignmentDirectory: string
+  bootstrapPath: string
+  bootstrapDigest: string
+  releaseDirectory: string
+  releaseTimeoutSeconds: number
+  /** Container user, when the deployment needs one (a rootful/userns-remap profile); unset under rootless Docker. */
+  containerUser?: string
+}
+/** Host-side identity of the started init process, bracketed by re-reads. */
+export interface ProcessFacts {
+  pid: number
+  starttime: string
+  cgroup: string
+  nspid: string
+  uidMap: string
+}
+/** Facts the digest-pinned bootstrap reports from inside the container's namespaces. */
+export interface ProbeFacts {
+  target: { dev: number; ino: number }
+  uid: number
+  gid: number
+  capEff: string
+  interfaces: string[]
+  uidMap: string
+  mountInfo: string
+}
+/** The subset of `docker inspect` this backend reads. */
+export interface ContainerInspect {
+  Id: string
+  Image: string
+  Name: string
+  Config: { Image: string; Entrypoint: string[] | null; Cmd: string[] | null; OpenStdin: boolean; User: string; Labels: Record<string, string> }
+  HostConfig: {
+    NetworkMode: string; PidMode: string; IpcMode: string; Privileged: boolean; CapDrop: string[]; SecurityOpt: string[]
+    ReadonlyRootfs: boolean
+  }
+  State: { Pid: number; Running: boolean; Status: string }
+  /** The mounts actually configured on the container (not HostConfig.Mounts, whose rows use Target). */
+  Mounts: { Type: string; Source: string; Destination: string; RW: boolean }[]
+}
+/** Everything attestation compares: Docker's configuration, the host-visible process identity, the in-container probe and the held directory. */
+export interface AttestationInput { inspect: ContainerInspect; process: ProcessFacts; probe: ProbeFacts; expected: ExpectedSandbox; held: { dev: number; ino: number } }
+/** What the host expects the container to be. */
+export interface ExpectedSandbox {
+  containerId: string
+  /** The immutable image reference the container was created from. */
+  image: string
+  /** The local image ID that reference resolved to when the container was created. */
+  imageId: string
+  entrypoint: string
+  args: string[]
+  labels: Record<string, string>
+  assignmentDirectory: string
+  releaseDirectory: string
+  bootstrapPath: string
+  bootstrapDigest: string
+  user?: string
+}
+
+/** Where the release FIFO directory is mounted in the container. */
+export const RELEASE_DESTINATION = '/run/dsh-release'
+/** Where the host-built bootstrap executable is mounted in the container. */
+export const BOOTSTRAP_DESTINATION = '/run/dsh-bootstrap/bootstrap'
+
+const sha256 = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex')
+
+/** Runs a host command with a timeout, never through a shell. */
+export class NodeRunner implements SandboxRunner {
+  async run(argv: string[], options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<CommandResult> {
+    try {
+      const { stdout, stderr } = await exec(argv[0]!, argv.slice(1), { timeout: options.timeoutMs ?? 60_000, signal: options.signal, maxBuffer: 16 * 1024 * 1024 })
+      return { code: 0, stdout, stderr }
+    } catch (error) {
+      const failure = error as { code?: number; stdout?: string; stderr?: string; message?: string }
+      return { code: typeof failure.code === 'number' ? failure.code : 1, stdout: failure.stdout ?? '', stderr: failure.stderr ?? failure.message ?? String(error) }
+    }
+  }
+}
+
+/** One parsed `mountinfo` row. */
+export interface MountInfo { mountPoint: string; options: string[]; fsType: string; source: string; root: string; majorMinor: string }
+
+/** Parses `/proc/<pid>/mountinfo` rows, split at the ` - ` separator. */
+export function parseMountInfo(text: string): MountInfo[] {
+  return text.split('\n').filter(Boolean).map(line => {
+    const [left = '', right = ''] = line.split(' - ')
+    const [id, parent, majorMinor, root, mountPoint, options] = left.split(' ')
+    const [fsType, source] = right.split(' ')
+    return { mountPoint: unescape(mountPoint ?? ''), options: (options ?? '').split(','), fsType: fsType ?? '', source: unescape(source ?? ''), root: root ?? '', majorMinor: majorMinor ?? '' }
+  })
+}
+/** mountinfo octal-escapes spaces and a few characters. */
+function unescape(value: string): string { return value.replace(/\\([0-7]{3})/g, (_, code: string) => String.fromCharCode(Number.parseInt(code, 8))) }
+
+/** Whether `target` is `root` or lies below it. */
+export function within(root: string, target: string): boolean {
+  const path = relative(root, target)
+  return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !resolve(path).startsWith(`..${sep}`))
+}
+
+/**
+ * The refusal of an attestation, or undefined when every check holds. Pure over its input so
+ * the comparison table is unit-testable; the caller collects the facts.
+ */
+export function attestationRefusal({ inspect, process, probe, expected, held }: AttestationInput): string | undefined {
+  const refuse = (why: string) => `Sandbox attestation failed: ${why}`
+  if (inspect.Id !== expected.containerId) return refuse('container id differs')
+  if (inspect.Config.Image !== expected.image) return refuse('image reference differs')
+  if (inspect.Image !== expected.imageId) return refuse('image id differs')
+  if (JSON.stringify(inspect.Config.Entrypoint) !== JSON.stringify([expected.entrypoint])) return refuse('entrypoint differs')
+  if (JSON.stringify(inspect.Config.Cmd) !== JSON.stringify(expected.args)) return refuse('arguments differ')
+  if (expected.user !== undefined && inspect.Config.User !== expected.user) return refuse('container user differs')
+  for (const [name, value] of Object.entries(expected.labels)) if (inspect.Config.Labels[name] !== value) return refuse(`label ${name} differs`)
+  const host = inspect.HostConfig
+  if (host.NetworkMode !== 'none') return refuse('network mode is not none')
+  if (host.PidMode === 'host' || host.IpcMode === 'host' || host.Privileged) return refuse('shares a host namespace or is privileged')
+  if (!host.CapDrop.includes('ALL')) return refuse('capabilities are not dropped')
+  if (!host.SecurityOpt.some(option => option.includes('no-new-privileges'))) return refuse('no-new-privileges is missing')
+  if (!host.ReadonlyRootfs) return refuse('root filesystem is writable')
+  const expectedMounts = new Map<string, { source: string; rw: boolean }>([
+    [expected.assignmentDirectory, { source: expected.assignmentDirectory, rw: true }],
+    [RELEASE_DESTINATION, { source: expected.releaseDirectory, rw: false }],
+    [BOOTSTRAP_DESTINATION, { source: expected.bootstrapPath, rw: false }],
+  ])
+  /** Mounts Docker itself adds; anything else must be one of the expected three. */
+  const standardMounts = new Set(['/proc', '/dev', '/sys', '/etc/resolv.conf', '/etc/hostname', '/etc/hosts',
+    '/dev/mqueue', '/dev/shm', '/sys/fs/cgroup', '/run/.containerenv'])
+  for (const mount of inspect.Mounts) {
+    const wanted = expectedMounts.get(mount.Destination)
+    if (wanted) {
+      if (resolve(mount.Source) !== resolve(wanted.source) || mount.RW !== wanted.rw) return refuse(`mount ${mount.Destination} differs`)
+      expectedMounts.delete(mount.Destination)
+    } else if (!standardMounts.has(mount.Destination)) return refuse(`unexpected mount ${mount.Destination}`)
+  }
+  if (expectedMounts.size) return refuse(`missing mounts: ${[...expectedMounts.keys()].join(', ')}`)
+  if (!inspect.State.Running || inspect.State.Pid <= 0) return refuse('init process is not running')
+  if (process.pid !== inspect.State.Pid) return refuse('init process pid differs')
+  if (!process.cgroup.includes(expected.containerId)) return refuse('init process cgroup does not name the container')
+  if (!process.starttime || !process.nspid || !process.uidMap) return refuse('init process identity is unreadable')
+  const mounts = parseMountInfo(probe.mountInfo)
+  const at = mounts.filter(mount => mount.mountPoint === expected.assignmentDirectory)
+  if (at.length !== 1) return refuse(`expected one mount at ${expected.assignmentDirectory}, found ${at.length}`)
+  if (!at[0]!.options.includes('rw')) return refuse('Assignment mount is not writable')
+  if (probe.target.dev !== held.dev || probe.target.ino !== held.ino) return refuse('mounted Assignment target differs from the held directory')
+  if (probe.capEff.replace(/0/g, '') !== '') return refuse(`effective capabilities are not empty (${probe.capEff})`)
+  if (probe.interfaces.join(',') !== 'lo') return refuse(`unexpected network interfaces: ${probe.interfaces.join(',')}`)
+  if (!probe.uidMap.trim()) return refuse('container uid map is unreadable')
+  const expectedUser = expected.user === undefined ? undefined : expected.user.split(':')
+  const expectedUid = expectedUser === undefined ? undefined : Number(expectedUser[0])
+  const expectedGid = expectedUser === undefined ? undefined : Number(expectedUser[1] ?? expectedUser[0])
+  if (expectedUid !== undefined && (probe.uid !== expectedUid || probe.gid !== expectedGid)) return refuse('probe user differs')
+  return undefined
+}
+
+/** Opens `path` as a directory without following a final symlink, resolving the existing ancestors. */
+export function openDirectory(path: string): number {
+  const resolved = resolve(path)
+  const fd = openSync(resolved, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+  return fd
+}
+
+/** Host-side identity fields of `pid`, re-read around the in-container probe to catch pid reuse. */
+export function processIdentity(pid: number): ProcessFacts {
+  return { pid,
+    starttime: readFileSync(`/proc/${pid}/stat`, 'utf8').split(' ')[21] ?? '',
+    cgroup: readFileSync(`/proc/${pid}/cgroup`, 'utf8').trim(),
+    nspid: (readFileSync(`/proc/${pid}/status`, 'utf8').match(/^NSpid:\s+(.*)$/m)?.[1] ?? '').trim(),
+    uidMap: readFileSync(`/proc/${pid}/uid_map`, 'utf8').trim() }
+}
+
+/** Parses the bootstrap probe's line format; throws on a malformed report. */
+export function parseProbe(text: string): ProbeFacts {
+  const values = new Map<string, string>()
+  const sections = new Map<string, string>()
+  for (const chunk of text.split(/(?=^[A-Z]+_BEGIN$)/m)) {
+    const match = /^([A-Z]+)_BEGIN\n([\s\S]*?)\n?\1_END$/m.exec(chunk.trim())
+    if (match) sections.set(match[1]!, match[2]!)
+  }
+  for (const line of text.split('\n')) {
+    const at = line.indexOf('=')
+    if (at > 0 && !line.endsWith('_BEGIN')) values.set(line.slice(0, at), line.slice(at + 1))
+  }
+  const number = (name: string): number => {
+    const value = Number(values.get(name))
+    if (!Number.isSafeInteger(value)) throw new SandboxStateError(`Probe report has no valid ${name}`)
+    return value
+  }
+  const interfaces = (values.get('IFACES') ?? '').split(',').filter(Boolean)
+  return { target: { dev: number('TARGETDEV'), ino: number('TARGETINO') }, uid: number('UID'), gid: number('GID'),
+    capEff: (values.get('CAPEFF') ?? '').trim(), interfaces, uidMap: sections.get('UIDMAP') ?? '',
+    mountInfo: sections.get('MOUNTINFO') ?? '' }
+}
+
+/** Writes a release line to the host-held FIFO and closes it, so the bootstrap sees EOF afterwards. */
+export function releaseThroughFifo(path: string, line: string): void {
+  const fd = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK)
+  try { writeSync(fd, line) } finally { closeSync(fd) }
+}
+
+/** The canonical release line for one generation. */
+export const releaseLine = (generation: SandboxGeneration, nonce: string): string =>
+  `RELEASE ${generation.ticketId} ${generation.assignmentId} ${generation.generation} ${nonce}\n`
+
+/** Options a deployment provides to the backend. */
+export interface DockerSandboxOptions {
+  ledger: SandboxLedger
+  runner: SandboxRunner
+  spec: SandboxSpec
+  generationOf(ticketId: string): number | undefined
+  now?: () => string
+  nonce?: () => string
+}
+
+const LABEL = 'dsh-superagent.sandbox'
+
+/** Rootless Docker implementation of the sandbox lifecycle. */
+export class DockerSandbox {
+  private readonly nonce: () => string
+  /** Host-held write ends of release FIFOs, by record id. Closing one delivers EOF to the bootstrap. */
+  private readonly releases = new Map<string, number>()
+  constructor(private readonly options: DockerSandboxOptions) { this.nonce = options.nonce ?? (() => randomBytes(16).toString('hex')) }
+
+  private async docker(argv: string[], timeoutMs = 60_000): Promise<CommandResult> { return this.options.runner.run(['docker', ...argv], { timeoutMs }) }
+
+  /** Fences an operation: a generation that is no longer current may not start, attest, release or stop anything. */
+  private fence(generation: SandboxGeneration): void {
+    if (!current({ generation } as SandboxRecord, this.options.generationOf)) throw new SandboxStateError(`Assignment generation ${generation.generation} of ${generation.ticketId} is no longer current`)
+  }
+
+  /** Creates, starts, attests and releases one Assignment sandbox, or fails closed and tears it down. */
+  async start(generation: SandboxGeneration): Promise<SandboxRecord> {
+    this.fence(generation)
+    // The --mount syntax is comma-separated: a comma in a host path would split it.
+    for (const path of [this.options.spec.assignmentDirectory, this.options.spec.releaseDirectory, this.options.spec.bootstrapPath])
+      if (/[,\n]/.test(path)) throw new SandboxStateError(`Sandbox path contains a comma or newline: ${path}`)
+    // The pinned digest is the trust anchor for the artifact that becomes the container's
+    // entrypoint and probe; a mismatch must refuse before any container exists.
+    const artifactDigest = createHash('sha256').update(readFileSync(this.options.spec.bootstrapPath)).digest('hex')
+    if (artifactDigest !== this.options.spec.bootstrapDigest)
+      throw new SandboxStateError(`bootstrap digest differs: ${artifactDigest} != ${this.options.spec.bootstrapDigest}`)
+    const id = sandboxId(generation)
+    const name = sandboxName(id)
+    const nonce = this.nonce()
+    const specDigest = sha256(JSON.stringify(this.options.spec))
+    let record = this.options.ledger.begin(generation, specDigest, nonce, name)
+    mkdirSync(this.options.spec.releaseDirectory, { recursive: true, mode: 0o700 })
+    const fifo = join(this.options.spec.releaseDirectory, 'release')
+    if (!existsSync(fifo)) execFileSync('mkfifo', ['-m', '600', fifo])
+    // Opened before the container starts: the bootstrap's open() succeeds, and host death
+    // closes the last writer so its read() sees EOF. O_RDWR never blocks on a FIFO.
+    const releaseFd = openSync(fifo, constants.O_RDWR | constants.O_NONBLOCK)
+    this.releases.set(record.id, releaseFd)
+    const assignment = this.options.spec.assignmentDirectory
+    const args = ['run', '--detach', '--name', name,
+      '--label', `${LABEL}=1`, '--label', `${LABEL}.ticket=${generation.ticketId}`,
+      '--label', `${LABEL}.assignment=${generation.assignmentId}`, '--label', `${LABEL}.generation=${generation.generation}`,
+      '--label', `${LABEL}.nonce=${nonce}`,
+      ...this.options.spec.containerUser ? ['--user', this.options.spec.containerUser] : [],
+      '--network', 'none', '--ipc', 'private', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+      '--read-only', '--tmpfs', '/tmp', '--pids-limit', '512', '--memory', '2g', '--cpus', '2',
+      '--mount', `type=bind,source=${assignment},target=${assignment}`,
+      '--mount', `type=bind,source=${this.options.spec.releaseDirectory},target=/run/dsh-release,readonly`,
+      '--mount', `type=bind,source=${this.options.spec.bootstrapPath},target=/run/dsh-bootstrap/bootstrap,readonly`,
+      '--entrypoint', '/run/dsh-bootstrap/bootstrap', this.options.spec.image,
+      '/run/dsh-release/release', generation.ticketId, generation.assignmentId, String(generation.generation), nonce,
+      String(this.options.spec.releaseTimeoutSeconds)]
+    try {
+      const created = await this.docker(args)
+      if (created.code !== 0) throw new SandboxStateError(`docker run failed: ${created.stderr.trim()}`)
+      const containerId = created.stdout.trim()
+      this.fence(generation)
+      record = this.options.ledger.advance(record.id, 'created', { containerId, configDigest: sha256(args.join('\0')) })
+      const started = await this.docker(['start', containerId])
+      if (started.code !== 0) throw new SandboxStateError(`docker start failed: ${started.stderr.trim()}`)
+      const attestationDigest = await this.attest(record)
+      this.fence(generation)
+      record = this.options.ledger.advance(record.id, 'attested', { attestationDigest })
+      writeSync(releaseFd, releaseLine(generation, nonce))
+      closeSync(releaseFd)
+      this.releases.delete(record.id)
+      this.fence(generation)
+      return this.options.ledger.advance(record.id, 'released')
+    } catch (error) {
+      this.closeRelease(record.id)
+      await this.stop(record, String(error)).catch(() => {})
+      throw error
+    }
+  }
+
+  /** Collects host-side facts for a started container and returns their digest, or throws on any mismatch. */
+  async attest(record: SandboxRecord): Promise<string> {
+    const containerId = record.containerId
+    if (!containerId) throw new SandboxStateError('No container id to attest')
+    const inspected = await this.docker(['inspect', containerId])
+    if (inspected.code !== 0) throw new SandboxStateError(`docker inspect failed: ${inspected.stderr.trim()}`)
+    const inspect = (JSON.parse(inspected.stdout) as ContainerInspect[])[0]
+    if (!inspect) throw new SandboxStateError('docker inspect returned nothing')
+    // The pinned reference must still resolve to the image the container runs.
+    const image = await this.docker(['image', 'inspect', this.options.spec.image, '--format', '{{.Id}}'])
+    const imageId = image.stdout.trim()
+    if (image.code !== 0 || !imageId) throw new SandboxStateError(`Cannot resolve the pinned image ${this.options.spec.image}: ${image.stderr.trim()}`)
+    const pid = inspect.State.Pid
+    const assignmentFd = openDirectory(this.options.spec.assignmentDirectory)
+    try {
+      const held = fstatSync(assignmentFd)
+      const before = processIdentity(pid)
+      // The probe is this same digest-pinned bootstrap binary, mounted read-only; it
+      // reports what the Worker will see from inside the namespaces.
+      const probed = await this.docker(['exec', containerId, '/run/dsh-bootstrap/bootstrap', '--probe', this.options.spec.assignmentDirectory])
+      if (probed.code !== 0) throw new SandboxStateError(`Bootstrap probe failed: ${probed.stderr.trim()}`)
+      const after = processIdentity(pid)
+      if (JSON.stringify(before) !== JSON.stringify(after)) throw new SandboxStateError(`Process ${pid} changed identity during attestation`)
+      const probe = parseProbe(probed.stdout)
+      const refusal = attestationRefusal({ inspect, process: before, probe, held: { dev: held.dev, ino: held.ino }, expected: {
+        containerId, image: this.options.spec.image, imageId, entrypoint: '/run/dsh-bootstrap/bootstrap',
+        args: ['/run/dsh-release/release', record.generation.ticketId, record.generation.assignmentId, String(record.generation.generation), record.nonce,
+          String(this.options.spec.releaseTimeoutSeconds)],
+        labels: { [`${LABEL}.ticket`]: record.generation.ticketId, [`${LABEL}.assignment`]: record.generation.assignmentId,
+          [`${LABEL}.generation`]: String(record.generation.generation), [`${LABEL}.nonce`]: record.nonce },
+        assignmentDirectory: this.options.spec.assignmentDirectory, releaseDirectory: this.options.spec.releaseDirectory,
+        bootstrapPath: this.options.spec.bootstrapPath, bootstrapDigest: this.options.spec.bootstrapDigest,
+        ...this.options.spec.containerUser ? { user: this.options.spec.containerUser } : {} } })
+      if (refusal) throw new SandboxStateError(refusal)
+      return sha256(JSON.stringify({ inspect: { id: inspect.Id, pid }, process: before, probe }))
+    } finally { closeSync(assignmentFd) }
+  }
+
+  /** Closes a held release write end, which the bootstrap reads as EOF. */
+  private closeRelease(id: string): void {
+    const fd = this.releases.get(id)
+    if (fd === undefined) return
+    this.releases.delete(id)
+    try { closeSync(fd) } catch { /* already closed */ }
+  }
+
+  /** Stops and removes a record's container, then records `removed`. Idempotent. */
+  async stop(record: SandboxRecord, reason: string): Promise<void> {
+    this.closeRelease(record.id)
+    let latest = this.options.ledger.get(record.id)
+    if (!latest) return
+    if (latest.state === 'released' || latest.state === 'attested' || latest.state === 'created' || latest.state === 'failed')
+      latest = this.options.ledger.advance(latest.id, 'stopping', { detail: reason })
+    if (latest.state === 'intent') { this.options.ledger.drop(latest.id); this.removeReleaseDirectory(); return }
+    if (latest.state === 'quarantined') {
+      await this.docker(['rm', '-f', latest.containerId ?? latest.name])
+      this.options.ledger.advance(latest.id, 'stopping')
+      this.options.ledger.advance(latest.id, 'removed')
+      this.options.ledger.drop(latest.id)
+      return
+    }
+    if (latest.state !== 'stopping') return
+    await this.docker(['rm', '-f', latest.containerId ?? latest.name])
+    this.options.ledger.advance(latest.id, 'removed')
+    this.options.ledger.drop(latest.id)
+    this.removeReleaseDirectory()
+  }
+  /** Removes the host-owned FIFO directory once no record uses it. */
+  private removeReleaseDirectory(): void {
+    try { rmSync(this.options.spec.releaseDirectory, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  /** Inspects one record's container and decides what to do without ever deleting an unidentifiable one. */
+  private async observe(record: SandboxRecord): Promise<{ kind: 'absent' } | { kind: 'matching' } | { kind: 'ambiguous'; detail: string }> {
+    const reference = record.containerId ?? record.name
+    const inspected = await this.docker(['inspect', reference])
+    if (inspected.code !== 0) return { kind: 'absent' }
+    let inspect: ContainerInspect
+    try { inspect = (JSON.parse(inspected.stdout) as ContainerInspect[])[0]! } catch { return { kind: 'ambiguous', detail: 'unreadable inspect' } }
+    if (!inspect) return { kind: 'absent' }
+    const labels = inspect.Config?.Labels ?? {}
+    const matches = (record.containerId === undefined || inspect.Id === record.containerId)
+      && labels[`${LABEL}.ticket`] === record.generation.ticketId
+      && labels[`${LABEL}.assignment`] === record.generation.assignmentId
+      && labels[`${LABEL}.generation`] === String(record.generation.generation)
+      && labels[`${LABEL}.nonce`] === record.nonce
+    return matches ? { kind: 'matching' } : { kind: 'ambiguous', detail: `container ${inspect.Id} does not match the record` }
+  }
+
+  /** Reconciles every record at startup: removes identified containers, quarantines ambiguous ones, never deletes them. */
+  async reconcile(): Promise<SandboxRecord[]> {
+    const kept: SandboxRecord[] = []
+    for (const record of this.options.ledger.list()) {
+      const observation = await this.observe(record)
+      const plan = reconcilePlan(record, observation, this.options.generationOf)
+      switch (plan) {
+        case 'drop-record': this.options.ledger.drop(record.id); break
+        case 'remove': await this.stop(record, 'reconciled after restart'); break
+        case 'quarantine': {
+          const latest = this.options.ledger.get(record.id)!
+          if (latest.state !== 'quarantined') this.options.ledger.advance(latest.id, 'quarantined', { detail: observation.kind === 'ambiguous' ? observation.detail : 'unidentifiable container' })
+          if (observation.kind === 'matching') await this.docker(['pause', latest.containerId ?? latest.name])
+          kept.push(this.options.ledger.get(record.id)!)
+          break
+        }
+        case 'keep': kept.push(record); break
+      }
+    }
+    return kept
+  }
+}

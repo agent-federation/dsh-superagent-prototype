@@ -1,0 +1,136 @@
+/**
+ * Durable sandbox lifecycle records and the fail-closed reconciliation rules for Worker
+ * execution containers.
+ *
+ * A record is written before a container exists and advances only through the transitions
+ * below. Every operation is fenced by the Assignment generation, so an old Worker's start,
+ * attestation, release or teardown can never complete after a new generation exists.
+ */
+import { key } from '../core/index.ts'
+import { KV } from '../kv.ts'
+import type { Store } from './store.ts'
+
+/** The Ticket, Assignment and generation a sandbox belongs to. */
+export interface SandboxGeneration {
+  ticketId: string
+  assignmentId: string
+  generation: number
+}
+
+/**
+ * Lifecycle of one sandbox record:
+ * `intent` (record written, no container yet), `created` (container id recorded),
+ * `attested` (host-side facts verified), `released` (bootstrap released),
+ * `stopping` (teardown requested), `removed` (container gone), `quarantined` (identity
+ * ambiguous: paused, reported, never deleted) and `failed` (an error was recorded and
+ * teardown is still required).
+ */
+export type SandboxState = 'intent' | 'created' | 'attested' | 'released' | 'stopping' | 'removed' | 'quarantined' | 'failed'
+
+/** Every legal transition; anything else is a bug and throws. */
+const TRANSITIONS: Readonly<Record<SandboxState, readonly SandboxState[]>> = {
+  intent: ['created', 'failed', 'quarantined'],
+  created: ['attested', 'stopping', 'failed', 'quarantined'],
+  attested: ['released', 'stopping', 'failed', 'quarantined'],
+  released: ['stopping', 'failed', 'quarantined'],
+  stopping: ['removed', 'failed', 'quarantined'],
+  failed: ['stopping', 'quarantined'],
+  quarantined: ['stopping'],
+  removed: [],
+}
+
+/** One durable sandbox record. `name` is deterministic so an intent can find a container whose id was never recorded. */
+export interface SandboxRecord {
+  id: string
+  generation: SandboxGeneration
+  state: SandboxState
+  /** Host-random value the release line must echo, and the container's attested arguments carry. */
+  nonce: string
+  /** Deterministic container name derived from the id. */
+  name: string
+  /** Digest of the spec the container was created from. */
+  specDigest: string
+  containerId?: string
+  configDigest?: string
+  attestationDigest?: string
+  /** Why a record is quarantined or failed, for the operator. */
+  detail?: string
+  at: string
+}
+
+/** What the host observes about a record's container before deciding what to do. */
+export type SandboxObservation =
+  | { kind: 'absent' }
+  | { kind: 'matching' }
+  | { kind: 'ambiguous'; detail: string }
+
+/** What the reconciler does with one record. */
+export type SandboxPlan = 'drop-record' | 'remove' | 'quarantine' | 'keep'
+
+/** Thrown for an illegal lifecycle transition or a record that is not the current generation. */
+export class SandboxStateError extends Error {}
+
+/** Durable storage of sandbox records, one KV record each, listed by family prefix. */
+export class SandboxLedger {
+  constructor(private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys' | 'atomic'>,
+    private readonly now: () => string = () => new Date().toISOString()) {}
+
+  /** Every stored record, oldest first by id (which starts with the Ticket id). */
+  list(): SandboxRecord[] {
+    return this.store.keys(KV.sandbox.record).map(name => this.store.get(name)).filter((record): record is SandboxRecord => record !== undefined)
+  }
+  get(id: string): SandboxRecord | undefined { return this.store.get(KV.sandbox.record(id)) }
+  /** The record of one generation, if it exists. */
+  of(generation: SandboxGeneration): SandboxRecord | undefined { return this.get(sandboxId(generation)) }
+  /** Writes an `intent` record before any container exists. */
+  begin(generation: SandboxGeneration, specDigest: string, nonce: string, name: string): SandboxRecord {
+    const id = sandboxId(generation)
+    const existing = this.get(id)
+    if (existing && existing.state !== 'removed') throw new SandboxStateError(`Sandbox ${id} already exists in state ${existing.state}`)
+    const record: SandboxRecord = { id, generation, state: 'intent', nonce, name, specDigest, at: this.now() }
+    this.store.set(KV.sandbox.record(id), record)
+    return record
+  }
+  /** Advances a record along a legal transition, returning the stored value. */
+  advance(id: string, state: SandboxState, patch: Partial<Omit<SandboxRecord, 'id' | 'generation' | 'state'>> = {}): SandboxRecord {
+    const record = this.get(id)
+    if (!record) throw new SandboxStateError(`Sandbox ${id} does not exist`)
+    if (!TRANSITIONS[record.state].includes(state)) throw new SandboxStateError(`Sandbox ${id} cannot go from ${record.state} to ${state}`)
+    const next: SandboxRecord = { ...record, ...patch, state, at: this.now() }
+    this.store.set(KV.sandbox.record(id), next)
+    return next
+  }
+  /** Deletes a fully removed record. */
+  drop(id: string): void {
+    const record = this.get(id)
+    if (record && record.state !== 'removed') throw new SandboxStateError(`Sandbox ${id} is ${record.state}, not removed`)
+    this.store.delete(KV.sandbox.record(id))
+  }
+}
+
+/** The deterministic record id of one Assignment generation. */
+export const sandboxId = (generation: SandboxGeneration): string =>
+  key('sandbox', generation.ticketId, generation.assignmentId, String(generation.generation))
+
+/** The deterministic container name, a lookup aid only - never proof of ownership. */
+export const sandboxName = (id: string): string => `dsh-sandbox-${id.slice(-32)}`
+
+/** Whether a record still belongs to the current generation of its Ticket. */
+export function current(record: SandboxRecord, generationOf: (ticketId: string) => number | undefined): boolean {
+  return generationOf(record.generation.ticketId) === record.generation.generation
+}
+
+/**
+ * Decides one record's reconciliation at startup. Nothing is adopted as running: a
+ * container that may have run is removed, and an unidentifiable one is quarantined, never
+ * deleted. A record whose generation is no longer current is always retired.
+ */
+export function reconcilePlan(record: SandboxRecord, observation: SandboxObservation, generationOf: (ticketId: string) => number | undefined): SandboxPlan {
+  if (record.state === 'removed') return 'drop-record'
+  if (record.state === 'quarantined') return observation.kind === 'matching' ? 'keep' : 'quarantine'
+  const isCurrent = current(record, generationOf)
+  if (observation.kind === 'ambiguous') return 'quarantine'
+  if (observation.kind === 'absent') return record.state === 'intent' ? 'drop-record' : isCurrent ? 'remove' : 'drop-record'
+  // A matching container is never trusted after a restart, current or not.
+  return 'remove'
+}
