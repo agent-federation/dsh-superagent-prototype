@@ -11,7 +11,7 @@ import { SCHEMA_VERSION } from '../store.ts'
 /** Fixed cutover refusal codes; messages never contain private content. */
 export type CutoverCode =
   | 'invalid-input' | 'm1-unverified' | 'baseline-mismatch' | 'baseline-not-before-cutover'
-  | 'evidence-invalid' | 'interval-invalid' | 'baseline-capture-failed' | 'schema-mismatch'
+  | 'evidence-invalid' | 'interval-invalid' | 'baseline-capture-failed' | 'schema-mismatch' | 'baseline-limit'
 
 /** Thrown when cutover evidence fails a required invariant; the code is a fixed non-sensitive reason. */
 export class CutoverError extends Error {
@@ -129,6 +129,9 @@ export interface TrustBoundaryProjection {
 }
 
 const HASH_PATTERN = /^[0-9a-f]{64}$/
+const DEFAULT_BASELINE_MAX_BYTES = 64 * 1024 * 1024
+const DEFAULT_BASELINE_MAX_VALUE_BYTES = 8 * 1024 * 1024
+const DEFAULT_BASELINE_TIMEOUT_MS = 30_000
 const TABLE_NAMES = ['trigger', 'disposition', 'thread', 'ticket', 'decision', 'outbox', 'effect', 'trigger_thread'] as const
 
 function canonical(value: unknown): unknown {
@@ -167,6 +170,18 @@ export interface BaselineCaptureOptions {
   stateDir: string
   capturedAt?: string
   expectedSchemaVersion?: number
+  /** Global processed key/value byte budget; exceeding it fails closed with `baseline-limit`. */
+  maxBytes?: number
+  /** Maximum single stored value length accepted before SQLite materializes it in JS. */
+  maxValueBytes?: number
+  /** Wall-clock budget for the whole inventory capture. */
+  timeoutMs?: number
+}
+
+function positiveLimit(value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback
+  if (!Number.isSafeInteger(value) || value <= 0) throw new CutoverError('invalid-input')
+  return value
 }
 
 /**
@@ -177,6 +192,22 @@ export function buildBaselineInventory(dbPath: string, options: BaselineCaptureO
   let db: DatabaseSync
   try { db = new DatabaseSync(dbPath, { readOnly: true }); db.exec('PRAGMA query_only = ON') }
   catch { throw new CutoverError('baseline-capture-failed') }
+  const maxBytes = positiveLimit(options.maxBytes, DEFAULT_BASELINE_MAX_BYTES)
+  const maxValueBytes = positiveLimit(options.maxValueBytes, DEFAULT_BASELINE_MAX_VALUE_BYTES)
+  const timeoutMs = positiveLimit(options.timeoutMs, DEFAULT_BASELINE_TIMEOUT_MS)
+  const startedAt = Date.now()
+  let processedBytes = 0
+  const account = (bytes: number): void => {
+    if (Date.now() - startedAt > timeoutMs) throw new CutoverError('baseline-limit')
+    processedBytes += bytes
+    if (processedBytes > maxBytes) throw new CutoverError('baseline-limit')
+  }
+  const checkValue = (row: { value: unknown; len: unknown }): string => {
+    const len = Number(row.len)
+    if (!Number.isFinite(len) || len < 0) throw new CutoverError('baseline-capture-failed')
+    if (len > maxValueBytes || (row.value === null && len > 0)) throw new CutoverError('baseline-limit')
+    return String(row.value)
+  }
   try {
     const schemaRow = db.prepare("SELECT value FROM kv WHERE key = 'schema'").get() as { value?: unknown } | undefined
     const schemaVersion = Number(schemaRow?.value)
@@ -186,16 +217,21 @@ export function buildBaselineInventory(dbPath: string, options: BaselineCaptureO
     const tables: TableInventory[] = []
     for (const name of TABLE_NAMES) {
       const query = name === 'trigger_thread'
-        ? "SELECT thread || ':' || id AS id, thread || '|' || id || '|' || at || '|' || human AS value FROM trigger_thread ORDER BY thread, id"
+        ? `SELECT thread || ':' || id AS id, length(thread || '|' || id || '|' || at || '|' || human) AS len,
+             CASE WHEN length(thread || '|' || id || '|' || at || '|' || human) <= ? THEN thread || '|' || id || '|' || at || '|' || human ELSE NULL END AS value
+             FROM trigger_thread ORDER BY thread, id`
         : name === 'thread'
-          ? 'SELECT key AS id, value FROM thread ORDER BY key'
+          ? 'SELECT key AS id, length(value) AS len, CASE WHEN length(value) <= ? THEN value ELSE NULL END AS value FROM thread ORDER BY key'
           : name === 'effect'
-            ? "SELECT kind || ':' || key AS id, value FROM effect ORDER BY kind, key"
-            : `SELECT id AS id, value FROM ${name} ORDER BY id`
+            ? "SELECT kind || ':' || key AS id, length(value) AS len, CASE WHEN length(value) <= ? THEN value ELSE NULL END AS value FROM effect ORDER BY kind, key"
+            : `SELECT id AS id, length(value) AS len, CASE WHEN length(value) <= ? THEN value ELSE NULL END AS value FROM ${name} ORDER BY id`
       const hash = createHash('sha256')
       let rowCount = 0
-      for (const row of db.prepare(query).iterate() as Iterable<{ id: unknown; value: unknown }>) {
-        hash.update(`${String(row.id)}\x1f${String(row.value)}\x1e`)
+      for (const row of db.prepare(query).iterate(maxValueBytes) as Iterable<{ id: unknown; value: unknown; len: unknown }>) {
+        const id = String(row.id)
+        const value = checkValue(row)
+        account(Buffer.byteLength(id, 'utf8') + Number(row.len) + 2)
+        hash.update(`${id}\x1f${value}\x1e`)
         rowCount += 1
       }
       tables.push({ name, rows: rowCount, digest: hash.digest('hex') })
@@ -212,8 +248,11 @@ export function buildBaselineInventory(dbPath: string, options: BaselineCaptureO
       currentKeys = 0
       currentHash = null
     }
-    for (const row of db.prepare('SELECT key, value FROM kv ORDER BY key').iterate() as Iterable<{ key: unknown; value: unknown }>) {
+    const kvQuery = 'SELECT key, length(value) AS len, CASE WHEN length(value) <= ? THEN value ELSE NULL END AS value FROM kv ORDER BY key'
+    for (const row of db.prepare(kvQuery).iterate(maxValueBytes) as Iterable<{ key: unknown; len: unknown; value: unknown }>) {
       const key = String(row.key)
+      const value = checkValue(row)
+      account(Buffer.byteLength(key, 'utf8') + Number(row.len) + 2)
       const colon = key.indexOf(':')
       const prefix = colon >= 0 ? key.slice(0, colon + 1) : key
       if (prefix !== currentPrefix) {
@@ -222,7 +261,7 @@ export function buildBaselineInventory(dbPath: string, options: BaselineCaptureO
         currentHash = createHash('sha256')
       }
       currentKeys += 1
-      currentHash!.update(`${key}\x1f${String(row.value)}\x1e`)
+      currentHash!.update(`${key}\x1f${value}\x1e`)
     }
     flushPrefix()
     const capturedAt = options.capturedAt ?? new Date().toISOString()

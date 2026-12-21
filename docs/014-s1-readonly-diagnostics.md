@@ -82,18 +82,27 @@ fallback, and neither mode runs an unbounded SQLite statement on the parent even
   soft/hard 1 whole CPU-second, a parent-enforced wall-clock deadline, empty environment, only
   stdin/stdout descriptors, dropped capabilities/no-new-privs, seccomp-BPF denial of
   process-control/host-namespace syscalls (`kill`, `ptrace`, `process_vm_readv/writev`,
-  `setns`, `unshare`, `mount`, `pivot_root`, module/bpf/perf and similar), and a read-only
-  bind mount of only `orchestrator.sqlite`, `-wal` and `-shm` inside a private tmpfs root.
+  `setns`, `unshare`, `mount`, `pivot_root`, module/bpf/perf, `io_uring_setup`/`enter`/
+  `register` and similar), and a read-only bind mount of only `orchestrator.sqlite`, `-wal`
+  and `-shm` inside a private tmpfs root. The seccomp filter validates `seccomp_data.arch`
+  against the native audit architecture and rejects unsupported/alternate syscall ABIs
+  (including x32 on x86-64) with EPERM before matching syscall numbers; allowing
+  `io_uring_*` would bypass the syscall-number denylist for operations such as `openat`, so
+  those syscalls are denied too.
   Its bootstrap enters user, mount, network, IPC and PID namespaces and forks PID 1; the outer
   host-PID-namespace supervisor has no DB access or input protocol, drops all capabilities and
-  installs a restrictive seccomp filter, and only reaps the child. The parent places only the
+  installs the same ABI-validated seccomp filter plus filesystem/network/task-creation denials
+  (attesting at runtime that `io_uring_setup`/`enter`/`register`, `openat`, `socket` and
+  `connect` return EPERM), and only reaps the child. The parent places only the
   constrained PID-1 helper in the cgroup, verifies one task (`pids.current=1`) and the new
   namespaces before releasing it. It never claims a VM-opcode cap. Missing/unreadable WAL/SHM
   or an unopenable read-only mount fails closed; there is no writable-directory, copy or
   non-WAL fallback. Parent-side stdout parsing enforces a hard line limit derived from
   `readBudgetBytes` and bounds the queued lines with stream backpressure, so an oversized
   single Store value is terminated as a `read_byte_cap` partial result before it is
-  materialized. After each request the parent reads cgroup events/cpu usage, SIGKILLs any
+  materialized; when queue capacity is reached while processing an already-delivered chunk,
+  the unconsumed remainder is retained once and stream reading pauses until the consumer
+  drains, so the queue never exceeds its configured bound. After each request the parent reads cgroup events/cpu usage, SIGKILLs any
   survivor, reaps the child and removes the cgroup. The namespace/seccomp boundary is attested
   and adversarial-tested on the target Linux test host; the actual deployment runtime still
   requires the M1 runtime verification evidence (E1) before enablement.
@@ -207,7 +216,11 @@ sockets), the classification rules and the host-held evidence writer.
 `src/app/diagnostics/cutover.ts` implements the operator cutover evidence format and
 classification; deployment verification and cutover remain operator/host actions. Baseline
 capture streams table and KV rows through `StatementSync.iterate()` with rolling digests
-instead of loading whole tables with `.all()`.
+instead of loading whole tables with `.all()`. It is globally bounded by default (64 MiB
+processed key/value bytes, 8 MiB per stored value via a SQL `length()`/`CASE` guard that
+avoids materializing oversized values, and a 30-second wall-clock limit) and fails closed
+with `baseline-limit` when a bound is exceeded; operators can raise the bounds explicitly
+through `buildBaselineInventory` options.
 
 1. Record the deployment descriptor and capture the pre-existing Store/KV baseline outside
    Worker reach with `buildBaselineInventory` (read-only per-table and per-KV-prefix row/key

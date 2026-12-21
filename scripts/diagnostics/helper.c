@@ -50,6 +50,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/audit.h>
 #include <linux/capability.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -93,6 +94,20 @@
 #define MAX_LINE_BYTES (8u * 1024u * 1024u)
 #define MAX_PARAM_BYTES (4u * 1024u * 1024u)
 #define MAX_PARAMS 64
+
+#if defined(__x86_64__)
+#define DSH_EXPECTED_AUDIT_ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__)
+#define DSH_EXPECTED_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#elif defined(__i386__)
+#define DSH_EXPECTED_AUDIT_ARCH AUDIT_ARCH_I386
+#else
+#error "unsupported architecture for the diagnostics seccomp filter"
+#endif
+
+#ifndef __X32_SYSCALL_BIT
+#define __X32_SYSCALL_BIT 0x40000000U
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Small output/string helpers                                        */
@@ -555,6 +570,14 @@ static void bpf_push_stmt(struct sock_filter *filter, size_t *count, unsigned sh
   (*count)++;
 }
 
+static void bpf_push_jump(struct sock_filter *filter, size_t *count, unsigned short code, unsigned char jt, unsigned char jf, unsigned int k) {
+  filter[*count].code = code;
+  filter[*count].jt = jt;
+  filter[*count].jf = jf;
+  filter[*count].k = k;
+  (*count)++;
+}
+
 static void bpf_push_eq_deny(struct sock_filter *filter, size_t *count, unsigned int nr) {
   filter[*count].code = (unsigned short)(BPF_JMP | BPF_JEQ | BPF_K);
   filter[*count].jt = 0;
@@ -571,7 +594,16 @@ static int install_seccomp_filter(int outer) {
   size_t count = 0;
 
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
+  /* Validate the syscall ABI first: unsupported architecture values are denied. */
+  bpf_push_stmt(filter, &count, (unsigned short)(BPF_LD | BPF_W | BPF_ABS), (unsigned int)offsetof(struct seccomp_data, arch));
+  bpf_push_jump(filter, &count, (unsigned short)(BPF_JMP | BPF_JEQ | BPF_K), 1, 0, (unsigned int)DSH_EXPECTED_AUDIT_ARCH);
+  bpf_push_stmt(filter, &count, (unsigned short)(BPF_RET | BPF_K), SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
   bpf_push_stmt(filter, &count, (unsigned short)(BPF_LD | BPF_W | BPF_ABS), (unsigned int)offsetof(struct seccomp_data, nr));
+#if defined(__x86_64__)
+  /* Reject the x32 ABI syscall-number range before matching native numbers. */
+  bpf_push_jump(filter, &count, (unsigned short)(BPF_JMP | BPF_JSET | BPF_K), 0, 1, (unsigned int)__X32_SYSCALL_BIT);
+  bpf_push_stmt(filter, &count, (unsigned short)(BPF_RET | BPF_K), SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+#endif
 #define DENY_SYSCALL(nr) bpf_push_eq_deny(filter, &count, (unsigned int)(nr))
 #ifdef SYS_kill
   DENY_SYSCALL(SYS_kill);
@@ -647,6 +679,15 @@ static int install_seccomp_filter(int outer) {
 #endif
 #ifdef SYS_perf_event_open
   DENY_SYSCALL(SYS_perf_event_open);
+#endif
+#ifdef SYS_io_uring_setup
+  DENY_SYSCALL(SYS_io_uring_setup);
+#endif
+#ifdef SYS_io_uring_enter
+  DENY_SYSCALL(SYS_io_uring_enter);
+#endif
+#ifdef SYS_io_uring_register
+  DENY_SYSCALL(SYS_io_uring_register);
 #endif
   if (outer) {
     /* The host-PID-namespace bootstrap supervisor only waits for and reaps the child. */
@@ -742,19 +783,76 @@ static int forbidden_probe_errno(const char *name) {
 #else
     return ENOSYS;
 #endif
+  } else if (strcmp(name, "io_uring_setup") == 0) {
+#ifdef SYS_io_uring_setup
+    result = syscall(SYS_io_uring_setup, 0, NULL);
+#else
+    return ENOSYS;
+#endif
+  } else if (strcmp(name, "io_uring_enter") == 0) {
+#ifdef SYS_io_uring_enter
+    result = syscall(SYS_io_uring_enter, 0, 0, 0, 0, NULL, 0);
+#else
+    return ENOSYS;
+#endif
+  } else if (strcmp(name, "io_uring_register") == 0) {
+#ifdef SYS_io_uring_register
+    result = syscall(SYS_io_uring_register, 0, 0, NULL, 0);
+#else
+    return ENOSYS;
+#endif
+  } else if (strcmp(name, "openat") == 0) {
+#ifdef SYS_openat
+    result = syscall(SYS_openat, -100, "/etc/passwd", O_RDONLY, 0);
+#else
+    return ENOSYS;
+#endif
+  } else if (strcmp(name, "socket") == 0) {
+#ifdef SYS_socket
+    result = syscall(SYS_socket, AF_INET, SOCK_STREAM, 0);
+#else
+    return ENOSYS;
+#endif
+  } else if (strcmp(name, "connect") == 0) {
+#ifdef SYS_connect
+    result = syscall(SYS_connect, -1, NULL, 0);
+#else
+    return ENOSYS;
+#endif
+  } else if (strcmp(name, "x32") == 0) {
+#if defined(__x86_64__)
+#ifdef SYS_getpid
+    result = syscall((long)__X32_SYSCALL_BIT | (long)SYS_getpid);
+#else
+    return ENOSYS;
+#endif
+#else
+    return ENOSYS;
+#endif
   } else {
     return EINVAL;
   }
   return result < 0 ? errno : 0;
 }
 
-static void probe_forbidden_syscalls(char *out, size_t cap) {
-  static const char *names[] = { "kill", "ptrace", "process_vm_readv", "setns", "unshare", "mount" };
+static const char *const forbidden_probe_names[] = {
+  "kill", "ptrace", "process_vm_readv", "setns", "unshare", "mount",
+  "io_uring_setup", "io_uring_enter", "io_uring_register",
+#if defined(__x86_64__)
+  "x32",
+#endif
+};
+
+static const char *const supervisor_probe_names[] = {
+  "io_uring_setup", "io_uring_enter", "io_uring_register", "openat", "socket", "connect",
+};
+
+static void probe_named_syscalls(const char *const *names, size_t name_count, char *out, size_t cap) {
   size_t used = 0;
   size_t index;
   out[0] = '\0';
-  for (index = 0; index < sizeof names / sizeof names[0]; index++) {
-    char item[64];
+  for (index = 0; index < name_count; index++) {
+    char item[80];
     int value = forbidden_probe_errno(names[index]);
     int n = snprintf(item, sizeof item, "%s%s=%s", index == 0 ? "" : ",", names[index], probe_errno_name(value));
     if (n <= 0 || (size_t)n >= sizeof item || used + (size_t)n >= cap) break;
@@ -762,6 +860,10 @@ static void probe_forbidden_syscalls(char *out, size_t cap) {
     used += (size_t)n;
     out[used] = '\0';
   }
+}
+
+static void probe_forbidden_syscalls(char *out, size_t cap) {
+  probe_named_syscalls(forbidden_probe_names, sizeof forbidden_probe_names / sizeof forbidden_probe_names[0], out, cap);
 }
 
 static int read_status_seccomp(int selfd) {
@@ -809,7 +911,7 @@ static int bootstrap_namespaces(void) {
   uid_t outer_uid = getuid();
   gid_t outer_gid = getgid();
   char map[64];
-  char line[64];
+  char line[512];
   pid_t child;
   int status;
   int n;
@@ -829,10 +931,17 @@ static int bootstrap_namespaces(void) {
   n = snprintf(line, sizeof line, "CHILD %d\n", (int)child);
   if (n <= 0 || n >= (int)sizeof line) _exit(66);
   if (write_all(1, line, (size_t)n) != 0) _exit(66);
-  close(0);
-  close(1);
   if (drop_all_capabilities() != 0) _exit(72);
   if (install_seccomp_filter(1) != 0) _exit(72);
+  {
+    char probe[320];
+    probe_named_syscalls(supervisor_probe_names,
+      sizeof supervisor_probe_names / sizeof supervisor_probe_names[0], probe, sizeof probe);
+    n = snprintf(line, sizeof line, "SUPERVISOR forbidden=%s\n", probe);
+    if (n > 0 && n < (int)sizeof line) write_all(1, line, (size_t)n);
+  }
+  close(0);
+  close(1);
   for (;;) {
     pid_t waited = waitpid(child, &status, 0);
     if (waited == child) break;
@@ -1420,8 +1529,8 @@ static int handle_special_step(sqlite3 *db, const dsh_sql_step_definition *def) 
     return 0;
   }
   if (strcmp(def->id, "diagnostic_probe.syscalls") == 0) {
-    static const char *names[] = { "kill", "ptrace", "process_vm_readv", "setns", "unshare", "mount" };
     size_t index;
+    size_t count = sizeof forbidden_probe_names / sizeof forbidden_probe_names[0];
     struct sb b;
     sb_init(&b);
     if (sb_puts(&b, "COL ") != 0 || sb_puthex(&b, (const unsigned char *)"name", 4) != 0 || sb_putc(&b, '\n') != 0
@@ -1430,11 +1539,12 @@ static int handle_special_step(sqlite3 *db, const dsh_sql_step_definition *def) 
       out_line("ERR sqlite");
       return 1;
     }
-    for (index = 0; index < sizeof names / sizeof names[0]; index++) {
-      int value = forbidden_probe_errno(names[index]);
+    for (index = 0; index < count; index++) {
+      const char *name = forbidden_probe_names[index];
+      int value = forbidden_probe_errno(name);
       char num[32];
       snprintf(num, sizeof num, "I%d", value);
-      if (sb_puts(&b, "ROW T") != 0 || sb_puthex(&b, (const unsigned char *)names[index], strlen(names[index])) != 0
+      if (sb_puts(&b, "ROW T") != 0 || sb_puthex(&b, (const unsigned char *)name, strlen(name)) != 0
         || sb_putc(&b, ' ') != 0 || sb_puts(&b, num) != 0 || sb_putc(&b, '\n') != 0) {
         sb_free(&b);
         out_line("ERR sqlite");

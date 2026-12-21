@@ -78,6 +78,11 @@ export interface ModeBOptions {
    * helper attestation run. Production callers must not set it.
    */
   onAttestation?: ModeBAttestationHook
+  /**
+   * @internal Test-only hook, called with the outer supervisor's fixed
+   * seccomp probe facts after bootstrap. Production callers must not set it.
+   */
+  onSupervisor?: (facts: Readonly<Record<string, string>>, raw: string) => void
 }
 
 const CGROUP2_SUPER_MAGIC = 0x63677270
@@ -299,6 +304,8 @@ function createLineSource(stream: Readable, bounds: LineBounds): LineSource {
   let pending: Buffer[] = []
   let pendingBytes = 0
   const queued: string[] = []
+  let backlog: Buffer | null = null
+  let streamEnded = false
   let ended = false
   let overflow = false
   let paused = false
@@ -309,11 +316,9 @@ function createLineSource(stream: Readable, bounds: LineBounds): LineSource {
       const waiter = waiters.shift()
       if (!waiter) break
       const line = queued.shift()
-      if (queued.length < bounds.maxQueuedLines && paused && !ended) {
-        paused = false
-        stream.resume()
-      }
+      pumpAfterDequeue()
       waiter(line === undefined ? null : line)
+      if (queued.length === 0 && ended) continue
     }
   }
   const failOverflow = (): void => {
@@ -323,21 +328,33 @@ function createLineSource(stream: Readable, bounds: LineBounds): LineSource {
     pending = []
     pendingBytes = 0
     queued.length = 0
+    backlog = null
     stream.pause()
     settle()
   }
   const enqueueLine = (line: string): void => {
+    /* Callers guarantee queued.length < maxQueuedLines before adding a line. */
     queued.push(line)
-    if (queued.length >= bounds.maxQueuedLines && !paused) {
+    if (queued.length >= bounds.maxQueuedLines) {
       paused = true
       stream.pause()
     }
   }
-  const onData = (chunk: string | Buffer): void => {
-    if (ended || overflow) return
-    const data = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+  const processData = (data: Buffer): void => {
     let offset = 0
     while (offset < data.length) {
+      if (ended || overflow) return
+      if (queued.length >= bounds.maxQueuedLines) {
+        /* Retain only the remainder of this already-delivered chunk, paused. */
+        const remainder = data.subarray(offset)
+        backlog = backlog ? Buffer.concat([backlog, remainder]) : remainder
+        if (backlog.length > MAX_MODE_B_LINE_BYTES) { failOverflow(); return }
+        if (!paused) {
+          paused = true
+          stream.pause()
+        }
+        return
+      }
       const newline = data.indexOf(0x0a, offset)
       const end = newline < 0 ? data.length : newline
       const segmentLength = end - offset
@@ -349,28 +366,69 @@ function createLineSource(stream: Readable, bounds: LineBounds): LineSource {
         pending.push(data.subarray(offset, end))
         pendingBytes += segmentLength
       }
-      if (newline < 0) break
+      if (newline < 0) return
       const lineBuffer = pending.length === 1 ? pending[0]! : Buffer.concat(pending, pendingBytes)
       pending = []
       pendingBytes = 0
       enqueueLine(lineBuffer.toString('utf8'))
       offset = newline + 1
     }
+  }
+  const flushPendingLine = (): void => {
+    if (pendingBytes <= 0) return
+    if (queued.length >= bounds.maxQueuedLines) return
+    const lineBuffer = pending.length === 1 ? pending[0]! : Buffer.concat(pending, pendingBytes)
+    pending = []
+    pendingBytes = 0
+    enqueueLine(lineBuffer.toString('utf8'))
+  }
+  const finishIfEnded = (): void => {
+    if (!streamEnded || backlog !== null || ended || overflow) return
+    if (pendingBytes > 0) {
+      if (queued.length >= bounds.maxQueuedLines) return
+      flushPendingLine()
+    }
+    ended = true
+  }
+  const pumpAfterDequeue = (): void => {
+    if (backlog !== null && queued.length < bounds.maxQueuedLines && !ended && !overflow) {
+      const data = backlog
+      backlog = null
+      processData(data)
+    }
+    finishIfEnded()
+    if (!ended && !overflow && backlog === null && queued.length < bounds.maxQueuedLines && paused) {
+      paused = false
+      stream.resume()
+    }
+  }
+  const onData = (chunk: string | Buffer): void => {
+    if (ended || overflow) return
+    const data = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+    if (backlog !== null) {
+      if (backlog.length + data.length > MAX_MODE_B_LINE_BYTES) { failOverflow(); return }
+      backlog = Buffer.concat([backlog, data])
+      return
+    }
+    processData(data)
     settle()
   }
   const onEnd = (): void => {
     if (overflow) return
-    if (pendingBytes > 0) {
-      const lineBuffer = pending.length === 1 ? pending[0]! : Buffer.concat(pending, pendingBytes)
-      pending = []
-      pendingBytes = 0
-      enqueueLine(lineBuffer.toString('utf8'))
-    }
-    ended = true
+    streamEnded = true
+    finishIfEnded()
     settle()
   }
-  const onClose = (): void => { ended = true; settle() }
-  const onError = (): void => { ended = true; settle() }
+  const onClose = (): void => {
+    streamEnded = true
+    finishIfEnded()
+    settle()
+  }
+  const onError = (): void => {
+    streamEnded = true
+    finishIfEnded()
+    settle()
+  }
 
   stream.on('data', onData)
   stream.on('end', onEnd)
@@ -380,14 +438,15 @@ function createLineSource(stream: Readable, bounds: LineBounds): LineSource {
     next(): Promise<string | null> {
       if (queued.length > 0) {
         const line = queued.shift() ?? null
-        if (queued.length < bounds.maxQueuedLines && paused && !ended) {
-          paused = false
-          stream.resume()
-        }
+        pumpAfterDequeue()
         return Promise.resolve(line)
       }
       if (ended) return Promise.resolve(null)
-      return new Promise<string | null>(resolve => { waiters.push(resolve) })
+      return new Promise<string | null>(resolve => {
+        waiters.push(resolve)
+        pumpAfterDequeue()
+        settle()
+      })
     },
     dispose(): void {
       ended = true
@@ -473,6 +532,26 @@ function verifyProcCpuLimit(pid: number): void {
   const fields = line.trim().split(/\s+/)
   if (fields.length < 6 || fields[3] !== '1' || fields[4] !== '1' || fields[5] !== 'seconds') {
     throw unavailable('helper CPU time limit could not be verified')
+  }
+}
+
+function parseForbiddenFacts(raw: string, label: string): Record<string, string> {
+  const facts: Record<string, string> = {}
+  if (!raw) throw unavailable(`Mode B helper ${label} restriction facts are missing`)
+  for (const entry of raw.split(',')) {
+    const separator = entry.indexOf('=')
+    if (separator <= 0 || separator === entry.length - 1) throw unavailable(`Mode B helper ${label} restriction facts are malformed`)
+    const name = entry.slice(0, separator)
+    const value = entry.slice(separator + 1)
+    if (!/^[a-z0-9_]+$/.test(name) || value !== 'EPERM') throw unavailable(`Mode B helper ${label} restriction ${name} was not enforced`)
+    facts[name] = value
+  }
+  return facts
+}
+
+function requireForbidden(facts: Readonly<Record<string, string>>, names: readonly string[], label: string): void {
+  for (const name of names) {
+    if (facts[name] !== 'EPERM') throw unavailable(`Mode B helper ${label} restriction ${name} was not enforced`)
   }
 }
 
@@ -589,6 +668,18 @@ async function startSession(options: ModeBOptions, mode: 'attest' | 'serve', bou
     const constrainedPid = Number(match[1])
     if (!Number.isSafeInteger(constrainedPid) || constrainedPid <= 0) throw unavailable('Mode B helper bootstrap PID is invalid')
     childPid = constrainedPid
+
+    const supervisorReport = await raceWithTimeout(lineSource.next().then(line => ({ line })), HELPER_BOOTSTRAP_TIMEOUT_MS)
+    if (supervisorReport === null) throw unavailable('Mode B supervisor restriction check timed out')
+    if (supervisorReport.line === null) {
+      if (lineSource.overflowed()) throw unavailable('Mode B supervisor output exceeded its bound')
+      throw unavailable('Mode B supervisor exited before reporting restrictions')
+    }
+    const supervisorMatch = /^SUPERVISOR forbidden=(.+)$/.exec(supervisorReport.line)
+    if (!supervisorMatch) throw unavailable('Mode B supervisor restriction protocol failed')
+    const supervisorFacts = parseForbiddenFacts(supervisorMatch[1]!, 'supervisor')
+    requireForbidden(supervisorFacts, ['io_uring_setup', 'io_uring_enter', 'io_uring_register', 'openat', 'socket', 'connect'], 'supervisor')
+    if (options.onSupervisor) options.onSupervisor(supervisorFacts, supervisorReport.line)
 
     verifyChildNamespaces(constrainedPid)
 
@@ -817,20 +908,12 @@ function validateAttestation(facts: Readonly<Record<string, string>>): void {
   if (!ipcNs || !/^ipc:\[\d+\]$/.test(ipcNs) || ipcNs === hostIpcNs) {
     throw unavailable('Mode B helper attestation failed (ipc_ns)')
   }
-  const forbiddenRaw = facts['forbidden']
-  if (!forbiddenRaw) throw unavailable('Mode B helper attestation failed (forbidden)')
-  const forbiddenMap = new Map<string, string>()
-  for (const entry of forbiddenRaw.split(',')) {
-    const separator = entry.indexOf('=')
-    if (separator <= 0 || separator === entry.length - 1) throw unavailable('Mode B helper attestation failed (forbidden)')
-    forbiddenMap.set(entry.slice(0, separator), entry.slice(separator + 1))
-  }
-  for (const syscall of ['kill', 'ptrace', 'process_vm_readv', 'setns', 'unshare', 'mount']) {
-    if (forbiddenMap.get(syscall) !== 'EPERM') throw unavailable(`Mode B helper attestation failed (${syscall} restriction)`)
-  }
-  for (const result of forbiddenMap.values()) {
-    if (result !== 'EPERM') throw unavailable('Mode B helper attestation failed (forbidden result)')
-  }
+  const forbiddenMap = parseForbiddenFacts(facts['forbidden'] ?? '', 'attestation')
+  requireForbidden(forbiddenMap, [
+    'kill', 'ptrace', 'process_vm_readv', 'setns', 'unshare', 'mount',
+    'io_uring_setup', 'io_uring_enter', 'io_uring_register',
+    ...(process.arch === 'x64' ? ['x32'] : []),
+  ], 'attestation')
   expectFact(facts, 'ok', '1')
 }
 
@@ -1264,6 +1347,7 @@ export function createModeBExecutor(options: ModeBOptions): DiagnosticSqlExecuto
     onSpawn: options.onSpawn,
     onReady: options.onReady,
     onAttestation: options.onAttestation,
+    onSupervisor: options.onSupervisor,
   }
   let verified = false
   let verifying: Promise<void> | null = null

@@ -281,7 +281,7 @@ function testLimits(overrides: Partial<ExecutionLimits> = {}): ExecutionLimits {
   return { maxScanRows: 100, readBudgetBytes: 1024 * 1024, wallTimeBudgetMs: 3_000, ...overrides }
 }
 
-function executorFor(dbPath: string, hooks: Pick<ModeBOptions, 'onReady' | 'onAttestation' | 'onSpawn'> = {}) {
+function executorFor(dbPath: string, hooks: Pick<ModeBOptions, 'onReady' | 'onAttestation' | 'onSpawn' | 'onSupervisor'> = {}) {
   return createModeBExecutor({
     helperPath,
     helperDigest: helperDigest ?? '0'.repeat(64),
@@ -468,18 +468,25 @@ if (reexecAttempted) {
         const [name, value] = entry.split('=')
         return [name, value] as [string, string]
       }))
-      for (const syscall of ['kill', 'ptrace', 'process_vm_readv', 'setns', 'unshare', 'mount']) {
+      const requiredForbidden = [
+        'kill', 'ptrace', 'process_vm_readv', 'setns', 'unshare', 'mount',
+        'io_uring_setup', 'io_uring_enter', 'io_uring_register',
+        ...(process.arch === 'x64' ? ['x32'] : []),
+      ]
+      for (const syscall of requiredForbidden) {
         expect(forbidden.get(syscall), syscall).toBe('EPERM')
       }
       expect(f.ok).toBe('1')
     }, TEST_TIMEOUT_MS)
 
-    it('places PID 1 of a new PID/IPC namespace alone in the cgroup and denies process-control syscalls', async () => {
+    it('places PID 1 of a new PID/IPC namespace alone in the cgroup and denies process-control/io_uring syscalls', async () => {
       const fixture = createWalFixture('namespaces')
       const observed: string[] = []
       let constrainedPid = 0
       let statusText = ''
+      let supervisorFacts: Readonly<Record<string, string>> | undefined
       const executor = executorFor(fixture.dbPath, {
+        onSupervisor: facts => { supervisorFacts = facts },
         onSpawn: info => {
           constrainedPid = info.pid
           for (const kind of ['pid', 'ipc', 'mnt', 'net', 'user']) {
@@ -503,10 +510,21 @@ if (reexecAttempted) {
       expect(observed).toEqual(['pid', 'ipc', 'mnt', 'net', 'user'])
       expect(statusText).toMatch(/^Seccomp:\s+2$/m)
       expect(statusText).toMatch(/^NSpid:\s+\d+\s+1$/m)
+      // The outer supervisor reports its fixed probe results after installing seccomp:
+      // io_uring setup/enter/register plus prohibited filesystem/network syscalls are EPERM.
+      expect(supervisorFacts).toMatchObject({
+        io_uring_setup: 'EPERM', io_uring_enter: 'EPERM', io_uring_register: 'EPERM',
+        openat: 'EPERM', socket: 'EPERM', connect: 'EPERM',
+      })
       expect(result.steps[0]?.columns).toEqual(['name', 'errno'])
       expect(result.steps[0]?.complete).toBe(true)
       const rows = result.steps[0]?.rows as [string, number][]
-      expect(rows.map(([name]) => name)).toEqual(['kill', 'ptrace', 'process_vm_readv', 'setns', 'unshare', 'mount'])
+      const expectedNames = [
+        'kill', 'ptrace', 'process_vm_readv', 'setns', 'unshare', 'mount',
+        'io_uring_setup', 'io_uring_enter', 'io_uring_register',
+        ...(process.arch === 'x64' ? ['x32'] : []),
+      ]
+      expect(rows.map(([name]) => name)).toEqual(expectedNames)
       for (const [name, errno] of rows) expect(errno, name).toBe(osConstants.errno.EPERM)
       expect(result.usage.wallTimeCapHit).toBe(false)
       expect(result.usage.cpuTimeCapHit).toBe(false)

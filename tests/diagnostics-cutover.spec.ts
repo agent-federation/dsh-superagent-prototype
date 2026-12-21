@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
 import type { Ticket } from '../src/core/index.ts'
@@ -78,6 +78,20 @@ describe('baseline capture and cutover establishment', () => {
     expect(deploymentDescriptorDigest(descriptor())).toBe(deploymentDescriptorDigest({ ...descriptor(), capturedAt: '2027-01-01T00:00:00.000Z' }))
     expect(() => buildBaselineInventory(dbPath, { instanceId: 'instance-1', stateDir: dir, expectedSchemaVersion: 12 })).toThrow(CutoverError)
     expect(() => buildBaselineInventory(join(dir, 'missing.sqlite'), { instanceId: 'i', stateDir: dir })).toThrow(CutoverError)
+  })
+
+  it('bounds baseline capture by global bytes, single value size and time', () => {
+    const limitCode = (run: () => unknown): string | undefined => {
+      try { run(); return undefined } catch (error) { expect(error).toBeInstanceOf(CutoverError); return (error as CutoverError).code }
+    }
+    expect(limitCode(() => buildBaselineInventory(dbPath, { instanceId: 'instance-1', stateDir: dir, maxBytes: 4 }))).toBe('baseline-limit')
+    expect(limitCode(() => buildBaselineInventory(dbPath, { instanceId: 'instance-1', stateDir: dir, maxValueBytes: 8 }))).toBe('baseline-limit')
+    const now = vi.spyOn(Date, 'now')
+    try {
+      now.mockReturnValueOnce(0).mockReturnValue(100_000)
+      expect(limitCode(() => buildBaselineInventory(dbPath, { instanceId: 'instance-1', stateDir: dir, timeoutMs: 1 }))).toBe('baseline-limit')
+    } finally { now.mockRestore() }
+    expect(limitCode(() => buildBaselineInventory(dbPath, { instanceId: 'instance-1', stateDir: dir, maxBytes: 0 }))).toBe('invalid-input')
   })
 
   it('establishes C only after passing M1 evidence in the actual Worker context over a matching pre-C baseline and interval', () => {
