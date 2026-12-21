@@ -587,7 +587,7 @@ static int summarize_mounts(int selfd, char *out, size_t cap) {
     if (sb_putn(&b, tmp, (size_t)n) != 0) break;
   }
   close(fd);
-  if (!read_ok) {
+  if (!read_ok || b.p == NULL) {
     sb_free(&b);
     return -1;
   }

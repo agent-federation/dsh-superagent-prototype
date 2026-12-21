@@ -83,7 +83,7 @@ export interface ModeBOptions {
 const CGROUP2_SUPER_MAGIC = 0x63677270
 const CGROUP_CONTROLLERS = ['cpu', 'memory', 'pids'] as const
 const CGROUP_NAME_PREFIX = 'dsh-diag-'
-const PRLIMIT_PATH = '/usr/bin/prlimit'
+const PRLIMIT_PATHS = ['/usr/bin/prlimit', '/bin/prlimit'] as const
 const CPU_TIME_LIMIT_SECONDS: 1 = 1
 /*
  * RLIMIT_CPU is one CPU-second with equal soft/hard limits. With equal limits
@@ -355,9 +355,21 @@ function killSession(session: HelperSession): void {
   }
 }
 
+function resolvePrlimit(): string | undefined {
+  for (const candidate of PRLIMIT_PATHS) {
+    try {
+      const stat = statSync(candidate)
+      if (stat.isFile() && (stat.mode & 0o111) !== 0) return candidate
+    } catch { /* try next candidate */ }
+  }
+  return undefined
+}
+
 function applyCpuLimit(pid: number): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    execFile(PRLIMIT_PATH, ['--pid', String(pid), '--cpu=1:1'], { env: {}, timeout: 3_000 }, error => {
+    const prlimit = resolvePrlimit()
+    if (!prlimit) { reject(unavailable('util-linux prlimit is unavailable')); return }
+    execFile(prlimit, ['--pid', String(pid), '--cpu=1:1'], { env: {}, timeout: 3_000 }, error => {
       if (error) reject(unavailable('helper CPU time limit could not be applied'))
       else resolve()
     })
@@ -1072,13 +1084,7 @@ export function createModeBExecutor(options: ModeBOptions): DiagnosticSqlExecuto
     verifyHelperFile(opts.helperPath, opts.helperDigest)
     precheckDatabase(opts.dbPath)
     ensureCgroupRoot(opts.cgroupRoot)
-    let prlimitStat
-    try {
-      prlimitStat = statSync(PRLIMIT_PATH)
-    } catch {
-      throw unavailable('util-linux prlimit is unavailable')
-    }
-    if (!prlimitStat.isFile() || (prlimitStat.mode & 0o111) === 0) throw unavailable('util-linux prlimit is unavailable')
+    if (!resolvePrlimit()) throw unavailable('util-linux prlimit is unavailable')
 
     await runAttestation(opts, opts.onAttestation)
 
