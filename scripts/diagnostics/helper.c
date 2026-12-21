@@ -51,7 +51,10 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/capability.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <netinet/in.h>
+#include <stddef.h>
 #include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -341,6 +344,11 @@ struct facts {
   char connect_err[32];
   char mounts[128];
   char fds[64];
+  char pid_ns[64];
+  char ipc_ns[64];
+  char forbidden[192];
+  int pid_value;
+  int seccomp_mode;
   unsigned long long caps_eff;
   unsigned long long caps_prm;
   unsigned long long caps_inh;
@@ -532,6 +540,310 @@ static unsigned long long read_bounding_set(void) {
 /* Filesystem / namespace setup                                       */
 /* ------------------------------------------------------------------ */
 
+static int read_ns_link(const char *path, char *out, size_t cap) {
+  ssize_t n = readlink(path, out, cap - 1);
+  if (n <= 0 || (size_t)n >= cap) return -1;
+  out[n] = '\0';
+  return 0;
+}
+
+static void bpf_push_stmt(struct sock_filter *filter, size_t *count, unsigned short code, unsigned int k) {
+  filter[*count].code = code;
+  filter[*count].jt = 0;
+  filter[*count].jf = 0;
+  filter[*count].k = k;
+  (*count)++;
+}
+
+static void bpf_push_eq_deny(struct sock_filter *filter, size_t *count, unsigned int nr) {
+  filter[*count].code = (unsigned short)(BPF_JMP | BPF_JEQ | BPF_K);
+  filter[*count].jt = 0;
+  filter[*count].jf = 1;
+  filter[*count].k = nr;
+  (*count)++;
+  bpf_push_stmt(filter, count, (unsigned short)(BPF_RET | BPF_K), SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+}
+
+/* Installs a seccomp-BPF denylist for process-control and host-namespace syscalls. */
+static int install_seccomp_filter(int outer) {
+  struct sock_filter filter[128];
+  struct sock_fprog program;
+  size_t count = 0;
+
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
+  bpf_push_stmt(filter, &count, (unsigned short)(BPF_LD | BPF_W | BPF_ABS), (unsigned int)offsetof(struct seccomp_data, nr));
+#define DENY_SYSCALL(nr) bpf_push_eq_deny(filter, &count, (unsigned int)(nr))
+#ifdef SYS_kill
+  DENY_SYSCALL(SYS_kill);
+#endif
+#ifdef SYS_tkill
+  DENY_SYSCALL(SYS_tkill);
+#endif
+#ifdef SYS_tgkill
+  DENY_SYSCALL(SYS_tgkill);
+#endif
+#ifdef SYS_pidfd_open
+  DENY_SYSCALL(SYS_pidfd_open);
+#endif
+#ifdef SYS_pidfd_send_signal
+  DENY_SYSCALL(SYS_pidfd_send_signal);
+#endif
+#ifdef SYS_pidfd_getfd
+  DENY_SYSCALL(SYS_pidfd_getfd);
+#endif
+#ifdef SYS_ptrace
+  DENY_SYSCALL(SYS_ptrace);
+#endif
+#ifdef SYS_process_vm_readv
+  DENY_SYSCALL(SYS_process_vm_readv);
+#endif
+#ifdef SYS_process_vm_writev
+  DENY_SYSCALL(SYS_process_vm_writev);
+#endif
+#ifdef SYS_kcmp
+  DENY_SYSCALL(SYS_kcmp);
+#endif
+#ifdef SYS_setns
+  DENY_SYSCALL(SYS_setns);
+#endif
+#ifdef SYS_unshare
+  DENY_SYSCALL(SYS_unshare);
+#endif
+#ifdef SYS_mount
+  DENY_SYSCALL(SYS_mount);
+#endif
+#ifdef SYS_umount2
+  DENY_SYSCALL(SYS_umount2);
+#endif
+#ifdef SYS_pivot_root
+  DENY_SYSCALL(SYS_pivot_root);
+#endif
+#ifdef SYS_chroot
+  DENY_SYSCALL(SYS_chroot);
+#endif
+#ifdef SYS_reboot
+  DENY_SYSCALL(SYS_reboot);
+#endif
+#ifdef SYS_kexec_load
+  DENY_SYSCALL(SYS_kexec_load);
+#endif
+#ifdef SYS_init_module
+  DENY_SYSCALL(SYS_init_module);
+#endif
+#ifdef SYS_finit_module
+  DENY_SYSCALL(SYS_finit_module);
+#endif
+#ifdef SYS_delete_module
+  DENY_SYSCALL(SYS_delete_module);
+#endif
+#ifdef SYS_swapon
+  DENY_SYSCALL(SYS_swapon);
+#endif
+#ifdef SYS_swapoff
+  DENY_SYSCALL(SYS_swapoff);
+#endif
+#ifdef SYS_bpf
+  DENY_SYSCALL(SYS_bpf);
+#endif
+#ifdef SYS_perf_event_open
+  DENY_SYSCALL(SYS_perf_event_open);
+#endif
+  if (outer) {
+    /* The host-PID-namespace bootstrap supervisor only waits for and reaps the child. */
+#ifdef SYS_fork
+    DENY_SYSCALL(SYS_fork);
+#endif
+#ifdef SYS_vfork
+    DENY_SYSCALL(SYS_vfork);
+#endif
+#ifdef SYS_clone
+    DENY_SYSCALL(SYS_clone);
+#endif
+#ifdef SYS_clone3
+    DENY_SYSCALL(SYS_clone3);
+#endif
+#ifdef SYS_execve
+    DENY_SYSCALL(SYS_execve);
+#endif
+#ifdef SYS_execveat
+    DENY_SYSCALL(SYS_execveat);
+#endif
+#ifdef SYS_open
+    DENY_SYSCALL(SYS_open);
+#endif
+#ifdef SYS_openat
+    DENY_SYSCALL(SYS_openat);
+#endif
+#ifdef SYS_openat2
+    DENY_SYSCALL(SYS_openat2);
+#endif
+#ifdef SYS_socket
+    DENY_SYSCALL(SYS_socket);
+#endif
+#ifdef SYS_connect
+    DENY_SYSCALL(SYS_connect);
+#endif
+  }
+#undef DENY_SYSCALL
+  bpf_push_stmt(filter, &count, (unsigned short)(BPF_RET | BPF_K), SECCOMP_RET_ALLOW);
+  if (count > 128) return -1;
+  program.len = (unsigned short)count;
+  program.filter = filter;
+  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) return -1;
+  return 0;
+}
+
+static const char *probe_errno_name(int value) {
+  if (value == 0) return "OK";
+  if (value == EPERM) return "EPERM";
+  if (value == EACCES) return "EACCES";
+  if (value == ESRCH) return "ESRCH";
+  if (value == EFAULT) return "EFAULT";
+  if (value == EINVAL) return "EINVAL";
+  return "ERR";
+}
+
+static int forbidden_probe_errno(const char *name) {
+  long result;
+  errno = 0;
+  if (strcmp(name, "kill") == 0) {
+#ifdef SYS_kill
+    result = syscall(SYS_kill, 1, 0);
+#else
+    return ENOSYS;
+#endif
+  } else if (strcmp(name, "ptrace") == 0) {
+#ifdef SYS_ptrace
+    result = syscall(SYS_ptrace, 0, 0, 0, 0);
+#else
+    return ENOSYS;
+#endif
+  } else if (strcmp(name, "process_vm_readv") == 0) {
+#ifdef SYS_process_vm_readv
+    result = syscall(SYS_process_vm_readv, (pid_t)0, NULL, 0, NULL, 0);
+#else
+    return ENOSYS;
+#endif
+  } else if (strcmp(name, "setns") == 0) {
+#ifdef SYS_setns
+    result = syscall(SYS_setns, -1, 0);
+#else
+    return ENOSYS;
+#endif
+  } else if (strcmp(name, "unshare") == 0) {
+#ifdef SYS_unshare
+    result = syscall(SYS_unshare, 0);
+#else
+    return ENOSYS;
+#endif
+  } else if (strcmp(name, "mount") == 0) {
+#ifdef SYS_mount
+    result = syscall(SYS_mount, NULL, NULL, NULL, 0, NULL);
+#else
+    return ENOSYS;
+#endif
+  } else {
+    return EINVAL;
+  }
+  return result < 0 ? errno : 0;
+}
+
+static void probe_forbidden_syscalls(char *out, size_t cap) {
+  static const char *names[] = { "kill", "ptrace", "process_vm_readv", "setns", "unshare", "mount" };
+  size_t used = 0;
+  size_t index;
+  out[0] = '\0';
+  for (index = 0; index < sizeof names / sizeof names[0]; index++) {
+    char item[64];
+    int value = forbidden_probe_errno(names[index]);
+    int n = snprintf(item, sizeof item, "%s%s=%s", index == 0 ? "" : ",", names[index], probe_errno_name(value));
+    if (n <= 0 || (size_t)n >= sizeof item || used + (size_t)n >= cap) break;
+    memcpy(out + used, item, (size_t)n);
+    used += (size_t)n;
+    out[used] = '\0';
+  }
+}
+
+static int read_status_seccomp(int selfd) {
+  int fd;
+  char buffer[4096];
+  ssize_t n;
+  char *line;
+  if (selfd < 0) return -1;
+  fd = openat(selfd, "status", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  n = 0;
+  for (;;) {
+    ssize_t got = read(fd, buffer + n, sizeof buffer - 1 - (size_t)n);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (got == 0) break;
+    n += got;
+    if ((size_t)n >= sizeof buffer - 1) break;
+  }
+  close(fd);
+  buffer[n > 0 ? (size_t)n : 0] = '\0';
+  line = strstr(buffer, "\nSeccomp:");
+  if (line != NULL) {
+    int value = 0;
+    if (sscanf(line + 1, "Seccomp:%d", &value) == 1) return value;
+  }
+  if (strncmp(buffer, "Seccomp:", 8) == 0) {
+    int value = 0;
+    if (sscanf(buffer, "Seccomp:%d", &value) == 1) return value;
+  }
+  return -1;
+}
+
+/*
+ * Two-stage bootstrap for the pids.max=1 constraint: the helper process enters a
+ * new user namespace and unshares mount, network, IPC and PID namespaces, then
+ * forks. The child (PID 1 in the new PID namespace) blocks reading START while the
+ * parent places it in the per-request cgroup, verifies pids.current=1 and applies
+ * RLIMIT_CPU. The outer process stays outside that cgroup, drops all capabilities,
+ * installs a restrictive seccomp filter and only reaps the child.
+ */
+static int bootstrap_namespaces(void) {
+  uid_t outer_uid = getuid();
+  gid_t outer_gid = getgid();
+  char map[64];
+  char line[64];
+  pid_t child;
+  int status;
+  int n;
+
+  if (unshare(CLONE_NEWUSER) != 0) return -1;
+  if (write_file_all("/proc/self/setgroups", "deny") != 0) return -1;
+  if (snprintf(map, sizeof map, "0 %u 1\n", (unsigned)outer_gid) >= (int)sizeof map) return -1;
+  if (write_file_all("/proc/self/gid_map", map) != 0) return -1;
+  if (snprintf(map, sizeof map, "0 %u 1\n", (unsigned)outer_uid) >= (int)sizeof map) return -1;
+  if (write_file_all("/proc/self/uid_map", map) != 0) return -1;
+  if (getuid() != 0 || getgid() != 0) return -1;
+  if (unshare(CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWPID) != 0) return -1;
+  child = fork();
+  if (child < 0) return -1;
+  if (child == 0) return 0;
+
+  n = snprintf(line, sizeof line, "CHILD %d\n", (int)child);
+  if (n <= 0 || n >= (int)sizeof line) _exit(66);
+  if (write_all(1, line, (size_t)n) != 0) _exit(66);
+  close(0);
+  close(1);
+  if (drop_all_capabilities() != 0) _exit(72);
+  if (install_seccomp_filter(1) != 0) _exit(72);
+  for (;;) {
+    pid_t waited = waitpid(child, &status, 0);
+    if (waited == child) break;
+    if (waited < 0 && errno == EINTR) continue;
+    _exit(70);
+  }
+  if (WIFEXITED(status)) _exit(WEXITSTATUS(status));
+  if (WIFSIGNALED(status)) _exit(128 + WTERMSIG(status));
+  _exit(71);
+}
+
 static int check_root_only_db(void) {
   DIR *d = opendir("/");
   struct dirent *e;
@@ -719,9 +1031,6 @@ static int probe_write_denied(const char *path) {
 }
 
 static int setup_sandbox(const char *db_path, int attest, struct facts *f, int *devnull_out) {
-  uid_t outer_uid = getuid();
-  gid_t outer_gid = getgid();
-  char map[64];
   char src_db[3008];
   char src_wal[3020];
   char src_shm[3020];
@@ -745,19 +1054,15 @@ static int setup_sandbox(const char *db_path, int attest, struct facts *f, int *
   if (snprintf(src_wal, sizeof src_wal, "%s-wal", db_path) >= (int)sizeof src_wal) return -1;
   if (snprintf(src_shm, sizeof src_shm, "%s-shm", db_path) >= (int)sizeof src_shm) return -1;
 
-  /* User namespace: map the unprivileged host uid/gid to namespace root. */
-  if (unshare(CLONE_NEWUSER) != 0) return -1;
-  if (write_file_all("/proc/self/setgroups", "deny") != 0) return -1;
-  if (snprintf(map, sizeof map, "0 %u 1\n", (unsigned)outer_gid) >= (int)sizeof map) return -1;
-  if (write_file_all("/proc/self/gid_map", map) != 0) return -1;
-  if (snprintf(map, sizeof map, "0 %u 1\n", (unsigned)outer_uid) >= (int)sizeof map) return -1;
-  if (write_file_all("/proc/self/uid_map", map) != 0) return -1;
+  /* Namespaces (user, mount, network, IPC and PID) were created by the
+   * bootstrap before fork; this child is PID 1 in the new PID namespace. */
   if (getuid() != 0 || getgid() != 0) return -1;
+  if (getpid() != 1) return -1;
+  f->pid_value = (int)getpid();
   if (read_map_line("/proc/self/uid_map", f->uid_map, sizeof f->uid_map) != 0) return -1;
   if (read_map_line("/proc/self/gid_map", f->gid_map, sizeof f->gid_map) != 0) return -1;
-
-  /* Mount and network namespaces owned by the new user namespace. */
-  if (unshare(CLONE_NEWNS | CLONE_NEWNET) != 0) return -1;
+  if (read_ns_link("/proc/self/ns/pid", f->pid_ns, sizeof f->pid_ns) != 0) return -1;
+  if (read_ns_link("/proc/self/ns/ipc", f->ipc_ns, sizeof f->ipc_ns) != 0) return -1;
 
   /* Fixed network facts: only loopback, and a TEST-NET-1 connect must fail. */
   if (collect_net_ifaces(f->ifaces, sizeof f->ifaces) != 0) return -1;
@@ -822,8 +1127,10 @@ static int setup_sandbox(const char *db_path, int attest, struct facts *f, int *
   if (check_root_only_db() != 0) goto fail;
   if (check_no_etc_passwd() != 0) goto fail;
 
-  /* Drop every capability and prevent regaining privileges through exec. */
+  /* Drop every capability, prevent privilege regain and deny process-control,
+   * namespace and host-control syscalls for the rest of the helper's life. */
   if (drop_all_capabilities() != 0) goto fail;
+  if (install_seccomp_filter(0) != 0) goto fail;
   read_capabilities(&f->caps_eff, &f->caps_prm, &f->caps_inh);
   f->caps_bnd = read_bounding_set();
   f->nonewprivs = (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1) ? 1 : 0;
@@ -832,6 +1139,8 @@ static int setup_sandbox(const char *db_path, int attest, struct facts *f, int *
   if (attest) {
     /* Self-introspection through the pre-opened /proc/self directory: the
      * fresh mountinfo reflects the post-pivot mount namespace. */
+    f->seccomp_mode = read_status_seccomp(selfd);
+    probe_forbidden_syscalls(f->forbidden, sizeof f->forbidden);
     if (summarize_mounts(selfd, f->mounts, sizeof f->mounts) != 0) goto fail;
     if (collect_fds(selfd, devnull_fd, f->fds, sizeof f->fds) != 0) goto fail;
     close(selfd);
@@ -997,6 +1306,16 @@ static void print_attestation(const struct facts *f) {
   out_line(line);
   snprintf(line, sizeof line, "ATTEST snapshot=%d", f->snapshot);
   out_line(line);
+  snprintf(line, sizeof line, "ATTEST pid=%d", f->pid_value);
+  out_line(line);
+  snprintf(line, sizeof line, "ATTEST pid_ns=%s", f->pid_ns);
+  out_line(line);
+  snprintf(line, sizeof line, "ATTEST ipc_ns=%s", f->ipc_ns);
+  out_line(line);
+  snprintf(line, sizeof line, "ATTEST seccomp=%d", f->seccomp_mode);
+  out_line(line);
+  snprintf(line, sizeof line, "ATTEST forbidden=%s", f->forbidden);
+  out_line(line);
   out_line("ATTEST ok=1");
 }
 
@@ -1098,6 +1417,37 @@ static int handle_special_step(sqlite3 *db, const dsh_sql_step_definition *def) 
     snprintf(row, sizeof row, "ROW I%d", err);
     out_line(row);
     out_line("DONE ok");
+    return 0;
+  }
+  if (strcmp(def->id, "diagnostic_probe.syscalls") == 0) {
+    static const char *names[] = { "kill", "ptrace", "process_vm_readv", "setns", "unshare", "mount" };
+    size_t index;
+    struct sb b;
+    sb_init(&b);
+    if (sb_puts(&b, "COL ") != 0 || sb_puthex(&b, (const unsigned char *)"name", 4) != 0 || sb_putc(&b, '\n') != 0
+      || sb_puts(&b, "COL ") != 0 || sb_puthex(&b, (const unsigned char *)"errno", 5) != 0 || sb_putc(&b, '\n') != 0) {
+      sb_free(&b);
+      out_line("ERR sqlite");
+      return 1;
+    }
+    for (index = 0; index < sizeof names / sizeof names[0]; index++) {
+      int value = forbidden_probe_errno(names[index]);
+      char num[32];
+      snprintf(num, sizeof num, "I%d", value);
+      if (sb_puts(&b, "ROW T") != 0 || sb_puthex(&b, (const unsigned char *)names[index], strlen(names[index])) != 0
+        || sb_putc(&b, ' ') != 0 || sb_puts(&b, num) != 0 || sb_putc(&b, '\n') != 0) {
+        sb_free(&b);
+        out_line("ERR sqlite");
+        return 1;
+      }
+    }
+    if (sb_puts(&b, "DONE ok\n") != 0) {
+      sb_free(&b);
+      out_line("ERR sqlite");
+      return 1;
+    }
+    write_all(1, b.p, b.len);
+    sb_free(&b);
     return 0;
   }
   return reject_step();
@@ -1330,6 +1680,15 @@ int main(int argc, char **argv) {
   /* Only stdin/stdout are allowed descriptors; stderr is never inherited. */
   close(2);
   close_extra_fds();
+
+  /* Unshare user/mount/network/IPC/PID namespaces and fork. The outer
+   * supervisor reports the child's host PID, drops its own privileges and
+   * reaps the child; the child (PID 1 in the new PID namespace) waits for the
+   * parent to place it in the per-request cgroup and send START. */
+  if (bootstrap_namespaces() != 0) {
+    out_line("ERR setup");
+    return 66;
+  }
 
   sb_init(&line);
   rc = read_line(&line);

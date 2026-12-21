@@ -117,7 +117,12 @@ function executeSteps(addon, data) {
         const rows = []
         let complete = false
         for (;;) {
-          const result = addon.step(stmt)
+          if (readCapHit) {
+            complete = false
+            break
+          }
+          const remainingBytes = Math.max(0, maxBytes - bytesUsed)
+          const result = addon.step(stmt, remainingBytes)
           if (result && result.error) {
             const usage = addon.usage(db)
             if (result.error.interrupt && (usage.vmOpCapHit || usage.wallTimeCapHit)) {
@@ -125,6 +130,11 @@ function executeSteps(addon, data) {
               break
             }
             throw new Error('SQLite step failed (code ' + result.error.code + '): ' + result.error.message)
+          }
+          if (result && result.rowTooLarge) {
+            readCapHit = true
+            complete = false
+            break
           }
           if (result && result.done) {
             complete = true
@@ -186,11 +196,11 @@ function verifyAddon(addon, data) {
     addon.bind(stmt, [2])
     const columns = addon.columns(stmt)
     if (!Array.isArray(columns) || columns.length !== 1 || columns[0] !== 'one') throw new Error('normal probe returned unexpected columns')
-    const first = addon.step(stmt)
+    const first = addon.step(stmt, 65536)
     if (!first || first.error || first.done || !Array.isArray(first.row) || first.row.length !== 1 || first.row[0] !== 1) {
       throw new Error('normal probe did not return the fixed row')
     }
-    const second = addon.step(stmt)
+    const second = addon.step(stmt, 65536)
     if (!second || second.done !== true) throw new Error('normal probe did not finish')
     const normalUsage = addon.usage(db)
     if (normalUsage.vmOpCapHit || normalUsage.wallTimeCapHit) throw new Error('normal probe hit an execution cap')
@@ -212,7 +222,7 @@ function verifyAddon(addon, data) {
       writeFailure = error
     }
     if (stmt) {
-      const result = addon.step(stmt)
+      const result = addon.step(stmt, 65536)
       if (result && result.error) writeFailure = result.error
       else writeSucceeded = true
     }
@@ -239,7 +249,7 @@ function verifyAddon(addon, data) {
     let interrupted = false
     let stepFailure = null
     for (;;) {
-      const result = addon.step(stmt)
+      const result = addon.step(stmt, 65536)
       if (result && result.done) break
       if (result && result.error) {
         stepFailure = result.error

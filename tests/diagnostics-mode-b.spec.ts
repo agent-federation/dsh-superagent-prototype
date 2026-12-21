@@ -13,7 +13,7 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { accessSync, chmodSync, constants, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { accessSync, chmodSync, constants, existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { constants as osConstants } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -458,7 +458,83 @@ if (reexecAttempted) {
       expect(f.query_only).toBe('1')
       expect(f.temp_store).toBe('2')
       expect(f.snapshot).toBe('1')
+      expect(f.pid).toBe('1')
+      expect(f.seccomp).toBe('2')
+      expect(f.pid_ns).toMatch(/^pid:\[\d+\]$/)
+      expect(f.ipc_ns).toMatch(/^ipc:\[\d+\]$/)
+      expect(f.pid_ns).not.toBe(readlinkSync('/proc/self/ns/pid'))
+      expect(f.ipc_ns).not.toBe(readlinkSync('/proc/self/ns/ipc'))
+      const forbidden = new Map((f.forbidden ?? '').split(',').map(entry => {
+        const [name, value] = entry.split('=')
+        return [name, value] as [string, string]
+      }))
+      for (const syscall of ['kill', 'ptrace', 'process_vm_readv', 'setns', 'unshare', 'mount']) {
+        expect(forbidden.get(syscall), syscall).toBe('EPERM')
+      }
       expect(f.ok).toBe('1')
+    }, TEST_TIMEOUT_MS)
+
+    it('places PID 1 of a new PID/IPC namespace alone in the cgroup and denies process-control syscalls', async () => {
+      const fixture = createWalFixture('namespaces')
+      const observed: string[] = []
+      let constrainedPid = 0
+      let statusText = ''
+      const executor = executorFor(fixture.dbPath, {
+        onSpawn: info => {
+          constrainedPid = info.pid
+          for (const kind of ['pid', 'ipc', 'mnt', 'net', 'user']) {
+            const child = readlinkSync(`/proc/${info.pid}/ns/${kind}`)
+            const host = readlinkSync(`/proc/self/ns/${kind}`)
+            expect(child, kind).not.toBe(host)
+            observed.push(kind)
+          }
+          expect(readFileSync(join(info.cgroupPath, 'pids.current'), 'utf8').trim()).toBe('1')
+          expect(readFileSync(join(info.cgroupPath, 'cgroup.procs'), 'utf8').trim()).toBe(String(info.pid))
+        },
+        onReady: () => {
+          statusText = readFileSync(`/proc/${constrainedPid}/status`, 'utf8')
+        },
+      })
+      await executor.verify()
+      observed.length = 0
+      statusText = ''
+      constrainedPid = 0
+      const result = await executor.run([step('diagnostic_probe.syscalls')], testLimits())
+      expect(observed).toEqual(['pid', 'ipc', 'mnt', 'net', 'user'])
+      expect(statusText).toMatch(/^Seccomp:\s+2$/m)
+      expect(statusText).toMatch(/^NSpid:\s+\d+\s+1$/m)
+      expect(result.steps[0]?.columns).toEqual(['name', 'errno'])
+      expect(result.steps[0]?.complete).toBe(true)
+      const rows = result.steps[0]?.rows as [string, number][]
+      expect(rows.map(([name]) => name)).toEqual(['kill', 'ptrace', 'process_vm_readv', 'setns', 'unshare', 'mount'])
+      for (const [name, errno] of rows) expect(errno, name).toBe(osConstants.errno.EPERM)
+      expect(result.usage.wallTimeCapHit).toBe(false)
+      expect(result.usage.cpuTimeCapHit).toBe(false)
+      expect(result.usage.osResourceLimitHit).toBe(false)
+      expectProcessReaped(constrainedPid)
+      expect(listTransientCgroups()).toEqual([])
+    }, TEST_TIMEOUT_MS)
+
+    it('bounds the parent-side row line so an oversized single Store value fails closed with read_byte_cap', async () => {
+      const fixture = createWalFixture('oversized-single')
+      fixture.writer.prepare('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)')
+        .run('capability-denied-aggregate', 'x'.repeat(8 * 1024))
+      const spawned: number[] = []
+      const executor = executorFor(fixture.dbPath, { onSpawn: info => { spawned.push(info.pid) } })
+      await executor.verify()
+      spawned.length = 0
+      const result = await executor.run([step('capability_denials.aggregate')], {
+        maxScanRows: 10, readBudgetBytes: 1024, wallTimeBudgetMs: 3_000,
+      })
+      expect(spawned).toHaveLength(1)
+      expect(result.usage.readCapHit).toBe(true)
+      expect(result.usage.readBytes).toBeLessThanOrEqual(1024)
+      expect(result.truncatedBy).toEqual(['read_byte_cap'])
+      expect(result.steps).toHaveLength(1)
+      expect(result.steps[0]?.complete).toBe(false)
+      expect(result.steps[0]?.rows).toEqual([])
+      expectProcessReaped(spawned[0]!)
+      expect(listTransientCgroups()).toEqual([])
     }, TEST_TIMEOUT_MS)
 
     it('fails closed for digest mismatch and missing/unreadable -wal or -shm without fallback', async () => {

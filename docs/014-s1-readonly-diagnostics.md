@@ -69,18 +69,33 @@ fallback, and neither mode runs an unbounded SQLite statement on the parent even
   opcodes, counts actually executed VM instructions against the shared 1,000,000-opcode budget
   and checks a monotonic wall deadline, aborting the statement on either cap. The parent also
   has a wall-deadline termination fallback for the worker. `SQLITE_LIMIT_VDBE_OP`/`vdbeOp` is
-  never used or claimed. A mismatched addon digest, missing instrumentation or failed probe
-  makes Mode A unavailable.
+  never used or claimed. The native addon enforces the remaining row byte budget on the
+  SQLite column sizes before converting any column to a JS string/Buffer; an oversized single
+  cell/row returns `rowTooLarge` and is reported as an explicit `read_byte_cap` partial result
+  without materializing the value in JS. A mismatched addon digest, missing instrumentation or
+  failed probe makes Mode A unavailable.
 - **Mode B (`subprocess-os-limits`)** uses the fixed single-threaded native helper
   (`scripts/diagnostics/helper.c`, built by `scripts/diagnostics/build-helper.sh`) in a fresh
   per-request process group and transient cgroup v2 under a delegated subtree:
-  `memory.max=268435456`, `pids.max=1`, `RLIMIT_CPU` soft/hard 1 whole CPU-second, a
-  parent-enforced wall-clock deadline, no network namespace interfaces, empty environment,
-  only stdin/stdout descriptors, dropped capabilities/no-new-privs and a read-only bind mount of
-  only `orchestrator.sqlite`, `-wal` and `-shm` inside a private tmpfs root. It never claims a
-  VM-opcode cap. Missing/unreadable WAL/SHM or an unopenable read-only mount fails closed;
-  there is no writable-directory, copy or non-WAL fallback. After each request the parent reads
-  cgroup events/cpu usage, SIGKILLs any survivor, reaps the child and removes the cgroup.
+  `memory.max=268435456` (plus `memory.swap.max=0` where present), `pids.max=1`, `RLIMIT_CPU`
+  soft/hard 1 whole CPU-second, a parent-enforced wall-clock deadline, empty environment, only
+  stdin/stdout descriptors, dropped capabilities/no-new-privs, seccomp-BPF denial of
+  process-control/host-namespace syscalls (`kill`, `ptrace`, `process_vm_readv/writev`,
+  `setns`, `unshare`, `mount`, `pivot_root`, module/bpf/perf and similar), and a read-only
+  bind mount of only `orchestrator.sqlite`, `-wal` and `-shm` inside a private tmpfs root.
+  Its bootstrap enters user, mount, network, IPC and PID namespaces and forks PID 1; the outer
+  host-PID-namespace supervisor has no DB access or input protocol, drops all capabilities and
+  installs a restrictive seccomp filter, and only reaps the child. The parent places only the
+  constrained PID-1 helper in the cgroup, verifies one task (`pids.current=1`) and the new
+  namespaces before releasing it. It never claims a VM-opcode cap. Missing/unreadable WAL/SHM
+  or an unopenable read-only mount fails closed; there is no writable-directory, copy or
+  non-WAL fallback. Parent-side stdout parsing enforces a hard line limit derived from
+  `readBudgetBytes` and bounds the queued lines with stream backpressure, so an oversized
+  single Store value is terminated as a `read_byte_cap` partial result before it is
+  materialized. After each request the parent reads cgroup events/cpu usage, SIGKILLs any
+  survivor, reaps the child and removes the cgroup. The namespace/seccomp boundary is attested
+  and adversarial-tested on the target Linux test host; the actual deployment runtime still
+  requires the M1 runtime verification evidence (E1) before enablement.
 - Both modes enforce the shared logical `readBudgetBytes` (source values admitted to query
   processing, health snapshot and probe payloads), which is explicitly not a physical disk or
   page-cache I/O bound. Mode B reports `cpuTimeLimitSeconds`, `cpuTimeUsedMs`, `cpuTimeCapHit`
@@ -92,7 +107,9 @@ diagnostics endpoint is mounted.
 ## Handler, authentication gate and private sink
 
 `DiagnosticsGate` (`src/app/diagnostics/gate.ts`) is disabled by default and cannot be
-enabled by a setting, model or tool. Startup verification checks the explicit host enablement,
+enabled by a setting, model or tool. The service admits only one diagnostics request at a
+time; a concurrent request fails closed with a generic 503 without running SQL. Startup
+verification checks the explicit host enablement,
 the #35 M2 verifier consumer, the verified execution mode, the closed query registry,
 handler dependency allowlist, exact effective route/method/scope table, absence of diagnostic
 tools in main/Worker catalogs, deployment profile/artifact/schema identity, read-only reader
@@ -149,6 +166,16 @@ sockets), the classification rules and the host-held evidence writer.
   true, the context kind must be a Worker kind, every fixed probe must return `denied`, and
   every probe must execute. Any allowed path, unavailable/unexecutable probe, error or missing
   identity marks the result `UNMET` and records `untestedPaths`/`unmetReasons`.
+- `scripts/diagnostics/m1-worker-probe.ts` classifies findings strictly: `allowed` means the
+  protected resource was reached (boundary violation); `denied` requires a confirmed
+  access-control denial (EACCES/EPERM, EROFS on a write, a refused signal, HTTP 401/403, or an
+  explicitly provided known-secret environment name absent from the Worker); `unavailable`
+  covers missing targets/preconditions (ENOENT/EXDEV, no socket candidate, vanished target
+  process, refused connection, HTTP 404/405/503, no configured path); all other failures are
+  `error`. Only `denied` passes a probe; missing candidates or preconditions keep M1 `UNMET`.
+  Socket candidates come only from explicit `--host-socket` targets, and the inherited-handle
+  probe requires at least one explicitly named `--secret-env` candidate to report an absent
+  secret.
 - Evidence is written with `writeHarnessEvidence`/`readHarnessEvidence`: regular owner-only
   `0600` file, atomic `O_EXCL|O_NOFOLLOW`, owner-only parent directory, path outside protected
   roots such as `stateDir`, and a returned SHA-256 digest for the cutover record. The evidence
@@ -177,7 +204,9 @@ sockets), the classification rules and the host-held evidence writer.
 ## Cutover procedure and classification
 
 `src/app/diagnostics/cutover.ts` implements the operator cutover evidence format and
-classification; deployment verification and cutover remain operator/host actions.
+classification; deployment verification and cutover remain operator/host actions. Baseline
+capture streams table and KV rows through `StatementSync.iterate()` with rolling digests
+instead of loading whole tables with `.all()`.
 
 1. Record the deployment descriptor and capture the pre-existing Store/KV baseline outside
    Worker reach with `buildBaselineInventory` (read-only per-table and per-KV-prefix row/key

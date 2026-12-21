@@ -192,24 +192,39 @@ export function buildBaselineInventory(dbPath: string, options: BaselineCaptureO
           : name === 'effect'
             ? "SELECT kind || ':' || key AS id, value FROM effect ORDER BY kind, key"
             : `SELECT id AS id, value FROM ${name} ORDER BY id`
-      const rows = db.prepare(query).all() as { id: unknown; value: unknown }[]
       const hash = createHash('sha256')
-      for (const row of rows) hash.update(`${String(row.id)}\x1f${String(row.value)}\x1e`)
-      tables.push({ name, rows: rows.length, digest: hash.digest('hex') })
+      let rowCount = 0
+      for (const row of db.prepare(query).iterate() as Iterable<{ id: unknown; value: unknown }>) {
+        hash.update(`${String(row.id)}\x1f${String(row.value)}\x1e`)
+        rowCount += 1
+      }
+      tables.push({ name, rows: rowCount, digest: hash.digest('hex') })
     }
-    const kvRows = db.prepare('SELECT key, value FROM kv ORDER BY key').all() as { key: unknown; value: unknown }[]
-    const prefixes = new Map<string, { keys: number; hash: ReturnType<typeof createHash> }>()
-    for (const row of kvRows) {
+    const kvPrefixes: KvPrefixInventory[] = []
+    let currentPrefix: string | null = null
+    let currentKeys = 0
+    let currentHash: ReturnType<typeof createHash> | null = null
+    const flushPrefix = (): void => {
+      if (currentPrefix !== null && currentHash !== null) {
+        kvPrefixes.push({ prefix: currentPrefix, keys: currentKeys, digest: currentHash.digest('hex') })
+      }
+      currentPrefix = null
+      currentKeys = 0
+      currentHash = null
+    }
+    for (const row of db.prepare('SELECT key, value FROM kv ORDER BY key').iterate() as Iterable<{ key: unknown; value: unknown }>) {
       const key = String(row.key)
       const colon = key.indexOf(':')
       const prefix = colon >= 0 ? key.slice(0, colon + 1) : key
-      let entry = prefixes.get(prefix)
-      if (!entry) { entry = { keys: 0, hash: createHash('sha256') }; prefixes.set(prefix, entry) }
-      entry.keys += 1
-      entry.hash.update(`${key}\x1f${String(row.value)}\x1e`)
+      if (prefix !== currentPrefix) {
+        flushPrefix()
+        currentPrefix = prefix
+        currentHash = createHash('sha256')
+      }
+      currentKeys += 1
+      currentHash!.update(`${key}\x1f${String(row.value)}\x1e`)
     }
-    const kvPrefixes = [...prefixes.entries()].sort(([a], [b]) => a.localeCompare(b))
-      .map(([prefix, entry]) => ({ prefix, keys: entry.keys, digest: entry.hash.digest('hex') }))
+    flushPrefix()
     const capturedAt = options.capturedAt ?? new Date().toISOString()
     if (!parseTime(capturedAt)) throw new CutoverError('invalid-input')
     const unsigned = { instanceId: options.instanceId, stateDir: options.stateDir, schemaVersion, capturedAt, tables, kvPrefixes }

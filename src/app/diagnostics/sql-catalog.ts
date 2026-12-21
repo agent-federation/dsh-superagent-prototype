@@ -201,6 +201,13 @@ export const SQL_STEPS: Readonly<Record<string, SqlStepDefinition>> = Object.fre
     probe: true,
     special: true,
   },
+  'diagnostic_probe.syscalls': {
+    id: 'diagnostic_probe.syscalls',
+    sql: '',
+    params: [],
+    probe: true,
+    special: true,
+  },
 })
 
 /** Ordered SQL steps each closed query reads in one shared budget and read snapshot. */

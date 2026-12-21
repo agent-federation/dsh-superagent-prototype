@@ -47,6 +47,7 @@ export const DIAGNOSTICS_CAPABILITY_MIN_COUNT_MAX = 10_000
 export const DIAGNOSTICS_OPERATIONAL_DEFAULT_SINCE_MS = 24 * 60 * 60 * 1_000
 export const DIAGNOSTICS_OPERATIONAL_MAX_SINCE_MS = 7 * 24 * 60 * 60 * 1_000
 export const DIAGNOSTICS_EFFECT_FAILING_ATTEMPTS = 3
+export const DIAGNOSTICS_MAX_CONCURRENT_REQUESTS = 1
 
 export const TICKET_INVARIANT_CODES = [
   'open_without_assignment', 'multiple_active_assignments', 'active_assignment_not_latest', 'ended_with_active_assignment',

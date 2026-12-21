@@ -7,8 +7,8 @@ import { key, type Decision, type Ticket, type Trigger, type TriggerDisposition 
 import { CapabilityDenials } from '../src/app/capability-denials.ts'
 import { Store } from '../src/app/store.ts'
 import { DiagnosticsParamError } from '../src/app/diagnostics/params.ts'
-import { DiagnosticsService, type SessionProbeResult } from '../src/app/diagnostics/service.ts'
-import { SourceReadError } from '../src/app/diagnostics/executor.ts'
+import { DiagnosticsBusyError, DiagnosticsService, type SessionProbeResult } from '../src/app/diagnostics/service.ts'
+import { SourceReadError, type DiagnosticSqlExecutor } from '../src/app/diagnostics/executor.ts'
 import { DIAGNOSTICS_FINDING_CODES, DIAGNOSTICS_QUERY_IDS } from '../src/app/diagnostics/types.ts'
 import { TestSqliteExecutor } from './fixtures/diagnostics.ts'
 
@@ -518,6 +518,32 @@ describe('source failures and side-effect freedom', () => {
     for (const [table, value] of before) {
       expect(JSON.stringify(store.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()), table).toBe(value)
     }
+  })
+
+  it('admits only one diagnostics request at a time and rejects a concurrent request fail-closed', async () => {
+    seedCommon()
+    store.tickets.save(ticket('t-any'))
+    const inner = new TestSqliteExecutor(path)
+    let release: () => void = () => {}
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    let calls = 0
+    const executor: DiagnosticSqlExecutor = {
+      mode: 'instrumented-binding',
+      verify: () => inner.verify(),
+      run: async (steps, limits) => {
+        calls += 1
+        if (calls === 1) await blocked
+        return inner.run(steps, limits)
+      },
+    }
+    const service = new DiagnosticsService({ executor, sessionProbe: () => 'present', health: () => ({}), now: () => NOW })
+    const first = service.query('ticket_invariants')
+    expect(calls).toBe(1)
+    await expect(service.query('ticket_invariants')).rejects.toBeInstanceOf(DiagnosticsBusyError)
+    expect(calls).toBe(1)
+    release()
+    await expect(first).resolves.toMatchObject({ status: 'ok' })
+    await expect(service.query('ticket_invariants')).resolves.toMatchObject({ status: 'ok' })
   })
 
   it('caps the response at 256 KiB and reports response_byte_cap with no nextOffset', async () => {

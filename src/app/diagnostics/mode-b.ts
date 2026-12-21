@@ -27,7 +27,7 @@ import { execFile, spawn } from 'node:child_process'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmdirSync,
+  closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, rmdirSync,
   statSync, statfsSync, writeFileSync,
 } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
@@ -99,6 +99,11 @@ const VERIFY_PROBE_WALL_TIME_MS = 3_000
 const CGROUP_REMOVE_ATTEMPTS = 40
 const CGROUP_REMOVE_DELAY_MS = 20
 const VERIFY_PROBE_READ_BYTES = 64 * 1024
+const HELPER_BOOTSTRAP_TIMEOUT_MS = 2_000
+const MAX_MODE_B_LINE_BYTES = 2 * 8 * 1024 * 1024 + 4096
+const MAX_MODE_B_QUEUED_LINES = 2
+const ATTESTATION_MAX_LINE_BYTES = 64 * 1024
+const ATTESTATION_MAX_QUEUED_LINES = 8
 const MAX_HELPER_ROW_LIMIT = 1_000_000_000
 const EXPECTED_ATTESTATION_MOUNTS = 'root=tmpfs:ro;db=ro;wal=ro;shm=ro;other=0'
 const ACCEPTED_CONNECT_FAILURES = new Set(['ENETUNREACH', 'EHOSTUNREACH', 'ENETDOWN', 'EACCES', 'EPERM'])
@@ -113,6 +118,20 @@ function errorCode(err: unknown): string | undefined {
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+const EXIT_SIGNAL_NAMES: Record<number, NodeJS.Signals> = {
+  6: 'SIGABRT', 9: 'SIGKILL', 11: 'SIGSEGV', 15: 'SIGTERM', 24: 'SIGXCPU',
+}
+
+function effectiveExitSignal(exit: HelperExit | null): NodeJS.Signals | null {
+  if (!exit) return null
+  if (exit.signal !== null) return exit.signal
+  if (exit.code !== null && exit.code > 128 && exit.code <= 192) {
+    const number = exit.code - 128
+    return EXIT_SIGNAL_NAMES[number] ?? (`SIG${number}` as NodeJS.Signals)
+  }
+  return null
 }
 
 function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
@@ -268,36 +287,84 @@ interface HelperExit {
 interface LineSource {
   next(): Promise<string | null>
   dispose(): void
+  overflowed(): boolean
 }
 
-function createLineSource(stream: Readable): LineSource {
-  let buffer = ''
-  const lines: string[] = []
+interface LineBounds {
+  maxLineBytes: number
+  maxQueuedLines: number
+}
+
+function createLineSource(stream: Readable, bounds: LineBounds): LineSource {
+  let pending: Buffer[] = []
+  let pendingBytes = 0
+  const queued: string[] = []
   let ended = false
+  let overflow = false
+  let paused = false
   const waiters: Array<(line: string | null) => void> = []
 
   const settle = (): void => {
-    while (waiters.length > 0 && (lines.length > 0 || ended)) {
+    while (waiters.length > 0 && (queued.length > 0 || ended)) {
       const waiter = waiters.shift()
       if (!waiter) break
-      const line = lines.shift()
+      const line = queued.shift()
+      if (queued.length < bounds.maxQueuedLines && paused && !ended) {
+        paused = false
+        stream.resume()
+      }
       waiter(line === undefined ? null : line)
     }
   }
-  const onData = (chunk: string): void => {
-    buffer += chunk
-    for (;;) {
-      const index = buffer.indexOf('\n')
-      if (index < 0) break
-      lines.push(buffer.slice(0, index))
-      buffer = buffer.slice(index + 1)
+  const failOverflow = (): void => {
+    if (overflow) return
+    overflow = true
+    ended = true
+    pending = []
+    pendingBytes = 0
+    queued.length = 0
+    stream.pause()
+    settle()
+  }
+  const enqueueLine = (line: string): void => {
+    queued.push(line)
+    if (queued.length >= bounds.maxQueuedLines && !paused) {
+      paused = true
+      stream.pause()
+    }
+  }
+  const onData = (chunk: string | Buffer): void => {
+    if (ended || overflow) return
+    const data = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+    let offset = 0
+    while (offset < data.length) {
+      const newline = data.indexOf(0x0a, offset)
+      const end = newline < 0 ? data.length : newline
+      const segmentLength = end - offset
+      if (pendingBytes + segmentLength > bounds.maxLineBytes) {
+        failOverflow()
+        return
+      }
+      if (segmentLength > 0) {
+        pending.push(data.subarray(offset, end))
+        pendingBytes += segmentLength
+      }
+      if (newline < 0) break
+      const lineBuffer = pending.length === 1 ? pending[0]! : Buffer.concat(pending, pendingBytes)
+      pending = []
+      pendingBytes = 0
+      enqueueLine(lineBuffer.toString('utf8'))
+      offset = newline + 1
     }
     settle()
   }
   const onEnd = (): void => {
-    if (buffer.length > 0) {
-      lines.push(buffer)
-      buffer = ''
+    if (overflow) return
+    if (pendingBytes > 0) {
+      const lineBuffer = pending.length === 1 ? pending[0]! : Buffer.concat(pending, pendingBytes)
+      pending = []
+      pendingBytes = 0
+      enqueueLine(lineBuffer.toString('utf8'))
     }
     ended = true
     settle()
@@ -305,31 +372,40 @@ function createLineSource(stream: Readable): LineSource {
   const onClose = (): void => { ended = true; settle() }
   const onError = (): void => { ended = true; settle() }
 
-  stream.setEncoding('utf8')
   stream.on('data', onData)
   stream.on('end', onEnd)
   stream.on('close', onClose)
   stream.on('error', onError)
   return {
     next(): Promise<string | null> {
-      if (lines.length > 0) return Promise.resolve(lines.shift() ?? null)
+      if (queued.length > 0) {
+        const line = queued.shift() ?? null
+        if (queued.length < bounds.maxQueuedLines && paused && !ended) {
+          paused = false
+          stream.resume()
+        }
+        return Promise.resolve(line)
+      }
       if (ended) return Promise.resolve(null)
       return new Promise<string | null>(resolve => { waiters.push(resolve) })
     },
     dispose(): void {
       ended = true
+      stream.pause()
       stream.off('data', onData)
       stream.off('end', onEnd)
       stream.off('close', onClose)
       stream.off('error', onError)
       settle()
     },
+    overflowed(): boolean { return overflow },
   }
 }
 
 interface HelperSession {
   readonly child: ChildProcessWithoutNullStreams
   readonly pid: number
+  readonly supervisorPid: number
   readonly cgroupPath: string
   readonly lines: LineSource
   send(line: string): boolean
@@ -343,15 +419,24 @@ interface HelperSession {
 }
 
 function killSession(session: HelperSession): void {
+  /* Kill the constrained PID-namespace helper; the outer supervisor reaps it and exits. */
   try {
-    process.kill(-session.pid, 'SIGKILL')
+    process.kill(session.pid, 'SIGKILL')
+  } catch {
+    /* already gone */
+  }
+}
+
+function killSupervisor(session: HelperSession): void {
+  try {
+    process.kill(-session.supervisorPid, 'SIGKILL')
   } catch {
     /* process group already gone */
   }
   try {
     session.child.kill('SIGKILL')
   } catch {
-    /* process already gone */
+    /* already gone */
   }
 }
 
@@ -391,7 +476,31 @@ function verifyProcCpuLimit(pid: number): void {
   }
 }
 
-async function startSession(options: ModeBOptions, mode: 'attest' | 'serve'): Promise<HelperSession> {
+function protocolLineLimit(readBudgetBytes: number): number {
+  const limit = 2 * Math.max(0, readBudgetBytes) + 4096
+  return Math.min(limit, MAX_MODE_B_LINE_BYTES)
+}
+
+function namespaceId(pid: number | 'self', kind: 'pid' | 'ipc' | 'mnt' | 'net' | 'user'): string {
+  const path = pid === 'self' ? `/proc/self/ns/${kind}` : `/proc/${pid}/ns/${kind}`
+  try {
+    return readlinkSync(path)
+  } catch {
+    throw unavailable(`helper ${kind} namespace could not be verified`)
+  }
+}
+
+function verifyChildNamespaces(childPid: number): void {
+  for (const kind of ['pid', 'ipc', 'mnt', 'net', 'user'] as const) {
+    const host = namespaceId('self', kind)
+    const child = namespaceId(childPid, kind)
+    if (!child.startsWith(`${kind}:[`) || child === host) {
+      throw unavailable(`Mode B helper did not enter a new ${kind} namespace`)
+    }
+  }
+}
+
+async function startSession(options: ModeBOptions, mode: 'attest' | 'serve', bounds: LineBounds): Promise<HelperSession> {
   const cgroupName = `${CGROUP_NAME_PREFIX}${process.pid}-${randomBytes(8).toString('hex')}`
   const cgroupPath = join(options.cgroupRoot, cgroupName)
   let dirCreated = false
@@ -399,6 +508,7 @@ async function startSession(options: ModeBOptions, mode: 'attest' | 'serve'): Pr
   let closedPromise: Promise<void> | null = null
   let disposeLines: (() => void) | null = null
   let destroyStdio: (() => void) | null = null
+  let supervisorPid: number | null = null
 
   try {
     mkdirSync(cgroupPath, { mode: 0o700 })
@@ -409,6 +519,9 @@ async function startSession(options: ModeBOptions, mode: 'attest' | 'serve'): Pr
     if (existsSync(join(cgroupPath, 'memory.swap.max'))) writeFileSync(join(cgroupPath, 'memory.swap.max'), '0\n')
     writeFileSync(join(cgroupPath, 'pids.max'), `${DIAGNOSTICS_CGROUP_PIDS_MAX}\n`)
 
+    /* The helper is spawned outside the per-request cgroup: its bootstrap
+     * creates user/mount/network/IPC/PID namespaces and forks PID 1, and the
+     * parent then places only that final constrained helper in the cgroup. */
     const spawned = spawn(options.helperPath, [options.dbPath, mode], {
       cwd: '/',
       env: {},
@@ -436,7 +549,7 @@ async function startSession(options: ModeBOptions, mode: 'attest' | 'serve'): Pr
       markClosed()
     })
     spawned.stdin.on('error', () => { /* EPIPE after the helper exits is handled by the exit status */ })
-    const lineSource = createLineSource(spawned.stdout)
+    const lineSource = createLineSource(spawned.stdout, bounds)
     disposeLines = () => lineSource.dispose()
     destroyStdio = () => {
       try { spawned.stdin.destroy() } catch { /* already closed */ }
@@ -459,12 +572,31 @@ async function startSession(options: ModeBOptions, mode: 'attest' | 'serve'): Pr
       await waitClosed(1_000)
       throw unavailable('Mode B helper could not be spawned')
     }
-    const pid = spawned.pid
-    childPid = pid
+    supervisorPid = spawned.pid
 
-    /* Place the gated helper (blocked reading START on stdin) in its own cgroup. */
+    /* Wait for the host-PID-namespace bootstrap supervisor to report the
+     * PID-namespace child that will be placed in the per-request cgroup. */
+    const boot = await raceWithTimeout(lineSource.next().then(line => ({ line })), HELPER_BOOTSTRAP_TIMEOUT_MS)
+    if (boot === null) throw unavailable('Mode B helper bootstrap timed out')
+    if (boot.line === null) {
+      if (lineSource.overflowed()) throw unavailable('Mode B helper bootstrap output exceeded its bound')
+      if (spawnErr) throw unavailable('Mode B helper could not be spawned')
+      throw unavailable('Mode B helper exited during namespace bootstrap')
+    }
+    if (boot.line === 'ERR setup') throw unavailable('Mode B helper namespace bootstrap failed')
+    const match = /^CHILD ([1-9][0-9]*)$/.exec(boot.line)
+    if (!match) throw unavailable('Mode B helper bootstrap protocol failed')
+    const constrainedPid = Number(match[1])
+    if (!Number.isSafeInteger(constrainedPid) || constrainedPid <= 0) throw unavailable('Mode B helper bootstrap PID is invalid')
+    childPid = constrainedPid
+
+    verifyChildNamespaces(constrainedPid)
+
+    /* Place only the constrained PID-namespace helper in its cgroup and verify
+     * membership, pids.current=1 (pids.max=1), resource limits and RLIMIT_CPU
+     * before releasing it with START. */
     try {
-      writeFileSync(join(cgroupPath, 'cgroup.procs'), `${pid}\n`)
+      writeFileSync(join(cgroupPath, 'cgroup.procs'), `${constrainedPid}\n`)
     } catch {
       throw unavailable('Mode B helper could not be placed in its per-request cgroup')
     }
@@ -474,7 +606,9 @@ async function startSession(options: ModeBOptions, mode: 'attest' | 'serve'): Pr
     } catch {
       throw unavailable('Mode B helper cgroup membership could not be verified')
     }
-    if (!memberPids.includes(String(pid))) throw unavailable('Mode B helper cgroup membership could not be verified')
+    if (memberPids.length !== 1 || memberPids[0] !== String(constrainedPid)) {
+      throw unavailable('Mode B helper cgroup membership could not be verified')
+    }
     let pidsCurrent: string
     try {
       pidsCurrent = readFileSync(join(cgroupPath, 'pids.current'), 'utf8').trim()
@@ -484,7 +618,7 @@ async function startSession(options: ModeBOptions, mode: 'attest' | 'serve'): Pr
     if (pidsCurrent !== '1') throw unavailable('Mode B helper must be the only task in its cgroup')
     let procCgroup: string
     try {
-      procCgroup = readFileSync(`/proc/${pid}/cgroup`, 'utf8')
+      procCgroup = readFileSync(`/proc/${constrainedPid}/cgroup`, 'utf8')
     } catch {
       throw unavailable('Mode B helper cgroup membership could not be verified')
     }
@@ -506,14 +640,15 @@ async function startSession(options: ModeBOptions, mode: 'attest' | 'serve'): Pr
     if (memoryMax !== String(DIAGNOSTICS_CGROUP_MEMORY_MAX_BYTES)) throw unavailable('Mode B memory limit could not be verified')
     if (pidsMax !== String(DIAGNOSTICS_CGROUP_PIDS_MAX)) throw unavailable('Mode B task limit could not be verified')
 
-    await applyCpuLimit(pid)
-    verifyProcCpuLimit(pid)
+    await applyCpuLimit(constrainedPid)
+    verifyProcCpuLimit(constrainedPid)
     if (closedFlag || spawnErr) throw unavailable('Mode B helper exited before release')
-    if (options.onSpawn) options.onSpawn({ pid, cgroupPath })
+    if (options.onSpawn) options.onSpawn({ pid: constrainedPid, cgroupPath })
 
     return {
       child: spawned,
-      pid,
+      pid: constrainedPid,
+      supervisorPid,
       cgroupPath,
       lines: lineSource,
       send,
@@ -527,7 +662,10 @@ async function startSession(options: ModeBOptions, mode: 'attest' | 'serve'): Pr
     }
   } catch (err) {
     if (childPid !== null) {
-      try { process.kill(-childPid, 'SIGKILL') } catch { /* already gone */ }
+      try { process.kill(childPid, 'SIGKILL') } catch { /* already gone */ }
+    }
+    if (supervisorPid !== null) {
+      try { process.kill(-supervisorPid, 'SIGKILL') } catch { /* already gone */ }
     }
     if (disposeLines) disposeLines()
     if (destroyStdio) destroyStdio()
@@ -606,10 +744,10 @@ async function finishSession(session: HelperSession): Promise<FinishInfo> {
   let closed = session.isClosed()
   if (!closed) {
     killSession(session)
-    session.destroyStdio()
     closed = await session.waitClosed(HELPER_CLOSE_TIMEOUT_MS)
     if (!closed) {
-      killSession(session)
+      killSupervisor(session)
+      session.destroyStdio()
       closed = await session.waitClosed(HELPER_CLOSE_TIMEOUT_MS)
     }
   }
@@ -661,14 +799,50 @@ function validateAttestation(facts: Readonly<Record<string, string>>): void {
   expectFact(facts, 'query_only', '1')
   expectFact(facts, 'temp_store', '2')
   expectFact(facts, 'snapshot', '1')
+  expectFact(facts, 'pid', '1')
+  expectFact(facts, 'seccomp', '2')
+  let hostPidNs: string
+  let hostIpcNs: string
+  try {
+    hostPidNs = readlinkSync('/proc/self/ns/pid')
+    hostIpcNs = readlinkSync('/proc/self/ns/ipc')
+  } catch {
+    throw unavailable('host PID/IPC namespaces could not be read for attestation')
+  }
+  const pidNs = facts['pid_ns']
+  const ipcNs = facts['ipc_ns']
+  if (!pidNs || !/^pid:\[\d+\]$/.test(pidNs) || pidNs === hostPidNs) {
+    throw unavailable('Mode B helper attestation failed (pid_ns)')
+  }
+  if (!ipcNs || !/^ipc:\[\d+\]$/.test(ipcNs) || ipcNs === hostIpcNs) {
+    throw unavailable('Mode B helper attestation failed (ipc_ns)')
+  }
+  const forbiddenRaw = facts['forbidden']
+  if (!forbiddenRaw) throw unavailable('Mode B helper attestation failed (forbidden)')
+  const forbiddenMap = new Map<string, string>()
+  for (const entry of forbiddenRaw.split(',')) {
+    const separator = entry.indexOf('=')
+    if (separator <= 0 || separator === entry.length - 1) throw unavailable('Mode B helper attestation failed (forbidden)')
+    forbiddenMap.set(entry.slice(0, separator), entry.slice(separator + 1))
+  }
+  for (const syscall of ['kill', 'ptrace', 'process_vm_readv', 'setns', 'unshare', 'mount']) {
+    if (forbiddenMap.get(syscall) !== 'EPERM') throw unavailable(`Mode B helper attestation failed (${syscall} restriction)`)
+  }
+  for (const result of forbiddenMap.values()) {
+    if (result !== 'EPERM') throw unavailable('Mode B helper attestation failed (forbidden result)')
+  }
   expectFact(facts, 'ok', '1')
 }
 
 async function runAttestation(options: ModeBOptions, onAttestation?: ModeBAttestationHook): Promise<void> {
-  const session = await startSession(options, 'attest')
+  const session = await startSession(options, 'attest', {
+    maxLineBytes: ATTESTATION_MAX_LINE_BYTES,
+    maxQueuedLines: ATTESTATION_MAX_QUEUED_LINES,
+  })
   const facts: Record<string, string> = {}
   const rawLines: string[] = []
   let timedOut = false
+  let protocolOverflow = false
   let timer: ReturnType<typeof setTimeout> | null = null
   let finish: FinishInfo | null = null
   let hookError: unknown = null
@@ -680,7 +854,11 @@ async function runAttestation(options: ModeBOptions, onAttestation?: ModeBAttest
     if (!session.release()) throw unavailable('Mode B helper stdin is not writable')
     for (;;) {
       const line = await session.lines.next()
-      if (line === null) break
+      if (line === null) {
+        if (session.lines.overflowed()) protocolOverflow = true
+        break
+      }
+      if (rawLines.length >= 128) throw unavailable('Mode B helper attestation emitted too many lines')
       rawLines.push(line)
       if (line.startsWith('ATTEST ')) {
         const rest = line.slice(7)
@@ -703,6 +881,7 @@ async function runAttestation(options: ModeBOptions, onAttestation?: ModeBAttest
     }
   }
   if (hookError !== null) throw hookError
+  if (protocolOverflow) throw unavailable('Mode B helper attestation output exceeded its bound')
   if (timedOut) throw unavailable('Mode B helper attestation timed out')
   if (result.exit === null || result.exit.code !== 0 || result.exit.signal !== null) {
     throw unavailable('Mode B helper attestation did not complete')
@@ -843,7 +1022,10 @@ async function executeSteps(
   const normalized = normalizeLimits(limits)
   const planned = planSteps(steps)
   precheckDatabase(options.dbPath)
-  const session = await startSession(options, 'serve')
+  const session = await startSession(options, 'serve', {
+    maxLineBytes: protocolLineLimit(normalized.readBudgetBytes),
+    maxQueuedLines: MAX_MODE_B_QUEUED_LINES,
+  })
 
   const budget = new RowBudget(normalized.maxScanRows, normalized.readBudgetBytes)
   const executed: ExecutedStep[] = []
@@ -879,7 +1061,7 @@ async function executeSteps(
     } else if (readyLine === 'ERR rejected') {
       protocolErr = 'helper rejected the start gate'
     } else if (readyLine === null) {
-      protocolErr = 'helper exited before READY'
+      protocolErr = session.lines.overflowed() ? 'helper output exceeded the bounded line limit before READY' : 'helper exited before READY'
     } else {
       protocolErr = 'unexpected helper output before READY'
     }
@@ -906,6 +1088,13 @@ async function executeSteps(
         for (;;) {
           const line = await session.lines.next()
           if (line === null) {
+            if (session.lines.overflowed()) {
+              budget.readCapHit = true
+              terminatedByCap = true
+              killSession(session)
+              stop = true
+              break
+            }
             protocolErr = 'helper terminated in the middle of a step'
             stop = true
             break
@@ -1039,7 +1228,8 @@ async function executeSteps(
   /* A SQLite error reported by the helper is a source read error unless a resource limit explained it. */
   if (sqliteErr) throw new SourceReadError('diagnostics SQLite read failed in the Mode B helper')
   /* Kernel CPU-limit termination: SIGXCPU, or a signal death with ~1 CPU-second consumed before the wall deadline. */
-  if (exit !== null && exit.signal !== null && (exit.signal === 'SIGXCPU' || (cpuTimeUsedMs !== null && cpuTimeUsedMs >= CPU_LIMIT_EVIDENCE_MS))) {
+  const exitSignal = effectiveExitSignal(exit)
+  if (exit !== null && exitSignal !== null && (exitSignal === 'SIGXCPU' || (cpuTimeUsedMs !== null && cpuTimeUsedMs >= CPU_LIMIT_EVIDENCE_MS))) {
     return buildResult(executed, budget, {
       wallTimeUsedMs, wallTimeCapHit: false, cpuTimeUsedMs, cpuTimeCapHit: true, osResourceLimitHit: false,
     })

@@ -550,6 +550,30 @@ static napi_value mode_a_columns(napi_env env, napi_callback_info info) {
   return result;
 }
 
+/* Upper bound on the bytes a column would contribute to the JS row. */
+static int column_encoded_size(sqlite3_stmt *stmt, int index, size_t *out) {
+  int type = sqlite3_column_type(stmt, index);
+  if (type == SQLITE_NULL) {
+    *out = 0;
+    return 0;
+  }
+  if (type == SQLITE_INTEGER) {
+    *out = 24;
+    return 0;
+  }
+  if (type == SQLITE_FLOAT) {
+    *out = 32;
+    return 0;
+  }
+  if (type == SQLITE_TEXT || type == SQLITE_BLOB) {
+    int bytes = sqlite3_column_bytes(stmt, index);
+    *out = bytes > 0 ? (size_t)bytes : 0;
+    return 0;
+  }
+  *out = 32;
+  return 0;
+}
+
 /* Builds the JS value of one SQLite column. */
 static napi_value column_value(napi_env env, sqlite3_stmt *stmt, int index) {
   napi_value value = NULL;
@@ -590,19 +614,28 @@ static napi_value column_value(napi_env env, sqlite3_stmt *stmt, int index) {
  *               { error: { code, message, interrupt, vmCapHit, wallCapHit } }
  */
 static napi_value mode_a_step(napi_env env, napi_callback_info info) {
-  size_t argc = 1;
-  napi_value argv[1];
+  size_t argc = 2;
+  napi_value argv[2];
   StmtState *stmt = NULL;
   DbState *state = NULL;
   napi_value result = NULL;
+  napi_valuetype limit_type = napi_undefined;
+  double limit_double = 0.0;
+  size_t max_row_bytes = 0;
   int rc = SQLITE_OK;
 
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
-    return throw_type(env, "step(stmt) requires the statement handle");
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) {
+    return throw_type(env, "step(stmt, maxRowBytes) requires a statement handle and a row byte limit");
   }
   if (!get_external(env, argv[0], (void **)&stmt) || stmt == NULL) {
     return throw_type(env, "step expects a statement handle");
   }
+  if (napi_typeof(env, argv[1], &limit_type) != napi_ok || limit_type != napi_number
+    || napi_get_value_double(env, argv[1], &limit_double) != napi_ok
+    || !(limit_double >= 0.0) || limit_double > 9007199254740991.0) {
+    return throw_type(env, "step expects a non-negative numeric row byte limit");
+  }
+  max_row_bytes = (size_t)limit_double;
   if (stmt->finalized || stmt->stmt == NULL) return throw_sqlite(env, SQLITE_MISUSE, "statement is finalized");
   state = stmt->db;
   if (state == NULL || state->closed || state->db == NULL) return throw_sqlite(env, SQLITE_MISUSE, "database is closed");
@@ -614,8 +647,23 @@ static napi_value mode_a_step(napi_env env, napi_callback_info info) {
   if (rc == SQLITE_ROW) {
     int count = sqlite3_column_count(stmt->stmt);
     int index = 0;
+    size_t total_bytes = 0;
     napi_value row = NULL;
     if (count < 0) count = 0;
+    /* Enforce the row byte cap on SQLite columns before creating any JS
+     * strings/Buffers for this row. */
+    for (index = 0; index < count; index += 1) {
+      size_t cell_bytes = 0;
+      if (column_encoded_size(stmt->stmt, index, &cell_bytes) != 0) {
+        return throw_sqlite(env, SQLITE_ERROR, "could not measure a result column");
+      }
+      if (cell_bytes > max_row_bytes || total_bytes > max_row_bytes - cell_bytes) {
+        set_bool_prop(env, result, "done", 0);
+        set_bool_prop(env, result, "rowTooLarge", 1);
+        return result;
+      }
+      total_bytes += cell_bytes;
+    }
     if (napi_create_array_with_length(env, (size_t)count, &row) != napi_ok) {
       return throw_sqlite(env, SQLITE_NOMEM, "out of memory");
     }

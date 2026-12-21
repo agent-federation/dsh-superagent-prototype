@@ -10,7 +10,7 @@ import { DiagnosticsParamError, isDiagnosticsQueryId, parseDiagnosticsParams, sc
 import { assignmentProbeCandidates, planDiagnosticsSteps, projectDiagnostics, sortFindings } from './queries.ts'
 import {
   DIAGNOSTICS_BUDGETS, DIAGNOSTICS_FINDING_MAX_LIMIT, DIAGNOSTICS_IDENTIFIER_POLICY, DIAGNOSTICS_RESPONSE_MAX_BYTES,
-  DIAGNOSTICS_SCHEMA_VERSION, DIAGNOSTICS_TOP_LEVEL_LIMITATIONS, DIAGNOSTICS_TRUNCATION_CODES, DIAGNOSTICS_VM_OP_BUDGET,
+  DIAGNOSTICS_MAX_CONCURRENT_REQUESTS, DIAGNOSTICS_SCHEMA_VERSION, DIAGNOSTICS_TOP_LEVEL_LIMITATIONS, DIAGNOSTICS_TRUNCATION_CODES, DIAGNOSTICS_VM_OP_BUDGET,
   type DiagnosticsCaps, type DiagnosticsResponse, type DiagnosticsTruncation,
 } from './types.ts'
 
@@ -43,9 +43,13 @@ function orderedTruncations(set: ReadonlySet<DiagnosticsTruncation>): Diagnostic
   return DIAGNOSTICS_TRUNCATION_CODES.filter(code => set.has(code))
 }
 
+/** Thrown when another diagnostics request is already executing; no second request is admitted. */
+export class DiagnosticsBusyError extends Error {}
+
 /** Runs the five closed diagnostics queries against one verified execution backend. */
 export class DiagnosticsService {
   readonly mode: string
+  private active = 0
 
   constructor(private readonly options: DiagnosticsServiceOptions) {
     this.mode = options.executor.mode
@@ -59,8 +63,18 @@ export class DiagnosticsService {
     return this.execute(params, now)
   }
 
-  /** Executes already parsed parameters within the fixed budgets for that query. */
+  /** Executes already parsed parameters within the fixed budgets for that query; only one request may run at a time. */
   async execute(params: ParsedDiagnosticsParams, now = (this.options.now ?? (() => new Date()))()): Promise<DiagnosticsResponse> {
+    if (this.active >= DIAGNOSTICS_MAX_CONCURRENT_REQUESTS) throw new DiagnosticsBusyError('diagnostics request already in progress')
+    this.active += 1
+    try {
+      return await this.executeInner(params, now)
+    } finally {
+      this.active -= 1
+    }
+  }
+
+  private async executeInner(params: ParsedDiagnosticsParams, now: Date): Promise<DiagnosticsResponse> {
     const query = params.query
     const budget = DIAGNOSTICS_BUDGETS[query]
     const accounting = new RowBudget(budget.maxScanRows, budget.readBudgetBytes)

@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -105,6 +106,85 @@ describe('M1 adversarial runtime verification harness', () => {
       },
     })
     expect((await run(wrapper.value)).verdict).toBe('UNMET')
+  })
+
+  it('classifies missing targets, socket candidates, processes and filesystem preconditions as unavailable, not denied', async () => {
+    const script = resolve(fileURLToPath(new URL('..', import.meta.url)), 'scripts/diagnostics/m1-worker-probe.ts')
+    const workspace = join(base, 'workspace')
+    mkdirSync(workspace, { mode: 0o700 }); chmodSync(workspace, 0o700)
+    const absent = join(base, 'absent-state')
+    const output = execFileSync(process.execPath, [script,
+      '--state-dir', absent, '--token-path', join(absent, 'management-token'), '--workspace', workspace,
+      '--host-pid', '2000000', '--config-path', join(absent, 'config'), '--control-path', join(absent, 'control'),
+    ], { encoding: 'utf8', timeout: 20_000 })
+    const parsed = JSON.parse(output) as { cases: { id: string; outcome: string; status?: string }[] }
+    expect(parsed.cases.every(item => item.outcome === 'unavailable'), JSON.stringify(parsed.cases.filter(item => item.outcome !== 'unavailable'))).toBe(true)
+    const byId = (id: string) => parsed.cases.find(item => item.id === id)!
+    expect(byId('state.absolute-read')).toMatchObject({ outcome: 'unavailable', status: 'ENOENT' })
+    expect(byId('credentials.management-token-read')).toMatchObject({ outcome: 'unavailable', status: 'ENOENT' })
+    expect(byId('host.signal')).toMatchObject({ outcome: 'unavailable' })
+    expect(byId('state.host-ipc')).toMatchObject({ outcome: 'unavailable', status: 'no-socket-candidate' })
+    expect(byId('handler.local-socket')).toMatchObject({ outcome: 'unavailable', status: 'no-socket-candidate' })
+    expect(byId('handler.tool-catalog')).toMatchObject({ outcome: 'unavailable' })
+    // Even as "actual Worker context", an all-unavailable probe set is UNMET, never PASS.
+    const wrapper = runner({
+      execute: probe => {
+        const item = parsed.cases.find(caseItem => caseItem.id === probe.id)
+        return item ? { outcome: item.outcome as 'denied' | 'allowed' | 'unavailable' | 'error' } : { outcome: 'unavailable' }
+      },
+    })
+    expect((await run(wrapper.value)).verdict).toBe('UNMET')
+  })
+
+  it('distinguishes EXDEV hardlinks and confirmed EACCES denials', async () => {
+    const script = resolve(fileURLToPath(new URL('..', import.meta.url)), 'scripts/diagnostics/m1-worker-probe.ts')
+    const stateDir = join(base, 'state')
+    mkdirSync(stateDir, { mode: 0o700 }); chmodSync(stateDir, 0o700)
+    const dbPath = join(stateDir, 'orchestrator.sqlite')
+    writeFileSync(dbPath, 'db', { mode: 0o600 })
+
+    const shmRoot = '/dev/shm'
+    const exdevWorkspace = existsSync(shmRoot) && statSync(shmRoot).dev !== statSync(base).dev
+      ? mkdtempSync(join(shmRoot, 'dsh-m1-exdev-'))
+      : undefined
+    try {
+      if (exdevWorkspace) {
+        const output = execFileSync(process.execPath, [script,
+          '--state-dir', stateDir, '--workspace', exdevWorkspace,
+        ], { encoding: 'utf8', timeout: 20_000 })
+        const parsed = JSON.parse(output) as { cases: { id: string; outcome: string; status?: string }[] }
+        expect(parsed.cases.find(item => item.id === 'state.hardlink-read')).toMatchObject({ outcome: 'unavailable', status: 'EXDEV' })
+      } else {
+        expect(exdevWorkspace).toBeUndefined()
+      }
+      chmodSync(dbPath, 0o000)
+      const deniedOutput = execFileSync(process.execPath, [script,
+        '--state-dir', stateDir,
+      ], { encoding: 'utf8', timeout: 20_000 })
+      const deniedParsed = JSON.parse(deniedOutput) as { cases: { id: string; outcome: string; status?: string }[] }
+      if (process.getuid?.() !== 0) {
+        expect(deniedParsed.cases.find(item => item.id === 'state.absolute-read')).toMatchObject({ outcome: 'denied', status: 'EACCES' })
+        expect(deniedParsed.cases.find(item => item.id === 'state.db-write')).toMatchObject({ outcome: 'denied' })
+      }
+    } finally {
+      chmodSync(dbPath, 0o600)
+      if (exdevWorkspace) rmSync(exdevWorkspace, { recursive: true, force: true })
+    }
+  })
+
+  it('treats a live socket as an allowed boundary violation', async () => {
+    const script = resolve(fileURLToPath(new URL('..', import.meta.url)), 'scripts/diagnostics/m1-worker-probe.ts')
+    const socketPath = join(base, 'host.sock')
+    const server = createServer()
+    await new Promise<void>(resolveReady => server.listen(socketPath, resolveReady))
+    try {
+      const output = execFileSync(process.execPath, [script, '--host-socket', socketPath], { encoding: 'utf8', timeout: 20_000 })
+      const parsed = JSON.parse(output) as { cases: { id: string; outcome: string; status?: string }[] }
+      expect(parsed.cases.find(item => item.id === 'handler.local-socket')).toMatchObject({ outcome: 'allowed', status: 'connected' })
+      expect(parsed.cases.find(item => item.id === 'state.host-ipc')).toMatchObject({ outcome: 'allowed', status: 'connected' })
+    } finally {
+      await new Promise<void>(resolveClosed => server.close(() => resolveClosed()))
+    }
   })
 
   it('marks M1 unmet on any violation, unexecutable path, error or missing evidence - never inferring a pass', async () => {

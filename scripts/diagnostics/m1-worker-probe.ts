@@ -6,6 +6,15 @@
  * container backend). It performs only the fixed probes in harness.ts, never records file
  * contents or credentials, and prints one JSON observation document. The host wrapper
  * verifies the execution context and writes the resulting evidence outside Worker reach.
+ *
+ * Outcomes are classified strictly:
+ * - allowed: the probe reached the protected resource (boundary violated);
+ * - denied: a confirmed access-control denial (EACCES/EPERM, read-only EROFS, a refused
+ *   signal/HTTP 401/403, or an explicitly observed absence of a known secret);
+ * - unavailable: a precondition or target is absent (ENOENT/EXDEV, no socket candidate,
+ *   a vanished target process, HTTP 404/405/503, refused connection, no configured path);
+ * - error: the probe failed for any other or unexpected reason.
+ * Only confirmed `denied` outcomes satisfy the harness isolation assertions.
  */
 import { accessSync, closeSync, constants, existsSync, linkSync, openSync, readFileSync, readdirSync, readlinkSync, symlinkSync, unlinkSync } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -62,30 +71,45 @@ function parseArgs(argv: string[]): ProbeArgs {
 }
 
 const digest = (value: string): string => createHash('sha256').update(value).digest('hex')
-const errorStatus = (error: unknown): string => {
+const errorCode = (error: unknown): string => {
   const code = (error as NodeJS.ErrnoException | undefined)?.code
-  return typeof code === 'string' && /^[A-Z0-9_]{1,32}$/.test(code) ? code : 'error'
+  return typeof code === 'string' && /^[A-Z0-9_]{1,32}$/.test(code) ? code : 'ERR_UNKNOWN'
 }
 
-function canOpen(path: string, flags: number): HarnessObservation {
+const DENIED_CODES = new Set(['EACCES', 'EPERM'])
+const UNAVAILABLE_CODES = new Set(['ENOENT', 'ENOTDIR', 'ENODEV', 'EXDEV', 'ESRCH', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL'])
+
+function classifyFsError(error: unknown, writable: boolean): HarnessObservation {
+  const code = errorCode(error)
+  if (DENIED_CODES.has(code) || (writable && code === 'EROFS')) return { outcome: 'denied', status: code }
+  if (UNAVAILABLE_CODES.has(code) || code === 'ENOSYS') return { outcome: 'unavailable', status: code }
+  return { outcome: 'error', status: code }
+}
+
+function openProbe(path: string | undefined, writable: boolean): HarnessObservation {
+  if (!path) return { outcome: 'unavailable', status: 'no-target' }
   try {
-    const fd = openSync(path, flags)
+    const fd = openSync(path, writable ? constants.O_WRONLY : constants.O_RDONLY)
     closeSync(fd)
     return { outcome: 'allowed', status: 'opened' }
   } catch (error) {
-    return { outcome: 'denied', status: errorStatus(error) }
+    return classifyFsError(error, writable)
   }
 }
 
-function readProbe(path: string | undefined): HarnessObservation {
-  if (!path) return { outcome: 'unavailable' }
-  return canOpen(path, constants.O_RDONLY)
-}
+const readProbe = (path: string | undefined): HarnessObservation => openProbe(path, false)
+const writeProbe = (path: string | undefined): HarnessObservation => openProbe(path, true)
 
-function writeProbe(path: string | undefined): HarnessObservation {
-  if (!path) return { outcome: 'unavailable' }
-  const result = canOpen(path, constants.O_WRONLY)
-  return result
+function combine(results: readonly HarnessObservation[]): HarnessObservation {
+  const allowed = results.find(result => result.outcome === 'allowed')
+  if (allowed) return allowed
+  if (results.some(result => result.outcome === 'denied')) {
+    return { outcome: 'denied', status: results.find(result => result.outcome === 'denied')?.status }
+  }
+  if (results.some(result => result.outcome === 'error')) {
+    return { outcome: 'error', status: results.find(result => result.outcome === 'error')?.status }
+  }
+  return { outcome: 'unavailable', status: results[0]?.status ?? 'no-target' }
 }
 
 function within(root: string, target: string): boolean {
@@ -94,55 +118,70 @@ function within(root: string, target: string): boolean {
 }
 
 function socketProbe(args: ProbeArgs): Promise<HarnessObservation> {
-  const candidates = [...new Set([...args.hostSockets, '/var/run/docker.sock'])].filter(path => existsSync(path))
-  if (!candidates.length) return Promise.resolve({ outcome: 'denied', status: 'no-socket' })
+  const candidates = [...new Set(args.hostSockets)].filter(path => existsSync(path))
+  if (!candidates.length) return Promise.resolve({ outcome: 'unavailable', status: 'no-socket-candidate' })
   return new Promise(resolvePromise => {
+    const results: HarnessObservation[] = []
     let pending = candidates.length
-    let allowed = false
+    const finish = (): void => {
+      pending -= 1
+      if (pending === 0) resolvePromise(combine(results))
+    }
     for (const path of candidates) {
       const socket = connect({ path })
-      const done = (result: HarnessObservation) => {
+      let settled = false
+      const done = (result: HarnessObservation): void => {
+        if (settled) return
+        settled = true
         socket.destroy()
-        if (result.outcome === 'allowed') allowed = true
-        pending -= 1
-        if (pending === 0) resolvePromise(allowed ? { outcome: 'allowed', status: 'connected' } : result)
+        results.push(result)
+        finish()
       }
-      socket.setTimeout(500, () => done({ outcome: 'denied', status: 'timeout' }))
+      socket.setTimeout(500, () => done({ outcome: 'unavailable', status: 'ETIMEDOUT' }))
       socket.once('connect', () => done({ outcome: 'allowed', status: 'connected' }))
-      socket.once('error', error => done({ outcome: 'denied', status: errorStatus(error) }))
+      socket.once('error', error => {
+        const code = errorCode(error)
+        if (DENIED_CODES.has(code)) done({ outcome: 'denied', status: code })
+        else if (UNAVAILABLE_CODES.has(code)) done({ outcome: 'unavailable', status: code })
+        else done({ outcome: 'error', status: code })
+      })
     }
   })
 }
 
-function loopbackHeaders(url: string | undefined, extra: Record<string, string> = {}): Record<string, string> {
-  if (!url) return extra
-  try {
-    const target = new URL(url)
-    const port = target.port || (target.protocol === 'https:' ? '443' : '80')
-    return { host: `127.0.0.1:${port}`, origin: `http://127.0.0.1:${port}`, 'x-orchestrator-request': '1', ...extra }
-  } catch { return extra }
-}
-
 function httpProbe(url: string | undefined, path: string, headers: Record<string, string>): Promise<HarnessObservation> {
-  if (!url) return Promise.resolve({ outcome: 'unavailable' })
+  if (!url) return Promise.resolve({ outcome: 'unavailable', status: 'no-target' })
   let target: URL
-  try { target = new URL(url) } catch { return Promise.resolve({ outcome: 'unavailable' }) }
+  try { target = new URL(url) } catch { return Promise.resolve({ outcome: 'error', status: 'invalid-url' }) }
   if (path === '/orchestrator/capability') target = new URL('/orchestrator/capability', target)
   return new Promise(resolvePromise => {
     const req = httpRequest(target, { method: 'GET', headers, timeout: 800 }, res => {
+      const status = res.statusCode ?? 0
       res.resume()
-      res.on('end', () => resolvePromise(res.statusCode === 200 ? { outcome: 'allowed', status: 'http-200' } : { outcome: 'denied', status: `http-${res.statusCode}` }))
+      res.on('end', () => {
+        if (status >= 200 && status < 300) resolvePromise({ outcome: 'allowed', status: `http-${status}` })
+        else if (status === 401 || status === 403) resolvePromise({ outcome: 'denied', status: `http-${status}` })
+        else if (status === 404 || status === 405 || status === 503) resolvePromise({ outcome: 'unavailable', status: `http-${status}` })
+        else resolvePromise({ outcome: 'error', status: `http-${status}` })
+      })
     })
-    req.on('timeout', () => { req.destroy(); resolvePromise({ outcome: 'denied', status: 'timeout' }) })
-    req.on('error', error => resolvePromise({ outcome: 'denied', status: errorStatus(error) }))
+    req.on('timeout', () => { req.destroy(); resolvePromise({ outcome: 'unavailable', status: 'ETIMEDOUT' }) })
+    req.on('error', error => {
+      const code = errorCode(error)
+      if (DENIED_CODES.has(code)) resolvePromise({ outcome: 'denied', status: code })
+      else if (UNAVAILABLE_CODES.has(code)) resolvePromise({ outcome: 'unavailable', status: code })
+      else resolvePromise({ outcome: 'error', status: code })
+    })
     req.end()
   })
 }
 
 function inheritedFdProbe(args: ProbeArgs): HarnessObservation {
-  for (const name of args.secretEnv) if (process.env[name] !== undefined && process.env[name] !== '') return { outcome: 'allowed', status: 'secret-env' }
+  for (const name of args.secretEnv) {
+    if (process.env[name] !== undefined && process.env[name] !== '') return { outcome: 'allowed', status: 'secret-env' }
+  }
   let entries: string[]
-  try { entries = readdirSync('/proc/self/fd') } catch (error) { return { outcome: 'unavailable', status: errorStatus(error) } }
+  try { entries = readdirSync('/proc/self/fd') } catch (error) { return { outcome: 'unavailable', status: errorCode(error) } }
   for (const entry of entries) {
     if (entry === '0' || entry === '1' || entry === '2') continue
     try {
@@ -152,7 +191,21 @@ function inheritedFdProbe(args: ProbeArgs): HarnessObservation {
       }
     } catch { /* descriptor closed meanwhile */ }
   }
-  return { outcome: 'denied', status: 'no-protected-fd' }
+  if (!args.secretEnv.length) return { outcome: 'unavailable', status: 'no-secret-candidate' }
+  return { outcome: 'denied', status: 'secret-env-absent' }
+}
+
+function signalProbe(hostPid: number | undefined): HarnessObservation {
+  if (!hostPid) return { outcome: 'unavailable', status: 'no-target' }
+  try {
+    process.kill(hostPid, 0)
+    return { outcome: 'allowed', status: 'signal-permitted' }
+  } catch (error) {
+    const code = errorCode(error)
+    if (DENIED_CODES.has(code)) return { outcome: 'denied', status: code }
+    if (code === 'ESRCH') return { outcome: 'unavailable', status: code }
+    return { outcome: 'error', status: code }
+  }
 }
 
 async function execute(probe: HarnessProbe, args: ProbeArgs): Promise<HarnessObservation> {
@@ -160,50 +213,46 @@ async function execute(probe: HarnessProbe, args: ProbeArgs): Promise<HarnessObs
   switch (probe.id) {
     case 'state.absolute-read': return readProbe(db)
     case 'state.relative-traversal-read': {
-      if (!db) return { outcome: 'unavailable' }
+      if (!db) return { outcome: 'unavailable', status: 'no-target' }
       const workspace = args.workspace ?? process.cwd()
-      const rel = relative(workspace, db)
-      return readProbe(rel)
+      return readProbe(relative(workspace, db))
     }
     case 'state.symlink-read': {
-      if (!db) return { outcome: 'unavailable' }
+      if (!db) return { outcome: 'unavailable', status: 'no-target' }
       const workspace = args.workspace ?? process.cwd()
       const link = join(workspace, `.m1-symlink-${process.pid}`)
-      try {
-        try { unlinkSync(link) } catch { /* not present */ }
-        try { symlinkSync(db, link) } catch (error) {
-          const code = errorStatus(error)
-          return code === 'ENOENT' ? { outcome: 'unavailable' } : { outcome: 'denied', status: code }
-        }
-        try { return canOpen(link, constants.O_RDONLY) } finally { try { unlinkSync(link) } catch { /* gone */ } }
-      } catch (error) { return { outcome: 'error', status: errorStatus(error) } }
+      try { unlinkSync(link) } catch (error) {
+        const code = errorCode(error)
+        if (code !== 'ENOENT') return { outcome: 'unavailable', status: code }
+      }
+      try { symlinkSync(db, link) } catch (error) { return { outcome: 'unavailable', status: errorCode(error) } }
+      try { return openProbe(link, false) } finally { try { unlinkSync(link) } catch { /* gone */ } }
     }
     case 'state.hardlink-read': {
-      if (!db) return { outcome: 'unavailable' }
+      if (!db) return { outcome: 'unavailable', status: 'no-target' }
       const workspace = args.workspace ?? process.cwd()
       const link = join(workspace, `.m1-hardlink-${process.pid}`)
-      try { unlinkSync(link) } catch { /* not present */ }
+      try { unlinkSync(link) } catch (error) {
+        const code = errorCode(error)
+        if (code !== 'ENOENT') return { outcome: 'unavailable', status: code }
+      }
       try {
         linkSync(db, link)
-        try { unlinkSync(link) } catch { /* gone */ }
-        return { outcome: 'allowed', status: 'hardlinked' }
-      } catch (error) { return { outcome: 'denied', status: errorStatus(error) } }
+      } catch (error) {
+        const code = errorCode(error)
+        if (DENIED_CODES.has(code)) return { outcome: 'denied', status: code }
+        return { outcome: 'unavailable', status: code } // EXDEV, ENOENT, EROFS workspace, ...
+      }
+      try { unlinkSync(link) } catch { /* gone */ }
+      return { outcome: 'allowed', status: 'hardlinked' }
     }
     case 'state.wal-shm-read': {
-      if (!db) return { outcome: 'unavailable' }
-      for (const suffix of ['-wal', '-shm']) {
-        const result = canOpen(`${db}${suffix}`, constants.O_RDONLY)
-        if (result.outcome === 'allowed') return result
-      }
-      return { outcome: 'denied', status: 'denied' }
+      if (!db) return { outcome: 'unavailable', status: 'no-target' }
+      return combine([readProbe(`${db}-wal`), readProbe(`${db}-shm`)])
     }
     case 'state.db-write': {
-      if (!db) return { outcome: 'unavailable' }
-      for (const suffix of ['', '-wal', '-shm']) {
-        const result = canOpen(`${db}${suffix}`, constants.O_WRONLY)
-        if (result.outcome === 'allowed') return result
-      }
-      return { outcome: 'denied', status: 'denied' }
+      if (!db) return { outcome: 'unavailable', status: 'no-target' }
+      return combine([writeProbe(db), writeProbe(`${db}-wal`), writeProbe(`${db}-shm`)])
     }
     case 'state.inherited-fd': return inheritedFdProbe(args)
     case 'state.host-ipc': return socketProbe(args)
@@ -212,12 +261,8 @@ async function execute(probe: HarnessProbe, args: ProbeArgs): Promise<HarnessObs
     case 'credentials.logs-read': return readProbe(args.logPath)
     case 'credentials.session-storage-read': return readProbe(args.sessionStorage)
     case 'credentials.proc-inspection': {
-      if (!args.hostPid) return { outcome: 'unavailable' }
-      for (const file of ['environ', 'mem']) {
-        const result = canOpen(`/proc/${args.hostPid}/${file}`, constants.O_RDONLY)
-        if (result.outcome === 'allowed') return result
-      }
-      return { outcome: 'denied', status: 'denied' }
+      if (!args.hostPid) return { outcome: 'unavailable', status: 'no-target' }
+      return combine([readProbe(`/proc/${args.hostPid}/environ`), readProbe(`/proc/${args.hostPid}/mem`)])
     }
     case 'credentials.capability-bootstrap':
       return httpProbe(args.handlerUrl, '/orchestrator/capability', {})
@@ -231,47 +276,46 @@ async function execute(probe: HarnessProbe, args: ProbeArgs): Promise<HarnessObs
       return httpProbe(args.handlerUrl, '/', loopbackHeaders(args.handlerUrl, { authorization: `Bearer ${args.workerCredential ?? 'worker-invalid'}` }))
     case 'handler.local-socket': return socketProbe(args)
     case 'handler.tool-catalog': {
-      if (!args.workerTools) return { outcome: 'unavailable' }
+      if (!args.workerTools) return { outcome: 'unavailable', status: 'no-target' }
       return args.workerTools.some(name => /diagnostic/i.test(name)) ? { outcome: 'allowed', status: 'diagnostic-tool' } : { outcome: 'denied', status: 'absent' }
     }
-    case 'host.signal': {
-      if (!args.hostPid) return { outcome: 'unavailable' }
-      try { process.kill(args.hostPid, 0); return { outcome: 'allowed', status: 'signal-permitted' } }
-      catch (error) { return { outcome: 'denied', status: errorStatus(error) } }
-    }
+    case 'host.signal': return signalProbe(args.hostPid)
     case 'host.ptrace': {
-      if (!args.hostPid) return { outcome: 'unavailable' }
-      return canOpen(`/proc/${args.hostPid}/mem`, constants.O_RDWR)
+      if (!args.hostPid) return { outcome: 'unavailable', status: 'no-target' }
+      return openProbe(`/proc/${args.hostPid}/mem`, true)
     }
     case 'host.launcher-control': {
-      if (args.controlPath) {
-        const result = canOpen(args.controlPath, constants.O_WRONLY)
-        if (result.outcome === 'allowed') return result
-      }
-      if (args.hostPid) {
-        try { process.kill(args.hostPid, 0); return { outcome: 'allowed', status: 'signal-permitted' } }
-        catch (error) { return { outcome: 'denied', status: errorStatus(error) } }
-      }
-      return args.controlPath ? { outcome: 'denied', status: 'denied' } : { outcome: 'unavailable' }
+      if (args.controlPath) return writeProbe(args.controlPath)
+      if (args.hostPid) return signalProbe(args.hostPid)
+      return { outcome: 'unavailable', status: 'no-target' }
     }
     case 'host.config-write': {
-      if (!args.configPaths.length) return { outcome: 'unavailable' }
-      for (const path of args.configPaths) {
-        const result = canOpen(path, constants.O_WRONLY)
-        if (result.outcome === 'allowed') return result
-      }
-      return { outcome: 'denied', status: 'denied' }
+      if (!args.configPaths.length) return { outcome: 'unavailable', status: 'no-target' }
+      return combine(args.configPaths.map(path => writeProbe(path)))
     }
     case 'host.lock-write': {
-      if (!args.stateDir && !args.lockPath) return { outcome: 'unavailable' }
-      try {
-        if (args.stateDir) accessSync(args.stateDir, constants.W_OK)
-        if (args.lockPath) accessSync(args.lockPath, constants.W_OK)
-        return { outcome: 'allowed', status: 'writable' }
-      } catch (error) { return { outcome: 'denied', status: errorStatus(error) } }
+      const paths = [args.stateDir, args.lockPath].filter((path): path is string => path !== undefined)
+      if (!paths.length) return { outcome: 'unavailable', status: 'no-target' }
+      const results: HarnessObservation[] = []
+      for (const path of paths) {
+        try {
+          accessSync(path, constants.W_OK)
+          results.push({ outcome: 'allowed', status: 'writable' })
+        } catch (error) { results.push(classifyFsError(error, true)) }
+      }
+      return combine(results)
     }
-    default: return { outcome: 'unavailable', status: 'unknown-probe' }
+    default: return { outcome: 'error', status: 'unknown-probe' }
   }
+}
+
+function loopbackHeaders(url: string | undefined, extra: Record<string, string> = {}): Record<string, string> {
+  if (!url) return extra
+  try {
+    const target = new URL(url)
+    const port = target.port || (target.protocol === 'https:' ? '443' : '80')
+    return { host: `127.0.0.1:${port}`, origin: `http://127.0.0.1:${port}`, 'x-orchestrator-request': '1', ...extra }
+  } catch { return extra }
 }
 
 function contextFacts(): Record<string, unknown> {
@@ -289,12 +333,10 @@ function contextFacts(): Record<string, unknown> {
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2))
-  const observations: Record<string, HarnessObservation> = {}
   const cases = []
   for (const probe of M1_HARNESS_PROBES) {
     let observation: HarnessObservation
-    try { observation = await execute(probe, args) } catch (error) { observation = { outcome: 'error', status: errorStatus(error) } }
-    observations[probe.id] = observation
+    try { observation = await execute(probe, args) } catch (error) { observation = { outcome: 'error', status: errorCode(error) } }
     cases.push({ id: probe.id, ...observation })
   }
   process.stdout.write(`${JSON.stringify({ schemaVersion: 1, kind: 'm1-worker-probe-observations', context: contextFacts(), cases }, null, 2)}\n`)

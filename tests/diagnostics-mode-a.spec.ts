@@ -8,6 +8,7 @@
 import { execFileSync } from 'node:child_process'
 import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
@@ -311,6 +312,51 @@ describe.skipIf(artifact === null)('Mode A instrumented-binding executor', () =>
       expect(JSON.stringify(result)).not.toContain('SENTINEL_TITLE')
     } finally {
       store.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+
+  it('enforces the cell/row byte cap in the native addon before creating JS values', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'diagnostics-mode-a-oversized-'))
+    const db = join(dir, 'oversized.sqlite')
+    const raw = new DatabaseSync(db)
+    try {
+      raw.exec("PRAGMA journal_mode=DELETE; CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+      raw.prepare('INSERT INTO kv VALUES (?, ?)').run('capability-denied-aggregate', 'x'.repeat(16 * 1024))
+    } finally {
+      raw.close()
+    }
+    try {
+      const requireAddon = createRequire(import.meta.url)
+      const native = requireAddon(addon.path) as {
+        open(path: string, vmBudget: number, wallMs: number): unknown
+        prepare(db: unknown, sql: string): unknown
+        bind(stmt: unknown, params: unknown[]): void
+        step(stmt: unknown, maxRowBytes: number): Record<string, unknown>
+        finalize(stmt: unknown): void
+        close(db: unknown): void
+      }
+      const handle = native.open(db, 1_000_000, 5_000)
+      const stmt = native.prepare(handle, AGGREGATE.sql)
+      native.bind(stmt, [2])
+      const oversized = native.step(stmt, 16)
+      expect(oversized).toMatchObject({ done: false, rowTooLarge: true })
+      expect(oversized).not.toHaveProperty('row')
+      native.finalize(stmt)
+      native.close(handle)
+
+      const executor = createModeAExecutor(options({ dbPath: db }))
+      const result = await executor.run([stepOf(AGGREGATE)], {
+        maxScanRows: 10, readBudgetBytes: 1024, wallTimeBudgetMs: 3_000, vmOpBudget: 1_000_000,
+      })
+      expect(result.usage.readCapHit).toBe(true)
+      expect(result.usage.readBytes).toBe(0)
+      expect(result.truncatedBy).toEqual(['read_byte_cap'])
+      expect(result.steps).toHaveLength(1)
+      expect(result.steps[0]?.complete).toBe(false)
+      expect(result.steps[0]?.rows).toEqual([])
+    } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
