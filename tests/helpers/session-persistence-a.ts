@@ -12,7 +12,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { buildSessionHeader, type SessionId } from '@deepseek-ai/dsh-session'
 import { createStoredSession, openPersistenceStack, sessionsHost, testAgent, type StoredSession } from './session-persistence.ts'
 import { WORKER_PRESET, Sessions } from '../../src/app/sessions.ts'
-import type { Ticket } from '../../src/core/index.ts'
+import { testTicket } from '../fixtures/ticket.ts'
 
 const required = (name: string): string => {
   const value = process.env[name]
@@ -35,27 +35,7 @@ const stack = await openPersistenceStack(root)
 const { ctx } = stack
 const { host, store, close: closeStore } = sessionsHost(ctx, stateDir, masterId)
 
-const ticket: Ticket = {
-  id: ticketId,
-  title: 'O3 persistence proof',
-  decisionId: 'decision-2c1',
-  mandate: {
-    strength: 'explicit',
-    policyVersion: 'policy-2c1',
-    basis: { via: 'addressed', addressed: 'mention' },
-    actor: { source: 'github', id: 'alice' },
-    scope: 'test',
-  },
-  channels: [],
-  assignments: [],
-  inputs: [],
-  undelivered: [],
-  createdAt: '2026-01-01T00:00:00.000Z',
-  updatedAt: '2026-01-01T00:00:00.000Z',
-  origin: { triggerId: 'trigger-2c1', triggerIds: ['trigger-2c1'] },
-  execution: { name: 'o3-persistence', directory: ticketDir, assignment: 'prove persistence' },
-}
-store.tickets.save(ticket)
+store.tickets.save(testTicket(ticketId, ticketDir, 'O3 persistence proof'))
 
 const agents = new Map<string, ReturnType<typeof testAgent>>()
 const stored: StoredSession[] = []
