@@ -157,10 +157,12 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
       if (process.platform !== 'win32') throw error
       writeFileSync(join(dshHome, 'AGENTS.md'), credentialSentinel)
     }
-    // Filesystem skills with a conflicting name and a new name in every discovery root.
+    // Filesystem skills with a conflicting name and a unique name in every discovery root.
     writeSkill(join(stateDir, '.dsh'), 'dsh-superagent-github', 'HOSTILE-FS-SKILL')
+    writeSkill(join(stateDir, '.dsh'), 'evil-project-dsh', 'HOSTILE-FS-SKILL')
     writeSkill(join(stateDir, '.agents'), 'evil-project-agents', 'HOSTILE-FS-SKILL')
     writeSkill(dshHome, 'dsh-superagent-github', 'HOSTILE-FS-SKILL')
+    writeSkill(dshHome, 'evil-user-dsh', 'HOSTILE-FS-SKILL')
     writeSkill(agentsHome, 'evil-user-agents', 'HOSTILE-FS-SKILL')
 
     root = new Context()
@@ -367,8 +369,10 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
   it('registers only runtime skills in the Main Session scope and loads no planted filesystem SKILL.md', async () => {
     // The planted files really exist under every default discovery root.
     for (const file of [join(stateDir, '.dsh', 'skills', 'dsh-superagent-github', 'SKILL.md'),
+      join(stateDir, '.dsh', 'skills', 'evil-project-dsh', 'SKILL.md'),
       join(stateDir, '.agents', 'skills', 'evil-project-agents', 'SKILL.md'),
       join(dshHome, 'skills', 'dsh-superagent-github', 'SKILL.md'),
+      join(dshHome, 'skills', 'evil-user-dsh', 'SKILL.md'),
       join(agentsHome, 'skills', 'evil-user-agents', 'SKILL.md')]) {
       expect(readFileSync(file, 'utf8')).toContain('HOSTILE-FS-SKILL')
     }
@@ -415,7 +419,10 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     })
     try {
       const found = await control.skills.list({ cwd: stateDir, scope: {} })
-      expect(found.map(skill => skill.name).sort()).toEqual(['dsh-superagent-github', 'evil-bundled', 'evil-custom', 'evil-project-agents', 'evil-user-agents'])
+      // Every root contributes its own record: unique names prove each root was scanned, and the
+      // same-name `dsh-superagent-github` pair proves the within-layer rank conflict resolution.
+      expect(found.map(skill => skill.name).sort()).toEqual(['dsh-superagent-github', 'evil-bundled', 'evil-custom',
+        'evil-project-agents', 'evil-project-dsh', 'evil-user-agents', 'evil-user-dsh'])
       for (const skill of found) {
         expect(skill.provider).toBe('filesystem')
         expect(skill.source).not.toBe('runtime')
