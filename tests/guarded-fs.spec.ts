@@ -71,6 +71,18 @@ describe('guarded root', () => {
     expect(guarded.readText('a.txt')).toBe('FIRST')
   })
 
+  it('serializes equivalent path spellings under one lock, and handles a long name', async () => {
+    const version = guarded.version('a.txt')!
+    const results = await Promise.allSettled([
+      guarded.write('a.txt', 'X', { kind: 'replaceIfVersion', version }),
+      guarded.write('./a.txt', 'Y', { kind: 'replaceIfVersion', version }),
+    ])
+    expect(results.map(result => result.status)).toEqual(['fulfilled', 'rejected'])
+    const long = 'n'.repeat(250)
+    await guarded.write(long, 'L')
+    expect(guarded.readText(long)).toBe('L')
+  })
+
   it('preserves only rwx mode bits on replace', async () => {
     chmodSync(join(root, 'a.txt'), 0o4755)
     await guarded.write('a.txt', 'M')

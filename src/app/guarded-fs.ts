@@ -7,7 +7,7 @@
  * unrestricted shell remains a separate authority path, and the version guard is bounded
  * to operations serialized by this backend.
  */
-import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readSync,
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, opendirSync, readSync,
   renameSync, unlinkSync, writeSync, type BigIntStats } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { isAbsolute } from 'node:path'
@@ -33,6 +33,9 @@ export const DEFAULT_LIMITS: GuardedLimits = { maxReadBytes: 8 * 1024 * 1024, ma
 
 /** What a write asks about the target's prior state. */
 export type GuardedWriteIntent = { kind: 'createIfAbsent' } | { kind: 'replaceIfVersion'; version: string }
+
+/** A staging name that stays well below NAME_MAX even for a long target name. */
+const temporaryName = (name: string): string => `.${name.slice(0, 64)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
 
 const DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
 const READ_FILE = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
@@ -114,6 +117,9 @@ export class GuardedRoot {
       try { closeSync(directory) } catch { /* already closed */ }
     }
   }
+
+  /** The normalized path used as the lock key, so equivalent spellings of one target serialize. */
+  private lockKey(path: string): string { return components(path, this.limits.maxPathComponents).join('/') }
 
   /** Serializes operations on one target path; the version guarantee is bounded to this lock. */
   private async locked<T>(key: string, run: () => Promise<T> | T): Promise<T> {
@@ -203,11 +209,18 @@ export class GuardedRoot {
   list(path: string): string[] {
     return this.walk(path, (parent, name) => {
       const fd = this.at(parent, name, DIRECTORY)
+      const directory = opendirSync(`/proc/self/fd/${fd}`)
       try {
-        const entries = readdirSync(`/proc/self/fd/${fd}`)
-        if (entries.length > this.limits.maxListEntries) throw new GuardedFsError('limit', `Directory has more than ${this.limits.maxListEntries} entries`)
+        const entries: string[] = []
+        for (;;) {
+          const entry = directory.readSync()
+          if (entry === null) break
+          entries.push(entry.name)
+          // Abort as soon as the bound is crossed: never materialize an unbounded listing.
+          if (entries.length > this.limits.maxListEntries) throw new GuardedFsError('limit', `Directory has more than ${this.limits.maxListEntries} entries`)
+        }
         return entries.sort()
-      } finally { closeSync(fd) }
+      } finally { directory.closeSync(); closeSync(fd) }
     })
   }
 
@@ -229,14 +242,14 @@ export class GuardedRoot {
   async write(path: string, content: string | Uint8Array, intent?: GuardedWriteIntent): Promise<{ operation: 'create' | 'update'; version: string }> {
     const data = typeof content === 'string' ? Buffer.from(content, 'utf8') : Buffer.from(content)
     if (data.length > this.limits.maxWriteBytes) throw new GuardedFsError('limit', `Write exceeds ${this.limits.maxWriteBytes} bytes`)
-    return this.locked(path, () => this.walk(path, (parent, name) => {
+    return this.locked(this.lockKey(path), () => this.walk(path, (parent, name) => {
       const existing = this.statAt(parent, name)
       if (existing && !existing.isFile()) throw new GuardedFsError('notRegular', 'Only a regular file can be replaced')
       if (existing && existing.nlink > 1n) throw new GuardedFsError('outside', 'Hardlinked file refused')
       if (intent?.kind === 'createIfAbsent' && existing) throw new GuardedFsError('exists', 'The target already exists')
       if (intent?.kind === 'replaceIfVersion' && (!existing || versionOf(existing) !== intent.version))
         throw new GuardedFsError('staleVersion', 'The target changed since it was read')
-      const temporary = `.${name}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+      const temporary = temporaryName(name)
       const tempFd = this.at(parent, temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | O_NOFOLLOW, 0o600)
       try {
         let written = 0
@@ -269,7 +282,7 @@ export class GuardedRoot {
   async edit(path: string, oldString: string, newString: string, replaceAll = false, expected?: string):
     Promise<{ before: string; after: string; version: string }> {
     if (oldString === '') throw new GuardedFsError('invalidPath', 'old_string must not be empty')
-    return this.locked(path, async () => {
+    return this.locked(this.lockKey(path), async () => {
       const before = this.readText(path)
       const matches = before.split(oldString).length - 1
       if (matches === 0) throw new GuardedFsError('noMatch', 'old_string was not found')
@@ -287,7 +300,7 @@ export class GuardedRoot {
       if (!existing?.isFile()) throw new GuardedFsError('notRegular', 'The edit target must be an existing regular file')
       if (existing.nlink > 1n) throw new GuardedFsError('outside', 'Hardlinked file refused')
       if (expected !== undefined && versionOf(existing) !== expected) throw new GuardedFsError('staleVersion', 'The target changed since it was read')
-      const temporary = `.${name}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+      const temporary = temporaryName(name)
       const tempFd = this.at(parent, temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | O_NOFOLLOW, 0o600)
       try {
         const data = Buffer.from(content, 'utf8')
