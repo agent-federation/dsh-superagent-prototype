@@ -3,7 +3,7 @@ import { chmodSync, linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { DEFAULT_LIMITS, GuardedFsError, GuardedRoot, components, nestedMount } from '../src/app/guarded-fs.ts'
+import { DEFAULT_LIMITS, GuardedCommitError, GuardedFsError, GuardedRoot, components, mountBoundary } from '../src/app/guarded-fs.ts'
 
 describe('guarded root', () => {
   let base: string
@@ -82,13 +82,13 @@ describe('guarded root', () => {
     ])
     expect(results.map(result => result.status)).toEqual(['fulfilled', 'rejected'])
     const long = 'n'.repeat(250)
-    await guarded.write(long, 'L')
+    await guarded.write(long, 'L', { kind: 'createIfAbsent' })
     expect(guarded.readText(long)).toBe('L')
   })
 
   it('preserves only rwx mode bits on replace', async () => {
     chmodSync(join(root, 'a.txt'), 0o4755)
-    await guarded.write('a.txt', 'M')
+    await guarded.write('a.txt', 'M', { kind: 'replaceIfVersion', version: guarded.version('a.txt')! })
     expect(execFileSync('stat', ['-c', '%a', join(root, 'a.txt')], { encoding: 'utf8' }).trim()).toBe('755')
   })
 
@@ -116,7 +116,7 @@ describe('guarded root', () => {
     const small = GuardedRoot.open(state, root, { ...DEFAULT_LIMITS, maxReadBytes: 10, maxWriteBytes: 5, maxPathComponents: 2 })
     try {
       expect(() => small.readText('big.txt')).toThrow(/exceeds 10 bytes/)
-      await expect(small.write('w.txt', 'toolong')).rejects.toThrow(/exceeds 5 bytes/)
+      await expect(small.write('w.txt', 'toolong', { kind: 'createIfAbsent' })).rejects.toThrow(/exceeds 5 bytes/)
       expect(guarded.lstat('w.txt')).toBeUndefined()
       expect(() => small.readText('a/b/c')).toThrow(/more than 2/)
     } finally { small.close() }
@@ -134,13 +134,42 @@ describe('guarded root', () => {
     expect(() => GuardedRoot.open(state, join(state, 'link', 'x'))).toThrow()
   })
 
-  it('refuses a nested mount inside the Assignment, by component boundary', () => {
-    const at = '/state/work/ticket'
-    expect(nestedMount(`100 1 0:50 / ${at} rw - ext4 /dev/sda rw`, at)).toBeUndefined()
-    expect(nestedMount(`100 1 0:50 / ${at} rw - ext4 /dev/sda rw\n101 1 0:50 / ${at}/sub rw - ext4 /dev/sda rw`, at)).toBe(`${at}/sub`)
-    expect(nestedMount(`100 1 0:51 / ${at}/sub rw - xfs /dev/sdb rw`, at)).toBe(`${at}/sub`)
-    expect(nestedMount(`100 1 0:50 / ${at}-other rw - ext4 /dev/sda rw`, at)).toBeUndefined()
-    expect(nestedMount(`100 1 0:50 / /state/work/a\\040b rw - ext4 /dev/sda rw`, '/state/work')).toBe('/state/work/a b')
+  it('refuses a mount anywhere from the state directory to the Assignment, by component boundary', () => {
+    const state = '/state', at = '/state/work/ticket'
+    const row = (point: string, device = '0:50') => `100 1 ${device} / ${point} rw - ext4 /dev/sda rw`
+    expect(mountBoundary(row(state), state, at)).toBeUndefined()
+    // A mount on an intermediate component, on the Assignment itself (even a same-device bind), or inside it.
+    expect(mountBoundary(row('/state/work'), state, at)).toBe('/state/work')
+    expect(mountBoundary(row(at), state, at)).toBe(at)
+    expect(mountBoundary(row(`${at}/sub`), state, at)).toBe(`${at}/sub`)
+    expect(mountBoundary(row(`${at}/sub`, '0:51'), state, at)).toBe(`${at}/sub`)
+    // Component boundaries, not string prefixes, and octal escapes are decoded.
+    expect(mountBoundary(row('/state/work/ticket-other'), state, at)).toBeUndefined()
+    expect(mountBoundary(row('/state/a\\040b'), state, '/state/a b/x')).toBe('/state/a b')
+  })
+
+  it('requires a write intent at runtime too', async () => {
+    const untyped = guarded.write as unknown as (path: string, content: string) => Promise<unknown>
+    await expect(untyped('a.txt', 'X')).rejects.toThrow(/intent is required/)
+  })
+
+  it('reports a publication whose metadata cannot be read back as committed', async () => {
+    const hooked = GuardedRoot.open(state, root, DEFAULT_LIMITS,
+      { afterPublish: () => { renameSync(join(root, 'a.txt'), join(root, 'vanished.txt')) } })
+    try {
+      const failure = await hooked.write('a.txt', 'X', { kind: 'replaceIfVersion', version: hooked.version('a.txt')! }).catch(error => error)
+      expect(failure).toBeInstanceOf(GuardedCommitError)
+      expect((failure as GuardedCommitError).committed).toBe(true)
+    } finally { hooked.close() }
+  })
+
+  it('refuses a file that changed between its first stat and the end of the read', () => {
+    let appended = false
+    const hooked = GuardedRoot.open(state, root, DEFAULT_LIMITS,
+      { afterFirstStat: () => { if (!appended) { appended = true; writeFileSync(join(root, 'a.txt'), 'A and more') } } })
+    try {
+      expect(() => hooked.readText('a.txt')).toThrow(/changed during the read/)
+    } finally { hooked.close() }
   })
 
   it('never reads outside during a symlink-swap race', async () => {

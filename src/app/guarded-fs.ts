@@ -30,6 +30,14 @@ export class GuardedCommitError extends GuardedFsError {
   constructor(message: string, readonly cause?: unknown) { super('io', message) }
 }
 
+/** Test seams for the commit and read-stability branches; production passes none. */
+export interface GuardedHooks {
+  /** Runs immediately after a publication commits, before its metadata is read back. */
+  afterPublish?: () => void
+  /** Runs after the first fstat of a read, before the bytes are read. */
+  afterFirstStat?: () => void
+}
+
 /** Enforceable limits; elapsed time is deliberately not one of them. */
 export interface GuardedLimits {
   maxReadBytes: number
@@ -53,11 +61,17 @@ export function parseMountInfo(text: string): MountEntry[] {
   })
 }
 
-/** The first mount point strictly inside `root`, or undefined. Comparison is by path components. */
-export function nestedMount(mountInfo: string, root: string): string | undefined {
-  const anchored = resolve(root)
+/**
+ * The first mount point on the path from `stateDirectory` to `assignmentDirectory`
+ * (the Assignment itself included) or inside it, or undefined. The state directory mount
+ * is the anchor and is allowed; every other crossing is refused. Comparison is by path
+ * components, never by string prefix.
+ */
+export function mountBoundary(mountInfo: string, stateDirectory: string, assignmentDirectory: string): string | undefined {
+  const state = resolve(stateDirectory), assignment = resolve(assignmentDirectory)
   return parseMountInfo(mountInfo).map(entry => resolve(entry.mountPoint))
-    .find(point => point !== anchored && point.startsWith(`${anchored}${sep}`))
+    .find(point => point !== state && point.startsWith(`${state}${sep}`)
+      && (point === assignment || point.startsWith(`${assignment}${sep}`) || assignment.startsWith(`${point}${sep}`)))
 }
 
 export const DEFAULT_LIMITS: GuardedLimits = { maxReadBytes: 8 * 1024 * 1024, maxWriteBytes: 8 * 1024 * 1024, maxPathComponents: 256, maxListEntries: 10_000 }
@@ -100,7 +114,7 @@ export class GuardedRoot {
   private readonly locks = new Map<string, Promise<unknown>>()
   private closed = false
   private constructor(private readonly anchor: number, private readonly limits: GuardedLimits,
-    private readonly directory: string, private readonly device: bigint) {}
+    private readonly directory: string, private readonly device: bigint, private readonly hooks: GuardedHooks) {}
 
   /**
    * Opens `assignmentDirectory` as the anchor by walking from the host-owned
@@ -108,7 +122,8 @@ export class GuardedRoot {
    * the Assignment must lie below it, every component is opened `O_NOFOLLOW`, and a
    * nested mount inside the Assignment is refused.
    */
-  static open(stateDirectory: string, assignmentDirectory: string, limits: GuardedLimits = DEFAULT_LIMITS): GuardedRoot {
+  static open(stateDirectory: string, assignmentDirectory: string, limits: GuardedLimits = DEFAULT_LIMITS,
+    hooks: GuardedHooks = {}): GuardedRoot {
     const state = resolve(stateDirectory), assignment = resolve(assignmentDirectory)
     const below = relative(state, assignment)
     if (below === '' || below === '..' || below.startsWith(`..${sep}`) || isAbsolute(below))
@@ -120,16 +135,23 @@ export class GuardedRoot {
       if (typeof process.getuid === 'function' && Number(info.uid) !== process.getuid())
         throw new GuardedFsError('outside', `${state} is not owned by this user`)
       if ((Number(info.mode) & 0o077) !== 0) throw new GuardedFsError('outside', `${state} has insecure permissions`)
-      const nested = nestedMount(readFileSync('/proc/self/mountinfo', 'utf8'), assignment)
-      if (nested) throw new GuardedFsError('outside', `Nested mount inside the Assignment: ${nested}`)
+      const crossed = mountBoundary(readFileSync('/proc/self/mountinfo', 'utf8'), state, assignment)
+      if (crossed) throw new GuardedFsError('outside', `Mount boundary on the way to the Assignment: ${crossed}`)
+      // Every component stays on the trusted state directory's device: a mount anywhere
+      // below it would change the device (a same-device bind is caught by mountinfo above).
+      const trustedDevice = info.dev
       for (const part of below.split(sep).filter(Boolean)) {
         const next = openSync(`/proc/self/fd/${directory}/${part}`, DIRECTORY)
+        if (fstatSync(next, { bigint: true }).dev !== trustedDevice) {
+          closeSync(next)
+          throw new GuardedFsError('outside', `Mount boundary crossed at ${part}`)
+        }
         closeSync(directory)
         directory = next
       }
       const anchor = directory
       directory = -1
-      return new GuardedRoot(anchor, limits, assignment, fstatSync(anchor, { bigint: true }).dev)
+      return new GuardedRoot(anchor, limits, assignment, trustedDevice, hooks)
     } finally {
       if (directory >= 0) closeSync(directory)
     }
@@ -252,6 +274,7 @@ export class GuardedRoot {
       const fd = this.at(parent, name, READ_FILE)
       try {
         const stats = fstatSync(fd, { bigint: true })
+        this.hooks.afterFirstStat?.()
         if (!stats.isFile()) throw new GuardedFsError('notRegular', 'Only regular files are readable')
         // v1 refuses multi-linked files: a hardlink can name an inode that is also reachable outside.
         if (stats.nlink > 1n) throw new GuardedFsError('outside', 'Hardlinked file refused')
@@ -308,7 +331,9 @@ export class GuardedRoot {
    * no-replace link for a create or a rename for an update. An error before publication
    * leaves the target untouched; a rename that succeeded is committed.
    */
-  async write(path: string, content: string | Uint8Array, intent?: GuardedWriteIntent): Promise<{ operation: 'create' | 'update'; version: string }> {
+  async write(path: string, content: string | Uint8Array, intent: GuardedWriteIntent): Promise<{ operation: 'create' | 'update'; version: string }> {
+    // The type requires it; the runtime check keeps a JavaScript caller honest too.
+    if (intent === undefined) throw new GuardedFsError('invalidPath', 'A write intent is required')
     const data = typeof content === 'string' ? Buffer.from(content, 'utf8') : Buffer.from(content)
     if (data.length > this.limits.maxWriteBytes) throw new GuardedFsError('limit', `Write exceeds ${this.limits.maxWriteBytes} bytes`)
     return this.locked(this.lockKey(path), () => this.walk(path, (parent, name) => {
@@ -345,6 +370,7 @@ export class GuardedRoot {
         try { unlinkSync(`/proc/self/fd/${parent}/${temporary}`) } catch { /* already gone */ }
         throw error
       }
+      this.hooks.afterPublish?.()
       let after: BigIntStats | undefined
       try { after = this.statAt(parent, name) } catch (error) {
         throw new GuardedCommitError(`Published ${name} but could not read it back`, error)
@@ -398,6 +424,7 @@ export class GuardedRoot {
         try { unlinkSync(`/proc/self/fd/${parent}/${temporary}`) } catch { /* already gone */ }
         throw error
       }
+      this.hooks.afterPublish?.()
       let after: BigIntStats | undefined
       try { after = this.statAt(parent, name) } catch (error) {
         throw new GuardedCommitError(`Published ${name} but could not read it back`, error)
