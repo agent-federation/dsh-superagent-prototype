@@ -8,12 +8,13 @@ cutover or production exposure.
 ## Refreshed implementation baseline
 
 The implementation was reconciled against `origin/main` at `1e80ee7` (`feat(sandbox): add the
-fail-closed execution sandbox foundation (#35) (#58)`) on 2026-12-21:
+fail-closed execution sandbox foundation (#35) (#58)`) and refreshed to `70a1b37` (`feat(guarded-fs):
+add the Worker filesystem containment core (#35) (#63)`) on 2026-12-21:
 
 - #35 PR #58 is merged but still deliberately not wired into Runtime or Worker launch: its
   sandbox record/backend foundation is not an M1 isolation claim.
-- PR #63 (`feat/35-pr3b1-guarded-fs`, head `f149e33`) is open and is a Worker filesystem
-  containment core, not a wired isolation boundary.
+- PR #63 is merged as `70a1b37`: a host-side Worker filesystem containment core, not wired
+  into Runtime/Worker launch and not an M1 isolation boundary.
 - #35 M2 (scoped `diagnostics:read` credential lifecycle) has no implementation yet. S1
   therefore consumes only the narrow `DiagnosticsCredentialVerifier` interface
   (`src/app/diagnostics/verifier.ts`), uses a fake verifier only in tests, and mounts no
