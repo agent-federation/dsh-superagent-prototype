@@ -230,12 +230,13 @@ describe('real tool-fs routing through the guarded adapter (2c-3)', () => {
   })
 
   it('refuses an absolute path even when it points inside the guarded root', async () => {
-    const path = join(assignment, 'inside-worker.txt')
+    const path = join(assignment, 'inside-worker-absolute.txt')
+    writeFileSync(path, 'GUARDED-ABSOLUTE\n')
     const before = readFileSync(path, 'utf8')
     for (const [tool, args] of [
       ['read', { file_path: path }],
       ['write', { file_path: path, content: 'SHOULD-NOT-WRITE\n' }],
-      ['edit', { file_path: path, old_string: 'EDITED', new_string: 'SHOULD-NOT-EDIT' }],
+      ['edit', { file_path: path, old_string: 'GUARDED-ABSOLUTE', new_string: 'SHOULD-NOT-EDIT' }],
     ] as const) {
       const calls = workerCalls.length
       const result = await exec(worker, tool, args)
@@ -249,10 +250,11 @@ describe('real tool-fs routing through the guarded adapter (2c-3)', () => {
   })
 
   it('refuses a guarded scope whose working directory is outside the guarded root for read, write and edit', async () => {
+    writeFileSync(join(assignment, 'inside-worker-wrong-cwd.txt'), 'GUARDED-WRONG-CWD\n')
     for (const [tool, args] of [
-      ['read', { file_path: 'inside-worker.txt' }],
+      ['read', { file_path: 'inside-worker-wrong-cwd.txt' }],
       ['write', { file_path: 'wrong-cwd.txt', content: 'x' }],
-      ['edit', { file_path: 'inside-worker.txt', old_string: 'EDITED', new_string: 'X' }],
+      ['edit', { file_path: 'inside-worker-wrong-cwd.txt', old_string: 'GUARDED-WRONG-CWD', new_string: 'X' }],
     ] as const) {
       const calls = wrongCwdCalls.length
       const result = await exec(wrongCwd, tool, args)
