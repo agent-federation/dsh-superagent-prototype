@@ -335,13 +335,17 @@ export class DockerSandbox {
       '--entrypoint', '/run/dsh-bootstrap/bootstrap', this.options.spec.image,
       '/run/dsh-release/release', generation.ticketId, generation.assignmentId, String(generation.generation), nonce,
       String(this.options.spec.releaseTimeoutSeconds)]
+    let containerId: string | undefined
     try {
       const created = await this.docker(args)
       if (created.code !== 0) throw new SandboxStateError(`docker run failed: ${created.stderr.trim()}`)
-      const containerId = created.stdout.trim()
-      this.fence(generation)
+      containerId = created.stdout.trim()
+      // Record the container before any generation-dependent step. If the generation is
+      // already stale, the catch path and later reconciliation still have a durable
+      // locator; a record kept for cleanup is not an authority for the stale generation.
       record = this.options.ledger.advance(record.id, 'created', { containerId, configDigest: sha256(args.join('\0')) },
-        { revision: record.revision, fence: candidate => this.fenceRecord(candidate.generation) })
+        { revision: record.revision })
+      this.fence(generation)
       const started = await this.docker(['start', containerId])
       if (started.code !== 0) throw new SandboxStateError(`docker start failed: ${started.stderr.trim()}`)
       const attestationDigest = await this.attest(record)
@@ -355,7 +359,18 @@ export class DockerSandbox {
       return this.options.ledger.advance(record.id, 'released', {}, { revision: record.revision, fence: candidate => this.fenceRecord(candidate.generation) })
     } catch (error) {
       this.closeRelease(record.id)
-      await this.stop(record, String(error)).catch(() => {})
+      // If the container exists but its id could not be recorded, remove it by its
+      // confirmed identity first; if that fails, keep a record so reconciliation can
+      // find it by its deterministic name instead of dropping the only locator.
+      const stored = this.options.ledger.get(record.id)
+      if (containerId && stored?.state === 'intent') {
+        const removed = await this.docker(['rm', '-f', containerId])
+        if (removed.code !== 0 && !/No such/i.test(removed.stderr)) {
+          this.options.ledger.patch(record.id, { detail: `container ${containerId} could not be removed: ${removed.stderr.trim()}` })
+          throw error
+        }
+      }
+      if (stored) await this.stop(stored, String(error)).catch(() => {})
       throw error
     }
   }
@@ -420,9 +435,18 @@ export class DockerSandbox {
     // longer needed by a paused container and is removed here.
     if (latest.state === 'quarantined') { this.removeReleaseDirectory(); return }
     if (latest.state !== 'stopping') return
-    await this.docker(['rm', '-f', latest.containerId ?? latest.name])
-    this.options.ledger.advance(latest.id, 'removed')
-    this.options.ledger.drop(latest.id)
+    await this.finishRemoval(latest)
+  }
+
+  /** Removes a container whose removal is already recorded, completing the transition after a crash. */
+  private async finishRemoval(record: SandboxRecord): Promise<void> {
+    const removed = await this.docker(['rm', '-f', record.containerId ?? record.name])
+    if (removed.code !== 0 && !/No such/i.test(removed.stderr)) {
+      this.options.ledger.patch(record.id, { detail: `removal failed: ${removed.stderr.trim()}` })
+      return
+    }
+    this.options.ledger.advance(record.id, 'removed')
+    this.options.ledger.drop(record.id)
     this.removeReleaseDirectory()
   }
   /** Removes the host-owned FIFO directory once no record uses it. */
@@ -438,18 +462,23 @@ export class DockerSandbox {
     const record = this.options.ledger.get(id)
     if (!record || record.state !== 'quarantined') throw new SandboxStateError(`Sandbox ${id} is not quarantined`)
     if (action === 'keep') { this.options.ledger.patch(id, { detail: note || 'Kept by an operator' }); this.removeReleaseDirectory(); return }
-    await this.docker(['rm', '-f', record.containerId ?? record.name])
-    this.options.ledger.advance(id, 'stopping', { detail: note || 'Removed by an operator' })
-    this.options.ledger.advance(id, 'removed')
-    this.options.ledger.drop(id)
-    this.removeReleaseDirectory()
+    // Record the operator's decision first: a crash before or after the removal is then
+    // completed by reconciliation, and the container is never removed without a record.
+    const stopping = this.options.ledger.advance(id, 'stopping', { detail: note || 'Removal approved by an operator' })
+    await this.finishRemoval(stopping)
   }
 
   /** Inspects one record's container and decides what to do without ever deleting an unidentifiable one. */
   private async observe(record: SandboxRecord): Promise<{ kind: 'absent' } | { kind: 'matching' } | { kind: 'ambiguous'; detail: string }> {
     const reference = record.containerId ?? record.name
     const inspected = await this.docker(['inspect', reference])
-    if (inspected.code !== 0) return { kind: 'absent' }
+    if (inspected.code !== 0) {
+      // Only Docker's own "no such container" is an absence. A dead daemon, a timeout,
+      // a permission error or a bad context must keep the record for a later pass.
+      return /No such (object|container)/i.test(inspected.stderr)
+        ? { kind: 'absent' }
+        : { kind: 'ambiguous', detail: `docker inspect failed: ${inspected.stderr.trim()}` }
+    }
     let inspect: ContainerInspect
     try { inspect = (JSON.parse(inspected.stdout) as ContainerInspect[])[0]! } catch { return { kind: 'ambiguous', detail: 'unreadable inspect' } }
     if (!inspect) return { kind: 'absent' }
@@ -466,6 +495,9 @@ export class DockerSandbox {
   async reconcile(): Promise<SandboxRecord[]> {
     const kept: SandboxRecord[] = []
     for (const record of this.options.ledger.list()) {
+      // A recorded removal is completed, not re-decided: the durable decision does not
+      // depend on whether the container can be observed now.
+      if (record.state === 'stopping') { await this.finishRemoval(record); continue }
       const observation = await this.observe(record)
       const plan = reconcilePlan(record, observation, this.options.generationOf)
       switch (plan) {

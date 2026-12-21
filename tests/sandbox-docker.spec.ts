@@ -178,4 +178,70 @@ describe('sandbox backend decisions', () => {
     expect(calls.some(argv => argv[1] === 'rm')).toBe(true)
     expect(ledger.get(record.id)).toBeUndefined()
   })
+
+  it('records a created container before fencing, and removes it when the generation changed', async () => {
+    const calls: string[][] = []
+    let generation = 1
+    const runner = { run: async (argv: string[]) => {
+      calls.push(argv)
+      if (argv[1] === 'info') return { code: 0, stdout: '["name=rootless"]', stderr: '' }
+      if (argv[1] === 'run') { generation = 2; return { code: 0, stdout: 'cid-race', stderr: '' } }
+      return { code: 0, stdout: '', stderr: '' }
+    } }
+    const directory = mkdtempSync(join(tmpdir(), 'sandbox-race-'))
+    try {
+      const bootstrap = join(directory, 'bootstrap')
+      writeFileSync(bootstrap, 'artifact')
+      const ledger = new SandboxLedger(new MemoryKV() as never)
+      const sandbox = new DockerSandbox({ ledger, runner, spec: { image: `worker@sha256:${'a'.repeat(64)}`,
+        assignmentDirectory: directory, bootstrapPath: bootstrap, bootstrapDigest: createHash('sha256').update('artifact').digest('hex'),
+        releaseDirectory: join(directory, 'release'), releaseTimeoutSeconds: 10 }, generationOf: () => generation })
+      await expect(sandbox.start({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 })).rejects.toThrow(/no longer current/)
+      expect(calls.some(argv => argv[1] === 'rm' && argv.includes('cid-race'))).toBe(true)
+      expect(ledger.list()).toEqual([])
+    } finally { rmSync(directory, { recursive: true, force: true }) }
+  })
+
+  it('keeps and quarantines a record when the daemon cannot be observed', async () => {
+    const calls: string[][] = []
+    const runner = { run: async (argv: string[]) => {
+      calls.push(argv)
+      return argv[1] === 'inspect'
+        ? { code: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon at unix:///run/user/1003/docker.sock' }
+        : { code: 0, stdout: '', stderr: '' }
+    } }
+    const ledger = new SandboxLedger(new MemoryKV() as never)
+    const generation = { ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 }
+    const record = ledger.begin(generation, 'spec', 'nonce', 'name')
+    const sandbox = new DockerSandbox({ ledger, runner, spec: { image: `worker@sha256:${'a'.repeat(64)}`,
+      assignmentDirectory: '/tmp', bootstrapPath: '/tmp/bootstrap', bootstrapDigest: 'b'.repeat(64),
+      releaseDirectory: '/tmp/sandbox-release', releaseTimeoutSeconds: 10 }, generationOf: () => 1 })
+    await sandbox.reconcile()
+    const after = ledger.get(record.id)!
+    expect(after.state).toBe('quarantined')
+    expect(after.detail).toMatch(/docker inspect failed/)
+    expect(calls.some(argv => argv[1] === 'rm')).toBe(false)
+  })
+
+  it('records an operator removal before deleting and completes a failed removal later', async () => {
+    let failRemove = true
+    const runner = { run: async (argv: string[]) => {
+      if (argv[1] === 'rm') return failRemove ? { code: 1, stdout: '', stderr: 'permission denied' } : { code: 0, stdout: '', stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    } }
+    const ledger = new SandboxLedger(new MemoryKV() as never)
+    const generation = { ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 }
+    const record = ledger.begin(generation, 'spec', 'nonce', 'name')
+    ledger.advance(record.id, 'created', { containerId: 'cid' })
+    ledger.advance(record.id, 'quarantined', { detail: 'x' })
+    const sandbox = new DockerSandbox({ ledger, runner, spec: { image: `worker@sha256:${'a'.repeat(64)}`,
+      assignmentDirectory: '/tmp', bootstrapPath: '/tmp/bootstrap', bootstrapDigest: 'b'.repeat(64),
+      releaseDirectory: '/tmp/sandbox-release', releaseTimeoutSeconds: 10 }, generationOf: () => 1 })
+    await sandbox.resolveQuarantine(record.id, 'remove')
+    expect(ledger.get(record.id)!.state).toBe('stopping')
+    failRemove = false
+    await sandbox.reconcile()
+    expect(ledger.get(record.id)).toBeUndefined()
+  })
+
 })
