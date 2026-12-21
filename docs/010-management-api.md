@@ -63,6 +63,12 @@ ready. Keep this gate open until such an integration test or live smoke test is 
 - A process running as the instance's own Unix account, including the instance's own Workers, can
   read the state directory and token file directly; no HTTP check changes that. Same-UID callers
   are out of scope, as are forged tokens read from the state directory.
+- The Main Session's tool surface no longer includes shell, filesystem read, job, `agent-instructions`
+  or filesystem skill discovery tools (B1 partial remediation), so a model-driven call has no
+  available tool to read `<stateDir>/management-token`. This is not an OS boundary: any same-UID
+  process - including a compromised main Session process or a same-UID Worker - can still read the
+  state directory, token file, DSH credentials and reach the rootless Docker socket. U16/B1 remain
+  open deployment blockers.
 - `root` can read everything regardless.
 
 The deployment is a single-operator host: one instance runs as one Unix account and its state

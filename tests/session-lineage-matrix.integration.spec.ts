@@ -40,8 +40,8 @@ const FILE_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep'] as co
 /** `WORK_TOOLS` after O3, in order. */
 const WORK_ALLOW = ['bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search', 'web_fetch', 'skill', 'todo_write',
   'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
-/** The main Session's allow list, as `Sessions.decorate()` installs it. */
-const MAIN_ALLOW = ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
+/** The main Session's allow list, as `Sessions.decorate()` installs it (B1-D2). */
+const MAIN_ALLOW = ['skill']
 
 type GuardCheck = (execution?: { name: string; arguments: unknown }) => string | undefined
 interface RestrictCall { readonly scope: object | undefined; readonly allow: readonly string[] }
@@ -409,10 +409,13 @@ describe('adversarial lineage matrix on real persistence and dispatch (2c-4)', (
     expect(restrictsOf(agent), 'L12:restrict').toEqual([MAIN_ALLOW])
     expect(catalogOf(agent), 'L12:catalog').toEqual([...MAIN_ALLOW].sort())
     expect(guardsOf(agent), 'L12:guards').toHaveLength(1)
+    const skill = await exec(agent, 'skill')
+    expect(skill.isError, 'L12:skill').toBe(false)
+    expect(skill.value, 'L12:skill').toBe(`skill:${MASTER_ID}`)
+    expect(bodiesOf(agent, 'skill'), 'L12:skill-body').toEqual([`skill:${MASTER_ID}`])
     const read = await exec(agent, 'read')
-    expect(read.isError, 'L12:read').toBe(false)
-    expect(read.value, 'L12:read').toBe(`read:${MASTER_ID}`)
-    expect(bodiesOf(agent, 'read'), 'L12:read-body').toEqual([`read:${MASTER_ID}`])
+    expect(read.isError, 'L12:read').toBe(true)
+    expect(bodiesOf(agent, 'read'), 'L12:read-body').toEqual([])
   })
 
   it('L13: a positively proven independent root and its descendant are left unrestricted', async () => {

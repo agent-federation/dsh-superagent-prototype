@@ -37,8 +37,8 @@ const FILE_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep'] as co
 /** `WORK_TOOLS` after O3, in order. */
 const WORK_ALLOW = ['bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search', 'web_fetch', 'skill', 'todo_write',
   'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
-/** The main Session's allow list, as `Sessions.decorate()` installs it. */
-const MAIN_ALLOW = ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
+/** The main Session's allow list, as `Sessions.decorate()` installs it (B1-D2). */
+const MAIN_ALLOW = ['skill']
 const MASTER_ID = 'orchestrator-2c2'
 const TICKET_ID = 'ticket-2c2'
 const WORKER_ID = `worker-${TICKET_ID}`
@@ -162,9 +162,9 @@ describe('production ToolsService dispatch for Worker file tools (2c-2)', () => 
     for (const [label, agent] of [['main', main], ['worker', worker], ['child', child], ['nested', nested]] as const) {
       const names = root.tools.getAll(agent).map(tool => tool.name).sort()
       if (label === 'main') {
-        // The main Session keeps read and the other main tools by identity.
+        // The main Session keeps only the runtime skill loader by identity; host file tools are masked.
         expect(names, label).toEqual([...MAIN_ALLOW].sort())
-        expect(names).toContain('read')
+        expect(names).not.toContain('read')
       } else {
         expect(names, label).toEqual([...WORK_ALLOW].sort())
         for (const name of FILE_TOOLS) expect(names, `${label}:${name}`).not.toContain(name)
@@ -243,13 +243,16 @@ describe('production ToolsService dispatch for Worker file tools (2c-2)', () => 
     for (const secret of [ticketDir, outsideDir, '/etc/hostname', 'file_path']) expect(aggregate, secret).not.toContain(secret)
   })
 
-  it('E8: the main Session keeps read, executes it, and adds no Worker denial to the Ticket', async () => {
+  it('E8: the main Session keeps only its allow list, executes skill, refuses read, and adds no Worker denial to the Ticket', async () => {
     const before = JSON.stringify(readCapabilityDenial(store, TICKET_ID))
     const calls = inheritedCalls.length
-    const result = await exec(main, 'read', '{"file_path":"/etc/hostname"}')
-    expect(result.isError).toBe(false)
-    expect(result.value).toBe(`read:${MASTER_ID}`)
-    expect(inheritedCalls.slice(calls)).toEqual([`read:${MASTER_ID}`])
+    const read = await exec(main, 'read', '{"file_path":"/etc/hostname"}')
+    expect(read.isError).toBe(true)
+    expect(inheritedCalls.slice(calls)).toEqual([])
+    const skill = await exec(main, 'skill', '{"name":"probe"}')
+    expect(skill.isError).toBe(false)
+    expect(skill.value).toBe(`skill:${MASTER_ID}`)
+    expect(inheritedCalls.slice(calls)).toEqual([`skill:${MASTER_ID}`])
     expect(JSON.stringify(readCapabilityDenial(store, TICKET_ID))).toBe(before)
   })
 

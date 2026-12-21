@@ -16,7 +16,7 @@ The bundle defines `dsh-superagent-worker` for Executors and `dsh-superagent-rou
 
 Opening a blank managed Session in the Web UI can select the profile's default preset. dsh-superagent restores its role-specific preset before the first turn.
 
-Both presets run with `danger-full-access` as the operator's OS user and read messages from subscribed Threads. Account wrappers choose the agent's credentials by default; they do not isolate the process. A worker can execute programs by path and read the operator's home directory. For isolation, use a dedicated OS account containing only the agent's credentials.
+Both presets run with `danger-full-access` as the operator's OS user and read messages from subscribed Threads. Account wrappers choose the agent's credentials by default; they do not isolate the process. A worker can execute programs by path and read the operator's home directory. The main Session's `dsh-superagent-router` preset has no shell, filesystem, job, `agent-instructions` or filesystem skill discovery tools; it keeps the application `orchestrator_*` tools and runtime-registered skills only. That is tool-surface confinement (B1 partial remediation), not OS isolation: the process still runs as the same user, same-UID processes can reach the state directory and the rootless Docker socket, and U16/B1 remain deployment blockers. For isolation, use a dedicated OS account containing only the agent's credentials.
 
 ## Prerequisites
 
@@ -276,7 +276,7 @@ Rollback: point both symlinks back, restore each database from its pre-upgrade b
 
 ### Agent presets
 
-The worker and router presets move shell commands to the background after 5 seconds. A Session cannot load without its preset. Keep the `dsh-superagent-worker` and `dsh-superagent-router` rows in `cordis.patch.yml` while their Sessions are in use; otherwise resume fails with `agent-preset/not-found`.
+The worker preset moves shell commands to the background after 5 seconds; the router preset has no shell. A Session cannot load without its preset. Keep the `dsh-superagent-worker` and `dsh-superagent-router` rows in `cordis.patch.yml` while their Sessions are in use; otherwise resume fails with `agent-preset/not-found`.
 
 ## Troubleshooting
 

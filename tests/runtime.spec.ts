@@ -1589,7 +1589,7 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   expect(guards.get(sessionId)!()).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
   expect(guards.get(sessionId)!()).toBe('Ticket ended; new work needs a new authorized ticket')
-  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }])
+  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill'] }])
   // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
   // the worker slots, reach other Sessions or edit documents, whenever they were registered.
   expect(restricts.get(sessionId)).toEqual([{ allow: ['bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
@@ -1916,8 +1916,8 @@ describe('Worker file-tool removal (O3)', () => {
     catalog.set('read', { name: 'read', output: { render: () => [] }, execute: async () => 'host bytes' } as never)
     await expect(dispatch(sessionId, 'read', {})).rejects.toThrow(/not available to this Worker/)
     catalog.delete('read')
-    // The main Session keeps the host surface, and allowed Worker tools remain.
-    expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }])
+    // The main Session keeps only the runtime skill loader (B1-D2), and allowed Worker tools remain.
+    expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill'] }])
     expect(restricts.get(sessionId)).toEqual([{ allow: ['bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
   })
 
