@@ -446,6 +446,11 @@ describe('adversarial lineage matrix on real persistence and dispatch (2c-4)', (
     const read = await exec(ticketCwd, 'read')
     expect(read.isError, 'L14b:read').toBe(true)
     expect(bodiesOf(ticketCwd, 'read'), 'L14b:read-body').toEqual([])
+    // The depth cap is also enforced by the real dispatch path, not only by calling the guard.
+    const subagent = await exec(ticketCwd, 'subagent')
+    expect(subagent.isError, 'L14b:subagent-exec').toBe(true)
+    expect(subagent.error?.message, 'L14b:subagent-exec').toBe('Capability denied: subagent depth limit (3) reached')
+    expect(bodiesOf(ticketCwd, 'subagent'), 'L14b:subagent-body').toEqual([])
     const bash = await exec(ticketCwd, 'bash', { command: 'id' })
     expect(bash.isError, 'L14b:bash').toBe(false)
     expect(bash.value, 'L14b:bash').toBe(`bash:${ticketCwd.id}`)
