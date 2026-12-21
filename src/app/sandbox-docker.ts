@@ -367,12 +367,13 @@ export class DockerSandbox {
       // confirmed identity first; if that fails, keep a record so reconciliation can
       // find it by its deterministic name instead of dropping the only locator.
       const stored = this.options.ledger.get(record.id)
-      if (containerId && stored?.state === 'intent') {
-        const removed = await this.docker(['rm', '-f', containerId])
-        if (removed.code !== 0 && !/No such/i.test(removed.stderr)) {
-          this.options.ledger.patch(record.id, { detail: `container ${containerId} could not be removed: ${removed.stderr.trim()}` })
-          throw error
-        }
+      if (!containerId) {
+        // `docker run` may have failed after the daemon created the container but before
+        // it printed the id (timeout, lost connection). An immediate inspect could still
+        // miss it, so the intent is kept for reconciliation by its deterministic name;
+        // it is dropped only after a confirmed NotFound (or removed by identity).
+        this.options.ledger.patch(record.id, { detail: `docker run outcome unknown; kept for reconciliation: ${String(error)}` })
+        throw error
       }
       if (stored) await this.stop(stored, String(error)).catch(() => {})
       throw error
@@ -434,7 +435,22 @@ export class DockerSandbox {
     if (!latest) return
     if (latest.state === 'released' || latest.state === 'attested' || latest.state === 'created' || latest.state === 'failed')
       latest = this.options.ledger.advance(latest.id, 'stopping', { detail: reason })
-    if (latest.state === 'intent') { this.options.ledger.drop(latest.id); this.removeReleaseDirectory(latest.releaseDirectory); return }
+    if (latest.state === 'intent') {
+      // An intent may name a container whose id was never recorded: resolve the
+      // deterministic name before dropping the record.
+      const observation = await this.observe(latest)
+      if (observation.kind === 'ambiguous') { this.options.ledger.patch(latest.id, { detail: observation.detail }); return }
+      if (observation.kind === 'matching') {
+        const removed = await this.docker(['rm', '-f', latest.name])
+        if (removed.code !== 0 && !/No such/i.test(removed.stderr)) {
+          this.options.ledger.patch(latest.id, { detail: `removal failed: ${removed.stderr.trim()}` })
+          return
+        }
+      }
+      this.options.ledger.drop(latest.id)
+      this.removeReleaseDirectory(latest.releaseDirectory)
+      return
+    }
     // Quarantine is terminal for automatic cleanup: only an explicit operator resolution
     // may remove the container (resolveQuarantine). The host-side release directory is no
     // longer needed by a paused container and is removed here.
@@ -484,9 +500,12 @@ export class DockerSandbox {
         ? { kind: 'absent' }
         : { kind: 'ambiguous', detail: `docker inspect failed: ${inspected.stderr.trim()}` }
     }
-    let inspect: ContainerInspect
-    try { inspect = (JSON.parse(inspected.stdout) as ContainerInspect[])[0]! } catch { return { kind: 'ambiguous', detail: 'unreadable inspect' } }
-    if (!inspect) return { kind: 'absent' }
+    let list: ContainerInspect[]
+    try { list = JSON.parse(inspected.stdout) as ContainerInspect[] } catch { return { kind: 'ambiguous', detail: 'unreadable inspect' } }
+    const inspect = list[0]
+    // A successful inspect with no entry is not Docker's NotFound answer: refuse to read
+    // it as proof that nothing exists.
+    if (!inspect) return { kind: 'ambiguous', detail: 'docker inspect returned no container' }
     const labels = inspect.Config?.Labels ?? {}
     const matches = (record.containerId === undefined || inspect.Id === record.containerId)
       && labels[`${LABEL}.ticket`] === record.generation.ticketId

@@ -134,7 +134,10 @@ export class SandboxLedger {
   drop(id: string): void {
     this.store.atomic(() => {
       const record = this.get(id)
-      if (record && record.state !== 'removed') throw new SandboxStateError(`Sandbox ${id} is ${record.state}, not removed`)
+      // An intent never recorded a container: it may be discarded once reconciliation confirmed
+      // nothing exists under its name. Any later state keeps its record until removed.
+      if (record && record.state !== 'removed' && !(record.state === 'intent' && record.containerId === undefined))
+        throw new SandboxStateError(`Sandbox ${id} is ${record.state}, not removed`)
       this.store.delete(KV.sandbox.record(id))
     })
   }

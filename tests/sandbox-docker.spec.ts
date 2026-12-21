@@ -244,4 +244,91 @@ describe('sandbox backend decisions', () => {
     expect(ledger.get(record.id)).toBeUndefined()
   })
 
+describe('sandbox ambiguous outcomes', () => {
+  const generation = { ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 }
+  const labels = { 'dsh-superagent.sandbox.ticket': 'ticket-1', 'dsh-superagent.sandbox.assignment': 'assignment-1',
+    'dsh-superagent.sandbox.generation': '1', 'dsh-superagent.sandbox.nonce': 'nonce' }
+
+  it('keeps an intent when docker run fails without an id, and drops it only on a confirmed NotFound', async () => {
+    let exists = true
+    const calls: string[][] = []
+    const runner = { run: async (argv: string[]) => {
+      calls.push(argv)
+      if (argv[1] === 'info') return { code: 0, stdout: '["name=rootless"]', stderr: '' }
+      if (argv[1] === 'run') return { code: 1, stdout: '', stderr: 'timeout talking to daemon' }
+      if (argv[1] === 'inspect') return exists
+        ? { code: 0, stdout: JSON.stringify([{ Id: 'cid', Config: { Labels: labels } }]), stderr: '' }
+        : { code: 1, stdout: '', stderr: 'Error: No such object: name' }
+      return { code: 0, stdout: '', stderr: '' }
+    } }
+    const directory = mkdtempSync(join(tmpdir(), 'sandbox-ambiguous-'))
+    try {
+      const bootstrap = join(directory, 'bootstrap')
+      writeFileSync(bootstrap, 'artifact')
+      const ledger = new SandboxLedger(new MemoryKV() as never)
+      const sandbox = new DockerSandbox({ ledger, runner, spec: { image: `worker@sha256:${'a'.repeat(64)}`,
+        assignmentDirectory: directory, bootstrapPath: bootstrap, bootstrapDigest: createHash('sha256').update('artifact').digest('hex'),
+        releaseDirectory: join(directory, 'releases'), releaseTimeoutSeconds: 10 }, generationOf: () => 1 })
+      await expect(sandbox.start(generation)).rejects.toThrow(/docker run failed/)
+      expect(calls.some(argv => argv[1] === 'rm')).toBe(false)
+      expect(ledger.list()[0]).toMatchObject({ state: 'intent', detail: expect.stringMatching(/kept for reconciliation/) })
+      exists = false
+      await sandbox.reconcile()
+      expect(ledger.list()).toEqual([])
+    } finally { rmSync(directory, { recursive: true, force: true }) }
+  })
+
+  it('removes a container that exists despite a failed docker run, by its deterministic name', async () => {
+    const calls: string[][] = []
+    const ledger = new SandboxLedger(new MemoryKV() as never)
+    const runner = { run: async (argv: string[]) => {
+      calls.push(argv)
+      if (argv[1] === 'info') return { code: 0, stdout: '["name=rootless"]', stderr: '' }
+      if (argv[1] === 'run') return { code: 1, stdout: '', stderr: 'connection lost' }
+      if (argv[1] === 'inspect') {
+        const stored = ledger.list()[0]!
+        return { code: 0, stdout: JSON.stringify([{ Id: 'cid', Config: { Labels: {
+          'dsh-superagent.sandbox.ticket': stored.generation.ticketId, 'dsh-superagent.sandbox.assignment': stored.generation.assignmentId,
+          'dsh-superagent.sandbox.generation': String(stored.generation.generation), 'dsh-superagent.sandbox.nonce': stored.nonce } } }]), stderr: '' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    } }
+    const directory = mkdtempSync(join(tmpdir(), 'sandbox-ambiguous-'))
+    try {
+      const bootstrap = join(directory, 'bootstrap')
+      writeFileSync(bootstrap, 'artifact')
+      const sandbox = new DockerSandbox({ ledger, runner, spec: { image: `worker@sha256:${'a'.repeat(64)}`,
+        assignmentDirectory: directory, bootstrapPath: bootstrap, bootstrapDigest: createHash('sha256').update('artifact').digest('hex'),
+        releaseDirectory: join(directory, 'releases'), releaseTimeoutSeconds: 10 }, generationOf: () => 1 })
+      await expect(sandbox.start(generation)).rejects.toThrow(/docker run failed/)
+      await sandbox.reconcile()
+      expect(calls.some(argv => argv[1] === 'rm' && argv[2] === '-f')).toBe(true)
+      expect(ledger.list()).toEqual([])
+    } finally { rmSync(directory, { recursive: true, force: true }) }
+  })
+
+  it('quarantines a created record when the daemon is unavailable, and an empty inspect is not absence', async () => {
+    for (const inspectResult of [
+      { code: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon' },
+      { code: 0, stdout: '[]', stderr: '' },
+    ]) {
+      const calls: string[][] = []
+      const runner = { run: async (argv: string[]) => {
+        calls.push(argv)
+        return argv[1] === 'inspect' ? inspectResult : { code: 0, stdout: '', stderr: '' }
+      } }
+      const ledger = new SandboxLedger(new MemoryKV() as never)
+      const record = ledger.begin(generation, 'spec', 'nonce', 'name', '/tmp/dsh-release-ambiguous')
+      ledger.advance(record.id, 'created', { containerId: 'cid' })
+      const sandbox = new DockerSandbox({ ledger, runner, spec: { image: `worker@sha256:${'a'.repeat(64)}`,
+        assignmentDirectory: '/tmp', bootstrapPath: '/tmp/bootstrap', bootstrapDigest: 'b'.repeat(64),
+        releaseDirectory: '/tmp/releases', releaseTimeoutSeconds: 10 }, generationOf: () => 1 })
+      await sandbox.reconcile()
+      expect(ledger.get(record.id)!.state).toBe('quarantined')
+      expect(calls.some(argv => argv[1] === 'rm')).toBe(false)
+      await sandbox.resolveQuarantine(record.id, 'keep')
+    }
+  })
+})
+
 })
