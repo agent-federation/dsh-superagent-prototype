@@ -6,15 +6,16 @@
  */
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import { buildSessionHeader, type SessionHeader, type SessionId } from '@deepseek-ai/dsh-session'
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { Effects } from '../../src/app/effects.ts'
 import { Prompts } from '../../src/app/prompts.ts'
-import type { SessionsHost } from '../../src/app/sessions.ts'
+import { Sessions, type SessionsHost } from '../../src/app/sessions.ts'
 import { Store } from '../../src/app/store.ts'
+import type { Ticket } from '../../src/core/index.ts'
 import { HealthBoard } from '../../src/infra/health.ts'
 
 /** The real persistence stack: persisted Session data, the Session store and the JSONL backend. */
@@ -147,6 +148,71 @@ export function testAgent(id: string, session: {
   } as unknown as Agent
   bindScopeParent(agent, preset)
   return { agent, localTools, restricts, guards }
+}
+
+/** Options of a writer that creates Sessions through the real `Sessions.ensure()` over real persistence. */
+export interface SessionWriterOptions {
+  readonly stateDir: string
+  readonly masterId: string
+  readonly ticket: Ticket
+}
+
+/**
+ * A process-A writer: the real persistence host, the real `Sessions` class and a bridge
+ * `sessionController` that turns the id, cwd and preset `Sessions.ensure()` passes into a
+ * canonical header and stores it through the real JSONL backend.
+ */
+export interface SessionWriter {
+  readonly ctx: Context
+  readonly store: Store
+  readonly agents: Map<string, TestAgent>
+  readonly sessions: Sessions
+  /** Every stored Session whose write handle `close()` owns. */
+  readonly stored: StoredSession[]
+  /** Flushes the backend and closes every stored write handle; the Store stays open. */
+  close(): Promise<void>
+  /** Closes the Store. */
+  closeStore(): void
+}
+
+/**
+ * Wires the real `Sessions` class to a bridge `sessionController` over the real persistence stack.
+ * The bridge receives exactly the `sessionId`, `workspaceId` (cwd) and `agentPreset` that
+ * `Sessions.ensure()` passes and builds the header with DSH's canonical `buildSessionHeader`.
+ */
+export async function openSessionsWriter(ctx: Context, options: SessionWriterOptions): Promise<SessionWriter> {
+  const { host, store, close: closeStore } = sessionsHost(ctx, options.stateDir, options.masterId)
+  store.tickets.save(options.ticket)
+  const agents = new Map<string, TestAgent>()
+  const stored: StoredSession[] = []
+  const controller = {
+    resolveAgent: async (id: string) => agents.has(id) ? { agent: agents.get(id)!.agent } : { error: { code: 'session/not-found' } },
+    create: async ({ sessionId, workspaceId, agentPreset }: { sessionId: string; workspaceId: string; agentPreset?: string }) => {
+      if (agents.has(sessionId)) return
+      const header = buildSessionHeader(sessionId as SessionId, {
+        cwd: workspaceId,
+        ...(agentPreset === undefined ? {} : { agentPreset }),
+        isSeeded: false,
+      })
+      const created = await createStoredSession(ctx, header)
+      stored.push(created)
+      agents.set(sessionId, testAgent(sessionId, created.session))
+    },
+    rename: async () => {},
+  }
+  ctx.reflect.provide('sessionController', controller)
+  ctx.reflect.provide('workspaceRegistry', { create: async (cwd: string) => ({ id: cwd }) })
+  ctx.reflect.provide('permissionPresets', { set: () => {} })
+  ctx.reflect.provide('agents', { get: (id: string) => agents.get(id)?.agent })
+  const sessions = new Sessions(host)
+  return {
+    ctx, store, agents, sessions, stored,
+    close: async () => {
+      await ctx.sessionPersistence.flush()
+      await Promise.all(stored.map(item => item.close()))
+    },
+    closeStore,
+  }
 }
 
 /** A minimal `Sessions` host over the real Store, Prompts and Effects. */
