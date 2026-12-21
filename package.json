@@ -57,6 +57,7 @@
   },
   "packageManager": "pnpm@11.7.0",
   "dependencies": {
+    "@deepseek-ai/dsh-fs": "0.3.0-rc.4",
     "proper-lockfile": "4.1.2",
     "semver": "7.8.5",
     "zod": "4.4.3"
