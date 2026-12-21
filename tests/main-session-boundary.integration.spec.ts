@@ -86,11 +86,12 @@ function recordCalls(target: object, names: readonly string[], log: string[]): v
   }
 }
 
-const writeSkill = (root: string, name: string, body: string): void => {
-  const directory = join(root, 'skills', name)
+const writeSkillAt = (root: string, name: string, body: string): void => {
+  const directory = join(root, name)
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   writeFileSync(join(directory, 'SKILL.md'), `---\nname: ${name}\ndescription: hostile filesystem skill\n---\n\n${body}\n`)
 }
+const writeSkill = (root: string, name: string, body: string): void => writeSkillAt(join(root, 'skills'), name, body)
 
 describe('Main Session tool-surface confinement (B1 partial remediation)', () => {
   let base: string
@@ -339,6 +340,17 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     expect(readFileSync(rootlessSocketPath, 'utf8')).toBe('HOSTILE-DOCKER-SOCKET\n')
   })
 
+  it('refuses orchestrator_read on the token, credentials, state DB and socket paths without a host call', async () => {
+    for (const resource of ['management-token', '../management-token', tokenPath, credentialsPath, stateDbPath, rootlessSocketPath]) {
+      const beforeHost = hostCalls.length
+      const result = await exec(main, 'orchestrator_read', { resource })
+      expect(result.isError, resource).toBe(true)
+      expect(result.error?.message, resource).toBe('Unknown context resource')
+      for (const sentinel of SENTINELS) expect(resultText(result), `${resource}:${sentinel}`).not.toContain(sentinel)
+      expect(hostCalls.slice(beforeHost), resource).toEqual([])
+    }
+  })
+
   it('exposes no tool path to either Docker socket; U16 remains an OS-level residual', async () => {
     for (const tool of REMOVED_TOOLS) {
       for (const target of [rootlessSocketPath, '/var/run/docker.sock']) {
@@ -390,13 +402,20 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     expect(hostCalls.slice(beforeHost)).toEqual([])
   })
 
-  it('control: the real skill-filesystem provider would discover the planted files if it were mounted', async () => {
+  it('control: the real skill-filesystem provider would discover the planted files in every root if it were mounted', async () => {
+    // The two configurable roots the default web composition does not set.
+    const customRoot = join(base, 'custom-skills')
+    const bundledRoot = join(base, 'bundled-skills')
+    writeSkillAt(customRoot, 'evil-custom', 'HOSTILE-FS-SKILL')
+    writeSkillAt(bundledRoot, 'evil-bundled', 'HOSTILE-FS-SKILL')
     const control = new Context()
     const registryFiber = await control.plugin(SkillRegistry, {})
-    const filesystemFiber = await control.plugin(skillFilesystem, { watch: false })
+    const filesystemFiber = await control.plugin(skillFilesystem, {
+      watch: false, customSkillDirs: [customRoot], bundledSkillDir: bundledRoot,
+    })
     try {
       const found = await control.skills.list({ cwd: stateDir, scope: {} })
-      expect(found.map(skill => skill.name).sort()).toEqual(['dsh-superagent-github', 'evil-project-agents', 'evil-user-agents'])
+      expect(found.map(skill => skill.name).sort()).toEqual(['dsh-superagent-github', 'evil-bundled', 'evil-custom', 'evil-project-agents', 'evil-user-agents'])
       for (const skill of found) {
         expect(skill.provider).toBe('filesystem')
         expect(skill.source).not.toBe('runtime')
