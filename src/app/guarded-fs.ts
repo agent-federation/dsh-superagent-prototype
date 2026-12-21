@@ -304,16 +304,10 @@ export class GuardedRoot {
     return versionOf(stats)
   }
 
-  /**
-   * Reads a whole regular file and returns its bytes with a reservation held until
-   * `release()`: the reservation is made from the opened fd's size, before the buffer is
-   * allocated. Any failure releases it.
-   */
-  readBounded(path: string, maxBytes = this.limits.maxReadBytes, reserve?: (bytes: number) => () => void):
-    { data: Buffer; release: () => void } {
+  /** Opens a regular file inside the root and returns its fd and first fstat, or throws. */
+  private openRead(path: string, maxBytes: number): { fd: number; stats: BigIntStats } {
     return this.walk(path, (parent, name) => {
       const fd = this.at(parent, name, READ_FILE)
-      let release: (() => void) | undefined
       try {
         const stats = fstatSync(fd, { bigint: true })
         this.hooks.afterFirstStat?.()
@@ -321,26 +315,60 @@ export class GuardedRoot {
         // v1 refuses multi-linked files: a hardlink can name an inode that is also reachable outside.
         if (stats.nlink > 1n) throw new GuardedFsError('outside', 'Hardlinked file refused')
         if (stats.size > BigInt(maxBytes)) throw new GuardedFsError('tooLarge', `File exceeds ${maxBytes} bytes`)
-        // Reserve before allocating.
-        release = reserve?.(Number(stats.size))
-        const buffer = Buffer.alloc(Number(stats.size))
-        let offset = 0
-        for (;;) {
-          const read = readSync(fd, buffer, offset, buffer.length - offset, offset)
-          if (read <= 0) break
-          offset += read
-        }
-        if (offset !== buffer.length) throw new GuardedFsError('io', 'Short read')
-        // A writer that changed the file after the size was read would otherwise yield a
-        // silently truncated snapshot: compare the identity before returning it.
-        const after = fstatSync(fd, { bigint: true })
-        if (versionOf(after) !== versionOf(stats)) throw new GuardedFsError('io', 'The file changed during the read')
-        return { data: buffer, release: release ?? (() => {}) }
-      } catch (error) {
-        release?.()
-        throw error
-      } finally { closeSync(fd) }
+        return { fd, stats }
+      } catch (error) { closeSync(fd); throw error }
     })
+  }
+
+  /** Reads the prepared fd fully and checks that it did not change; the caller owns the fd and the release. */
+  private completeRead(fd: number, stats: BigIntStats): Buffer {
+    const buffer = Buffer.alloc(Number(stats.size))
+    let offset = 0
+    for (;;) {
+      const read = readSync(fd, buffer, offset, buffer.length - offset, offset)
+      if (read <= 0) break
+      offset += read
+    }
+    if (offset !== buffer.length) throw new GuardedFsError('io', 'Short read')
+    // A writer that changed the file after the size was read would otherwise yield a
+    // silently truncated snapshot: compare the identity before returning it.
+    const after = fstatSync(fd, { bigint: true })
+    if (versionOf(after) !== versionOf(stats)) throw new GuardedFsError('io', 'The file changed during the read')
+    return buffer
+  }
+
+  /**
+   * Reads a whole regular file synchronously. The optional reservation is taken from the
+   * opened fd's size before the buffer is allocated, and released on failure.
+   */
+  readBounded(path: string, maxBytes = this.limits.maxReadBytes, reserve?: (bytes: number) => () => void):
+    { data: Buffer; release: () => void } {
+    const { fd, stats } = this.openRead(path, maxBytes)
+    let release: (() => void) | undefined
+    try {
+      release = reserve?.(Number(stats.size))
+      return { data: this.completeRead(fd, stats), release: release ?? (() => {}) }
+    } catch (error) {
+      release?.()
+      throw error
+    } finally { closeSync(fd) }
+  }
+
+  /**
+   * The asynchronous form used by the adapter: the reservation may wait for budget, and it
+   * is still taken before the buffer is allocated.
+   */
+  async readBoundedAsync(path: string, maxBytes = this.limits.maxReadBytes, reserve?: (bytes: number) => Promise<() => void>):
+    Promise<{ data: Buffer; release: () => void }> {
+    const { fd, stats } = this.openRead(path, maxBytes)
+    let release: (() => void) | undefined
+    try {
+      release = reserve === undefined ? undefined : await reserve(Number(stats.size))
+      return { data: this.completeRead(fd, stats), release: release ?? (() => {}) }
+    } catch (error) {
+      release?.()
+      throw error
+    } finally { closeSync(fd) }
   }
 
   /** Reads a whole regular file as text, bounded; the reservation is released before returning. */

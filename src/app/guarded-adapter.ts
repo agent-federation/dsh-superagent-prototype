@@ -47,18 +47,32 @@ export function assertAdapterFor(fs: unknown, expected: GuardedAdapterIdentity):
   }
 }
 
-/** Aggregate bound on memory held by buffered reads; a reservation is taken before allocation. */
+/** Aggregate bound on memory and concurrency of buffered reads; reservations wait, they do not fail. */
 export class BufferBudget {
   private used = 0
-  constructor(readonly maxBytes: number) {}
-  /** Reserves `bytes` or refuses; the returned function releases exactly once. */
-  reserve(bytes: number): () => void {
-    if (this.used + bytes > this.maxBytes) throw new FsError(`Buffered reads would exceed ${this.maxBytes} bytes`, 'FS_TOO_LARGE')
+  private active = 0
+  private readonly waiters: (() => void)[] = []
+  constructor(readonly maxBytes: number, readonly maxConcurrent: number) {}
+  /**
+   * Reserves `bytes` once both the byte budget and the concurrency slot are free. The
+   * returned function releases exactly once and wakes the next waiter.
+   */
+  async reserve(bytes: number): Promise<() => void> {
+    while (this.active >= this.maxConcurrent || this.used + bytes > this.maxBytes)
+      await new Promise<void>(resolveWait => this.waiters.push(resolveWait))
+    this.active += 1
     this.used += bytes
     let released = false
-    return () => { if (released) return; released = true; this.used -= bytes }
+    return () => {
+      if (released) return
+      released = true
+      this.active -= 1
+      this.used -= bytes
+      this.waiters.shift()?.()
+    }
   }
   get inUse(): number { return this.used }
+  get inFlight(): number { return this.active }
 }
 
 /** Maps the containment refusals to the closed DSH error-code list. */
@@ -82,18 +96,24 @@ export interface GuardedAdapterOptions {
   identity: GuardedAdapterIdentity
   /** Aggregate buffered-read budget; defaults to 16 MiB. */
   maxBufferedReadBytes?: number
+  /** Concurrent buffered reads; defaults to 4. */
+  maxConcurrentBufferedReads?: number
 }
 
 /** DSH filesystem backed by one Assignment's guarded root. */
 export class GuardedFileSystem extends FileSystem {
-  readonly [GUARDED_FS] = true
+  declare readonly [GUARDED_FS]: true
   private readonly budget: BufferBudget
+  private readonly boundIdentity: GuardedAdapterIdentity
   constructor(ctx: Context, private readonly options: GuardedAdapterOptions) {
     super(ctx)
-    this.budget = new BufferBudget(options.maxBufferedReadBytes ?? 16 * 1024 * 1024)
+    this.budget = new BufferBudget(options.maxBufferedReadBytes ?? 16 * 1024 * 1024, options.maxConcurrentBufferedReads ?? 4)
+    // A frozen copy: a caller cannot mutate the identity the host check reads later.
+    this.boundIdentity = Object.freeze({ ...options.identity })
+    Object.defineProperty(this, GUARDED_FS, { value: true, writable: false, enumerable: false, configurable: false })
   }
-  /** The Assignment and Worker Session this adapter is bound to. */
-  get identity(): GuardedAdapterIdentity { return this.options.identity }
+  /** The immutable Assignment and Worker Session identity this adapter is bound to. */
+  get identity(): GuardedAdapterIdentity { return this.boundIdentity }
 
   /** The in-root path of a target this adapter produced. */
   private relativeOf(target: FsTarget): string {
@@ -122,14 +142,18 @@ export class GuardedFileSystem extends FileSystem {
     if (options?.cwd !== undefined && resolve(options.cwd) !== resolve(this.options.root.root))
       throw new FsError('The working directory is outside the guarded root', 'FS_PERMISSION_DENIED')
     const parts = this.guardedSync(() => this.options.root.parts(path))
-    // Refuse a symlink anywhere on the existing prefix, including the final component.
-    const existing = this.guardedSync(() => this.options.root.lstat(parts.join('/')))
-    if (existing?.isSymbolicLink()) throw new FsError('Symbolic links are not followed', 'FS_PERMISSION_DENIED')
     const normalized = parts.join('/')
+    // The root itself is already verified at open; only an existing prefix can hold a symlink.
+    if (normalized !== '') {
+      const existing = this.guardedSync(() => this.options.root.lstat(normalized))
+      if (existing?.isSymbolicLink()) throw new FsError('Symbolic links are not followed', 'FS_PERMISSION_DENIED')
+    }
     const displayPath = normalized === '' ? this.options.root.root : `${this.options.root.root}${sep}${normalized}`
     return { targetKey: FsTargetKey(`guarded:${this.options.identity.anchorId}:${normalized}`), displayPath }
   }
 
+  // `processPath`, `fileUrl` and `contains` are pure derivations the abstract contract
+  // requires; they read no file and add no authority.
   processPath(target: FsTarget): string { return target.displayPath }
 
   fileUrl(target: FsTarget): string { return pathToFileURL(target.displayPath).href }
@@ -149,28 +173,26 @@ export class GuardedFileSystem extends FileSystem {
     })
   }
 
-  async lstat(path: string, options?: { cwd?: string }, signal?: AbortSignal): Promise<FsPathInfo | undefined> {
-    void signal
-    if (options?.cwd !== undefined && resolve(options.cwd) !== resolve(this.options.root.root))
-      throw new FsError('The working directory is outside the guarded root', 'FS_PERMISSION_DENIED')
-    return this.guardedSync(() => {
-      const stats = this.options.root.lstat(path)
-      if (stats === undefined) return undefined
-      const type = stats.isFile() ? 'file' as const : stats.isDirectory() ? 'directory' as const : stats.isSymbolicLink() ? 'symlink' as const : 'other' as const
-      return { version: FsVersion(versionOf(stats)), type, ...stats.isFile() ? { size: Number(stats.size) } : {} }
-    })
-  }
+  async lstat(..._args: unknown[]): Promise<FsPathInfo | undefined> { return this.unsupported('lstat') }
 
   async readText(target: FsTarget, signal?: AbortSignal): Promise<string> {
     void signal
-    return this.guardedSync(() => this.options.root.readText(this.relativeOf(target), bytes => this.budget.reserve(bytes)))
+    return this.guarded(async () => {
+      const { data, release } = await this.options.root.readBoundedAsync(this.relativeOf(target), undefined,
+        bytes => this.budget.reserve(bytes))
+      try { return data.toString('utf8') } finally { release() }
+    })
   }
 
   async streamText(target: FsTarget, signal?: AbortSignal): Promise<AsyncIterable<string>> {
     void signal
-    const { data, release } = this.guardedSync(() =>
-      this.options.root.readBounded(this.relativeOf(target), undefined, bytes => this.budget.reserve(bytes)))
+    const relative = this.relativeOf(target)
+    const root = this.options.root
+    const budget = this.budget
+    // The read and its reservation happen on the first consumption: an iterable that is
+    // never iterated holds no budget. The whole file is validated before the first yield.
     return (async function* () {
+      const { data, release } = await root.readBoundedAsync(relative, undefined, bytes => budget.reserve(bytes))
       try {
         const text = data.toString('utf8')
         for (let offset = 0; offset < text.length; offset += 64 * 1024) yield text.slice(offset, offset + 64 * 1024)
@@ -178,10 +200,7 @@ export class GuardedFileSystem extends FileSystem {
     })()
   }
 
-  async readBytes(target: FsTarget, signal: AbortSignal | undefined, maxBytes: number): Promise<Uint8Array> {
-    void signal
-    return this.guardedSync(() => this.options.root.readBytes(this.relativeOf(target), maxBytes))
-  }
+  async readBytes(..._args: unknown[]): Promise<Uint8Array> { return this.unsupported('readBytes') }
 
   async readByteRange(..._args: unknown[]): Promise<Uint8Array> { return this.unsupported('readByteRange') }
 

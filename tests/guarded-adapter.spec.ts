@@ -59,16 +59,22 @@ describe('guarded DSH adapter', () => {
     await expect(adapter.writeText(target, 'N4', { kind: 'createIfAbsent' })).rejects.toMatchObject({ code: 'FS_ALREADY_EXISTS' })
   })
 
-  it('reports a symlink through lstat and refuses to resolve it', async () => {
+  it('refuses to resolve a symlink, and refuses lstat as outside the v1 surface', async () => {
     symlinkSync('/etc', join(root, 'link'))
-    expect(await adapter.lstat('link')).toMatchObject({ type: 'symlink' })
     await expect(adapter.resolve('link/passwd')).rejects.toThrow()
+    await expect(adapter.lstat('link')).rejects.toMatchObject({ code: 'FS_IO_ERROR' })
+  })
+
+  it('resolves the Assignment root through "." and "./."', async () => {
+    expect((await adapter.resolve('.')).displayPath).toBe(root)
+    expect((await adapter.resolve('./.')).displayPath).toBe(root)
   })
 
   it('refuses the methods outside the v1 surface', async () => {
     const target = await adapter.resolve('a.txt')
     const signal = new AbortController().signal
     await expect(adapter.readByteRange(target, { offset: 0, length: 1 })).rejects.toMatchObject({ code: 'FS_IO_ERROR' })
+    await expect(adapter.readBytes(target, signal, 10)).rejects.toMatchObject({ code: 'FS_IO_ERROR' })
     await expect(adapter.listDir(target)).rejects.toMatchObject({ code: 'FS_IO_ERROR' })
     await expect(adapter.patchText(target, [])).rejects.toMatchObject({ code: 'FS_IO_ERROR' })
     await expect(adapter.deleteFile(target)).rejects.toMatchObject({ code: 'FS_IO_ERROR' })
@@ -76,15 +82,47 @@ describe('guarded DSH adapter', () => {
     await expect(adapter.watch(target, () => {}, signal)).rejects.toMatchObject({ code: 'FS_IO_ERROR' })
   })
 
-  it('bounds aggregate buffered reads across streams', async () => {
+  it('waits for the byte budget instead of failing, and releases after a consumed stream', async () => {
     writeFileSync(join(root, 'eight.txt'), '12345678')
-    const bounded = new GuardedFileSystem(new Context(), { root: guarded, identity, maxBufferedReadBytes: 10 })
+    const bounded = new GuardedFileSystem(new Context(), { root: guarded, identity, maxBufferedReadBytes: 10, maxConcurrentBufferedReads: 4 })
     const first = await bounded.streamText(await bounded.resolve('eight.txt'))
-    const secondTarget = await bounded.resolve('eight.txt')
-    await expect(bounded.streamText(secondTarget)).rejects.toMatchObject({ code: 'FS_TOO_LARGE' })
-    for await (const _chunk of first) { /* consume and release */ }
-    const second = await bounded.streamText(secondTarget)
-    for await (const _chunk of second) { /* works after release */ }
+    const iterator = first[Symbol.asyncIterator]()
+    expect((await iterator.next()).done).toBe(false)
+    const second = await bounded.streamText(await bounded.resolve('eight.txt'))
+    let secondDone = false
+    const secondRun = (async () => { for await (const _chunk of second) { /* drain */ } secondDone = true })()
+    await new Promise(resolveWait => setTimeout(resolveWait, 25))
+    expect(secondDone).toBe(false)
+    while (!(await iterator.next()).done) { /* drain the first and release */ }
+    await secondRun
+    expect(secondDone).toBe(true)
+  })
+
+  it('caps concurrent buffered reads even with a large byte budget', async () => {
+    writeFileSync(join(root, 'eight.txt'), '12345678')
+    const bounded = new GuardedFileSystem(new Context(), { root: guarded, identity, maxBufferedReadBytes: 1_000, maxConcurrentBufferedReads: 1 })
+    const first = await bounded.streamText(await bounded.resolve('eight.txt'))
+    const iterator = first[Symbol.asyncIterator]()
+    await iterator.next()
+    const second = await bounded.streamText(await bounded.resolve('eight.txt'))
+    let secondDone = false
+    const secondRun = (async () => { for await (const _chunk of second) { /* drain */ } secondDone = true })()
+    await new Promise(resolveWait => setTimeout(resolveWait, 25))
+    expect(secondDone).toBe(false)
+    while (!(await iterator.next()).done) { /* drain */ }
+    await secondRun
+    expect(secondDone).toBe(true)
+  })
+
+  it('binds an immutable identity and a non-writable brand', () => {
+    const supplied = { ...identity }
+    const bound = new GuardedFileSystem(new Context(), { root: guarded, identity: supplied })
+    supplied.ticketId = 'mutated'
+    expect(bound.identity.ticketId).toBe('ticket-1')
+    expect(Object.isFrozen(bound.identity)).toBe(true)
+    expect(() => { (bound.identity as { ticketId: string }).ticketId = 'x' }).toThrow()
+    expect(Object.getOwnPropertyDescriptor(bound, GUARDED_FS)).toMatchObject({ value: true, writable: false, configurable: false })
+    expect(() => { (bound as unknown as Record<symbol, unknown>)[GUARDED_FS] = false }).toThrow()
   })
 
   it('checks all five identity fields and the brand', () => {
