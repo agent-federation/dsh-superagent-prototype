@@ -8,7 +8,7 @@ import type {} from '@deepseek-ai/dsh-session-persistence'
 import { dirname, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
-import { MAX_SUBAGENT_DEPTH, capabilityDenial, capabilityRoots } from './capabilities.ts'
+import { MAX_SUBAGENT_DEPTH, WORKER_FILE_TOOLS, capabilityDenial, capabilityRoots } from './capabilities.ts'
 import { CapabilityDenials } from './capability-denials.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -47,6 +47,34 @@ export interface SessionsHost {
  */
 interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true }
 
+/** The header fields the lineage proof reads; a persisted snapshot may lack some of them. */
+interface LineageHeader {
+  parentSession?: SessionId
+  origin?: 'subagent' | 'side' | 'rewind'
+  isSeeded?: boolean
+  delegationDepth?: number
+  agentPreset?: string
+}
+/** What a subagent's parent chain proves. */
+type Lineage = { kind: 'worker'; ticketId: string; depth: number } | { kind: 'independent' }
+  | { kind: 'unresolved'; reason: string } | { kind: 'depth-exceeded' }
+/** How far the lineage walk goes before it fails closed. */
+const MAX_LINEAGE_DEPTH = 64
+
+/**
+ * Whether a header is a positively proven ordinary root: no parent, no derived origin, no
+ * fork prefix, no delegation, and not a dsh-superagent preset. An incomplete header is
+ * unresolved, never independent.
+ */
+function rootOutcome(header: LineageHeader): Lineage {
+  if (header.origin !== undefined) return { kind: 'unresolved', reason: `origin ${header.origin} without a parent` }
+  if (header.isSeeded !== false) return { kind: 'unresolved', reason: 'fork-inherited prefix or unknown header' }
+  if ((header.delegationDepth ?? 0) !== 0) return { kind: 'unresolved', reason: 'delegation depth' }
+  if (header.agentPreset === WORKER_PRESET || header.agentPreset === ROUTER_PRESET)
+    return { kind: 'unresolved', reason: 'dsh-superagent preset' }
+  return { kind: 'independent' }
+}
+
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
 declare module '@deepseek-ai/cordis' {
@@ -61,7 +89,7 @@ declare module '@deepseek-ai/cordis' {
  * changes the profile, schedules work or starts goals outside the worker slots, the pause and a person's hold, starts or
  * messages other Sessions, or edits documents.
  */
-const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
+const WORK_TOOLS = ['bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
@@ -327,6 +355,14 @@ export class Sessions {
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
       if (!execution) return undefined
       if (!rootsResolved) { roots = capabilityRoots(current); rootsResolved = roots !== undefined }
+      // A local registration is not masked by restrict(): this refusal is the last line for the
+      // six file tools, so a shadow registration cannot hand them back.
+      if ((WORKER_FILE_TOOLS as readonly string[]).includes(execution.name)) {
+        const message = `Capability denied: ${execution.name} is not available to this Worker`
+        try { this.denials.record(ticketId, execution.name, 'toolDenied') }
+        catch (error) { this.ctx.logger.warn('dsh-superagent could not record a capability denial: %s', String(error)) }
+        return message
+      }
       const denial = capabilityDenial(execution.name, execution.arguments, { ticketId, depth, roots })
       if (!denial) return undefined
       // Observation only: a failed counter write never changes the guard's refusal.
@@ -342,48 +378,55 @@ export class Sessions {
    * it is.
    */
   private async limitSubagent(agent: Agent): Promise<void> {
-    if (agent.session.header.parentSession === undefined) return
     const lineage = await this.lineage(agent)
-    if (lineage === 'other') return
-    // A cold parent chain may be unresolvable: the child inherits its parent's working
-    // directory, so a Ticket workspace there still identifies the Ticket. Without one,
-    // leave the agent as it is rather than restricting an unrelated Session's subagent.
-    const ticketId = lineage === 'unresolved' ? this.ticketAt(agent.session.header.cwd) : lineage.ticketId
-    if (ticketId === undefined) return
-    if (!this.host.store.tickets.get(ticketId)) {
-      this.bindings.set(agent, { disposers: [agent.ctx.tools.restrict({ allow: [] }),
-        agent.ctx.tools.guard(() => 'Capability denied: this subagent\'s Worker lineage could not be resolved')], subagent: true })
+    if (lineage.kind === 'independent') return
+    if (lineage.kind === 'worker') {
+      this.bindings.set(agent, { disposers: this.workOnly(agent, lineage.ticketId, lineage.depth), subagent: true })
       return
     }
-    // A chain recovered from the directory cannot be counted: keep the tools, refuse deeper subagents.
-    const depth = lineage === 'unresolved' ? MAX_SUBAGENT_DEPTH : lineage.depth
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, depth), subagent: true })
+    // Unresolved or depth-exceeded never leaves the Agent unrestricted. A Ticket workspace in
+    // cwd is only a locator that keeps the tools usable under a capped guard; nothing there
+    // proves independence.
+    const ticketId = this.ticketAt(agent.session.header.cwd)
+    if (ticketId !== undefined && this.host.store.tickets.get(ticketId)) {
+      this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, MAX_SUBAGENT_DEPTH), subagent: true })
+      return
+    }
+    this.bindings.set(agent, { disposers: [
+      agent.ctx.tools.restrict({ allow: [] }),
+      agent.ctx.tools.guard(() => `Capability denied: this subagent's Worker lineage could not be proven (${lineage.kind})`)],
+    subagent: true })
   }
   /**
-   * Where a subagent's parent chain leads: the Worker Ticket with the number of hops,
-   * another Session tree, or an unresolved chain when a parent Session is neither loaded
-   * nor readable from persistence.
+   * What a subagent's parent chain proves: a Worker Ticket with the hop count, a positively
+   * proven independent root, an unresolved chain, or an exceeded walk bound.
    */
-  private async lineage(agent: Agent): Promise<{ ticketId: string; depth: number } | 'other' | 'unresolved'> {
+  private async lineage(agent: Agent): Promise<Lineage> {
+    if (agent.id === this.host.masterId) return { kind: 'independent' }
     let parent = agent.session.header.parentSession
-    let depth = 0
-    while (parent !== undefined && depth < 64) {
-      if (parent === this.host.masterId) return 'other'
+    let depth = 1
+    if (parent === undefined) return rootOutcome(agent.session.header)
+    let last: LineageHeader | undefined
+    while (parent !== undefined) {
+      if (parent === this.host.masterId) return { kind: 'independent' }
       const ticketId = ticketOfSession(parent)
-      if (ticketId !== undefined) return { ticketId, depth: depth + 1 }
+      if (ticketId !== undefined) return { kind: 'worker', ticketId, depth }
+      if (depth >= MAX_LINEAGE_DEPTH) return { kind: 'depth-exceeded' }
       const loaded = this.ctx.agents.get(parent)
-      if (loaded) { parent = loaded.session.header.parentSession; depth++; continue }
+      if (loaded) { last = loaded.session.header; parent = loaded.session.header.parentSession; depth++; continue }
       const persistence = this.ctx.get('sessionPersistence') as
-        { stat?: (id: SessionId) => Promise<{ header?: { parentSession?: string } } | undefined> } | undefined
-      if (typeof persistence?.stat !== 'function') return 'unresolved'
-      try {
-        const snapshot = await persistence.stat(parent as SessionId)
-        if (!snapshot) return 'unresolved'
-        parent = snapshot.header?.parentSession as SessionId | undefined
-      } catch { return 'unresolved' }
+        { stat?: (id: SessionId) => Promise<{ header?: LineageHeader } | undefined> } | undefined
+      if (typeof persistence?.stat !== 'function') return { kind: 'unresolved', reason: 'no persistence' }
+      let snapshot: { header?: LineageHeader } | undefined
+      try { snapshot = await persistence.stat(parent as SessionId) } catch { return { kind: 'unresolved', reason: 'persistence error' } }
+      if (!snapshot?.header) return { kind: 'unresolved', reason: 'no header' }
+      last = snapshot.header
+      // A present parentSession is followed whatever the origin says: historical ordinary
+      // forks may retain it without one.
+      parent = snapshot.header.parentSession as SessionId | undefined
       depth++
     }
-    return parent === undefined ? 'other' : 'unresolved'
+    return last === undefined ? { kind: 'unresolved', reason: 'no header' } : rootOutcome(last)
   }
   /** The open Ticket whose workspace contains `cwd`, when one does. */
   private ticketAt(cwd: string | undefined): string | undefined {

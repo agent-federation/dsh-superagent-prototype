@@ -34,6 +34,7 @@ import { overview } from '../src/app/views/overview.ts'
 import { preview, readable } from '../src/app/views/text.ts'
 import { decisionList, search, threadDetail, threadList } from '../src/app/views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
+import { ROUTER_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
 
 let runtime: Runtime
 const viewsOf = (value: Runtime) => ({ store: value.store, sources: value.sources, links: value.links() })
@@ -47,6 +48,8 @@ let sections: Map<string, Section>
 type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
 let guards: Map<string, Guard>
 let restricts: Map<string, unknown[]>
+/** Headers a cold Session would read from persistence, by Session id. */
+let persistedHeaders: Map<string, unknown>
 type HttpHandler = (req: unknown, res: unknown) => Promise<void>
 let http: HttpHandler
 async function api(method: string, path: string): Promise<{ status: number; body: unknown }> {
@@ -64,6 +67,17 @@ const runTool = async (sessionId: string, name: string, args: unknown) => {
   expect(JSON.parse(JSON.stringify(output))).toStrictEqual(output)
   await runtime.idle()
   return output as Record<string, unknown>
+}
+/**
+ * A production-shaped dispatch for tests: catalog visibility, then every guard, then execute.
+ * It is not DSH's own dispatcher, but it runs the same three decisions in the same order.
+ */
+const dispatch = async (sessionId: string, name: string, args: unknown) => {
+  const tool = tools.get(sessionId)?.get(name)
+  if (!tool) throw new Error(`UNKNOWN_TOOL: ${name}`)
+  const denial = guards.get(sessionId)?.({ name, arguments: args })
+  if (denial) throw new Error(denial)
+  return tool.execute(args, { signal: new AbortController().signal })
 }
 function subscribe(ticketId: string, ref: { source: string; id: string }): void {
   const key = threadKey(ref)
@@ -159,6 +173,7 @@ beforeEach(async () => {
   sections = new Map()
   guards = new Map()
   restricts = new Map()
+  persistedHeaders = new Map()
   deliveries = vi.fn()
   controller = {
     create: vi.fn(async ({ sessionId, agentPreset }) => {
@@ -196,7 +211,8 @@ beforeEach(async () => {
         deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
         agents.get(sessionId)!.status = 'running'
       })
-      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
+      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset, isSeeded: false }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
+      persistedHeaders.set(sessionId, (agents.get(sessionId) as unknown as { session: { header: unknown } }).session.header)
       bindScopeParent(agents.get(sessionId)!, preset)
     }),
     selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }), rename: vi.fn(async () => {}),
@@ -204,7 +220,7 @@ beforeEach(async () => {
     events: vi.fn(() => Promise.resolve({ records: [] })),
   }
   jobs = jobRegistry()
-  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, modelController: { catalog: vi.fn(async () => ({ default: { provider: 'p', model: 'm' }, groups: [], failures: [] })) }, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, getOrigin: () => 'http://127.0.0.1:3082', register: (route: { path: string; handler: HttpHandler }) => { if (route.path === '/orchestrator') http = route.handler; return () => {} } }, jobs: jobs.service }
+  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, modelController: { catalog: vi.fn(async () => ({ default: { provider: 'p', model: 'm' }, groups: [], failures: [] })) }, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })), stat: vi.fn(async (id: string) => persistedHeaders.has(id) ? { header: persistedHeaders.get(id) } : undefined) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, getOrigin: () => 'http://127.0.0.1:3082', register: (route: { path: string; handler: HttpHandler }) => { if (route.path === '/orchestrator') http = route.handler; return () => {} } }, jobs: jobs.service }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite'))
@@ -1576,7 +1592,7 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }])
   // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
   // the worker slots, reach other Sessions or edit documents, whenever they were registered.
-  expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
+  expect(restricts.get(sessionId)).toEqual([{ allow: ['bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
 })
 
 it('bounds a worker\'s in-process tools to its own Ticket, and its subagents too', async () => {
@@ -1584,10 +1600,10 @@ it('bounds a worker\'s in-process tools to its own Ticket, and its subagents too
   const guard = guards.get(sessionId)!
   const ticketDir = ticket.execution!.directory
   const call = (name: string, args: unknown) => guard({ name, arguments: args })
-  expect(call('read', { file_path: join(ticketDir, 'AGENTS.md') })).toBeUndefined()
-  expect(call('read', { file_path: join(directory, 'management-token') })).toMatch(/outside this Ticket/)
-  expect(call('read', { file_path: '/proc/self/environ' })).toMatch(/outside this Ticket/)
-  expect(call('read', { file_path: join(ticketDir, '..', '..', 'orchestrator.sqlite') })).toMatch(/outside this Ticket/)
+  // O3 removes the file tools from the Worker surface; the guard refuses them by name even
+  // if a local registration would shadow the inherited allowlist.
+  for (const path of [join(ticketDir, 'AGENTS.md'), join(directory, 'management-token'), '/proc/self/environ'])
+    expect(call('read', { file_path: path })).toMatch(/not available to this Worker/)
   expect(call('mystery', {})).toMatch(/Capability denied/)
   expect(call('send_message', {})).toMatch(/Capability denied/)
   expect(call('web_fetch', { url: 'http://127.0.0.1:3082/' })).toMatch(/Capability denied/)
@@ -1602,7 +1618,7 @@ it('bounds a worker\'s in-process tools to its own Ticket, and its subagents too
   const child = agents.get('child-1')! as unknown as { session: { header: { parentSession?: string } } }
   child.session.header = { parentSession: sessionId }
   await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
-  expect(guards.get('child-1')!({ name: 'read', arguments: { file_path: join(directory, 'management-token') } })).toMatch(/outside this Ticket/)
+  expect(guards.get('child-1')!({ name: 'read', arguments: { file_path: join(directory, 'management-token') } })).toMatch(/not available to this Worker/)
 })
 
 it('observes refused Worker tool calls per Ticket and tool, never the denied path, without changing the guard result', async () => {
@@ -1610,14 +1626,14 @@ it('observes refused Worker tool calls per Ticket and tool, never the denied pat
   const guard = guards.get(sessionId)!
   const secret = join(directory, 'management-token')
   const denied = (name: string, args: unknown) => guard({ name, arguments: args })
-  expect(denied('read', { file_path: secret })).toMatch(/outside this Ticket/)
-  expect(denied('read', { file_path: secret })).toMatch(/outside this Ticket/)
+  expect(denied('read', { file_path: secret })).toMatch(/not available to this Worker/)
+  expect(denied('read', { file_path: secret })).toMatch(/not available to this Worker/)
   expect(denied('web_search', { query: 'ticket content' })).toMatch(/Capability denied/)
   // An allowed call is not counted and keeps its result.
-  expect(denied('read', { file_path: join(ticket.execution!.directory, 'AGENTS.md') })).toBeUndefined()
+  expect(denied('orchestrator_report', { state: 'ready', summary: 'done' })).toBeUndefined()
   expect(ticketDetail(viewsOf(runtime), ticket.id)!.capabilityDenied).toMatchObject({ ticketId: ticket.id, total: 3,
     tools: expect.arrayContaining([
-      expect.objectContaining({ tool: 'read', count: 2, reasons: { outsideTicket: 2 } }),
+      expect.objectContaining({ tool: 'read', count: 2, reasons: { toolDenied: 2 } }),
       expect.objectContaining({ tool: 'web_search', count: 1, reasons: { toolNotAllowed: 1 } }),
     ]) })
   const state = (await api('GET', 'state')).body as { capabilityDenied: { total: number; tools: { tool: string; count: number }[] } }
@@ -1644,7 +1660,7 @@ it('fails closed for a subagent whose parent chain cannot be resolved', async ()
   grandchild.session.header = { parentSession: 'child-missing', cwd: ticket.execution!.directory }
   await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: grandchild } as never)
   const guard = guards.get('grandchild-1')!
-  expect(guard({ name: 'read', arguments: { file_path: join(directory, 'management-token') } })).toMatch(/outside this Ticket/)
+  expect(guard({ name: 'read', arguments: { file_path: join(directory, 'management-token') } })).toMatch(/not available to this Worker/)
   // The recovered depth refuses further subagents but keeps the Worker's ordinary tools.
   expect(guard({ name: 'subagent', arguments: {} })).toMatch(/depth limit/)
   expect(guard({ name: 'orchestrator_report', arguments: { state: 'ready', summary: 'done' } })).toBeUndefined()
@@ -1801,13 +1817,14 @@ it('gives a subagent of a worker only the worker\'s work tools, and none once th
   const child = agents.get('child-1')! as unknown as { session: { header: { parentSession?: string } } }
   child.session.header = { parentSession: sessionId }
   await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
-  expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
+  expect(restricts.get('child-1')).toEqual([{ allow: ['bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
   expect(guards.get('child-1')!()).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
   expect(guards.get('child-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
   // Another Session's subagent is left as it is.
   await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-2' })
   const other = agents.get('child-2')! as unknown as { session: { header: { parentSession?: string } } }
+  await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'someone-else' })
   other.session.header = { parentSession: 'someone-else' }
   await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: other } as never)
   expect(restricts.get('child-2')).toBeUndefined()
@@ -1823,7 +1840,7 @@ it('gives a subagent of a worker\'s subagent the same work tools and guard', asy
     agent.session.header = { parentSession: parent }
     await created.parallel('agent/created', { agent } as never)
   }
-  expect(restricts.get('grandchild-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
+  expect(restricts.get('grandchild-1')).toEqual([{ allow: ['bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
   runtime.engine.stopTicket(ticket.id)
   expect(guards.get('grandchild-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
 })
@@ -1877,4 +1894,72 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   await runtime.settings.save('policy', { ...saved.policy, rules: rules.map(rule => ({ ...rule, enabled: false })) }, runtime.store.blockRevision('policy'), 'panel')
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
+})
+
+describe('Worker file-tool removal (O3)', () => {
+  const FILE_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep'] as const
+  /** Creates a Session and gives it a header, as a resumed or spawned child would have. */
+  const spawn = async (sessionId: string, header: Record<string, unknown>): Promise<void> => {
+    await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId })
+    const agent = agents.get(sessionId)! as unknown as { session: { header: Record<string, unknown> } }
+    agent.session.header = header
+    await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent } as never)
+  }
+
+  it('removes the six file tools from the Worker surface and refuses them by name, even against a local shadow', async () => {
+    const { sessionId } = await acceptedTicket()
+    const catalog = tools.get(sessionId)!
+    for (const name of FILE_TOOLS) expect(catalog.has(name), name).toBe(false)
+    const guard = guards.get(sessionId)!
+    for (const name of FILE_TOOLS) expect(guard({ name, arguments: {} })).toMatch(/not available to this Worker/)
+    // restrict() does not mask local registrations, so the guard must refuse a shadow too.
+    catalog.set('read', { name: 'read', output: { render: () => [] }, execute: async () => 'host bytes' } as never)
+    await expect(dispatch(sessionId, 'read', {})).rejects.toThrow(/not available to this Worker/)
+    catalog.delete('read')
+    // The main Session keeps the host surface, and allowed Worker tools remain.
+    expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }])
+    expect(restricts.get(sessionId)).toEqual([{ allow: ['bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
+  })
+
+  it('keeps the refusal for direct, nested and cold subagents', async () => {
+    const { sessionId } = await acceptedTicket()
+    await spawn('child-1', { parentSession: sessionId })
+    await spawn('grandchild-1', { parentSession: 'child-1' })
+    for (const id of ['child-1', 'grandchild-1']) {
+      expect(tools.get(id)!.has('read')).toBe(false)
+      // Visibility may fail the call before the guard: both are a refusal, never execution.
+      await expect(dispatch(id, 'read', {})).rejects.toThrow(/not available to this Worker|UNKNOWN_TOOL/)
+    }
+    // A cold middle parent is recovered from persistence instead of being read as a root.
+    persistedHeaders.set('child-1', { parentSession: sessionId, isSeeded: false })
+    agents.delete('child-1')
+    await spawn('grandchild-2', { parentSession: 'child-1' })
+    expect(guards.get('grandchild-2')!({ name: 'read', arguments: {} })).toMatch(/not available to this Worker/)
+    // An incomplete persisted header is unresolved, and unresolved is fully denied.
+    persistedHeaders.set('ghost', {})
+    await spawn('orphan-1', { parentSession: 'ghost' })
+    expect(restricts.get('orphan-1')).toEqual([{ allow: [] }])
+  })
+
+  it('keeps the real Worker and router headers the lineage proof reads', async () => {
+    const { sessionId } = await acceptedTicket()
+    const worker = agents.get(sessionId)! as unknown as { session: { header: Record<string, unknown> } }
+    const main = agents.get(runtime.masterId)! as unknown as { session: { header: Record<string, unknown> } }
+    expect(worker.session.header).toMatchObject({ agentPreset: WORKER_PRESET, isSeeded: false })
+    expect(main.session.header).toMatchObject({ agentPreset: ROUTER_PRESET, isSeeded: false })
+  })
+
+  it('denies a chain that exceeds the lineage bound', async () => {
+    let parent = 'depth-root'
+    persistedHeaders.set('depth-root', { isSeeded: false })
+    for (let index = 0; index < 64; index++) {
+      const id = `depth-${index}`
+      await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: id })
+      const agent = agents.get(id)! as unknown as { session: { header: Record<string, unknown> } }
+      agent.session.header = { parentSession: parent, isSeeded: false }
+      parent = id
+    }
+    await spawn('depth-leaf', { parentSession: parent })
+    expect(restricts.get('depth-leaf')).toEqual([{ allow: [] }])
+  }, 30_000)
 })

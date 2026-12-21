@@ -53,6 +53,12 @@ export type CapabilityDenialReason =
 /** A structured capability refusal: the message the Worker sees and the reason class to observe. */
 export interface CapabilityDenial { message: string; reason: CapabilityDenialReason }
 
+/**
+ * File tools a Worker never gets (O3): they are removed from its surface until a guarded
+ * provisioning design exists. The refusal is recorded under `toolDenied`.
+ */
+export const WORKER_FILE_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep'] as const
+
 /** Tools that reach other Sessions or agents, which a v1 Worker does not need. */
 const DENIED_TOOLS = new Set(['send_message', 'list_agents', 'interrupt_agent'])
 
