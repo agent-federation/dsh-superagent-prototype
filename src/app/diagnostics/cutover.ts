@@ -11,7 +11,7 @@ import { SCHEMA_VERSION } from '../store.ts'
 /** Fixed cutover refusal codes; messages never contain private content. */
 export type CutoverCode =
   | 'invalid-input' | 'm1-unverified' | 'baseline-mismatch' | 'baseline-not-before-cutover'
-  | 'evidence-invalid' | 'interval-invalid' | 'baseline-capture-failed' | 'schema-mismatch' | 'baseline-limit'
+  | 'evidence-invalid' | 'interval-invalid' | 'baseline-capture-failed' | 'schema-mismatch' | 'baseline-limit' | 'sqlite-unsupported'
 
 /** Thrown when cutover evidence fails a required invariant; the code is a fixed non-sensitive reason. */
 export class CutoverError extends Error {
@@ -172,10 +172,10 @@ export interface BaselineCaptureOptions {
   expectedSchemaVersion?: number
   /** Global processed key/value byte budget; exceeding it fails closed with `baseline-limit`. */
   maxBytes?: number
-  /** Maximum single stored value length accepted before SQLite materializes it in JS. */
+  /** Maximum single stored value byte length accepted before SQLite materializes it in JS. */
   maxValueBytes?: number
-  /** Wall-clock budget for the whole inventory capture. */
-  timeoutMs?: number
+  /** Cooperative between-row deadline: checked after each row, never interrupts a single statement. */
+  betweenRowTimeoutMs?: number
 }
 
 function positiveLimit(value: number | undefined, fallback: number): number {
@@ -194,11 +194,12 @@ export function buildBaselineInventory(dbPath: string, options: BaselineCaptureO
   catch { throw new CutoverError('baseline-capture-failed') }
   const maxBytes = positiveLimit(options.maxBytes, DEFAULT_BASELINE_MAX_BYTES)
   const maxValueBytes = positiveLimit(options.maxValueBytes, DEFAULT_BASELINE_MAX_VALUE_BYTES)
-  const timeoutMs = positiveLimit(options.timeoutMs, DEFAULT_BASELINE_TIMEOUT_MS)
+  const betweenRowTimeoutMs = positiveLimit(options.betweenRowTimeoutMs, DEFAULT_BASELINE_TIMEOUT_MS)
   const startedAt = Date.now()
   let processedBytes = 0
   const account = (bytes: number): void => {
-    if (Date.now() - startedAt > timeoutMs) throw new CutoverError('baseline-limit')
+    /* Cooperative deadline: only checked after a row has been returned by sqlite3_step. */
+    if (Date.now() - startedAt > betweenRowTimeoutMs) throw new CutoverError('baseline-limit')
     processedBytes += bytes
     if (processedBytes > maxBytes) throw new CutoverError('baseline-limit')
   }
@@ -209,6 +210,12 @@ export function buildBaselineInventory(dbPath: string, options: BaselineCaptureO
     return String(row.value)
   }
   try {
+    /* octet_length() is required (SQLite >= 3.43.0) and returns byte length from the
+     * column metadata/OP_Column length optimization without materializing huge TEXT. */
+    let octetProbe: { bytes?: unknown } | undefined
+    try { octetProbe = db.prepare("SELECT octet_length(CAST(? AS TEXT)) AS bytes").get('é') as { bytes?: unknown } | undefined }
+    catch { octetProbe = undefined }
+    if (Number(octetProbe?.bytes) !== 2) throw new CutoverError('sqlite-unsupported')
     const schemaRow = db.prepare("SELECT value FROM kv WHERE key = 'schema'").get() as { value?: unknown } | undefined
     const schemaVersion = Number(schemaRow?.value)
     if (!Number.isFinite(schemaVersion)) throw new CutoverError('baseline-capture-failed')
@@ -217,14 +224,18 @@ export function buildBaselineInventory(dbPath: string, options: BaselineCaptureO
     const tables: TableInventory[] = []
     for (const name of TABLE_NAMES) {
       const query = name === 'trigger_thread'
-        ? `SELECT thread || ':' || id AS id, length(thread || '|' || id || '|' || at || '|' || human) AS len,
-             CASE WHEN length(thread || '|' || id || '|' || at || '|' || human) <= ? THEN thread || '|' || id || '|' || at || '|' || human ELSE NULL END AS value
+        ? `SELECT thread || ':' || id AS id,
+             (octet_length(CAST(thread AS TEXT)) + 1 + octet_length(CAST(id AS TEXT)) + 1
+              + octet_length(CAST(at AS TEXT)) + 1 + octet_length(CAST(human AS TEXT))) AS len,
+             CASE WHEN (octet_length(CAST(thread AS TEXT)) + 1 + octet_length(CAST(id AS TEXT)) + 1
+              + octet_length(CAST(at AS TEXT)) + 1 + octet_length(CAST(human AS TEXT))) <= ?
+              THEN thread || '|' || id || '|' || at || '|' || human ELSE NULL END AS value
              FROM trigger_thread ORDER BY thread, id`
         : name === 'thread'
-          ? 'SELECT key AS id, length(value) AS len, CASE WHEN length(value) <= ? THEN value ELSE NULL END AS value FROM thread ORDER BY key'
+          ? 'SELECT key AS id, octet_length(value) AS len, CASE WHEN octet_length(value) <= ? THEN value ELSE NULL END AS value FROM thread ORDER BY key'
           : name === 'effect'
-            ? "SELECT kind || ':' || key AS id, length(value) AS len, CASE WHEN length(value) <= ? THEN value ELSE NULL END AS value FROM effect ORDER BY kind, key"
-            : `SELECT id AS id, length(value) AS len, CASE WHEN length(value) <= ? THEN value ELSE NULL END AS value FROM ${name} ORDER BY id`
+            ? "SELECT kind || ':' || key AS id, octet_length(value) AS len, CASE WHEN octet_length(value) <= ? THEN value ELSE NULL END AS value FROM effect ORDER BY kind, key"
+            : `SELECT id AS id, octet_length(value) AS len, CASE WHEN octet_length(value) <= ? THEN value ELSE NULL END AS value FROM ${name} ORDER BY id`
       const hash = createHash('sha256')
       let rowCount = 0
       for (const row of db.prepare(query).iterate(maxValueBytes) as Iterable<{ id: unknown; value: unknown; len: unknown }>) {
@@ -248,7 +259,7 @@ export function buildBaselineInventory(dbPath: string, options: BaselineCaptureO
       currentKeys = 0
       currentHash = null
     }
-    const kvQuery = 'SELECT key, length(value) AS len, CASE WHEN length(value) <= ? THEN value ELSE NULL END AS value FROM kv ORDER BY key'
+    const kvQuery = 'SELECT key, octet_length(value) AS len, CASE WHEN octet_length(value) <= ? THEN value ELSE NULL END AS value FROM kv ORDER BY key'
     for (const row of db.prepare(kvQuery).iterate(maxValueBytes) as Iterable<{ key: unknown; len: unknown; value: unknown }>) {
       const key = String(row.key)
       const value = checkValue(row)

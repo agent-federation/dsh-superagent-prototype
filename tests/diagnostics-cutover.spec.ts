@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Store } from '../src/app/store.ts'
+import { DatabaseSync } from 'node:sqlite'
+import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
 import type { Ticket } from '../src/core/index.ts'
 import {
@@ -89,9 +90,116 @@ describe('baseline capture and cutover establishment', () => {
     const now = vi.spyOn(Date, 'now')
     try {
       now.mockReturnValueOnce(0).mockReturnValue(100_000)
-      expect(limitCode(() => buildBaselineInventory(dbPath, { instanceId: 'instance-1', stateDir: dir, timeoutMs: 1 }))).toBe('baseline-limit')
+      expect(limitCode(() => buildBaselineInventory(dbPath, { instanceId: 'instance-1', stateDir: dir, betweenRowTimeoutMs: 1 }))).toBe('baseline-limit')
     } finally { now.mockRestore() }
     expect(limitCode(() => buildBaselineInventory(dbPath, { instanceId: 'instance-1', stateDir: dir, maxBytes: 0 }))).toBe('invalid-input')
+  })
+
+  it('counts UTF-8 bytes rather than code points for value, global and composite-row limits', () => {
+    const limitCode = (run: () => unknown): string | undefined => {
+      try { run(); return undefined } catch (error) { expect(error).toBeInstanceOf(CutoverError); return (error as CutoverError).code }
+    }
+    const scratch = join(dir, 'multibyte')
+    mkdirSync(scratch)
+    const dbFile = join(scratch, 'orchestrator.sqlite')
+    const writer = new DatabaseSync(dbFile)
+    try {
+      writer.exec(`
+        CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE trigger (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE disposition (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE thread (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE ticket (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE decision (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE outbox (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE effect (kind TEXT, key TEXT, value TEXT);
+        CREATE TABLE trigger_thread (thread TEXT, id TEXT, at TEXT, human INTEGER);
+      `)
+      writer.prepare('INSERT INTO kv (key, value) VALUES (?, ?)').run('schema', String(SCHEMA_VERSION))
+      writer.prepare('INSERT INTO kv (key, value) VALUES (?, ?)').run('custom-multibyte', JSON.stringify('é'.repeat(10)))
+      writer.prepare('INSERT INTO trigger_thread (thread, id, at, human) VALUES (?, ?, ?, ?)')
+        .run('th:é', 'id:é', '2026', 1)
+    } finally { writer.close() }
+    try {
+      const reader = new DatabaseSync(dbFile, { readOnly: true })
+      try {
+        const probe = reader.prepare("SELECT length(value) AS chars, octet_length(value) AS bytes FROM kv WHERE key = 'custom-multibyte'").get() as { chars: number; bytes: number }
+        expect(probe.chars).toBe(12)
+        expect(probe.bytes).toBe(22)
+        const totals = reader.prepare('SELECT SUM(length(key) + length(value) + 2) AS chars, SUM(octet_length(key) + octet_length(value) + 2) AS bytes FROM kv').get() as { chars: number; bytes: number }
+        expect(totals.bytes).toBeGreaterThan(totals.chars + 1)
+        expect(limitCode(() => buildBaselineInventory(dbFile, {
+          instanceId: 'instance-1', stateDir: scratch, maxValueBytes: 13, betweenRowTimeoutMs: 5_000,
+        }))).toBe('baseline-limit')
+        expect(limitCode(() => buildBaselineInventory(dbFile, {
+          instanceId: 'instance-1', stateDir: scratch, maxBytes: totals.chars + 1, betweenRowTimeoutMs: 5_000,
+        }))).toBe('baseline-limit')
+      } finally { reader.close() }
+      // Composite trigger_thread length is measured from component bytes + 3 separators:
+      // 5+5+4+1+3 = 18 bytes, while code-point counting would report 16.
+      const cleanup = new DatabaseSync(dbFile)
+      try { cleanup.prepare("DELETE FROM kv WHERE key = 'custom-multibyte'").run() } finally { cleanup.close() }
+      expect(limitCode(() => buildBaselineInventory(dbFile, {
+        instanceId: 'instance-1', stateDir: scratch, maxValueBytes: 17, betweenRowTimeoutMs: 5_000,
+      }))).toBe('baseline-limit')
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  it('bounds an oversized single cell before materializing it into JS', () => {
+    const scratch = join(dir, 'oversized-value')
+    const dbFile = join(scratch, 'orchestrator.sqlite')
+    const store = new Store(dbFile)
+    try {
+      store.set('custom-oversized' as never, 'x'.repeat(16 * 1024 * 1024) as never)
+    } finally { store.close() }
+    try {
+      try {
+        buildBaselineInventory(dbFile, { instanceId: 'instance-1', stateDir: scratch, maxValueBytes: 1024 })
+        throw new Error('expected oversized baseline value to fail closed')
+      } catch (error) {
+        expect(error).toBeInstanceOf(CutoverError)
+        expect((error as CutoverError).code).toBe('baseline-limit')
+      }
+    } finally { rmSync(scratch, { recursive: true, force: true }) }
+  })
+
+  it('documents cooperative between-row timeout with a long single statement', () => {
+    const scratch = join(dir, 'cooperative-timeout')
+    mkdirSync(scratch)
+    const dbFile = join(scratch, 'orchestrator.sqlite')
+    const db = new DatabaseSync(dbFile)
+    try {
+      db.exec(`
+        CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO kv VALUES ('schema', '${SCHEMA_VERSION}');
+        CREATE TABLE trigger (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE disposition (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE thread (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE decision (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE outbox (id TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE effect (kind TEXT, key TEXT, value TEXT);
+        CREATE TABLE trigger_thread (thread TEXT, id TEXT, at TEXT, human INTEGER);
+        CREATE VIEW ticket AS
+          SELECT 'slow-ticket' AS id,
+                 CAST((WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000)
+                       SELECT count(*) FROM c) AS TEXT) AS value;
+      `)
+    } finally { db.close() }
+    try {
+      const started = Date.now()
+      let failure: unknown
+      try {
+        buildBaselineInventory(dbFile, { instanceId: 'instance-1', stateDir: scratch, betweenRowTimeoutMs: 1 })
+      } catch (error) { failure = error }
+      const elapsed = Date.now() - started
+      expect(failure).toBeInstanceOf(CutoverError)
+      expect((failure as CutoverError).code).toBe('baseline-limit')
+      // A hard 1 ms statement timeout would abort the recursive CTE almost immediately;
+      // the cooperative check runs only after sqlite3_step returns the slow row.
+      expect(elapsed).toBeGreaterThanOrEqual(50)
+    } finally { rmSync(scratch, { recursive: true, force: true }) }
   })
 
   it('establishes C only after passing M1 evidence in the actual Worker context over a matching pre-C baseline and interval', () => {

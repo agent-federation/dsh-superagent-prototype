@@ -217,10 +217,26 @@ sockets), the classification rules and the host-held evidence writer.
 classification; deployment verification and cutover remain operator/host actions. Baseline
 capture streams table and KV rows through `StatementSync.iterate()` with rolling digests
 instead of loading whole tables with `.all()`. It is globally bounded by default (64 MiB
-processed key/value bytes, 8 MiB per stored value via a SQL `length()`/`CASE` guard that
-avoids materializing oversized values, and a 30-second wall-clock limit) and fails closed
-with `baseline-limit` when a bound is exceeded; operators can raise the bounds explicitly
-through `buildBaselineInventory` options.
+processed key/value **bytes**, 8 MiB per stored value measured with SQL
+`octet_length()`/`CASE` so SQLite's `OP_Column` length optimization avoids materializing
+oversized TEXT/BLOB payloads into JS, and a cooperative 30-second between-row deadline) and
+fails closed with `baseline-limit` when a bound is exceeded; operators can raise the bounds
+explicitly through `buildBaselineInventory` options. Composite `trigger_thread` rows are
+measured as the sum of each component's `octet_length(CAST(... AS TEXT))` plus the three
+separator bytes, never as `length()` of a concatenated expression.
+
+`octet_length()` requires SQLite >= 3.43.0; the package's Node engine range
+(`^24.22.3 || >=26.13.1`) includes `node:sqlite` with SQLite newer than that (verified in
+this repository with Node 26.15.1 / SQLite 3.54.1). Baseline capture probes
+`octet_length('é') === 2` before scanning and fails closed with `sqlite-unsupported` if the
+function is unavailable or incorrect.
+
+The `betweenRowTimeoutMs` option is explicitly a **cooperative between-row deadline**, not a
+hard statement timeout: it is checked in JS after each row is returned and does not interrupt
+a single long `sqlite3_step()` or SQL expression. A long single statement can therefore
+complete before the next check fails closed; operators must rely on the byte/value bounds
+and bounded fixtures for statement cost, and must not enable diagnostics based on this as a
+hard execution-time guarantee.
 
 1. Record the deployment descriptor and capture the pre-existing Store/KV baseline outside
    Worker reach with `buildBaselineInventory` (read-only per-table and per-KV-prefix row/key
