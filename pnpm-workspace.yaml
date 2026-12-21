@@ -1,0 +1,4 @@
+# koffi is imported by dsh-session-persistence-jsonl only on win32; its native build script
+# is not needed for this Linux test dependency.
+allowBuilds:
+  koffi: false
