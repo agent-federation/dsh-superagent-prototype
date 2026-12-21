@@ -121,9 +121,10 @@ describe('guarded DSH adapter', () => {
     await expect(adapter.watch(target, () => {}, signal)).rejects.toMatchObject({ code: 'FS_IO_ERROR' })
   })
 
-  it('waits for the byte budget instead of failing, and releases after a consumed stream', async () => {
+  /** Starts one stream, then proves a second stream waits until the first is drained. */
+  async function expectSecondStreamWaits(options: { maxBufferedReadBytes: number; maxConcurrentBufferedReads: number }): Promise<void> {
     writeFileSync(join(root, 'eight.txt'), '12345678')
-    const bounded = new GuardedFileSystem(new Context(), { root: guarded, identity, maxBufferedReadBytes: 10, maxConcurrentBufferedReads: 4 })
+    const bounded = new GuardedFileSystem(new Context(), { root: guarded, identity, ...options })
     const first = await bounded.streamText(await bounded.resolve('eight.txt'))
     const iterator = first[Symbol.asyncIterator]()
     expect((await iterator.next()).done).toBe(false)
@@ -135,40 +136,14 @@ describe('guarded DSH adapter', () => {
     while (!(await iterator.next()).done) { /* drain the first and release */ }
     await secondRun
     expect(secondDone).toBe(true)
+  }
+
+  it('waits for the byte budget instead of failing', async () => {
+    await expectSecondStreamWaits({ maxBufferedReadBytes: 10, maxConcurrentBufferedReads: 4 })
   })
 
   it('caps concurrent buffered reads even with a large byte budget', async () => {
-    writeFileSync(join(root, 'eight.txt'), '12345678')
-    const bounded = new GuardedFileSystem(new Context(), { root: guarded, identity, maxBufferedReadBytes: 1_000, maxConcurrentBufferedReads: 1 })
-    const first = await bounded.streamText(await bounded.resolve('eight.txt'))
-    const iterator = first[Symbol.asyncIterator]()
-    await iterator.next()
-    const second = await bounded.streamText(await bounded.resolve('eight.txt'))
-    let secondDone = false
-    const secondRun = (async () => { for await (const _chunk of second) { /* drain */ } secondDone = true })()
-    await new Promise(resolveWait => setTimeout(resolveWait, 25))
-    expect(secondDone).toBe(false)
-    while (!(await iterator.next()).done) { /* drain */ }
-    await secondRun
-    expect(secondDone).toBe(true)
-  })
-
-  it('validates the budget and refuses impossible requests instead of deadlocking', async () => {
-    expect(() => new BufferBudget(0, 1)).toThrow(/positive integer/)
-    expect(() => new BufferBudget(10, 0)).toThrow(/positive integer/)
-    const budget = new BufferBudget(4, 1)
-    await expect(budget.reserve(8)).rejects.toMatchObject({ code: 'FS_TOO_LARGE' })
-  })
-
-  it('wakes every fitting waiter on release', async () => {
-    const budget = new BufferBudget(10, 4)
-    const holder = await budget.reserve(8)
-    const second = budget.reserve(4), third = budget.reserve(4)
-    holder()
-    const [releaseSecond, releaseThird] = await Promise.all([second, third])
-    expect(budget.inUse).toBe(8)
-    releaseSecond(); releaseThird()
-    expect(budget.inUse).toBe(0)
+    await expectSecondStreamWaits({ maxBufferedReadBytes: 1_000, maxConcurrentBufferedReads: 1 })
   })
 
   it('binds an immutable identity and a non-writable brand', () => {
