@@ -12,6 +12,7 @@ import { snapshot, threadSummary, ticketSummary, triggerView } from '../src/app/
 import { basisFacts, ticketDetail } from '../src/app/views/tickets.ts'
 import { decisionExport, threadDetail } from '../src/app/views/threads.ts'
 import { regretAggregate } from '../src/app/views/regret.ts'
+import { CapabilityDenials, capabilityDeniedSummary, readCapabilityDenial } from '../src/app/capability-denials.ts'
 import { droppedReplies, sourcesStatus } from '../src/app/views/sources.ts'
 import { overview } from '../src/app/views/overview.ts'
 import { markdown, plain } from '../src/app/views/text.ts'
@@ -385,10 +386,29 @@ it('aggregates accepted Tickets and regret facts per matched admission rule', ()
   add('t3', ['visual'])
   add('t4', ['removed'])
   add('t5')
-  expect(regretAggregate(store)).toEqual({ schemaVersion: 1, rules: [
+  expect(regretAggregate(store)).toEqual({ schemaVersion: 2, rules: [
     { ruleId: 'copy', ruleName: 'Copy fixes', accepted: 2, regrets: 1 },
     { ruleId: 'visual', ruleName: 'Visual fixes', accepted: 2, regrets: 0 },
     { ruleId: 'idle', ruleName: 'Unused rule', accepted: 0, regrets: 0 },
     { ruleId: 'removed', ruleName: 'removed', accepted: 1, regrets: 0 },
-  ] })
+  ], capabilityDenied: { total: 0, tools: [], tickets: [] } })
+})
+
+it('shows a Ticket\'s bounded capability denials and aggregates them independently of dispositions', () => {
+  const host = views()
+  live('t1')
+  const denials = new CapabilityDenials(store)
+  denials.record('t1', 'read', 'outsideTicket', '2026-09-10T00:00:01.000Z')
+  denials.record('t1', 'read', 'outsideTicket', '2026-09-10T00:00:02.000Z')
+  denials.record('t1', 'web_search', 'toolNotAllowed', '2026-09-10T00:00:03.000Z')
+  const counter = readCapabilityDenial(store, 't1')
+  expect(counter).toEqual({ ticketId: 't1', total: 3, updatedAt: '2026-09-10T00:00:03.000Z',
+    tools: [{ tool: 'read', count: 2, reasons: { outsideTicket: 2 }, lastAt: '2026-09-10T00:00:02.000Z' },
+      { tool: 'web_search', count: 1, reasons: { toolNotAllowed: 1 }, lastAt: '2026-09-10T00:00:03.000Z' }] })
+  expect(ticketDetail(host, 't1')!.capabilityDenied).toEqual(counter)
+  expect(ticketDetail(host, 't2')).toBeUndefined()
+  expect(capabilityDeniedSummary(store)).toEqual({ total: 3,
+    tools: [{ tool: 'read', count: 2 }, { tool: 'web_search', count: 1 }],
+    tickets: [counter] })
+  expect(regretAggregate(store).capabilityDenied).toEqual(capabilityDeniedSummary(store))
 })
