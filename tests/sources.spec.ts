@@ -1556,6 +1556,67 @@ it('in organization mode reads account-wide notifications with pagination and sc
     expect(reads.filter(path => path.includes('/comments'))).toEqual([`issues/12/comments?per_page=100&since=${since}`])
     h.store.close()
   })
+  it('reads a mention whose notification updated_at is later than the comment it announces', async () => {
+    const h = host()
+    // The cursor has already moved past the comment when its delayed notification arrives.
+    h.store.set('github-since', '2026-09-09T00:00:06.000Z')
+    const url = 'https://github.com/acme/widgets/issues/12'
+    const comment: GithubComment = { id: 5, body: '@agent-bot take this', user: { login: 'alice', type: 'User' },
+      html_url: `${url}#issuecomment-5`, created_at: '2026-09-09T00:00:00Z', updated_at: '2026-09-09T00:00:00Z' }
+    const reads = github(h, { notifications: [{ ...notification(12), updated_at: '2026-09-09T00:00:10.000Z' }],
+      'issues/12': issue(12, { created_at: '2026-08-01T00:00:00Z' }), 'issues/12/comments': [comment] })
+    await pollRound(h)
+    expect(h.receive.mock.calls.map(([trigger]) => trigger)).toEqual([
+      commentTrigger(comment, { repository: 'acme/widgets', number: 12, isPr: false, url }, 'conversation', 'agent-bot')])
+    const since = new URLSearchParams(reads.find(path => path.includes('/comments'))!.split('?')[1]).get('since')!
+    expect(Date.parse(since)).toBeLessThanOrEqual(Date.parse(comment.created_at!))
+    h.store.close()
+  })
+  it('reads a later ping older than an existing per-thread cursor when its notification is newer', async () => {
+    const h = host()
+    h.store.set('github-since', '2026-09-08T00:00:00.000Z')
+    // A previous notification or Thread poll advanced this Thread past the comment the new ping announces.
+    h.store.set('github-cursor:acme/widgets#12', '2026-09-09T00:00:06.000Z')
+    const url = 'https://github.com/acme/widgets/issues/12'
+    const comment: GithubComment = { id: 6, body: '@agent-bot ping again', user: { login: 'alice', type: 'User' },
+      html_url: `${url}#issuecomment-6`, created_at: '2026-09-09T00:00:00Z', updated_at: '2026-09-09T00:00:00Z' }
+    const reads = github(h, { notifications: [{ ...notification(12), updated_at: '2026-09-09T00:00:10.000Z' }],
+      'issues/12': issue(12, { created_at: '2026-08-01T00:00:00Z' }), 'issues/12/comments': [comment] })
+    await pollRound(h)
+    expect(h.receive.mock.calls.map(([trigger]) => trigger)).toEqual([
+      commentTrigger(comment, { repository: 'acme/widgets', number: 12, isPr: false, url }, 'conversation', 'agent-bot')])
+    const since = new URLSearchParams(reads.find(path => path.includes('/comments'))!.split('?')[1]).get('since')!
+    expect(Date.parse(since)).toBeLessThanOrEqual(Date.parse(comment.created_at!))
+    // The per-thread cursor still advances past what the read covered.
+    expect(Date.parse(h.store.get<string>('github-cursor:acme/widgets#12')!)).toBeGreaterThan(Date.parse('2026-09-09T00:00:10Z'))
+    h.store.close()
+  })
+  it('bounds the notification lookback and keeps the cursor window without a readable notification time', async () => {
+    const url = 'https://github.com/acme/widgets/issues/12'
+    const comment = (id: number, at: string): GithubComment => ({ id, body: '@agent-bot look', user: { login: 'alice', type: 'User' },
+      html_url: `${url}#issuecomment-${id}`, created_at: at, updated_at: at })
+    const bounded = host()
+    bounded.store.set('github-since', '2026-09-09T00:00:06.000Z')
+    // An implausibly old notification steps back only one hour from the cursor, not to its own timestamp.
+    const reads = github(bounded, { notifications: [{ ...notification(12), updated_at: '2026-09-01T00:00:00.000Z' }],
+      'issues/12': issue(12, { created_at: '2026-08-01T00:00:00Z' }),
+      'issues/12/comments': [comment(1, '2026-09-08T22:00:00Z'), comment(2, '2026-09-08T23:30:00Z')] })
+    await pollRound(bounded)
+    expect(bounded.receive.mock.calls.map(([trigger]) => trigger.meta.commentId)).toEqual([2])
+    expect(new URLSearchParams(reads.find(path => path.includes('/comments'))!.split('?')[1]).get('since'))
+      .toBe('2026-09-08T23:00:06.000Z')
+    bounded.store.close()
+    // Without updated_at the existing cursor window applies: an older comment is not re-read.
+    const unreadable = host()
+    unreadable.store.set('github-since', '2026-09-09T00:00:06.000Z')
+    github(unreadable, { notifications: [{ id: 'n12', repository: { full_name: 'acme/widgets' },
+      subject: { url: 'https://api.github.com/repos/acme/widgets/issues/12' } }],
+      'issues/12': issue(12, { created_at: '2026-08-01T00:00:00Z' }),
+      'issues/12/comments': [comment(1, '2026-09-09T00:00:00Z')] })
+    await pollRound(unreadable)
+    expect(unreadable.receive).not.toHaveBeenCalled()
+    unreadable.store.close()
+  })
   it('keeps one body Trigger for an Issue that a later poll reads again', async () => {
     const h = host()
     // Opened just before the poll, the Issue is still after the cursor the next poll reads from.
