@@ -211,8 +211,10 @@ describe('real Session persistence and cold recovery (2c-1)', () => {
     }
   })
 
-  it('keeps a Worker descendant restricted from persisted lineage without the parent Agent loaded', async () => {
-    // No Agent for the Worker is loaded in process B: the chain starts from the persisted id.
+  it('keeps a Worker-shaped parent restricted without the parent Agent loaded', async () => {
+    // No Agent for the Worker is loaded in process B: the chain starts from the Worker-shaped id.
+    // This case does not prove that a persisted Worker header drives classification (the id does);
+    // the persisted-header input is proved by the router-root and intermediate-router cases above.
     expect(agents.has(WORKER_ID)).toBe(false)
     const child = testAgent('child-from-worker', { header: { id: 'child-from-worker', parentSession: WORKER_ID, cwd: outsideDir, isSeeded: false } })
     agents.set('child-from-worker', child)
