@@ -137,7 +137,10 @@ describe('production ToolsService dispatch for Worker file tools (2c-2)', () => 
         status: 'idle',
         session: { id, header, snapshotEvents: () => [], requestHeader: () => undefined, append: () => {} },
       } as unknown as Agent
-      ;(agent as unknown as { ctx: Context }).ctx = await scopedCtx(agent, presetKey)
+      const agentCtx = await scopedCtx(agent, presetKey)
+      // The service resolves the Agent as its scope key, as ToolsService's restrict/guard reads it.
+      expect(scopeOf(agentCtx)).toBe(agent)
+      ;(agent as unknown as { ctx: Context }).ctx = agentCtx
       agents.set(id, agent)
       // Same carrier and serial dispatch as AgentRegistry.announce (`dsh-agent/src/index.ts:547,632`).
       await root.serial(scopeTarget(agent, agent), 'agent/created', { agent, source: 'startup' })
