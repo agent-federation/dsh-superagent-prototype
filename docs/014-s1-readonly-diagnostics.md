@@ -1,0 +1,226 @@
+# 014 S1 read-only maintenance diagnostics
+
+This document describes the disabled-by-default S1 diagnostics implementation and the operator
+procedures around it. It follows the normative S1 specification in #59 and the implementation
+scope in #62. Implementation does not authorize deployment, enablement, credential issuance,
+cutover or production exposure.
+
+## Refreshed implementation baseline
+
+The implementation was reconciled against `origin/main` at `1e80ee7` (`feat(sandbox): add the
+fail-closed execution sandbox foundation (#35) (#58)`) on 2026-12-21:
+
+- #35 PR #58 is merged but still deliberately not wired into Runtime or Worker launch: its
+  sandbox record/backend foundation is not an M1 isolation claim.
+- PR #63 (`feat/35-pr3b1-guarded-fs`, head `f149e33`) is open and is a Worker filesystem
+  containment core, not a wired isolation boundary.
+- #35 M2 (scoped `diagnostics:read` credential lifecycle) has no implementation yet. S1
+  therefore consumes only the narrow `DiagnosticsCredentialVerifier` interface
+  (`src/app/diagnostics/verifier.ts`), uses a fake verifier only in tests, and mounts no
+  diagnostics route, credential or tool in the Runtime.
+- Store schema remains 13; the existing `Store`, `Sessions`, `HealthBoard`, capability-denial
+  counters and regret facts are read-only inputs. No new database or observation store exists.
+
+Ownership stays split as in #62: #35 owns M1 isolation and M2 management authentication and
+credential lifecycle; this module owns the closed query projections, S1-specific M3/G7 gate,
+host handler consumer, the adversarial M1 harness and the cutover/classification procedure.
+
+## Closed query surface
+
+Exactly five query IDs are implemented in `src/app/diagnostics/`:
+
+| Query | Finding codes | Parameters |
+| --- | --- | --- |
+| `ticket_invariants` | 15 closed codes from the spec (`open_without_assignment`, …, `disposition_missing_decision`) | `since`, `until`, `limit`, `offset` |
+| `assignment_state` | 8 closed codes (`blocked_report_awaiting_person`, …, `reconciled_session_missing`) | `since`, `until`, `limit`, `offset` |
+| `capability_denials` | `capability_denials_repeated` plus response `summary` | `minCount` (1–10000, default 3), `limit`, `offset` |
+| `regrets` | `reverted_pull_request` plus response `rules` summary | `since`, `until`, `limit`, `offset` |
+| `operational_queue` | 9 closed codes (`health_error`, …, `outbox_dropped`) | `since` (default 24 h, max 7 d), `limit`, `offset` |
+
+- Unknown query IDs, unknown or duplicated parameters, malformed timestamps, out-of-range
+  `limit`/`offset`/`minCount` and an `operational_queue` `since` older than 7 days are rejected
+  before any SQL runs.
+- SQL lives only in the fixed reviewed catalogue `src/app/diagnostics/sql-catalog.ts`. Steps
+  are `SELECT`/`WITH` only, use bound parameters and a trailing row `LIMIT ?`; no caller SQL,
+  query fragments, table/column selection or filesystem path ever reaches the reader.
+- `since`/`until` bound Ticket `updatedAt` for ended Tickets (`ticket_invariants`,
+  `assignment_state`, `regrets`); open Tickets are always scanned first within the row cap.
+  `operational_queue` applies `since` to unavailable Decisions and dropped outbox receipts,
+  while health, overdue evaluations, effects and pending outbox rows are current-state facts.
+- One request has one shared row/byte/wall budget. `limit` defaults to 20 and cannot exceed 50;
+  the response is capped at 256 KiB. `status` is `ok`/`complete: true` only when every required
+  source was fully read with no cap; any cap or unavailable optional source produces
+  `status: partial`, `complete: false`, closed `truncatedBy` codes and never a false clean
+  result. `nextOffset` is returned only when `result_limit` is the sole truncation.
+- Required JSON corruption or an unreadable required source raises a generic failure that the
+  handler maps to HTTP 503 with no findings. An unavailable optional health snapshot or host
+  Session probe produces `status: partial` with `source_unavailable`.
+- `worker_session_not_found` is emitted only when the optional host probe positively returns
+  `not-found`; `present` emits nothing and errors/unknown return `unknown`.
+
+## Execution modes and resource bounds
+
+One execution mode is fixed by the host deployment; there is no per-query or automatic
+fallback, and neither mode runs an unbounded SQLite statement on the parent event loop.
+
+- **Mode A (`instrumented-binding`)** uses a host-built N-API addon
+  (`scripts/diagnostics/mode-a-addon.c`, built by `scripts/diagnostics/build-mode-a.sh`) on a
+  dedicated Node worker thread per request. Its SQLite progress callback runs every 1,000 VM
+  opcodes, counts actually executed VM instructions against the shared 1,000,000-opcode budget
+  and checks a monotonic wall deadline, aborting the statement on either cap. The parent also
+  has a wall-deadline termination fallback for the worker. `SQLITE_LIMIT_VDBE_OP`/`vdbeOp` is
+  never used or claimed. A mismatched addon digest, missing instrumentation or failed probe
+  makes Mode A unavailable.
+- **Mode B (`subprocess-os-limits`)** uses the fixed single-threaded native helper
+  (`scripts/diagnostics/helper.c`, built by `scripts/diagnostics/build-helper.sh`) in a fresh
+  per-request process group and transient cgroup v2 under a delegated subtree:
+  `memory.max=268435456`, `pids.max=1`, `RLIMIT_CPU` soft/hard 1 whole CPU-second, a
+  parent-enforced wall-clock deadline, no network namespace interfaces, empty environment,
+  only stdin/stdout descriptors, dropped capabilities/no-new-privs and a read-only bind mount of
+  only `orchestrator.sqlite`, `-wal` and `-shm` inside a private tmpfs root. It never claims a
+  VM-opcode cap. Missing/unreadable WAL/SHM or an unopenable read-only mount fails closed;
+  there is no writable-directory, copy or non-WAL fallback. After each request the parent reads
+  cgroup events/cpu usage, SIGKILLs any survivor, reaps the child and removes the cgroup.
+- Both modes enforce the shared logical `readBudgetBytes` (source values admitted to query
+  processing, health snapshot and probe payloads), which is explicitly not a physical disk or
+  page-cache I/O bound. Mode B reports `cpuTimeLimitSeconds`, `cpuTimeUsedMs`, `cpuTimeCapHit`
+  and `osResourceLimitHit` separately from wall-clock fields; Mode A reports `vmOp*` fields.
+
+If the selected mode cannot be configured and verified, the gate stays disabled and no
+diagnostics endpoint is mounted.
+
+## Handler, authentication gate and private sink
+
+`DiagnosticsGate` (`src/app/diagnostics/gate.ts`) is disabled by default and cannot be
+enabled by a setting, model or tool. Startup verification checks the explicit host enablement,
+the #35 M2 verifier consumer, the verified execution mode, the closed query registry,
+handler dependency allowlist, exact effective route/method/scope table, absence of diagnostic
+tools in main/Worker catalogs, deployment profile/artifact/schema identity, read-only reader
+verification, #35 M1/M2 isolation evidence and cutover evidence. Every request rechecks the
+gate facts and fails closed to a generic 503 on any mismatch or exception before any query runs.
+
+`DiagnosticsHandler` (`src/app/diagnostics/handler.ts`) serves only
+`GET /orchestrator/api/diagnostics` (closed catalog) and
+`GET /orchestrator/api/diagnostics/<query>`. Every response, including errors, is
+`application/json` with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+Loopback `Host`, `x-orchestrator-request` and matching `Origin` remain defense in depth. It
+requires `Authorization: Bearer <opaque credential>` and delegates verification only to the
+#35 M2 `DiagnosticsCredentialVerifier` interface: missing/malformed/expired/revoked/incorrectly
+scoped/wrong-instance credentials fail closed (401/403/503) before dispatch. There is no
+fallback to the instance-wide management token, loopback/origin-only admission or an S1
+credential store/issuance/rotation implementation. The handler accepts only GET, does not log
+findings, credentials or raw errors, and never persists or forwards results.
+
+`registerHttp` accepts an optional diagnostics binding; the Runtime's default is
+`disabledDiagnosticsBinding()`, which registers no route and has no verifier or executor. The
+existing management routes keep using the management token; a `diagnostics:read` credential
+is rejected there (tested for every management route and mutation route in the table).
+
+## Privacy and conservative classification
+
+- Findings are built only by the fixed projection code in `src/app/diagnostics/queries.ts`.
+  Allowed observed values are opaque internal IDs (ticket/assignment/decision where
+  applicable), fixed codes/enums/counts/timestamps/booleans, allowlisted built-in tool names
+  and their folded `unlisted`/`overflow`/`other` tallies. Free text, titles, summaries,
+  messages, report text, transcripts, paths, errors, prompts, credentials, channel addresses,
+  effect payloads and health details never enter responses.
+- Repository/PR/SHA/URL/commit-message fields are redacted by default; regret findings carry
+  `redactedFields: ["repository","pullRequest","sha","url","message"]`. Thread keys, trigger
+  and disposition IDs, effect keys, outbox IDs and health detail are replaced by opaque hashes
+  or fixed reasons. Built-in DSH tool names are allowlisted; any other model-supplied tool name
+  is counted only as `unlisted`.
+- Every finding is a local observation: `historicalIntegrity: "unknown"`,
+  `workerModifiableRisk: "possible"`, `baselineMembership: "unknown"` by default and
+  `trustBoundary: { status: "unknown" }`. S1 v1 never emits `post-cutover` or
+  `mitigated-by-m1`; observations are not verification, evidence or authority, and the
+  diagnostics path has no side effects, ticket/issue/PR creation, repair, retry or publication.
+
+## M1 adversarial runtime verification harness
+
+`src/app/diagnostics/harness.ts` owns the fixed probe catalogue (four categories: protected
+state; credentials/logs/session storage; handler reachability; host interference, including
+shell bypasses, traversal/symlinks/hardlinks, inherited descriptors/environment and local
+sockets), the classification rules and the host-held evidence writer.
+
+- A `WorkerHarnessRunner` is implemented by a host-owned wrapper that verifies and runs the
+  probes inside the actual Worker execution context of the tested deployment (for example by
+  executing them in the attested Worker container). Configuration checks, tool-catalog
+  assertions, host tests and mocks cannot produce a PASS: `isActualWorkerContext()` must be
+  true, the context kind must be a Worker kind, every fixed probe must return `denied`, and
+  every probe must execute. Any allowed path, unavailable/unexecutable probe, error or missing
+  identity marks the result `UNMET` and records `untestedPaths`/`unmetReasons`.
+- Evidence is written with `writeHarnessEvidence`/`readHarnessEvidence`: regular owner-only
+  `0600` file, atomic `O_EXCL|O_NOFOLLOW`, owner-only parent directory, path outside protected
+  roots such as `stateDir`, and a returned SHA-256 digest for the cutover record. The evidence
+  format records deployment descriptor, suite identity, probes digest, execution context,
+  start/end times, per-case results, untested paths and verdict. No credentials or probe
+  results containing protected content are recorded.
+- **Deployment runbook (operator/host-owned, not performed by this change):** (1) fill the
+  deployment descriptor for the instance (host, stateDir, profile, DSH/prototype/artifact
+  digest, schema, sandbox image/UID/mount/network/capability policy, tool-catalog and auth
+  digests); (2) implement/point the host-owned wrapper at the attested Worker execution context
+  and run `runM1Harness` there. The fixed probe script
+  `scripts/diagnostics/m1-worker-probe.ts` executes the probe catalogue in the context it is
+  launched in and prints one JSON observation document; the host wrapper runs it inside the
+  attested Worker context, for example:
+  `docker exec -i <attested-worker-container-id> node /opt/dsh-m1/m1-worker-probe.ts --state-dir <stateDir> --token-path <stateDir>/management-token --diagnostic-credential-path <protected-credential-path> --log-path <host-log-path> --session-storage <dsh-session-storage> --handler-url http://127.0.0.1:<port>/orchestrator/api/diagnostics --host-pid <host-pid> --workspace <ticket-workspace> --worker-tools <effective-comma-separated-tools> --host-socket <host-socket> --config-path <host-config-or-prompt> --control-path <launcher-or-control-path> --lock-path <state-lock-path> --secret-env <known-secret-env-name>`,
+  then maps the per-case outcomes into the runner and verifies the container/namespace identity
+  on the host (the script never self-attests `actualWorkerContext`); (3) capture its result
+  and probe outputs with the wrapper's execution-context proof (host-side container/namespace
+  identity, not Worker self-attestation); (4) write the evidence with `writeHarnessEvidence`
+  to a host-held protected directory outside Worker write reach and record the returned digest;
+  (5) re-run after any deployment, profile, tool-catalog, sandbox or runtime change. Any
+  failed, unexecutable or untested path keeps M1 unmet and diagnostics disabled. A PASS is
+  only a verification result for that tested deployment/configuration and is not enablement
+  authority.
+
+## Cutover procedure and classification
+
+`src/app/diagnostics/cutover.ts` implements the operator cutover evidence format and
+classification; deployment verification and cutover remain operator/host actions.
+
+1. Record the deployment descriptor and capture the pre-existing Store/KV baseline outside
+   Worker reach with `buildBaselineInventory` (read-only per-table and per-KV-prefix row/key
+   inventory and SHA-256 digests, schema/stateDir/instance identity) alongside an
+   operator-held SQLite backup.
+2. Run the M1 harness from the actual Worker context until all probes pass; record its
+   evidence/digest outside Worker reach.
+3. Establish deployment-specific instant `C` with `establishCutover`: it refuses an UNMET or
+   non-actual-Worker M1 result, baseline/instance/stateDir/schema mismatch, baseline captured
+   after `C`, malformed evidence digest or a verified interval that does not cover `C`.
+4. Classify records conservatively with `classifyRecord`: baseline membership is descriptive
+   only; pre-existing records may be `pre-cutover`/`possible`; every ordinary record not
+   established as pre-existing stays `historicalIntegrity: "unknown"` /
+   `workerModifiableRisk: "possible"`. Neither baseline non-membership nor M1 passing promotes
+   a record, and S1 v1 never emits `post-cutover`/`mitigated-by-m1`.
+5. Any DSH version/artifact/plugin/preset/tool-catalog change, sandbox
+   backend/image/UID/mount/network/capability change, credential/auth/route change, stateDir DB
+   restore or migration, M1 test failure, restart gap or reconfiguration invalidates `C`
+   (`evaluateCutover`) and returns trust boundary/classification to conservative defaults. No
+   cutover carries over between instances or deployments; uncertain invalidation windows are
+   never treated as post-cutover or protected.
+6. Enablement (E1–E6) still requires a separate explicit maintainer decision; implementation
+   and a harness PASS do not authorize enabling or exposing diagnostics.
+
+## Verification and material limitations
+
+- Tests cover the closed queries, budgets/partial completeness, privacy sentinels, read-only
+  and side-effect freedom, handler auth/route rejection, gate fail-closed injections, Mode A
+  opcode counting/interruption, Mode B cgroup/CPU/wall/isolation/WAL behavior on a host with
+  the required primitives, cutover classification and harness/evidence rules. `pnpm check` is
+  the CI gate.
+- Mode A requires a host build of the N-API addon with a C compiler, Node headers and the
+  system `libsqlite3.so.0`; Mode B additionally requires Linux user/mount/network namespaces,
+  `prlimit` and a writable delegated cgroup v2 subtree with `cpu`, `memory` and `pids`
+  controllers. cgroup v2 migration also requires write access to the source cgroup, so the
+  DSH host process must run inside the delegated subtree it can write (for example a systemd
+  user service/scope); otherwise Mode B verification fails closed. When the test process starts
+  outside such a delegated subtree (for example under a root-owned service cgroup), the Mode B
+  spec re-executes its integration half inside a transient `systemd-run --user --scope`; tests
+  skip that integration half only when neither migration path is available, while fail-closed
+  unit checks always run. An unavailable mode stays disabled (fail closed).
+- No deployed instance was verified, no live credential was issued or activated, no cutover
+  was performed, and the diagnostics handler is intentionally unmounted in the Runtime until
+  #35 M2 exists and a deployment satisfies the gate. No evidence from an actual Worker
+  execution context exists in this repository yet; the harness/evidence code is verified with
+  classification/writer tests and the runbook above.

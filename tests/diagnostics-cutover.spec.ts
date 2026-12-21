@@ -1,0 +1,186 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { Store } from '../src/app/store.ts'
+import { KV } from '../src/kv.ts'
+import type { Ticket } from '../src/core/index.ts'
+import {
+  CutoverError, buildBaselineInventory, classifyRecord, deploymentDescriptorDigest, establishCutover,
+  evaluateCutover, projectTrustBoundary, type CutoverInvalidationEvent, type CutoverRecord, type DeploymentDescriptor,
+} from '../src/app/diagnostics/cutover.ts'
+
+let dir: string
+let dbPath: string
+let store: Store
+
+const ticket = (id: string): Ticket => ({
+  id, title: 'Title', decisionId: '', channels: [],
+  mandate: { strength: 'explicit', policyVersion: 'p', basis: { via: 'listed' }, actor: { source: 'x', id: 'a' }, scope: 's' },
+  assignments: [], inputs: [], undelivered: [], createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z',
+  origin: { triggerId: 't', triggerIds: [] },
+})
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'diagnostics-cutover-'))
+  dbPath = join(dir, 'orchestrator.sqlite')
+  store = new Store(dbPath)
+  store.tickets.save(ticket('t-1'))
+  store.tickets.save(ticket('t-2'))
+  store.set('capability-denied:t-1' as never, { ticketId: 't-1' } as never)
+  store.set('capability-denied:t-2' as never, { ticketId: 't-2' } as never)
+  store.set('custom-key' as never, 'value' as never)
+})
+afterEach(() => {
+  try { store.close() } catch { /* closed */ }
+  rmSync(dir, { recursive: true, force: true })
+})
+
+function descriptor(overrides: Partial<DeploymentDescriptor> = {}): DeploymentDescriptor {
+  return {
+    instanceId: 'instance-1', hostIdentity: 'host-1', stateDir: dir, dshProfile: 'profile', dshVersion: '0.3.0-rc.4',
+    prototypeCommit: '1e80ee7', artifactDigest: 'a'.repeat(64), schemaVersion: 13,
+    workerSandbox: { backend: 'rootless-docker', imageDigest: 'b'.repeat(64), uid: '1003', mountsDigest: 'm', networkDigest: 'n', capabilityDigest: 'c' },
+    toolCatalogDigest: 'tool-digest', authConfigDigest: 'auth-digest', capturedAt: '2026-12-20T00:00:00.000Z', ...overrides,
+  }
+}
+
+function baselineAt(capturedAt = '2026-12-20T01:00:00.000Z') {
+  return buildBaselineInventory(dbPath, { instanceId: 'instance-1', stateDir: dir, capturedAt })
+}
+
+function m1Evidence() {
+  return {
+    verdict: 'PASS' as const, actualWorkerContext: true, evidenceRef: 'evidence/m1-1', evidenceDigest: 'd'.repeat(64),
+    suiteDigest: 'suite-1', startedAt: '2026-12-20T02:00:00.000Z', endedAt: '2026-12-20T02:10:00.000Z',
+  }
+}
+
+function cutoverAt(cutover = '2026-12-20T03:00:00.000Z', desc = descriptor()): CutoverRecord {
+  return establishCutover({
+    descriptor: desc, baseline: baselineAt(), m1: m1Evidence(), cutoverAt: cutover,
+    verifiedInterval: { from: '2026-12-20T02:30:00.000Z', to: '2026-12-20T04:00:00.000Z' },
+    evidenceRef: 'evidence/cutover-1', evidenceDigest: 'e'.repeat(64),
+  })
+}
+
+describe('baseline capture and cutover establishment', () => {
+  it('captures per-table and per-KV-prefix inventories with digests, read-only', () => {
+    const inventory = baselineAt()
+    expect(inventory).toMatchObject({ instanceId: 'instance-1', stateDir: dir, schemaVersion: 13, capturedAt: '2026-12-20T01:00:00.000Z' })
+    expect(inventory.tables.find(table => table.name === 'ticket')).toMatchObject({ rows: 2 })
+    expect(inventory.tables.find(table => table.name === 'ticket')!.digest).toMatch(/^[0-9a-f]{64}$/)
+    expect(inventory.kvPrefixes.find(prefix => prefix.prefix === 'capability-denied:')).toMatchObject({ keys: 2 })
+    expect(inventory.kvPrefixes.find(prefix => prefix.prefix === 'custom-key')).toMatchObject({ keys: 1 })
+    expect(inventory.digest).toMatch(/^[0-9a-f]{64}$/)
+    // A second capture of the same unchanged database is deterministic.
+    expect(baselineAt().digest).toBe(inventory.digest)
+    expect(deploymentDescriptorDigest(descriptor())).toBe(deploymentDescriptorDigest({ ...descriptor(), capturedAt: '2027-01-01T00:00:00.000Z' }))
+    expect(() => buildBaselineInventory(dbPath, { instanceId: 'instance-1', stateDir: dir, expectedSchemaVersion: 12 })).toThrow(CutoverError)
+    expect(() => buildBaselineInventory(join(dir, 'missing.sqlite'), { instanceId: 'i', stateDir: dir })).toThrow(CutoverError)
+  })
+
+  it('establishes C only after passing M1 evidence in the actual Worker context over a matching pre-C baseline and interval', () => {
+    const record = cutoverAt()
+    expect(record).toMatchObject({ instanceId: 'instance-1', cutoverAt: '2026-12-20T03:00:00.000Z',
+      m1EvidenceRef: 'evidence/m1-1', evidenceRef: 'evidence/cutover-1' })
+    expect(record.descriptorDigest).toBe(deploymentDescriptorDigest(descriptor()))
+    expect(evaluateCutover(record, descriptor())).toEqual({ valid: true, reasons: [] })
+    const bad: [string, Parameters<typeof establishCutover>[0], string][] = [
+      ['m1 unmet', { descriptor: descriptor(), baseline: baselineAt(), m1: { ...m1Evidence(), verdict: 'UNMET' },
+        cutoverAt: '2026-12-20T03:00:00.000Z', verifiedInterval: { from: '2026-12-20T02:30:00.000Z', to: '2026-12-20T04:00:00.000Z' },
+        evidenceRef: 'evidence/cutover-1', evidenceDigest: 'e'.repeat(64) }, 'm1-unverified'],
+      ['host context', { descriptor: descriptor(), baseline: baselineAt(), m1: { ...m1Evidence(), actualWorkerContext: false },
+        cutoverAt: '2026-12-20T03:00:00.000Z', verifiedInterval: { from: '2026-12-20T02:30:00.000Z', to: '2026-12-20T04:00:00.000Z' },
+        evidenceRef: 'evidence/cutover-1', evidenceDigest: 'e'.repeat(64) }, 'm1-unverified'],
+      ['baseline after C', { descriptor: descriptor(), baseline: baselineAt('2026-12-20T03:30:00.000Z'), m1: m1Evidence(),
+        cutoverAt: '2026-12-20T03:00:00.000Z', verifiedInterval: { from: '2026-12-20T02:30:00.000Z', to: '2026-12-20T04:00:00.000Z' },
+        evidenceRef: 'evidence/cutover-1', evidenceDigest: 'e'.repeat(64) }, 'baseline-not-before-cutover'],
+      ['instance mismatch', { descriptor: descriptor({ instanceId: 'instance-2' }), baseline: baselineAt(), m1: m1Evidence(),
+        cutoverAt: '2026-12-20T03:00:00.000Z', verifiedInterval: { from: '2026-12-20T02:30:00.000Z', to: '2026-12-20T04:00:00.000Z' },
+        evidenceRef: 'evidence/cutover-1', evidenceDigest: 'e'.repeat(64) }, 'baseline-mismatch'],
+      ['tampered baseline digest', { descriptor: descriptor(), baseline: { ...baselineAt(), digest: 'f'.repeat(64) }, m1: m1Evidence(),
+        cutoverAt: '2026-12-20T03:00:00.000Z', verifiedInterval: { from: '2026-12-20T02:30:00.000Z', to: '2026-12-20T04:00:00.000Z' },
+        evidenceRef: 'evidence/cutover-1', evidenceDigest: 'e'.repeat(64) }, 'baseline-mismatch'],
+      ['bad evidence digest', { descriptor: descriptor(), baseline: baselineAt(), m1: m1Evidence(),
+        cutoverAt: '2026-12-20T03:00:00.000Z', verifiedInterval: { from: '2026-12-20T02:30:00.000Z', to: '2026-12-20T04:00:00.000Z' },
+        evidenceRef: 'evidence/cutover-1', evidenceDigest: 'not-a-digest' }, 'evidence-invalid'],
+      ['interval does not cover C', { descriptor: descriptor(), baseline: baselineAt(), m1: m1Evidence(),
+        cutoverAt: '2026-12-20T05:00:00.000Z', verifiedInterval: { from: '2026-12-20T02:30:00.000Z', to: '2026-12-20T04:00:00.000Z' },
+        evidenceRef: 'evidence/cutover-1', evidenceDigest: 'e'.repeat(64) }, 'interval-invalid'],
+    ]
+    for (const [name, input, code] of bad) {
+      try { establishCutover(input); throw new Error(`expected ${name} to fail`) }
+      catch (error) { expect(error, name).toBeInstanceOf(CutoverError); expect((error as CutoverError).code, name).toBe(code) }
+    }
+  })
+})
+
+describe('conservative classification and invalidation', () => {
+  it('keeps ordinary records unknown/possible by default and never emits post-cutover or mitigated-by-m1', () => {
+    const current = descriptor()
+    expect(classifyRecord({ currentDescriptor: current })).toEqual({
+      baselineMembership: 'unknown', historicalIntegrity: 'unknown', workerModifiableRisk: 'possible', cutoverValid: false,
+    })
+    expect(projectTrustBoundary(undefined, current)).toEqual({ status: 'unknown' })
+    const record = cutoverAt('2026-12-20T03:30:00.000Z')
+    expect(projectTrustBoundary(record, current)).toEqual({
+      status: 'verified-boundary', cutoverAt: '2026-12-20T03:30:00.000Z', baselineRef: record.baselineDigest, evidenceRef: 'evidence/cutover-1',
+    })
+    // A later ordinary record is never promoted by baseline non-membership or M1 passing.
+    const later: ReturnType<typeof classifyRecord> = classifyRecord({
+      currentDescriptor: current, cutover: record, baselineMembership: 'not-present-at-baseline',
+      recordCreatedAt: '2026-12-22T00:00:00.000Z', recordUpdatedAt: '2026-12-22T00:00:00.000Z',
+    })
+    expect(later).toEqual({ baselineMembership: 'not-present-at-baseline', historicalIntegrity: 'unknown',
+      workerModifiableRisk: 'possible', cutoverValid: true })
+    expect(JSON.stringify(later)).not.toMatch(/post-cutover|mitigated-by-m1/)
+    // A record present at baseline or known to exist before C may be labelled pre-cutover, still possible risk.
+    const pre = classifyRecord({ currentDescriptor: current, cutover: record, baselineMembership: 'present-at-baseline',
+      recordCreatedAt: '2026-12-20T00:00:00.000Z', recordUpdatedAt: '2026-12-23T00:00:00.000Z' })
+    expect(pre).toEqual({ baselineMembership: 'present-at-baseline', historicalIntegrity: 'pre-cutover',
+      workerModifiableRisk: 'possible', cutoverValid: true })
+    const createdBefore = classifyRecord({ currentDescriptor: current, cutover: record, recordCreatedAt: '2026-12-19T00:00:00.000Z' })
+    expect(createdBefore.historicalIntegrity).toBe('pre-cutover')
+    expect(createdBefore.workerModifiableRisk).toBe('possible')
+    expect(JSON.stringify(createdBefore)).not.toMatch(/post-cutover|mitigated-by-m1/)
+  })
+
+  it('invalidates cutover on any descriptor change, M1 failure, restart gap, restore/migration or reconfiguration without carryover', () => {
+    const record = cutoverAt()
+    const descriptorCases: [string, Partial<DeploymentDescriptor>][] = [
+      ['instance', { instanceId: 'instance-2' }],
+      ['stateDir', { stateDir: '/other/state' }],
+      ['profile', { dshProfile: 'other' }],
+      ['dshVersion', { dshVersion: '0.3.1' }],
+      ['artifact', { artifactDigest: 'f'.repeat(64) }],
+      ['schema', { schemaVersion: 14 }],
+      ['sandbox image', { workerSandbox: { ...descriptor().workerSandbox, imageDigest: 'f'.repeat(64) } }],
+      ['sandbox uid', { workerSandbox: { ...descriptor().workerSandbox, uid: '1004' } }],
+      ['sandbox network', { workerSandbox: { ...descriptor().workerSandbox, networkDigest: 'other' } }],
+      ['sandbox capabilities', { workerSandbox: { ...descriptor().workerSandbox, capabilityDigest: 'other' } }],
+      ['tool catalog', { toolCatalogDigest: 'other' }],
+      ['auth configuration', { authConfigDigest: 'other' }],
+    ]
+    for (const [name, change] of descriptorCases) {
+      const evaluation = evaluateCutover(record, descriptor(change))
+      expect(evaluation.valid, name).toBe(false)
+      expect(evaluation.reasons.length, name).toBeGreaterThan(0)
+      expect(classifyRecord({ currentDescriptor: descriptor(change), cutover: record, baselineMembership: 'present-at-baseline' }).historicalIntegrity, name).toBe('unknown')
+      expect(projectTrustBoundary(record, descriptor(change))).toEqual({ status: 'unknown' })
+    }
+    const events: CutoverInvalidationEvent[] = [
+      { kind: 'm1-test-failure', at: '2026-12-20T05:00:00.000Z' }, { kind: 'restart-gap' }, { kind: 'db-restore' },
+      { kind: 'db-migration' }, { kind: 'reconfiguration' }, { kind: 'evidence-invalidated' },
+    ]
+    for (const event of events) {
+      const evaluation = evaluateCutover(record, descriptor(), event)
+      expect(evaluation.valid, event.kind).toBe(false)
+      expect(evaluation.reasons, event.kind).toContain(event.kind)
+      if (event.at) expect(evaluation.invalidatedAt).toBe('2026-12-20T05:00:00.000Z')
+      expect(projectTrustBoundary(record, descriptor(), event)).toEqual({ status: 'unknown' })
+      expect(classifyRecord({ currentDescriptor: descriptor(), cutover: record, baselineMembership: 'present-at-baseline', event }).historicalIntegrity,
+        event.kind).toBe('unknown')
+    }
+  })
+})
