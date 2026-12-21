@@ -57,6 +57,24 @@ describe('sandbox lifecycle records', () => {
     expect(ledger.get(record.id)).toBeUndefined()
   })
 
+  it('serializes concurrent transitions with a revision check', () => {
+    const ledger = new SandboxLedger(new MemoryKV() as never)
+    const first = ledger.begin(generation(), 'spec', 'nonce', 'name')
+    expect(() => ledger.begin(generation(), 'spec', 'other', 'name')).toThrow(SandboxStateError)
+    expect(ledger.list()).toHaveLength(1)
+    const created = ledger.advance(first.id, 'created', {}, { revision: first.revision })
+    expect(() => ledger.advance(first.id, 'attested', {}, { revision: first.revision })).toThrow(/changed/)
+    expect(ledger.advance(first.id, 'attested', {}, { revision: created.revision }).revision).toBe(created.revision + 1)
+  })
+
+  it('patches without a transition and refuses a failed fence', () => {
+    const ledger = new SandboxLedger(new MemoryKV() as never)
+    const record = ledger.begin(generation(), 'spec', 'nonce', 'name')
+    const patched = ledger.patch(record.id, { detail: 'note' })
+    expect(patched).toMatchObject({ state: 'intent', detail: 'note', revision: record.revision + 1 })
+    expect(() => ledger.patch(record.id, { detail: 'again' }, { fence: () => false })).toThrow(/no longer current/)
+  })
+
   it('fences by generation', () => {
     const ledger = new SandboxLedger(new MemoryKV() as never)
     const record = ledger.begin(generation(2), 'spec', 'nonce', 'name')
@@ -101,7 +119,8 @@ describe('sandbox reconciliation', () => {
 
   it('quarantines ambiguity and never deletes it', () => {
     expect(reconcilePlan(record('created'), { kind: 'ambiguous', detail: 'labels differ' }, currentGeneration)).toBe('quarantine')
-    expect(reconcilePlan(record('quarantined'), { kind: 'matching' }, currentGeneration)).toBe('keep')
+    // Quarantine is re-planned on every pass so a crash between recording and pausing is repaired.
+    expect(reconcilePlan(record('quarantined'), { kind: 'matching' }, currentGeneration)).toBe('quarantine')
     expect(reconcilePlan(record('quarantined'), { kind: 'absent' }, currentGeneration)).toBe('quarantine')
   })
 

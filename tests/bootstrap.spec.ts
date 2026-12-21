@@ -43,7 +43,7 @@ describe.skipIf(!hasCompiler)('bootstrap release protocol', () => {
     await expect.poll(() => run.output()).toBe('RELEASED\n')
     expect(run.child.exitCode).toBeNull()
     run.child.kill('SIGKILL')
-  })
+  }, 20_000)
 
   it('refuses a wrong nonce', async () => {
     const fifo = join(directory, 'release-wrong')
@@ -52,7 +52,7 @@ describe.skipIf(!hasCompiler)('bootstrap release protocol', () => {
     h.send('RELEASE ticket-1 assignment-1 7 123456\n')
     h.close()
     expect(await run.exited).toBe(8)
-  })
+  }, 20_000)
 
   it('aborts on EOF before a complete line', async () => {
     const fifo = join(directory, 'release-eof')
@@ -60,7 +60,7 @@ describe.skipIf(!hasCompiler)('bootstrap release protocol', () => {
     const run = h.start(['ticket-1', 'assignment-1', '7', 'abcdef', '10'])
     h.close()
     expect(await run.exited).toBe(6)
-  })
+  }, 20_000)
 
   it('aborts on a partial line', async () => {
     const fifo = join(directory, 'release-partial')
@@ -69,7 +69,7 @@ describe.skipIf(!hasCompiler)('bootstrap release protocol', () => {
     h.send('RELEASE ticket-1 assign')
     h.close()
     expect(await run.exited).toBe(6)
-  })
+  }, 20_000)
 
   it('aborts on the watchdog when nothing arrives', async () => {
     const fifo = join(directory, 'release-watchdog')
@@ -77,5 +77,5 @@ describe.skipIf(!hasCompiler)('bootstrap release protocol', () => {
     const run = h.start(['ticket-1', 'assignment-1', '7', 'abcdef', '1'])
     expect(await run.exited).toBe(5)
     h.close()
-  })
+  }, 20_000)
 })

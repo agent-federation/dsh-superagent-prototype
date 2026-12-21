@@ -11,6 +11,9 @@ import { DockerSandbox, NodeRunner, type SandboxSpec } from '../src/app/sandbox-
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const enabled = process.env.DSH_SANDBOX_DOCKER === '1'
 const docker = (args: string[], input?: string): string => execFileSync('docker', args, { encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'] })
+// The daemon profile decides whether the positive lifecycle tests can run; a rootful
+// daemon is refused by the backend itself.
+const rootless = enabled && (JSON.parse(docker(['info', '--format', '{{json .SecurityOptions}}'])) as string[]).includes('name=rootless')
 
 /** The KV surface the ledger uses, in memory. */
 class MemoryKV {
@@ -50,14 +53,14 @@ describe.skipIf(!enabled)('DockerSandbox on real Docker', () => {
     if (!digests[0]) throw new Error(`${name} has no repository digest; load a registry-pulled image`)
     image = digests[0]
     spec = { image, assignmentDirectory: assignment, bootstrapPath: bootstrap, bootstrapDigest, releaseDirectory: release,
-      releaseTimeoutSeconds: 30, containerUser: `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}` }
+      releaseTimeoutSeconds: 30, ...rootless ? {} : { containerUser: `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}` } }
   })
   afterAll(() => {
     for (const name of created) try { docker(['rm', '-f', name]) } catch { /* already gone */ }
     rmSync(base, { recursive: true, force: true })
   })
 
-  it('starts, attests and releases a container, then stops it', async () => {
+  it.skipIf(!rootless)('starts, attests and releases a container, then stops it', async () => {
     const ledger = new SandboxLedger(new MemoryKV() as never)
     const sandbox = new DockerSandbox({ ledger, runner, spec, generationOf: () => 1 })
     const record = await sandbox.start(generation)
@@ -79,7 +82,7 @@ describe.skipIf(!enabled)('DockerSandbox on real Docker', () => {
     expect(ledger.list()).toEqual([])
   })
 
-  it('reconciles a running container after a restart by removing it', async () => {
+  it.skipIf(!rootless)('reconciles a running container after a restart by removing it', async () => {
     const ledger = new SandboxLedger(new MemoryKV() as never)
     const first = new DockerSandbox({ ledger, runner, spec, generationOf: () => 1 })
     const record = await first.start(generation)
@@ -87,6 +90,13 @@ describe.skipIf(!enabled)('DockerSandbox on real Docker', () => {
     const second = new DockerSandbox({ ledger, runner, spec, generationOf: () => 1 })
     expect(await second.reconcile()).toEqual([])
     expect(() => docker(['inspect', record.containerId!])).toThrow()
+    expect(ledger.list()).toEqual([])
+  })
+
+  it.skipIf(rootless)('refuses a rootful Docker daemon before creating anything', async () => {
+    const ledger = new SandboxLedger(new MemoryKV() as never)
+    const sandbox = new DockerSandbox({ ledger, runner, spec, generationOf: () => 1 })
+    await expect(sandbox.start(generation)).rejects.toThrow(/not rootless/)
     expect(ledger.list()).toEqual([])
   })
 

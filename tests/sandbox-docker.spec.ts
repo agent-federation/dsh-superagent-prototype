@@ -1,4 +1,10 @@
+import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { SandboxLedger } from '../src/app/sandbox.ts'
+import { DockerSandbox } from '../src/app/sandbox-docker.ts'
 import { attestationRefusal, parseMountInfo, parseProbe, releaseLine,
   type ContainerInspect, type ExpectedSandbox, type ProbeFacts, type ProcessFacts } from '../src/app/sandbox-docker.ts'
 
@@ -16,7 +22,7 @@ const inspect: ContainerInspect = {
   Id: expected.containerId, Image: expected.imageId, Name: '/dsh-sandbox-1',
   Config: { Image: expected.image, Entrypoint: [expected.entrypoint], Cmd: expected.args, OpenStdin: false, User: '1001:1001', Labels: expected.labels },
   HostConfig: { NetworkMode: 'none', PidMode: '', IpcMode: 'private', Privileged: false, CapDrop: ['ALL'],
-    SecurityOpt: ['no-new-privileges'], ReadonlyRootfs: true },
+    SecurityOpt: ['no-new-privileges'], ReadonlyRootfs: true, PidsLimit: 512, Memory: 2 * 1024 ** 3, NanoCpus: 2_000_000_000 },
   State: { Pid: 4242, Running: true, Status: 'running' },
   Mounts: [{ Type: 'bind', Source: expected.assignmentDirectory, Destination: expected.assignmentDirectory, RW: true },
     { Type: 'bind', Source: expected.releaseDirectory, Destination: '/run/dsh-release', RW: false },
@@ -25,15 +31,19 @@ const inspect: ContainerInspect = {
 }
 const process: ProcessFacts = { pid: 4242, starttime: '12345', cgroup: `0::/user.slice/docker-${expected.containerId}.scope`, nspid: '4242', uidMap: '0 1003 1' }
 const probe: ProbeFacts = {
-  target: { dev: 50, ino: 123 }, uid: 1001, gid: 1001, capEff: '0000000000000000', interfaces: ['lo'], uidMap: '0 1001 1',
+  target: { dev: 50, ino: 123 }, uid: 1001, gid: 1001, capEff: '0000000000000000', interfaces: ['lo'], uidMap: '1001 1001 1',
   mountInfo: [`900 1 0:50 / ${expected.assignmentDirectory} rw,relatime - ext4 /dev/sda rw`,
     `901 1 0:51 / /etc/resolv.conf rw,relatime - ext4 /dev/sda rw`].join('\n'),
 }
 const held = { dev: 50, ino: 123 }
 
+const hostUid = 1001
+const attest = (over: Record<string, unknown> = {}) =>
+  attestationRefusal({ inspect, process, probe, held, expected, hostUid, ...over } as Parameters<typeof attestationRefusal>[0])
+
 describe('sandbox attestation', () => {
   it('accepts a fully matching container', () => {
-    expect(attestationRefusal({ inspect, process, probe, held, expected })).toBeUndefined()
+    expect(attest()).toBeUndefined()
   })
 
   it.each([
@@ -50,6 +60,9 @@ describe('sandbox attestation', () => {
     ['capabilities', (value: ContainerInspect) => { value.HostConfig.CapDrop = [] }],
     ['no-new-privileges', (value: ContainerInspect) => { value.HostConfig.SecurityOpt = [] }],
     ['writable root', (value: ContainerInspect) => { value.HostConfig.ReadonlyRootfs = false }],
+    ['pids limit', (value: ContainerInspect) => { value.HostConfig.PidsLimit = 1 }],
+    ['memory limit', (value: ContainerInspect) => { value.HostConfig.Memory = 1 }],
+    ['cpu limit', (value: ContainerInspect) => { value.HostConfig.NanoCpus = 1 }],
     ['unexpected mount', (value: ContainerInspect) => { value.Mounts.push({ Type: 'bind', Source: '/home', Destination: '/home', RW: true }) }],
     ['missing mount', (value: ContainerInspect) => { value.Mounts = value.Mounts.filter(mount => mount.Destination !== '/run/dsh-bootstrap/bootstrap') }],
     ['mount mode', (value: ContainerInspect) => { value.Mounts[0]!.RW = false }],
@@ -57,23 +70,24 @@ describe('sandbox attestation', () => {
   ])('refuses a differing %s', (_name, change) => {
     const changed = structuredClone(inspect)
     change(changed)
-    expect(attestationRefusal({ inspect: changed, process, probe, held, expected })).toMatch(/^Sandbox attestation failed:/)
+    expect(attest({ inspect: changed })).toMatch(/^Sandbox attestation failed:/)
   })
 
   it('refuses a differing process identity', () => {
-    expect(attestationRefusal({ inspect, process: { ...process, cgroup: '0::/other' }, probe, held, expected })).toMatch(/cgroup/)
-    expect(attestationRefusal({ inspect, process: { ...process, pid: 1 }, probe, held, expected })).toMatch(/pid/)
-    expect(attestationRefusal({ inspect, process: { ...process, starttime: '' }, probe, held, expected })).toMatch(/identity/)
+    expect(attest({ process: { ...process, cgroup: '0::/other' } })).toMatch(/cgroup/)
+    expect(attest({ process: { ...process, pid: 1 } })).toMatch(/pid/)
+    expect(attest({ process: { ...process, starttime: '' } })).toMatch(/identity/)
   })
 
-  it('refuses a probe that disagrees with the mount or the sandbox profile', () => {
-    expect(attestationRefusal({ inspect, process, probe: { ...probe, target: { dev: 50, ino: 999 } }, held, expected })).toMatch(/target differs/)
-    expect(attestationRefusal({ inspect, process, probe: { ...probe, capEff: '0000000000000001' }, held, expected })).toMatch(/capabilities/)
-    expect(attestationRefusal({ inspect, process, probe: { ...probe, interfaces: ['lo', 'eth0'] }, held, expected })).toMatch(/interfaces/)
-    expect(attestationRefusal({ inspect, process, probe: { ...probe, uid: 0 }, held, expected })).toMatch(/user differs/)
-    expect(attestationRefusal({ inspect, process, probe: { ...probe, mountInfo: '' }, held, expected })).toMatch(/one mount/)
-    expect(attestationRefusal({ inspect, process, probe: { ...probe,
-      mountInfo: `900 1 0:50 / ${expected.assignmentDirectory} ro,relatime - ext4 /dev/sda ro` }, held, expected })).toMatch(/not writable/)
+  it('refuses a probe that disagrees with the mount, capabilities, network or user mapping', () => {
+    expect(attest({ probe: { ...probe, target: { dev: 50, ino: 999 } } })).toMatch(/target differs/)
+    expect(attest({ probe: { ...probe, capEff: '0000000000000001' } })).toMatch(/capabilities/)
+    expect(attest({ probe: { ...probe, interfaces: ['lo', 'eth0'] } })).toMatch(/interfaces/)
+    expect(attest({ probe: { ...probe, uid: 0 } })).toMatch(/user differs/)
+    expect(attest({ probe: { ...probe, uidMap: '0 1000 1' } })).toMatch(/not mapped/)
+    expect(attest({ probe: { ...probe, uidMap: '1001 1000 1' } })).toMatch(/does not map to the host user/)
+    expect(attest({ probe: { ...probe, mountInfo: '' } })).toMatch(/one mount/)
+    expect(attest({ probe: { ...probe, mountInfo: `900 1 0:50 / ${expected.assignmentDirectory} ro,relatime - ext4 /dev/sda ro` } })).toMatch(/not writable/)
   })
 
   it('parses mountinfo rows and unescapes mount points', () => {
@@ -81,16 +95,87 @@ describe('sandbox attestation', () => {
       { mountPoint: '/state/work/a b', options: ['rw', 'relatime'], fsType: 'ext4', source: '/dev/sda', root: '/', majorMinor: '0:50' }])
   })
 
-  it('parses the bootstrap probe report', () => {
-    const text = ['TARGETDEV=50', 'TARGETINO=123', 'UID=1001', 'GID=1001', 'CAPEFF=0000000000000000', 'IFACES=lo',
-      'UIDMAP_BEGIN', '0 1001 1', 'UIDMAP_END', 'MOUNTINFO_BEGIN', '900 1 0:50 / /state/work/ticket-1 rw - ext4 /dev/sda rw', 'MOUNTINFO_END'].join('\n')
-    expect(parseProbe(text)).toEqual({ target: { dev: 50, ino: 123 }, uid: 1001, gid: 1001, capEff: '0000000000000000',
+  it('parses the bootstrap probe report and refuses a malformed capability mask', () => {
+    const lines = ['TARGETDEV=50', 'TARGETINO=123', 'UID=1001', 'GID=1001', 'CAPEFF=0000000000000000', 'IFACES=lo',
+      'UIDMAP_BEGIN', '0 1001 1', 'UIDMAP_END', 'MOUNTINFO_BEGIN', '900 1 0:50 / /state/work/ticket-1 rw - ext4 /dev/sda rw', 'MOUNTINFO_END']
+    expect(parseProbe(lines.join('\n'))).toEqual({ target: { dev: 50, ino: 123 }, uid: 1001, gid: 1001, capEff: '0000000000000000',
       interfaces: ['lo'], uidMap: '0 1001 1', mountInfo: '900 1 0:50 / /state/work/ticket-1 rw - ext4 /dev/sda rw' })
+    for (const bad of [[], ['CAPEFF='], ['CAPEFF=xyz'], ['CAPEFF=0000']])
+      expect(() => parseProbe([...lines.filter(line => !line.startsWith('CAPEFF=')), ...bad].join('\n'))).toThrow(/CAPEFF/)
   })
 })
 
 describe('release line', () => {
   it('names the generation and nonce in one line', () => {
     expect(releaseLine({ ticketId: 't', assignmentId: 'a', generation: 3 }, 'n')).toBe('RELEASE t a 3 n\n')
+  })
+})
+
+/** The KV surface the ledger uses, in memory. */
+class MemoryKV {
+  readonly map = new Map<string, unknown>()
+  get<V>(name: string): V | undefined { return this.map.get(name) as V | undefined }
+  set<V>(name: string, value: V): void { this.map.set(name, value) }
+  delete(name: string): void { this.map.delete(name) }
+  keys(family: string | { prefix: string }): string[] {
+    const prefix = typeof family === 'string' ? family : family.prefix
+    return [...this.map.keys()].filter(name => name.startsWith(prefix))
+  }
+  atomic<T>(operation: () => T): T { return operation() }
+}
+
+describe('sandbox backend decisions', () => {
+  it('refuses a rootful Docker daemon before creating anything', async () => {
+    const calls: string[][] = []
+    const runner = { run: async (argv: string[]) => { calls.push(argv); return argv[1] === 'info' ? { code: 0, stdout: '["name=seccomp"]', stderr: '' } : { code: 0, stdout: '', stderr: '' } } }
+    const directory = mkdtempSync(join(tmpdir(), 'sandbox-rootless-'))
+    try {
+      const bootstrap = join(directory, 'bootstrap')
+      writeFileSync(bootstrap, 'artifact')
+      const digest = createHash('sha256').update('artifact').digest('hex')
+      const ledger = new SandboxLedger(new MemoryKV() as never)
+      const sandbox = new DockerSandbox({ ledger, runner,
+        spec: { image: `worker@sha256:${'a'.repeat(64)}`, assignmentDirectory: directory, bootstrapPath: bootstrap,
+          bootstrapDigest: digest, releaseDirectory: join(directory, 'release'), releaseTimeoutSeconds: 10 },
+        generationOf: () => 1 })
+      await expect(sandbox.start({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 })).rejects.toThrow(/not rootless/)
+      expect(calls.some(argv => argv[1] === 'run')).toBe(false)
+      expect(ledger.list()).toEqual([])
+    } finally { rmSync(directory, { recursive: true, force: true }) }
+  })
+
+  it('quarantines without deleting, repeats the pause, and needs an operator to remove', async () => {
+    const calls: string[][] = []
+    let paused = false
+    const runner = { run: async (argv: string[]) => {
+      calls.push(argv)
+      if (argv[1] === 'inspect' && argv[2] === '--format') return { code: 0, stdout: `true ${paused}\n`, stderr: '' }
+      if (argv[1] === 'inspect') return { code: 0, stdout: JSON.stringify([{ Id: 'cid', Config: { Labels: {
+        'dsh-superagent.sandbox.ticket': 'ticket-1', 'dsh-superagent.sandbox.assignment': 'assignment-1',
+        'dsh-superagent.sandbox.generation': '1', 'dsh-superagent.sandbox.nonce': 'nonce' } } }]), stderr: '' }
+      if (argv[1] === 'pause') { paused = true; return { code: 0, stdout: '', stderr: '' } }
+      return { code: 0, stdout: '', stderr: '' }
+    } }
+    const ledger = new SandboxLedger(new MemoryKV() as never)
+    const generation = { ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 }
+    const record = ledger.begin(generation, 'spec', 'nonce', 'name')
+    ledger.advance(record.id, 'created', { containerId: 'cid' })
+    const quarantined = ledger.advance(record.id, 'quarantined', { detail: 'ambiguous' })
+    const sandbox = new DockerSandbox({ ledger, runner,
+      spec: { image: `worker@sha256:${'a'.repeat(64)}`, assignmentDirectory: '/tmp', bootstrapPath: '/tmp/bootstrap',
+        bootstrapDigest: 'b'.repeat(64), releaseDirectory: '/tmp/sandbox-release', releaseTimeoutSeconds: 10 },
+      generationOf: () => 1 })
+    await sandbox.reconcile()
+    expect(calls.filter(argv => argv[1] === 'pause')).toHaveLength(1)
+    expect(calls.some(argv => argv[1] === 'rm')).toBe(false)
+    const revision = ledger.get(record.id)!.revision
+    await sandbox.reconcile()
+    expect(calls.filter(argv => argv[1] === 'pause')).toHaveLength(1)
+    expect(ledger.get(record.id)!.revision).toBe(revision)
+    await sandbox.stop(quarantined, 'automatic cleanup')
+    expect(calls.some(argv => argv[1] === 'rm')).toBe(false)
+    await sandbox.resolveQuarantine(record.id, 'remove')
+    expect(calls.some(argv => argv[1] === 'rm')).toBe(true)
+    expect(ledger.get(record.id)).toBeUndefined()
   })
 })

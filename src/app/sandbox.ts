@@ -55,6 +55,10 @@ export interface SandboxRecord {
   attestationDigest?: string
   /** Why a record is quarantined or failed, for the operator. */
   detail?: string
+  /** What the last quarantine pass could do, kept so a repeated pass repeats it. */
+  quarantine?: { action: 'paused' | 'unresolved' | 'none'; detail: string; at: string }
+  /** Increments on every stored change; a compare-and-transition names the revision it expects. */
+  revision: number
   at: string
 }
 
@@ -83,28 +87,54 @@ export class SandboxLedger {
   /** The record of one generation, if it exists. */
   of(generation: SandboxGeneration): SandboxRecord | undefined { return this.get(sandboxId(generation)) }
   /** Writes an `intent` record before any container exists. */
-  begin(generation: SandboxGeneration, specDigest: string, nonce: string, name: string): SandboxRecord {
-    const id = sandboxId(generation)
-    const existing = this.get(id)
-    if (existing && existing.state !== 'removed') throw new SandboxStateError(`Sandbox ${id} already exists in state ${existing.state}`)
-    const record: SandboxRecord = { id, generation, state: 'intent', nonce, name, specDigest, at: this.now() }
-    this.store.set(KV.sandbox.record(id), record)
-    return record
+  begin(generation: SandboxGeneration, specDigest: string, nonce: string, name: string,
+    fence?: (generation: SandboxGeneration) => boolean): SandboxRecord {
+    return this.store.atomic(() => {
+      if (fence && !fence(generation)) throw new SandboxStateError(`Assignment generation ${generation.generation} of ${generation.ticketId} is no longer current`)
+      const id = sandboxId(generation)
+      const existing = this.get(id)
+      if (existing && existing.state !== 'removed') throw new SandboxStateError(`Sandbox ${id} already exists in state ${existing.state}`)
+      const record: SandboxRecord = { id, generation, state: 'intent', nonce, name, specDigest, revision: 0, at: this.now() }
+      this.store.set(KV.sandbox.record(id), record)
+      return record
+    })
   }
   /** Advances a record along a legal transition, returning the stored value. */
-  advance(id: string, state: SandboxState, patch: Partial<Omit<SandboxRecord, 'id' | 'generation' | 'state'>> = {}): SandboxRecord {
-    const record = this.get(id)
-    if (!record) throw new SandboxStateError(`Sandbox ${id} does not exist`)
-    if (!TRANSITIONS[record.state].includes(state)) throw new SandboxStateError(`Sandbox ${id} cannot go from ${record.state} to ${state}`)
-    const next: SandboxRecord = { ...record, ...patch, state, at: this.now() }
-    this.store.set(KV.sandbox.record(id), next)
-    return next
+  advance(id: string, state: SandboxState, patch: Partial<Omit<SandboxRecord, 'id' | 'generation' | 'state' | 'revision'>> = {},
+    options: { revision?: number; fence?: (record: SandboxRecord) => boolean } = {}): SandboxRecord {
+    return this.store.atomic(() => {
+      const record = this.get(id)
+      if (!record) throw new SandboxStateError(`Sandbox ${id} does not exist`)
+      if (options.revision !== undefined && record.revision !== options.revision)
+        throw new SandboxStateError(`Sandbox ${id} changed (revision ${record.revision}, expected ${options.revision})`)
+      if (options.fence && !options.fence(record)) throw new SandboxStateError(`Sandbox ${id} is no longer current`)
+      if (!TRANSITIONS[record.state].includes(state)) throw new SandboxStateError(`Sandbox ${id} cannot go from ${record.state} to ${state}`)
+      const next: SandboxRecord = { ...record, ...patch, state, revision: record.revision + 1, at: this.now() }
+      this.store.set(KV.sandbox.record(id), next)
+      return next
+    })
+  }
+  /** Updates fields without a state transition (such as the repeated quarantine action), under the same CAS rules. */
+  patch(id: string, patch: Partial<Omit<SandboxRecord, 'id' | 'generation' | 'state' | 'revision'>>,
+    options: { revision?: number; fence?: (record: SandboxRecord) => boolean } = {}): SandboxRecord {
+    return this.store.atomic(() => {
+      const record = this.get(id)
+      if (!record) throw new SandboxStateError(`Sandbox ${id} does not exist`)
+      if (options.revision !== undefined && record.revision !== options.revision)
+        throw new SandboxStateError(`Sandbox ${id} changed (revision ${record.revision}, expected ${options.revision})`)
+      if (options.fence && !options.fence(record)) throw new SandboxStateError(`Sandbox ${id} is no longer current`)
+      const next: SandboxRecord = { ...record, ...patch, revision: record.revision + 1, at: this.now() }
+      this.store.set(KV.sandbox.record(id), next)
+      return next
+    })
   }
   /** Deletes a fully removed record. */
   drop(id: string): void {
-    const record = this.get(id)
-    if (record && record.state !== 'removed') throw new SandboxStateError(`Sandbox ${id} is ${record.state}, not removed`)
-    this.store.delete(KV.sandbox.record(id))
+    this.store.atomic(() => {
+      const record = this.get(id)
+      if (record && record.state !== 'removed') throw new SandboxStateError(`Sandbox ${id} is ${record.state}, not removed`)
+      this.store.delete(KV.sandbox.record(id))
+    })
   }
 }
 
@@ -127,7 +157,9 @@ export function current(record: SandboxRecord, generationOf: (ticketId: string) 
  */
 export function reconcilePlan(record: SandboxRecord, observation: SandboxObservation, generationOf: (ticketId: string) => number | undefined): SandboxPlan {
   if (record.state === 'removed') return 'drop-record'
-  if (record.state === 'quarantined') return observation.kind === 'matching' ? 'keep' : 'quarantine'
+  // Quarantine is re-applied on every pass: a crash between recording it and pausing must not
+  // leave a running container with no further action.
+  if (record.state === 'quarantined') return 'quarantine'
   const isCurrent = current(record, generationOf)
   if (observation.kind === 'ambiguous') return 'quarantine'
   if (observation.kind === 'absent') return record.state === 'intent' ? 'drop-record' : isCurrent ? 'remove' : 'drop-record'
