@@ -246,6 +246,13 @@ const STREAMS = [
   { id: 'review-comments', observed: (config: GithubConfig) => config.observeComments, path: 'pulls/comments?' },
 ] as const
 const SUPPRESSING_LABEL = 'needs-human'
+/** Parses a stored instant, or undefined when the value is not a valid date: the cursor is written by the watcher and by
+ * external helpers (a rewind takes operator input), so garbage must fall back to safe defaults instead of NaN. */
+const parseInstant = (value: string | undefined): number | undefined => {
+  if (!value) return undefined
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
 /** Reads the ETag response header, if present. */
 function etagOf(headers: string): string | undefined {
   const line = headers.split(/\r?\n/).find(item => /^etag:/i.test(item))
@@ -254,8 +261,7 @@ function etagOf(headers: string): string | undefined {
 }
 /** Extracts the canonical `owner/name` from an organization issue list item. */
 function issueRepository(issue: GithubIssue): string | undefined {
-  const nested = (issue as { repository?: { full_name?: unknown } }).repository?.full_name
-  if (typeof nested === 'string' && nested) return nested
+  if (issue.repository?.full_name) return issue.repository.full_name
   const api = /^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)\/(?:issues|pulls)\/\d+$/.exec(issue.url ?? '')
     ?? /^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)\/?$/.exec(issue.repository_url ?? '')
   if (api?.[1]) return api[1]
@@ -296,9 +302,11 @@ async function readOrgIssues(ctx: SourceContext, round: Round, config: GithubCon
   if (!organization) return
   const name = KV.github.stream('issues')
   const stored = ctx.state.get(name)
-  const started = { issues: typeof stored?.started?.issues === 'string' ? stored.started.issues : round.started }
+  const storedStarted = typeof stored?.started?.issues === 'string' ? stored.started.issues : undefined
+  const startedAt = parseInstant(storedStarted) ?? Date.parse(round.started)
+  const started = { issues: new Date(startedAt).toISOString() }
   const horizon = Math.floor((Date.parse(round.started) - POLL_HORIZON_MS) / 3_600_000) * 3_600_000
-  const since = new Date(Math.max(Date.parse(stored?.since ?? round.started), horizon)).toISOString()
+  const since = new Date(Math.max(parseInstant(stored?.since) ?? Date.parse(round.started), horizon)).toISOString()
   const conditional = stored?.etag && stored.since === since ? ['-H', `If-None-Match: ${stored.etag}`] : []
   const listed = `orgs/${encodeURIComponent(organization)}/issues?filter=all&state=all&sort=updated&direction=asc&per_page=100&since=${encodeURIComponent(since)}`
   let raw: string
@@ -314,7 +322,7 @@ async function readOrgIssues(ctx: SourceContext, round: Round, config: GithubCon
   if (headers) observeRemaining(round, headers)
   const items = validItems(ListedSchema, z.array(z.unknown()).parse(JSON.parse(body)), round.tally)
   const { login } = ctx.deployment.github
-  const fresh = (at: string | null | undefined) => Date.parse(at ?? '') >= Math.max(Date.parse(started.issues), horizon)
+  const fresh = (at: string | null | undefined) => Date.parse(at ?? '') >= Math.max(startedAt, horizon)
   const wanted = config.labels.map(row => row.label)
   for (const item of items) {
     stillRunning(ctx, round)
@@ -357,7 +365,7 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
   const before = typeof stored?.started === 'object' ? stored.started : {}
   const started: Record<string, string> = Object.fromEntries(kinds.map(kind => [kind, before[kind] ?? round.started]))
   const horizon = Math.floor((Date.parse(round.started) - POLL_HORIZON_MS) / 3_600_000) * 3_600_000
-  const since = new Date(Math.max(Date.parse(stored?.since ?? round.started), horizon)).toISOString()
+  const since = new Date(Math.max(parseInstant(stored?.since) ?? Date.parse(round.started), horizon)).toISOString()
   const conditional = stored?.etag && stored.since === since ? ['-H', `If-None-Match: ${stored.etag}`] : []
   let raw: string
   const listed = `${path}&sort=updated&direction=asc&per_page=100&since=${encodeURIComponent(since)}`
@@ -474,13 +482,6 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
 /** How far back a fresh notification cursor reaches: requests made shortly before the Source went live are still read,
  * so the onboarding smoke and restart gaps need no rewind (ownima-workspace#16). */
 const BOOT_CATCH_UP_MS = 60 * 60_000
-/** Parses a stored instant, or undefined when the value is not a valid date: the cursor is written by the watcher and by
- * external helpers (a rewind takes operator input), so garbage must fall back to safe defaults instead of NaN. */
-const parseInstant = (value: string | undefined): number | undefined => {
-  if (!value) return undefined
-  const parsed = Date.parse(value)
-  return Number.isFinite(parsed) ? parsed : undefined
-}
 /** Resolves the effective notification cursor: the stored one, clamped to the migration watermark (a rewind below the
  * upgrade cannot re-read references in their legacy identity), or a bounded catch-up seed on a fresh or invalid cursor.
  * The window is measured from the round's own start, so the catch-up stays deterministic within the round's timeline.

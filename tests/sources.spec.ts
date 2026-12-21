@@ -768,7 +768,7 @@ it('in organization mode reads account-wide notifications with pagination and sc
     const issue = (number: number, fields: Partial<GithubIssue> = {}, repository = 'acme/widgets'): GithubIssue => ({
       id: 1000 + number, number, title: `Issue ${number}`, body: 'details', state: 'open',
       created_at: at(0), updated_at: at(0), html_url: `https://github.com/${repository}/issues/${number}`,
-      user: { login: 'alice', type: 'User' }, ...fields })
+      repository: { full_name: repository }, user: { login: 'alice', type: 'User' }, ...fields })
     const setup = (config: Record<string, unknown> = {}) => {
       const h = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })
       orgConfig(h, { organization: 'acme', labels: [{ label: 'ready-for-agent' }, { label: 'agent-ready' }], ...config })
@@ -1213,7 +1213,7 @@ it('in organization mode reads account-wide notifications with pagination and sc
     github(h, { notifications: [notification(9, 'pulls')], 'pulls/9': pr })
     await pollRound(h)
     const opened = h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.kind === 'pull')
-    const id = issueTrigger({ ...pr, id: 9 } as GithubIssue, 'agent-bot', 'acme/widgets').id
+    const id = issueTrigger({ ...pr, id: 9 } as unknown as GithubIssue, 'agent-bot', 'acme/widgets').id
     expect(opened).toEqual([expect.objectContaining({ id, addressed: 'mention', actor: { source: 'github', id: 'carol' },
       meta: expect.objectContaining({ number: 9, isPr: true, prAuthor: 'carol' }) })])
     // The agent's own PR, and one opened before the cursor, bring no description.
