@@ -790,6 +790,26 @@ it('in organization mode reads account-wide notifications with pagination and sc
       })
       return reads
     }
+    type Page = { items: GithubIssue[]; next?: string; etag?: string; error?: Error }
+    function paged(h: ReturnType<typeof host>, pages: Page[]) {
+      const reads: string[] = []
+      vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+        const path = String(args[1])
+        reads.push(path)
+        if (path.startsWith('notifications')) return args.includes('--include') ? 'HTTP/2.0 200 OK\r\n\r\n[]' : '[]'
+        if (!path.startsWith('orgs/acme/issues')) return '[]'
+        const page = Number(new URLSearchParams(path.split('?')[1] ?? '').get('page') ?? '1')
+        const spec = pages[page - 1]
+        if (!spec) return 'HTTP/2.0 200 OK\r\n\r\n[]'
+        if (spec.error) throw spec.error
+        const headers = [spec.etag ? `ETag: ${spec.etag}` : '', spec.next ? `Link: <${spec.next}>; rel="next"` : '']
+          .filter(Boolean).join('\r\n')
+        return `HTTP/2.0 200 OK\r\n${headers}${headers ? '\r\n' : ''}\r\n${JSON.stringify(spec.items)}`
+      })
+      return reads
+    }
+    const nextPage = (page: number) => `https://api.github.com/orgs/acme/issues?filter=all&state=all&sort=updated&direction=asc&per_page=100&page=${page}`
+    const eligible = (number: number) => issue(number, { updated_at: at(1), labels: [{ name: 'ready-for-agent' }] })
     it('admits open organization Issues by label, suppresses needs-human, and ignores closed Issues and pull requests', async () => {
       const h = setup()
       const issues = [
@@ -861,6 +881,77 @@ it('in organization mode reads account-wide notifications with pagination and sc
       expect(h.receive).toHaveBeenCalledTimes(3)
       expect(await h.receive.mock.results[2]!.value).toBe('duplicate')
       expect(h.store.read.threadTriggers('github:acme/widgets#4', 10).map(trigger => trigger.id)).toEqual([id])
+      h.store.close()
+    })
+    it('reads every page of the organization issue window before advancing the cursor', async () => {
+      const h = setup()
+      const all = Array.from({ length: 150 }, (_, index) => eligible(index + 1))
+      const reads = paged(h, [
+        { items: all.slice(0, 100), next: nextPage(2), etag: '"page-one"' },
+        { items: all.slice(100) },
+      ])
+      await pollRound(h)
+      // More than 100 eligible Issues sharing one updated_at are all admitted in the same window, not just page one.
+      expect(h.receive.mock.calls.map(([trigger]) => trigger.meta.number)).toEqual(all.map(item => item.number))
+      const orgReads = reads.filter(path => path.startsWith('orgs/acme/issues'))
+      expect(orgReads).toHaveLength(2)
+      expect(orgReads[0]).toContain('per_page=100')
+      expect(orgReads[1]).toContain('page=2')
+      // A multi-page window's ETag covers only page one, so it is not persisted for conditional requests.
+      expect(h.store.get('github-stream:issues')).toEqual({ since: cursorAt(at(1)), started: { issues: at(0) } })
+      h.store.close()
+    })
+    it('keeps the organization issue cursor when a later page fails and resumes without skipping it', async () => {
+      const h = setup()
+      const pages: Page[] = [
+        { items: [eligible(1), eligible(2)], next: nextPage(2) },
+        { items: [eligible(3)], error: refused(502, 'Bad Gateway') },
+      ]
+      paged(h, pages)
+      await expect(pollRound(h)).rejects.toThrow(/issues: .*502/)
+      expect(h.store.get('github-stream:issues')).toEqual({ since: at(0), started: { issues: at(0) } })
+      expect(h.store.triggers.get(key('github-issue', 'acme/widgets#1'))).toBeDefined()
+      expect(h.store.triggers.get(key('github-issue', 'acme/widgets#3'))).toBeUndefined()
+      // The next poll re-reads both pages and admits the Issue from the failed page; earlier Triggers deduplicate.
+      delete pages[1]!.error
+      h.receive.mockClear()
+      await pollRound(h)
+      expect(h.receive.mock.calls.map(([trigger]) => trigger.meta.number)).toEqual([1, 2, 3])
+      expect(await h.receive.mock.results[0]!.value).toBe('duplicate')
+      expect(await h.receive.mock.results[2]!.value).toBe('stored')
+      expect(h.store.get('github-stream:issues')).toEqual({ since: cursorAt(at(1)), started: { issues: at(0) } })
+      h.store.close()
+    })
+    it('keeps the organization issue cursor when a round stops between pages', async () => {
+      const h = setup()
+      const gate = deferred<void>()
+      let secondStarted = false
+      vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+        const path = String(args[1])
+        if (path.startsWith('notifications')) return 'HTTP/2.0 200 OK\r\n\r\n[]'
+        if (!path.startsWith('orgs/acme/issues')) return '[]'
+        const page = Number(new URLSearchParams(path.split('?')[1] ?? '').get('page') ?? '1')
+        if (page === 2) {
+          secondStarted = true
+          await gate.promise
+          return `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify([eligible(2)])}`
+        }
+        return `HTTP/2.0 200 OK\r\nLink: <${nextPage(2)}>; rel="next"\r\n\r\n${JSON.stringify([eligible(1)])}`
+      })
+      const controller = new AbortController()
+      const round = pollRound(h, controller.signal)
+      await vi.waitFor(() => expect(secondStarted).toBe(true))
+      controller.abort()
+      gate.resolve()
+      await expect(round).resolves.toBe(60)
+      expect(h.store.get('github-stream:issues')).toEqual({ since: at(0), started: { issues: at(0) } })
+      expect(h.store.triggers.get(key('github-issue', 'acme/widgets#1'))).toBeDefined()
+      expect(h.store.triggers.get(key('github-issue', 'acme/widgets#2'))).toBeUndefined()
+      // A later round reads both pages again and admits the Issue from the stopped page.
+      h.receive.mockClear()
+      await pollRound(h)
+      expect(h.receive.mock.calls.map(([trigger]) => trigger.meta.number)).toEqual([1, 2])
+      expect(h.store.get('github-stream:issues')).toEqual({ since: cursorAt(at(1)), started: { issues: at(0) } })
       h.store.close()
     })
   })

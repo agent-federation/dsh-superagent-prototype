@@ -49,7 +49,7 @@ The rule for stage 0 review: no `src/` code converts a GitHub thread ref id or r
 
 ### Organization issue stream (stage 2)
 
-Organization mode polls `GET /orgs/{org}/issues?filter=all&state=all&sort=updated&direction=asc&since=` each polling round, on the same `pollSeconds` cadence as notifications, through the account-wide `Commands.apiAccount` path. It shares the `issues` stream cursor and ETag record (`github-stream:issues`).
+Organization mode polls `GET /orgs/{org}/issues?filter=all&state=all&sort=updated&direction=asc&since=` each polling round, on the same `pollSeconds` cadence as notifications, through the account-wide `Commands.apiAccount` path. It shares the `issues` stream cursor and ETag record (`github-stream:issues`), follows every `Link: rel="next"` page for the window, and advances the cursor only after all pages are processed; the ETag is persisted only when the complete window fits on a single partial page.
 
 - An item is admitted only when it is an open Issue (pull requests from the endpoint are skipped), belongs to the configured organization, passes the repository filter, and was updated since the stream started or its cursor (clamped to the polling horizon). Freshness uses `updated_at`, so an edit that adds an admission label to an older Issue is read.
 - Admission requires one of the configured `labels` (default `ready-for-agent`, `agent-ready`) unless the Issue mentions the agent; an empty label list turns the label filter off. `needs-human` on the Issue suppresses admission even when another admission label is present.

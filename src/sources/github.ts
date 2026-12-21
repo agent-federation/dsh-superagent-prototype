@@ -246,6 +246,7 @@ const STREAMS = [
   { id: 'review-comments', observed: (config: GithubConfig) => config.observeComments, path: 'pulls/comments?' },
 ] as const
 const SUPPRESSING_LABEL = 'needs-human'
+const ORG_ISSUES_PAGE_SIZE = 100
 /** Parses a stored instant, or undefined when the value is not a valid date: the cursor is written by the watcher and by
  * external helpers (a rewind takes operator input), so garbage must fall back to safe defaults instead of NaN. */
 const parseInstant = (value: string | undefined): number | undefined => {
@@ -258,6 +259,20 @@ function etagOf(headers: string): string | undefined {
   const line = headers.split(/\r?\n/).find(item => /^etag:/i.test(item))
   const value = line?.slice(line.indexOf(':') + 1).trim()
   return value || undefined
+}
+/** Returns the path and query of the GitHub `Link` header's `rel="next"` page, if present. */
+function nextPagePath(headers: string): string | undefined {
+  const line = headers.split(/\r?\n/).find(item => /^link:/i.test(item))
+  if (!line) return undefined
+  for (const part of line.slice(line.indexOf(':') + 1).split(',')) {
+    const trimmed = part.trim()
+    if (!trimmed.startsWith('<')) continue
+    const close = trimmed.indexOf('>')
+    if (close < 0 || !/(?:^|;)\s*rel="?next"?/i.test(trimmed.slice(close + 1))) continue
+    const url = trimmed.slice(1, close)
+    return url.startsWith('https://api.github.com/') ? url.slice('https://api.github.com/'.length) : url
+  }
+  return undefined
 }
 /** Extracts the canonical `owner/name` from an organization issue list item. */
 function issueRepository(issue: GithubIssue): string | undefined {
@@ -295,7 +310,8 @@ async function pollRepository(ctx: SourceContext, round: Round): Promise<void> {
 /**
  * Polls the organization issue stream (docs/009 stage 2): open Issues from admitted repositories of the organization
  * updated since the stored cursor are admitted when they carry an admission label or mention the agent, unless labelled
- * `needs-human`. Pull requests, closed Issues and other owners are skipped; the cursor and ETag share the `issues` stream record.
+ * `needs-human`. Pull requests, closed Issues and other owners are skipped. Every page of the window is followed before
+ * the cursor advances; the ETag is kept only when the complete window fits on a single partial page.
  */
 async function readOrgIssues(ctx: SourceContext, round: Round, config: GithubConfig): Promise<void> {
   const organization = ctx.deployment.organization
@@ -308,47 +324,69 @@ async function readOrgIssues(ctx: SourceContext, round: Round, config: GithubCon
   const horizon = Math.floor((Date.parse(round.started) - POLL_HORIZON_MS) / 3_600_000) * 3_600_000
   const since = new Date(Math.max(parseInstant(stored?.since) ?? Date.parse(round.started), horizon)).toISOString()
   const conditional = stored?.etag && stored.since === since ? ['-H', `If-None-Match: ${stored.etag}`] : []
-  const listed = `orgs/${encodeURIComponent(organization)}/issues?filter=all&state=all&sort=updated&direction=asc&per_page=100&since=${encodeURIComponent(since)}`
-  let raw: string
-  try { raw = await ctx.commands.withSignal(round.signal).apiAccount(listed, '--include', ...conditional) }
-  catch (error) {
-    if (error instanceof CliError && error.code === 304) return
-    throw error
-  }
-  // `gh api --include` prints HTTP headers before the JSON body; tolerate a body-only answer from a CLI wrapper.
-  const split = raw.search(/\r?\n\r?\n/)
-  const headers = split < 0 ? '' : raw.slice(0, split)
-  const body = split < 0 ? raw : raw.slice(split).trim()
-  if (headers) observeRemaining(round, headers)
-  const items = validItems(ListedSchema, z.array(z.unknown()).parse(JSON.parse(body)), round.tally)
+  const firstPath = `orgs/${encodeURIComponent(organization)}/issues?filter=all&state=all&sort=updated&direction=asc&per_page=${ORG_ISSUES_PAGE_SIZE}&since=${encodeURIComponent(since)}`
   const { login } = ctx.deployment.github
   const fresh = (at: string | null | undefined) => Date.parse(at ?? '') >= Math.max(startedAt, horizon)
   const wanted = config.labels.map(row => row.label)
-  for (const item of items) {
+  const seen = new Set<string>()
+  let target = firstPath
+  let page = 0
+  let firstEtag: string | undefined
+  let completeSinglePage = false
+  let newest: number | undefined
+  while (true) {
+    if (seen.has(target)) throw new Error('GitHub returned a repeated pagination link for organization issues')
+    seen.add(target)
     stillRunning(ctx, round)
-    if (sameName(item.user.login, login)) continue
-    const parsed = IssueSchema.safeParse(item)
-    if (!parsed.success) continue
-    const issue = parsed.data
-    if (issue.pull_request || issue.state !== 'open') continue
-    if (!fresh(issue.updated_at ?? issue.created_at)) continue
-    const repository = issueRepository(issue)
-    if (!repository) continue
-    const owner = /^([^/]+)\/[^/]+$/.exec(repository)?.[1]
-    if (!owner || owner.toLowerCase() !== organization.toLowerCase()) continue
-    if (!repositoryAdmitted(repository, config)) continue
-    const names = new Set((issue.labels ?? []).map(label => label.name))
-    if (names.has(SUPPRESSING_LABEL)) continue
-    if (wanted.length && !mentions(issue.body ?? '', login) && !wanted.some(label => names.has(label))) continue
-    await ctx.receive(issueTrigger(issue, login, repository))
-    nameThread(ctx, githubRefId(repository, issue.number), issue.title)
+    let raw: string
+    try { raw = await ctx.commands.withSignal(round.signal).apiAccount(target, '--include', ...(page === 0 ? conditional : [])) }
+    catch (error) {
+      if (page === 0 && error instanceof CliError && error.code === 304) return
+      throw error
+    }
+    // `gh api --include` prints HTTP headers before the JSON body; tolerate a body-only answer from a CLI wrapper.
+    const split = raw.search(/\r?\n\r?\n/)
+    const headers = split < 0 ? '' : raw.slice(0, split)
+    const body = split < 0 ? raw : raw.slice(split).trim()
+    if (headers) observeRemaining(round, headers)
+    if (page === 0) firstEtag = etagOf(headers)
+    const items = validItems(ListedSchema, z.array(z.unknown()).parse(JSON.parse(body)), round.tally)
+    const pageNewest = Math.max(...items.map(item => Date.parse(item.updated_at ?? item.created_at ?? '')).filter(Number.isFinite))
+    if (Number.isFinite(pageNewest) && (newest === undefined || pageNewest > newest)) newest = pageNewest
+    for (const item of items) {
+      stillRunning(ctx, round)
+      if (sameName(item.user.login, login)) continue
+      const parsed = IssueSchema.safeParse(item)
+      if (!parsed.success) continue
+      const issue = parsed.data
+      if (issue.pull_request || issue.state !== 'open') continue
+      if (!fresh(issue.updated_at ?? issue.created_at)) continue
+      const repository = issueRepository(issue)
+      if (!repository) continue
+      const owner = /^([^/]+)\/[^/]+$/.exec(repository)?.[1]
+      if (!owner || owner.toLowerCase() !== organization.toLowerCase()) continue
+      if (!repositoryAdmitted(repository, config)) continue
+      const names = new Set((issue.labels ?? []).map(label => label.name))
+      if (names.has(SUPPRESSING_LABEL)) continue
+      if (wanted.length && !mentions(issue.body ?? '', login) && !wanted.some(label => names.has(label))) continue
+      await ctx.receive(issueTrigger(issue, login, repository))
+      nameThread(ctx, githubRefId(repository, issue.number), issue.title)
+    }
+    const next = nextPagePath(headers)
+    if (!next) {
+      // A full page without a next link can still be the first page of a later window, so its ETag does not cover the window.
+      completeSinglePage = page === 0 && items.length < ORG_ISSUES_PAGE_SIZE
+      break
+    }
+    stillRunning(ctx, round)
+    target = next
+    page += 1
   }
   stillRunning(ctx, round)
-  const newest = Math.max(...items.map(item => Date.parse(item.updated_at ?? item.created_at ?? '')).filter(Number.isFinite))
-  const moved = Number.isFinite(newest) ? cursorAt(new Date(newest).toISOString()) : since
+  const moved = newest !== undefined ? cursorAt(new Date(newest).toISOString()) : since
   const next = Date.parse(moved) > Date.parse(since) ? moved : since
-  const etag = etagOf(headers)
-  // The ETag belongs to this request, which the next round repeats only while the cursor stays unchanged.
+  const etag = completeSinglePage ? firstEtag : undefined
+  // The ETag belongs to this complete single-page request, which the next round repeats only while the cursor stays unchanged.
   ctx.state.set(name, { since: next, started, ...etag && next === since ? { etag } : {} })
 }
 /**
