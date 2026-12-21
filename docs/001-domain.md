@@ -65,7 +65,7 @@ The concepts above and their rules are reusable. The Source implementations, the
 
 | Part | In this repository |
 | --- | --- |
-| Source | GitHub: notifications, subscribed Issues and pull requests, CI changes, pull requests merged or closed, and, where switched on, every new Issue, pull request and comment in the repository and the default branch's CI. Feishu: live events, history recovery, polling of subscribed topics. Telegram (text-only Slice 1): long-polled messages in configured chats, direct messages and forum topics; no history, media or commands |
+| Source | GitHub: notifications, subscribed Issues and pull requests, CI changes, pull requests merged or closed, and, where switched on, every new Issue, pull request and comment in the repository and the default branch's CI; in organization mode, organization Issues carrying an admission label unless labelled `needs-human`. Feishu: live events, history recovery, polling of subscribed topics. Telegram (text-only Slice 1): long-polled messages in configured chats, direct messages and forum topics; no history, media or commands |
 | Policy | Assessment rules, and each Source's allowed list, its sync, its bot list and its admission table |
 | Executor | A DSH Executor Session and a directory per Ticket, in an execution environment whose variables the Executor and the Sources register |
 | Channel | GitHub comments and review thread replies, Feishu topic replies, Telegram text replies |

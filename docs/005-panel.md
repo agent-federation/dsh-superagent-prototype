@@ -17,7 +17,7 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 | Tab | Shows |
 | --- | --- |
 | Overview | Tickets needing action, system problems, activity counts for the last 24 hours, and Executor load. Each block links to its detailed page |
-| Source | Source state, setup problems and non-zero counts. A read-only instance scope card shows the effective GitHub mode, target, repository allow and deny lists, allowed senders, admission labels and panel URL; it marks the Source when it is off, notes that these filters are admission controls only and that admission labels do not apply in organization mode, and follows saved settings without a restart. Filtered Triggers and dropped messages cover the same 24-hour window as Overview |
+| Source | Source state, setup problems and non-zero counts. A read-only instance scope card shows the effective GitHub mode, target, repository allow and deny lists, allowed senders, admission labels and panel URL; it marks the Source when it is off, notes that these lists and labels are admission controls only, and follows saved settings without a restart. Filtered Triggers and dropped messages cover the same 24-hour window as Overview |
 | Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
 | Eval | Decisions with their reason and matched rules |
 | Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments |

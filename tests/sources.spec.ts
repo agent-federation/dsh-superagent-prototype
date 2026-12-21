@@ -107,6 +107,7 @@ function orgGithub(h: ReturnType<typeof host>, notifications: unknown[]): string
     reads.push(path)
     if (path.startsWith('notifications'))
       return args.includes('--include') ? `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(notifications)}` : JSON.stringify(notifications)
+    if (path.startsWith('orgs/')) return args.includes('--include') ? 'HTTP/2.0 200 OK\r\n\r\n[]' : '[]'
     if (path.includes('/comments?') || path.endsWith('/comments')) return '[]'
     const match = /^repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(path)
     if (!match) return '[]'
@@ -641,6 +642,7 @@ it('in organization mode reads account-wide notifications with pagination and sc
       }
       return JSON.stringify(pages)
     }
+    if (path.startsWith('orgs/')) return args.includes('--include') ? 'HTTP/2.0 200 OK\r\n\r\n[]' : '[]'
     const repo = /repos\/([^/]+\/[^/]+)\//.exec(path)?.[1] ?? ''
     const rest = path.slice(`repos/${repo}/`.length)
     const number = Number(/(?:issues|pulls)\/(\d+)/.exec(rest)?.[1])
@@ -760,6 +762,198 @@ it('in organization mode reads account-wide notifications with pagination and sc
     expect(reads.filter(path => path.startsWith('repos/'))).toEqual([])
     expect(h.store.get('github-retry')).toEqual({})
     h.store.close()
+  })
+  describe('organization issue admission', () => {
+    const at = (hour: number) => new Date(Math.floor(Date.now() / 86_400_000 - 2) * 86_400_000 + hour * 3_600_000).toISOString()
+    const issue = (number: number, fields: Partial<GithubIssue> = {}, repository = 'acme/widgets'): GithubIssue => ({
+      id: 1000 + number, number, title: `Issue ${number}`, body: 'details', state: 'open',
+      created_at: at(0), updated_at: at(0), html_url: `https://github.com/${repository}/issues/${number}`,
+      repository: { full_name: repository }, user: { login: 'alice', type: 'User' }, ...fields })
+    const setup = (config: Record<string, unknown> = {}) => {
+      const h = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })
+      orgConfig(h, { organization: 'acme', labels: [{ label: 'ready-for-agent' }, { label: 'agent-ready' }], ...config })
+      h.store.set('github-since', at(-24))
+      h.store.set('github-stream:issues', { since: at(0), started: { issues: at(0) } })
+      return h
+    }
+    function answer(h: ReturnType<typeof host>, issues: () => GithubIssue[]) {
+      const reads: string[] = []
+      vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+        const path = String(args[1])
+        reads.push(path)
+        if (path.startsWith('notifications')) return args.includes('--include') ? 'HTTP/2.0 200 OK\r\n\r\n[]' : '[]'
+        if (path.startsWith('orgs/acme/issues')) {
+          const list = issues()
+          return args.includes('--include') ? `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(list)}` : JSON.stringify(list)
+        }
+        return '[]'
+      })
+      return reads
+    }
+    type Page = { items: GithubIssue[]; next?: string; etag?: string; error?: Error }
+    function paged(h: ReturnType<typeof host>, pages: Page[]) {
+      const reads: string[] = []
+      vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+        const path = String(args[1])
+        reads.push(path)
+        if (path.startsWith('notifications')) return args.includes('--include') ? 'HTTP/2.0 200 OK\r\n\r\n[]' : '[]'
+        if (!path.startsWith('orgs/acme/issues')) return '[]'
+        const page = Number(new URLSearchParams(path.split('?')[1] ?? '').get('page') ?? '1')
+        const spec = pages[page - 1]
+        if (!spec) return 'HTTP/2.0 200 OK\r\n\r\n[]'
+        if (spec.error) throw spec.error
+        const headers = [spec.etag ? `ETag: ${spec.etag}` : '', spec.next ? `Link: <${spec.next}>; rel="next"` : '']
+          .filter(Boolean).join('\r\n')
+        return `HTTP/2.0 200 OK\r\n${headers}${headers ? '\r\n' : ''}\r\n${JSON.stringify(spec.items)}`
+      })
+      return reads
+    }
+    const nextPage = (page: number) => `https://api.github.com/orgs/acme/issues?filter=all&state=all&sort=updated&direction=asc&per_page=100&page=${page}`
+    const eligible = (number: number) => issue(number, { updated_at: at(1), labels: [{ name: 'ready-for-agent' }] })
+    it('admits open organization Issues by label, suppresses needs-human, and ignores closed Issues and pull requests', async () => {
+      const h = setup()
+      const issues = [
+        issue(4, { labels: [{ name: 'ready-for-agent' }] }),
+        issue(5, { labels: [{ name: 'agent-ready' }] }),
+        issue(6, { labels: [{ name: 'other' }] }),
+        issue(7, { labels: [{ name: 'ready-for-agent' }, { name: 'needs-human' }] }),
+        issue(8, { labels: [{ name: 'agent-ready' }], state: 'closed' }),
+        issue(9, { labels: [{ name: 'ready-for-agent' }], pull_request: { url: 'x' } }),
+      ]
+      const reads = answer(h, () => issues)
+      await pollRound(h)
+      const received = h.receive.mock.calls.map(([trigger]) => trigger)
+      expect(received.map(trigger => trigger.meta.number)).toEqual([4, 5])
+      expect(received[0]).toMatchObject({ id: key('github-issue', 'acme/widgets#4'), threads: [{ source: 'github', id: 'acme/widgets#4' }],
+        actor: { source: 'github', id: 'alice' }, human: true, meta: { number: 4, isPr: false, kind: 'issue' } })
+      expect(received[0]).not.toHaveProperty('addressed')
+      // The organization issue stream observes the issues row, so an allowed sender's unaddressed Issue is an inferred candidate.
+      expect(h.engine.candidate(key('github-issue', 'acme/widgets#4'))?.strength).toBe('inferred')
+      expect(reads.some(path => path.startsWith('orgs/acme/issues?'))).toBe(true)
+      const listed = reads.find(path => path.startsWith('orgs/acme/issues?'))!
+      expect(listed).toContain('filter=all')
+      expect(listed).toContain('state=all')
+      expect(listed).toContain('sort=updated')
+      expect(listed).toContain('direction=asc')
+      h.store.close()
+    })
+    it('admits organization Issues only from admitted repositories of the organization', async () => {
+      const excluded = setup({ excludedRepositories: [{ repository: 'acme/legacy' }] })
+      const issues = [
+        issue(4, { labels: [{ name: 'ready-for-agent' }] }),
+        issue(5, { labels: [{ name: 'ready-for-agent' }] }, 'acme/legacy'),
+        issue(6, { labels: [{ name: 'ready-for-agent' }] }, 'elsewhere/widgets'),
+      ]
+      answer(excluded, () => issues)
+      await pollRound(excluded)
+      expect(excluded.receive.mock.calls.map(([trigger]) => trigger.threads[0]!.id)).toEqual(['acme/widgets#4'])
+      excluded.store.close()
+      const limited = setup({ repositories: [{ repository: 'acme/allowed' }] })
+      answer(limited, () => [issue(4, { labels: [{ name: 'ready-for-agent' }] }, 'acme/allowed'),
+        issue(5, { labels: [{ name: 'ready-for-agent' }] }, 'acme/other')])
+      await pollRound(limited)
+      expect(limited.receive.mock.calls.map(([trigger]) => trigger.threads[0]!.id)).toEqual(['acme/allowed#4'])
+      limited.store.close()
+    })
+    it('keeps one Trigger for an edited organization Issue and stops admitting new work after its label is removed', async () => {
+      const h = setup()
+      let current = [issue(4, { labels: [{ name: 'ready-for-agent' }] })]
+      answer(h, () => current)
+      await pollRound(h)
+      const id = key('github-issue', 'acme/widgets#4')
+      expect(await h.receive.mock.results[0]!.value).toBe('stored')
+      h.store.tickets.save({ ...openTicket('t4'), origin: { triggerId: id, triggerIds: [id] } })
+      // An edit is read again but keeps the same Trigger ID, so no second Trigger or Ticket is created.
+      current = [issue(4, { title: 'Edited', body: 'more details', updated_at: at(1), labels: [{ name: 'ready-for-agent' }] })]
+      await pollRound(h)
+      expect(h.receive).toHaveBeenCalledTimes(2)
+      expect(await h.receive.mock.results[1]!.value).toBe('duplicate')
+      expect(h.store.read.threadTriggers('github:acme/widgets#4', 10).map(trigger => trigger.id)).toEqual([id])
+      expect(h.store.tickets.list().map(ticket => ticket.id)).toEqual(['t4'])
+      // Removing the label stops admission and leaves the live Ticket untouched.
+      current = [issue(4, { title: 'Edited', body: 'more details', updated_at: at(2), labels: [{ name: 'other' }] })]
+      await pollRound(h)
+      expect(h.receive).toHaveBeenCalledTimes(2)
+      expect(h.store.tickets.get('t4')?.ended).toBeUndefined()
+      // Re-adding the label yields the same Trigger ID again and starts no new work.
+      current = [issue(4, { title: 'Edited', body: 'more details', updated_at: at(3), labels: [{ name: 'ready-for-agent' }] })]
+      await pollRound(h)
+      expect(h.receive).toHaveBeenCalledTimes(3)
+      expect(await h.receive.mock.results[2]!.value).toBe('duplicate')
+      expect(h.store.read.threadTriggers('github:acme/widgets#4', 10).map(trigger => trigger.id)).toEqual([id])
+      h.store.close()
+    })
+    it('reads every page of the organization issue window before advancing the cursor', async () => {
+      const h = setup()
+      const all = Array.from({ length: 150 }, (_, index) => eligible(index + 1))
+      const reads = paged(h, [
+        { items: all.slice(0, 100), next: nextPage(2), etag: '"page-one"' },
+        { items: all.slice(100) },
+      ])
+      await pollRound(h)
+      // More than 100 eligible Issues sharing one updated_at are all admitted in the same window, not just page one.
+      expect(h.receive.mock.calls.map(([trigger]) => trigger.meta.number)).toEqual(all.map(item => item.number))
+      const orgReads = reads.filter(path => path.startsWith('orgs/acme/issues'))
+      expect(orgReads).toHaveLength(2)
+      expect(orgReads[0]).toContain('per_page=100')
+      expect(orgReads[1]).toContain('page=2')
+      // A multi-page window's ETag covers only page one, so it is not persisted for conditional requests.
+      expect(h.store.get('github-stream:issues')).toEqual({ since: cursorAt(at(1)), started: { issues: at(0) } })
+      h.store.close()
+    })
+    it('keeps the organization issue cursor when a later page fails and resumes without skipping it', async () => {
+      const h = setup()
+      const pages: Page[] = [
+        { items: [eligible(1), eligible(2)], next: nextPage(2) },
+        { items: [eligible(3)], error: refused(502, 'Bad Gateway') },
+      ]
+      paged(h, pages)
+      await expect(pollRound(h)).rejects.toThrow(/issues: .*502/)
+      expect(h.store.get('github-stream:issues')).toEqual({ since: at(0), started: { issues: at(0) } })
+      expect(h.store.triggers.get(key('github-issue', 'acme/widgets#1'))).toBeDefined()
+      expect(h.store.triggers.get(key('github-issue', 'acme/widgets#3'))).toBeUndefined()
+      // The next poll re-reads both pages and admits the Issue from the failed page; earlier Triggers deduplicate.
+      delete pages[1]!.error
+      h.receive.mockClear()
+      await pollRound(h)
+      expect(h.receive.mock.calls.map(([trigger]) => trigger.meta.number)).toEqual([1, 2, 3])
+      expect(await h.receive.mock.results[0]!.value).toBe('duplicate')
+      expect(await h.receive.mock.results[2]!.value).toBe('stored')
+      expect(h.store.get('github-stream:issues')).toEqual({ since: cursorAt(at(1)), started: { issues: at(0) } })
+      h.store.close()
+    })
+    it('keeps the organization issue cursor when a round stops between pages', async () => {
+      const h = setup()
+      const gate = deferred<void>()
+      let secondStarted = false
+      vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+        const path = String(args[1])
+        if (path.startsWith('notifications')) return 'HTTP/2.0 200 OK\r\n\r\n[]'
+        if (!path.startsWith('orgs/acme/issues')) return '[]'
+        const page = Number(new URLSearchParams(path.split('?')[1] ?? '').get('page') ?? '1')
+        if (page === 2) {
+          secondStarted = true
+          await gate.promise
+          return `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify([eligible(2)])}`
+        }
+        return `HTTP/2.0 200 OK\r\nLink: <${nextPage(2)}>; rel="next"\r\n\r\n${JSON.stringify([eligible(1)])}`
+      })
+      const controller = new AbortController()
+      const round = pollRound(h, controller.signal)
+      await vi.waitFor(() => expect(secondStarted).toBe(true))
+      controller.abort()
+      gate.resolve()
+      await expect(round).resolves.toBe(60)
+      expect(h.store.get('github-stream:issues')).toEqual({ since: at(0), started: { issues: at(0) } })
+      expect(h.store.triggers.get(key('github-issue', 'acme/widgets#1'))).toBeDefined()
+      expect(h.store.triggers.get(key('github-issue', 'acme/widgets#2'))).toBeUndefined()
+      // A later round reads both pages again and admits the Issue from the stopped page.
+      h.receive.mockClear()
+      await pollRound(h)
+      expect(h.receive.mock.calls.map(([trigger]) => trigger.meta.number)).toEqual([1, 2])
+      expect(h.store.get('github-stream:issues')).toEqual({ since: cursorAt(at(1)), started: { issues: at(0) } })
+      h.store.close()
+    })
   })
   it('keeps polling a subscribed thread whose repository is filtered out of notifications', async () => {
     const h = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })
@@ -1110,7 +1304,7 @@ it('in organization mode reads account-wide notifications with pagination and sc
     github(h, { notifications: [notification(9, 'pulls')], 'pulls/9': pr })
     await pollRound(h)
     const opened = h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.kind === 'pull')
-    const id = issueTrigger({ ...pr, id: 9 } as GithubIssue, 'agent-bot', 'acme/widgets').id
+    const id = issueTrigger({ ...pr, id: 9 } as unknown as GithubIssue, 'agent-bot', 'acme/widgets').id
     expect(opened).toEqual([expect.objectContaining({ id, addressed: 'mention', actor: { source: 'github', id: 'carol' },
       meta: expect.objectContaining({ number: 9, isPr: true, prAuthor: 'carol' }) })])
     // The agent's own PR, and one opened before the cursor, bring no description.

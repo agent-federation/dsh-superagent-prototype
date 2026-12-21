@@ -49,7 +49,7 @@ it('shows the instance\'s effective scope read-only on the Source page in both l
       [dictionary.scopeRepositories!]: ['acme/api', 'acme/web'].join(separator),
       [dictionary.scopeExcludedRepositories!]: 'acme/legacy',
       [dictionary.scopeAllowedSenders!]: ['alice', 'bob'].join(separator),
-      [dictionary.scopeAdmissionLabels!]: `${['agent-ready', 'ready-for-agent'].join(separator)} — ${dictionary.scopeLabelsNotAppliedOrg}`,
+      [dictionary.scopeAdmissionLabels!]: ['agent-ready', 'ready-for-agent'].join(separator),
       // The browser origin wins over the host's loopback origin supplied by GET settings.
       [dictionary.scopePanelUrl!]: window.location.origin,
     })
@@ -92,7 +92,7 @@ it('shows the repository mode and empty-list meanings in the scope card', async 
     [row.querySelector('dt')!.textContent, row.querySelector('dd')!.textContent]))
   expect(values[zh.scopeMode]).toBe(zh.scopeModeOrganization)
   expect(values[zh.scopeRepositories]).toBe(zh.scopeAllRepositories)
-  expect(values[zh.scopeAdmissionLabels]).toBe(`ready-for-agent、agent-ready — ${zh.scopeLabelsNotAppliedOrg}`)
+  expect(values[zh.scopeAdmissionLabels]).toBe('ready-for-agent、agent-ready')
   server.settings = { ...server.settings, sources: { ...server.settings.sources, github: { enabled: false,
     config: { repository: 'acme/widgets', cli: 'gh-agent' } } } }
   await remount()
@@ -375,8 +375,8 @@ it('shows the GitHub repository filter fields with hints in both locales and sav
   expect(github().textContent).toContain('只接收这些仓库')
   expect(github().textContent).toContain('不接收这些仓库')
   expect([...github().querySelectorAll('.dt-info')].map(button => button.getAttribute('aria-label'))).toEqual(expect.arrayContaining([
-    '组织模式下只接收名单里仓库的通知；留空表示整个组织。只过滤新通知，不影响智能体已参与的讨论和工单。仓库模式忽略此项。',
-    '组织模式下不接收名单里仓库的通知，优先于上面的名单。只过滤新通知，不影响智能体已参与的讨论和工单。仓库模式忽略此项。']))
+    '组织模式下只接收名单里仓库的通知和 Issue；留空表示整个组织。只过滤新通知和新 Issue，不影响智能体已参与的讨论和工单。仓库模式忽略此项。',
+    '组织模式下不接收名单里仓库的通知和 Issue，优先于上面的名单。只过滤新通知和新 Issue，不影响智能体已参与的讨论和工单。仓库模式忽略此项。']))
   await click([...group('只接收这些仓库').querySelectorAll('button')].find(button => button.textContent === '添加')!)
   await type(group('只接收这些仓库').querySelector<HTMLInputElement>('input[aria-label="仓库"]')!, 'acme/other')
   await click([...group('不接收这些仓库').querySelectorAll('button')].find(button => button.textContent === '添加')!)
@@ -389,8 +389,8 @@ it('shows the GitHub repository filter fields with hints in both locales and sav
   expect(github().textContent).toContain('Only receive these repositories')
   expect(github().textContent).toContain('Exclude these repositories')
   expect([...github().querySelectorAll('.dt-info')].map(button => button.getAttribute('aria-label'))).toEqual(expect.arrayContaining([
-    'In organization mode, only receive notifications from repositories on this list; empty means the whole organization. Filters new notifications only and does not affect discussions or tickets the agent already takes part in. Ignored in repository mode.',
-    'In organization mode, do not receive notifications from repositories on this list; takes precedence over the list above. Filters new notifications only and does not affect discussions or tickets the agent already takes part in. Ignored in repository mode.']))
+    'In organization mode, only receive notifications and Issues from repositories on this list; empty means the whole organization. Filters new notifications and Issues only and does not affect discussions or tickets the agent already takes part in. Ignored in repository mode.',
+    'In organization mode, do not receive notifications or Issues from repositories on this list; takes precedence over the list above. Filters new notifications and Issues only and does not affect discussions or tickets the agent already takes part in. Ignored in repository mode.']))
 })
 
 it('reads the settings again as soon as dsh-superagent answers after a save restarted it', async () => {
