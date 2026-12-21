@@ -152,7 +152,7 @@ describe('production ToolsService dispatch for Worker file tools (2c-2)', () => 
 
   afterAll(async () => {
     store?.close()
-    rmSync(base, { recursive: true, force: true })
+    if (base) rmSync(base, { recursive: true, force: true })
   })
 
   it('E1/E3/E4: the Worker, direct and nested subagent catalogs exclude the six file tools and keep the work tools', () => {
