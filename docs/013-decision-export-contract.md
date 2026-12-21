@@ -89,6 +89,9 @@ repeated refusals only increment counters, so no per-call history is kept. Becau
 `total` can exceed the sum of the named tool counts. The frequently polled `GET state` route
 exposes only this compact `total` and aggregate `tools` from a separate bounded aggregate record,
 not the per-Ticket counters; `GET tickets/:id` and this aggregate retain the per-Ticket detail.
+The aggregate record accounts for every denial independently of the per-Ticket tool bound: it keeps
+up to 128 distinct normalized tool names and counts further names in `other`, so its `total` equals
+the sum of its tool counts plus `other`.
 
 ## Transport and ordering
 

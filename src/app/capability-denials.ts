@@ -5,6 +5,8 @@ import type { Store } from './store.ts'
 
 /** The distinct tool names one Ticket's denial counter keeps before folding further names into an overflow tally. */
 export const CAPABILITY_DENIED_MAX_TOOLS = 32
+/** The distinct tool names the bounded aggregate record keeps before folding further names into `other`. */
+export const CAPABILITY_DENIED_MAX_AGGREGATE_TOOLS = 128
 /** The longest tool name a denial counter stores; a longer model-supplied name is cut, never kept whole. */
 export const CAPABILITY_DENIED_TOOL_NAME_LIMIT = 64
 
@@ -101,28 +103,26 @@ export class CapabilityDenials {
       const index = counter.tools.findIndex(item => item.tool === name)
       let tools = counter.tools
       let overflow = counter.overflow
-      let named = false
       if (index >= 0) {
-        named = true
         tools = counter.tools.map((item, position) => position === index ? { ...item, ...tally(item, reason, at), tool: item.tool } : item)
       } else if (counter.tools.length < CAPABILITY_DENIED_MAX_TOOLS) {
-        named = true
         tools = [...counter.tools, { tool: name, count: 1, reasons: { [reason]: 1 }, lastAt: at }]
       } else {
         overflow = tally(overflow, reason, at)
       }
+      // The global aggregate records every normalized tool name independently of whether
+      // the Ticket counter retained it: an existing entry, a new one while capacity remains,
+      // or `other`, so `total` always equals the sum of named counts and `other`.
       const aggregate: CapabilityDeniedAggregate = this.store.get(aggregateKey) ?? { total: 0, tools: [], updatedAt: at }
       let aggregateTools = aggregate.tools
       let other = aggregate.other
-      if (named) {
-        const position = aggregate.tools.findIndex(item => item.tool === name)
-        if (position >= 0) {
-          aggregateTools = aggregate.tools.map((item, atPosition) => atPosition === position ? { ...item, count: item.count + 1 } : item)
-        } else if (aggregate.tools.length < CAPABILITY_DENIED_MAX_TOOLS) {
-          aggregateTools = [...aggregate.tools, { tool: name, count: 1 }]
-        } else {
-          other = (other ?? 0) + 1
-        }
+      const position = aggregate.tools.findIndex(item => item.tool === name)
+      if (position >= 0) {
+        aggregateTools = aggregate.tools.map((item, atPosition) => atPosition === position ? { ...item, count: item.count + 1 } : item)
+      } else if (aggregate.tools.length < CAPABILITY_DENIED_MAX_AGGREGATE_TOOLS) {
+        aggregateTools = [...aggregate.tools, { tool: name, count: 1 }]
+      } else {
+        other = (other ?? 0) + 1
       }
       this.store.set(key, { ticketId, total: counter.total + 1, tools, ...(overflow ? { overflow } : {}), updatedAt: at })
       this.store.set(aggregateKey, { total: aggregate.total + 1, tools: aggregateTools, ...(other ? { other } : {}), updatedAt: at })

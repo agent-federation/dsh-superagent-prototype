@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RESOURCES } from '../src/app/resources.ts'
 import { EXECUTOR_RESOURCES, MAX_SUBAGENT_DEPTH, capabilityDenial, capabilityRefusal, capabilityRoots, type CapabilityRoots }
   from '../src/app/capabilities.ts'
-import { CAPABILITY_DENIED_MAX_TOOLS, CapabilityDenials, capabilityDeniedSummary, readCapabilityDenial, readCapabilityDeniedState }
-  from '../src/app/capability-denials.ts'
+import { CAPABILITY_DENIED_MAX_AGGREGATE_TOOLS, CAPABILITY_DENIED_MAX_TOOLS, CapabilityDenials, capabilityDeniedSummary, readCapabilityDenial,
+  readCapabilityDeniedState } from '../src/app/capability-denials.ts'
 import { Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
 
@@ -144,6 +144,8 @@ describe('Worker capability denial observation', () => {
   let roots: CapabilityRoots
   let store: Store
   const check = (extra: { depth?: number } = {}) => ({ ticketId: TICKET, roots, ...extra })
+  const aggregateSum = (aggregate: { tools: { count: number }[]; other?: number }) =>
+    aggregate.tools.reduce((sum, tool) => sum + tool.count, 0) + (aggregate.other ?? 0)
 
   beforeEach(() => {
     root = realpathSync(mkdtempSync(join(tmpdir(), 'capability-denials-')))
@@ -221,6 +223,21 @@ describe('Worker capability denial observation', () => {
     expect(readCapabilityDeniedState(store)).toEqual({ total: 0, tools: [] })
   })
 
+  it('records Ticket-overflow tool names in the global aggregate before the aggregate limit', () => {
+    const denials = new CapabilityDenials(store)
+    const at = '2026-09-10T00:00:01.000Z'
+    for (let index = 0; index < CAPABILITY_DENIED_MAX_TOOLS + 8; index++) denials.record('t1', `tool-${index}`, 'toolNotAllowed', at)
+    const ticket = store.get(KV.capability.denied('t1'))!
+    const aggregate = store.get(KV.capability.deniedAggregate)!
+    expect(ticket.tools).toHaveLength(CAPABILITY_DENIED_MAX_TOOLS)
+    expect(ticket.overflow).toMatchObject({ count: 8 })
+    expect(aggregate.total).toBe(CAPABILITY_DENIED_MAX_TOOLS + 8)
+    expect(aggregate.tools).toHaveLength(CAPABILITY_DENIED_MAX_TOOLS + 8)
+    expect(aggregate.other).toBeUndefined()
+    expect(aggregate.tools.find(tool => tool.tool === `tool-${CAPABILITY_DENIED_MAX_TOOLS}`)).toEqual({ tool: `tool-${CAPABILITY_DENIED_MAX_TOOLS}`, count: 1 })
+    expect(aggregate.total).toBe(aggregateSum(aggregate))
+  })
+
   it('keeps repeated and distinct denials within a fixed-size per-Ticket record', () => {
     const denials = new CapabilityDenials(store)
     const at = '2026-09-10T00:00:01.000Z'
@@ -244,13 +261,18 @@ describe('Worker capability denial observation', () => {
     expect(stillBounded.total).toBe(400)
     expect(JSON.stringify(stillBounded).length).toBeLessThan(16_384)
     const aggregate = store.get(KV.capability.deniedAggregate)!
-    expect(aggregate.tools).toHaveLength(CAPABILITY_DENIED_MAX_TOOLS)
+    expect(aggregate.tools).toHaveLength(CAPABILITY_DENIED_MAX_AGGREGATE_TOOLS)
     expect(aggregate.total).toBe(400)
+    expect(aggregate.other).toBeGreaterThan(0)
+    expect(aggregate.total).toBe(aggregateSum(aggregate))
     expect(JSON.stringify(aggregate).length).toBeLessThan(16_384)
     // A very long model-supplied tool name is not kept: past the tool bound it only increments the overflow tally.
     denials.record('t1', 'x'.repeat(10_000), 'toolNotAllowed', at)
     const afterLongName = store.get(KV.capability.denied('t1'))!
     expect(afterLongName.total).toBe(401)
     expect(JSON.stringify(afterLongName).length).toBeLessThan(16_384)
+    const afterAggregate = store.get(KV.capability.deniedAggregate)!
+    expect(afterAggregate.total).toBe(401)
+    expect(afterAggregate.total).toBe(aggregateSum(afterAggregate))
   })
 })
