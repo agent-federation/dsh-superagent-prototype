@@ -8,7 +8,7 @@ import { ciCounts, ciFact, ciFailures, ciSummary, githubThreadContext, includedR
 import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, githubRefId, issueTrigger, IssueSchema, mentions, parseGithubThread, pullTrigger, SOURCE }
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
-import type { GithubComment, PullRef } from './github-trigger.ts'
+import type { GithubComment, GithubIssue, PullRef } from './github-trigger.ts'
 import { CommitSchema, commitTime, regretFact, revertReferences } from './github-regret.ts'
 import { observePull, pullRef, pullsOf, readPull, type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
@@ -59,7 +59,7 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'repository', type: 'text', pattern: '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', label: { zh: '监听的仓库', en: 'Repository' },
       hint: { zh: '写作 owner/name。与组织互斥；仓库模式接收这个仓库的通知和讨论；保存时检查智能体账号能否推送到它，然后重启 dsh-superagent。', en: 'Written owner/name. Mutually exclusive with Organization; repository mode receives this repository\'s notifications and discussion; saving checks that the agent account can push to it, then restarts dsh-superagent.' } },
     { key: 'organization', type: 'text', pattern: '[A-Za-z0-9_.-]+', label: { zh: '监听的组织', en: 'Organization' },
-      hint: { zh: '写作 owner。组织模式接收这个组织任何仓库里发给智能体的通知（仅 @），并跟随它参与的讨论；保存时检查智能体账号能读到组织，然后重启 dsh-superagent。', en: 'Written owner. Organization mode receives the agent\'s notifications in every repository of this owner (mentions only) and follows the discussions it takes part in; saving checks that the agent account can read the organization, then restarts dsh-superagent.' } },
+      hint: { zh: '写作 owner。组织模式接收这个组织任何仓库里发给智能体的通知，以及带准入标签的 Issue，并跟随它参与的讨论；保存时检查智能体账号能读到组织，然后重启 dsh-superagent。', en: 'Written owner. Organization mode receives the agent\'s notifications in every repository of this owner and Issues carrying an admission label, and follows the discussions it takes part in; saving checks that the agent account can read the organization, then restarts dsh-superagent.' } },
     { key: 'cli', type: 'text', label: { zh: '智能体的 GitHub CLI', en: 'Agent GitHub CLI' },
       hint: { zh: '命令名或绝对路径，通常是用 GH_CONFIG_DIR 登录智能体账号的 gh 包装脚本。智能体以它登录的账号行事，执行器以 gh 调用它。保存时检查它登录的账号能否推送到仓库，然后重启 dsh-superagent。', en: 'A command name or absolute path, usually a gh wrapper signed in to the agent account through GH_CONFIG_DIR. The agent acts as the account it is signed in to, and the Executor calls it as gh. Saving checks that this account can push to the repository, then restarts dsh-superagent.' } },
     { key: 'pollSeconds', type: 'number', advanced: true, min: 60, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' }, hint: { zh: 'GitHub 要求更长间隔时以 GitHub 为准。', en: 'A longer interval requested by GitHub wins.' } },
@@ -73,18 +73,19 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'observeCi', type: 'switch', label: { zh: '接收默认分支的 CI', en: 'Receive the default branch\'s CI' },
       hint: { zh: '打开后，默认分支的 CI 失败和恢复会收到，由策略的接收表决定是否成为候选。', en: 'Failures of the default branch\'s CI, and its recovery, are received, and the Policy\'s admission table decides whether they become candidates.' } },
     { key: 'labels', type: 'rows', label: { zh: '接收这些标签的 Issue/PR', en: 'Accept Issues/PRs with these labels' },
-      hint: { zh: '从“接收仓库里的新 Issue/PR”流里，只接收带有其中任一标签、且没有 @ 智能体的 Issue/PR。留空则不过滤。@ 智能体的请求始终接收。', en: 'From the new-Issue/PR streams, only receive unaddressed Issues/PRs carrying one of these labels. Empty means no filter; a mention of the agent is always received.' },
+      hint: { zh: '从“接收仓库里的新 Issue/PR”流和组织 Issue 流里，只接收带有其中任一标签、且没有 @ 智能体的 Issue/PR。带 needs-human 的 Issue 不接收。留空则不过滤。@ 智能体的请求始终接收。', en: 'From the new-Issue/PR streams and the organization issue stream, only receive unaddressed Issues/PRs carrying one of these labels. Issues labelled needs-human are not admitted. Empty means no filter; a mention of the agent is always received.' },
       columns: [{ key: 'label', type: 'text', label: { zh: '标签', en: 'Label' }, pattern: '[A-Za-z0-9_.-]+' }] },
     { key: 'repositories', type: 'rows', label: { zh: '只接收这些仓库', en: 'Only receive these repositories' },
-      hint: { zh: '组织模式下只接收名单里仓库的通知；留空表示整个组织。只过滤新通知，不影响智能体已参与的讨论和工单。仓库模式忽略此项。', en: 'In organization mode, only receive notifications from repositories on this list; empty means the whole organization. Filters new notifications only and does not affect discussions or tickets the agent already takes part in. Ignored in repository mode.' },
+      hint: { zh: '组织模式下只接收名单里仓库的通知和 Issue；留空表示整个组织。只过滤新通知和新 Issue，不影响智能体已参与的讨论和工单。仓库模式忽略此项。', en: 'In organization mode, only receive notifications and Issues from repositories on this list; empty means the whole organization. Filters new notifications and Issues only and does not affect discussions or tickets the agent already takes part in. Ignored in repository mode.' },
       columns: [{ key: 'repository', type: 'text', label: { zh: '仓库', en: 'Repository' }, pattern: '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' }] },
     { key: 'excludedRepositories', type: 'rows', label: { zh: '不接收这些仓库', en: 'Exclude these repositories' },
-      hint: { zh: '组织模式下不接收名单里仓库的通知，优先于上面的名单。只过滤新通知，不影响智能体已参与的讨论和工单。仓库模式忽略此项。', en: 'In organization mode, do not receive notifications from repositories on this list; takes precedence over the list above. Filters new notifications only and does not affect discussions or tickets the agent already takes part in. Ignored in repository mode.' },
+      hint: { zh: '组织模式下不接收名单里仓库的通知和 Issue，优先于上面的名单。只过滤新通知和新 Issue，不影响智能体已参与的讨论和工单。仓库模式忽略此项。', en: 'In organization mode, do not receive notifications or Issues from repositories on this list; takes precedence over the list above. Filters new notifications and Issues only and does not affect discussions or tickets the agent already takes part in. Ignored in repository mode.' },
       columns: [{ key: 'repository', type: 'text', label: { zh: '仓库', en: 'Repository' }, pattern: '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' }] }],
   // What the Source observes across the repository it receives in full; elsewhere, only what addresses the agent.
+  // Organization mode also observes Issues because its issue stream admits them by label (docs/009).
   scope: ({ meta }, config) => {
     const row = scopeOf(meta)
-    return { listened: true, observed: row !== undefined && config[OBSERVED[row]], ...row ? { row } : {} }
+    return { listened: true, observed: row !== undefined && (config[OBSERVED[row]] || (row === 'issues' && !!config.organization)), ...row ? { row } : {} }
   },
   health: ['github'],
   channel: { send: sendGithub, link: githubLink },
@@ -110,9 +111,12 @@ export const githubKind: SourceKind<GithubConfig> = {
     explicit: { zh: '名单里的账号在 Issue 或评论里 @ 智能体的账号。', en: 'An account on the list mentions the agent\'s account in an Issue or a comment.' },
     rows(stored) {
       const config = GithubConfigSchema.partial().parse(stored)
-      const note = (observed: boolean | undefined) => observed ? { zh: '全部', en: 'All' } : { zh: '仅 @', en: '@ only' }
-      const row = (id: Scope, label: { zh: string; en: string }) => ({ id, label, note: note(config[OBSERVED[id]]),
-        cells: { listedUnaddressed: !!config[OBSERVED[id]], unlistedAddressed: true, unlistedUnaddressed: !!config[OBSERVED[id]] } })
+      const observed = (id: Scope) => !!config[OBSERVED[id]] || (id === 'issues' && !!config.organization)
+      const note = (id: Scope) => observed(id)
+        ? id === 'issues' && config.organization && config.labels?.length ? { zh: '标签', en: 'Labels' } : { zh: '全部', en: 'All' }
+        : { zh: '仅 @', en: '@ only' }
+      const row = (id: Scope, label: { zh: string; en: string }) => ({ id, label, note: note(id),
+        cells: { listedUnaddressed: observed(id), unlistedAddressed: true, unlistedUnaddressed: observed(id) } })
       return [row('issues', { zh: '新 Issue', en: 'New Issues' }), row('pulls', { zh: '新 PR', en: 'New pull requests' }),
         row('comments', { zh: '评论', en: 'Comments' }),
         // CI has no sender, so only the cell of a sender off the list who does not address the agent applies.
@@ -241,11 +245,26 @@ const STREAMS = [
   { id: 'comments', observed: (config: GithubConfig) => config.observeComments, path: 'issues/comments?' },
   { id: 'review-comments', observed: (config: GithubConfig) => config.observeComments, path: 'pulls/comments?' },
 ] as const
-/** Polls repository-wide streams (new Issues/PRs, comments, default-branch CI); each stream reads from when it was switched on, resets when switched off, and fails independently. Organization mode observes no streams: mentions arrive through notifications (docs/009). */
+const SUPPRESSING_LABEL = 'needs-human'
+/** Extracts the canonical `owner/name` from an organization issue list item. */
+function issueRepository(issue: GithubIssue): string | undefined {
+  const nested = (issue as { repository?: { full_name?: unknown } }).repository?.full_name
+  if (typeof nested === 'string' && nested) return nested
+  const api = /^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)\/(?:issues|pulls)\/\d+$/.exec(issue.url ?? '')
+    ?? /^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)\/?$/.exec(issue.repository_url ?? '')
+  if (api?.[1]) return api[1]
+  return /^https:\/\/github\.com\/([^/]+\/[^/]+)\/(?:issues|pull)\/\d+(?:[#/?]|$)/.exec(issue.html_url)?.[1]
+}
+/** Polls observed streams: organization Issues by label in organization mode (docs/009 stage 2); otherwise the repository-wide streams and default-branch CI. */
 async function pollRepository(ctx: SourceContext, round: Round): Promise<void> {
-  if (ctx.deployment.organization) return
   const config = ctx.config<GithubConfig>(SOURCE)
   if (!config) return
+  if (ctx.deployment.organization) {
+    if (stopped(ctx, round)) return
+    try { await readOrgIssues(ctx, round, config) }
+    catch (error) { if (!stopped(ctx, round)) round.failures.push(`issues: ${String(error)}`) }
+    return
+  }
   for (const stream of STREAMS) {
     if (stopped(ctx, round)) return
     if (!stream.observed(config)) { ctx.state.set(KV.github.stream(stream.id), undefined); continue }
@@ -260,6 +279,63 @@ async function pollRepository(ctx: SourceContext, round: Round): Promise<void> {
   }
   try { await pollBranchCi(ctx, round) }
   catch (error) { if (!stopped(ctx, round)) round.failures.push(`default branch CI: ${String(error)}`) }
+}
+/**
+ * Polls the organization issue stream (docs/009 stage 2): open Issues from admitted repositories of the organization
+ * updated since the stored cursor are admitted when they carry an admission label or mention the agent, unless labelled
+ * `needs-human`. Pull requests, closed Issues and other owners are skipped; the cursor and ETag share the `issues` stream record.
+ */
+async function readOrgIssues(ctx: SourceContext, round: Round, config: GithubConfig): Promise<void> {
+  const organization = ctx.deployment.organization
+  if (!organization) return
+  const name = KV.github.stream('issues')
+  const stored = ctx.state.get(name)
+  const started = { issues: typeof stored?.started?.issues === 'string' ? stored.started.issues : round.started }
+  const horizon = Math.floor((Date.parse(round.started) - POLL_HORIZON_MS) / 3_600_000) * 3_600_000
+  const since = new Date(Math.max(Date.parse(stored?.since ?? round.started), horizon)).toISOString()
+  const conditional = stored?.etag && stored.since === since ? ['-H', `If-None-Match: ${stored.etag}`] : []
+  const listed = `orgs/${encodeURIComponent(organization)}/issues?filter=all&state=all&sort=updated&direction=asc&per_page=100&since=${encodeURIComponent(since)}`
+  let raw: string
+  try { raw = await ctx.commands.withSignal(round.signal).apiAccount(listed, '--include', ...conditional) }
+  catch (error) {
+    if (error instanceof CliError && error.code === 304) return
+    throw error
+  }
+  // `gh api --include` prints HTTP headers before the JSON body; tolerate a body-only answer from a CLI wrapper.
+  const split = raw.search(/\r?\n\r?\n/)
+  const headers = split < 0 ? '' : raw.slice(0, split)
+  const body = split < 0 ? raw : raw.slice(split).trim()
+  if (headers) observeRemaining(round, headers)
+  const items = validItems(ListedSchema, z.array(z.unknown()).parse(JSON.parse(body)), round.tally)
+  const { login } = ctx.deployment.github
+  const fresh = (at: string | null | undefined) => Date.parse(at ?? '') >= Math.max(Date.parse(started.issues), horizon)
+  const wanted = config.labels.map(row => row.label)
+  for (const item of items) {
+    stillRunning(ctx, round)
+    if (sameName(item.user.login, login)) continue
+    const parsed = IssueSchema.safeParse(item)
+    if (!parsed.success) continue
+    const issue = parsed.data
+    if (issue.pull_request || issue.state !== 'open') continue
+    if (!fresh(issue.updated_at ?? issue.created_at)) continue
+    const repository = issueRepository(issue)
+    if (!repository) continue
+    const owner = /^([^/]+)\/[^/]+$/.exec(repository)?.[1]
+    if (!owner || owner.toLowerCase() !== organization.toLowerCase()) continue
+    if (!repositoryAdmitted(repository, config)) continue
+    const names = new Set((issue.labels ?? []).map(label => label.name))
+    if (names.has(SUPPRESSING_LABEL)) continue
+    if (wanted.length && !mentions(issue.body ?? '', login) && !wanted.some(label => names.has(label))) continue
+    await ctx.receive(issueTrigger(issue, login, repository))
+    nameThread(ctx, githubRefId(repository, issue.number), issue.title)
+  }
+  stillRunning(ctx, round)
+  const newest = Math.max(...items.map(item => Date.parse(item.updated_at ?? item.created_at ?? '')).filter(Number.isFinite))
+  const moved = Number.isFinite(newest) ? cursorAt(new Date(newest).toISOString()) : since
+  const next = Date.parse(moved) > Date.parse(since) ? moved : since
+  const etag = /^etag:\s*(.+)$/im.exec(headers)?.[1]?.trim()
+  // The ETag belongs to this request, which the next round repeats only while the cursor stays unchanged.
+  ctx.state.set(name, { since: next, started, ...etag && next === since ? { etag } : {} })
 }
 /**
  * Polls one repository-wide event stream (oldest first) since its cursor and steps the cursor to five seconds before the

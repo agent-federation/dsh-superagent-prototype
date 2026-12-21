@@ -2,7 +2,7 @@
 
 This document designs organization-scope watching: one dsh-superagent deployment receives requests from any repository of one GitHub organization. It builds on [001 Domain model](001-domain.md), [002 Authorization](002-authorization.md) and [007 Architecture](007-architecture.md), and follows the Source recipe in [008 Cookbook](008-cookbook.md).
 
-Status: stages 0 and 1 below are the committed design; both are implemented, and the migration contract was revised after an architecture and migration audit — it is normative for the stage 0 implementation. Stage 2 is sketched, not committed. Everything listed under Out of scope stays out.
+Status: stages 0, 1 and 2 below are the committed design and are implemented, and the migration contract was revised after an architecture and migration audit — it is normative for the stage 0 implementation. Everything listed under Out of scope stays out.
 
 ## Motivation
 
@@ -44,27 +44,35 @@ The rule for stage 0 review: no `src/` code converts a GitHub thread ref id or r
 ### Two Source modes
 
 - **repository mode** (unchanged): `repository: owner/name`; behavior and setup checks are as today.
-- **organization mode**: `organization: owner`. The watcher receives notifications whose repository belongs to the org (owner segment, case-insensitive via `sameName`). Observed repository streams are **off** in stage 1: mentions and subscriptions arrive through notifications, and admission stays with the Policy (allowed list, labels once stage 2 lands).
+- **organization mode**: `organization: owner`. The watcher receives notifications whose repository belongs to the org (owner segment, case-insensitive via `sameName`), and since stage 2 also polls organization Issues admitted by label. Mentions and subscriptions still arrive through notifications, and admission stays with the Policy (allowed list, labels and the admission table).
 - The two keys are mutually exclusive; both join `SETUP_FIELDS` so a change restarts the deployment.
-- Stage 2 (sketched): the `issues` stream reads `GET /orgs/{org}/issues` instead and keeps the label filter and the `mentions()` check as admission; `comments` streams and default-branch CI remain repository-mode-only. Per-stream cursors and ETags carry over unchanged.
+
+### Organization issue stream (stage 2)
+
+Organization mode polls `GET /orgs/{org}/issues?filter=all&state=all&sort=updated&direction=asc&since=` each polling round, on the same `pollSeconds` cadence as notifications, through the account-wide `Commands.apiAccount` path. It shares the `issues` stream cursor and ETag record (`github-stream:issues`).
+
+- An item is admitted only when it is an open Issue (pull requests from the endpoint are skipped), belongs to the configured organization, passes the repository filter, and was updated since the stream started or its cursor (clamped to the polling horizon). Freshness uses `updated_at`, so an edit that adds an admission label to an older Issue is read.
+- Admission requires one of the configured `labels` (default `ready-for-agent`, `agent-ready`) unless the Issue mentions the agent; an empty label list turns the label filter off. `needs-human` on the Issue suppresses admission even when another admission label is present.
+- Admission is idempotent through the Issue Trigger ID (`key('github-issue', 'owner/name#n')`): an edit or a re-added label yields the same Trigger ID, which the Engine deduplicates, so one Issue never creates a second Trigger or Ticket. Removing the label stops later admission but does not revoke a live Ticket, matching the Policy-change rule.
+- The organization issue stream observes the `issues` row for the Policy admission table, so an allowed sender's unaddressed Issue is an inferred candidate. Pull requests remain notification-only in organization mode; comments and default-branch CI remain repository-mode-only.
 
 ### Repository filter
 
-Organization mode watches every repository of the owner by default. Two optional list fields narrow which repositories' notifications are admitted; both are written `owner/name` and match case-insensitively:
+Organization mode watches every repository of the owner by default. Two optional list fields narrow which repositories' notifications and organization Issues are admitted; both are written `owner/name` and match case-insensitively:
 
 - `repositories`: allow-list; empty means the whole organization (the current behavior).
 - `excludedRepositories`: deny-list; a repository on it is not admitted even when it is also on the allow-list.
 
-The filter affects notification admission, not notification-stream consumption:
+The filter affects admission, not stream consumption:
 
-- The account-wide notification stream continues to be polled.
-- Notifications from repositories outside the filter are discarded.
-- The global notification cursor advances regardless of repository admission.
-- Re-enabling a previously excluded repository does not automatically replay notifications received during the exclusion period.
+- The account-wide notification stream and the organization issue stream continue to be polled.
+- Notifications and organization Issues from repositories outside the filter are discarded.
+- The global notification cursor and issue-stream cursor advance regardless of repository admission.
+- Re-enabling a previously excluded repository does not automatically replay notifications or Issues received during the exclusion period.
 - Pending retries for repositories excluded by the current filter are discarded as well.
 - Re-enabling a repository resumes normal admission from the current cursor.
 
-Repository filtering is therefore not a pause/resume mechanism and does not guarantee recovery of missed notifications. The filter applies in `pollNotifications` before any Issue or PR is read or Trigger is created: a notification whose repository is not admitted creates no Trigger and no Ticket. It does not change `DSH_SUPERAGENT_GITHUB_REPOSITORY`, which still resolves per Ticket from the Trigger's thread ref.
+Repository filtering is therefore not a pause/resume mechanism and does not guarantee recovery of missed notifications or Issues. The filter applies in `pollNotifications` before any Issue or PR is read or Trigger is created, and in the organization issue stream before an Issue Trigger is created: an item from a repository that is not admitted creates no Trigger and no Ticket. It does not change `DSH_SUPERAGENT_GITHUB_REPOSITORY`, which still resolves per Ticket from the Trigger's thread ref.
 
 The filter deliberately does not hide threads the agent already takes part in. Subscribed Threads (`pollThread`) and the pull requests of open Tickets (`pollTicketPulls`) are still polled through `assertWatched`'s owner check when their repository is later filtered out, so ongoing work and follow-up comments are not silently cut off; stopping that work is a Ticket decision. The filter also does not narrow the host's scoped read boundary: `Commands.at` still validates only the owner segment, not the filter lists.
 
@@ -175,7 +183,7 @@ Every persisted location that can hold a GitHub thread reference, and its transf
 | `kv` `github-ci:<n>` | per-PR CI fingerprint | rekey |
 | `kv` `github-retry` | map keyed by bare number | rekey map keys |
 | `kv` `github-since` | notification cursor timestamp | keep |
-| `kv` `github-stream:<id>` | repository stream cursors | keep — repository-mode streams only; organization mode starts them fresh by design |
+| `kv` `github-stream:<id>` | per-stream cursor, start times and ETag (repository streams and the organization issue stream's `issues` record) | keep |
 | `kv` `github-branch-ci` | branch-CI baseline | keep; gains `repository` going forward (Branch CI identity) |
 | `kv` `source-labels:github` | empty for GitHub | keep |
 | `kv` `github-ended:<n>` | schema 10 only | absent at schema 11; folded into `follows` by migration 11 |
@@ -223,9 +231,9 @@ Stage 0 checklist, verified by review and tests before merge:
 
 ## Out of scope
 
-Organization-wide comment streams and default-branch CI (polling cost grows per repository and the admission table would flood the Eval path); org-level webhooks (an inbound endpoint changes the Source model; reconsidered together with a GitHub App, which loses the notifications channel that makes mention-driven scope cheap here); auto-merge, Feishu, and Mandate semantics.
+Organization-wide comment streams, pull request streams and default-branch CI (polling cost grows per repository and the admission table would flood the Eval path); org-level webhooks (an inbound endpoint changes the Source model; reconsidered together with a GitHub App, which loses the notifications channel that makes mention-driven scope cheap here); auto-merge, Feishu, and Mandate semantics.
 
 ## Open questions
 
-1. Whether stage 2 should keep one org-issues stream or split label-admission per repository; the endpoint covers the org, but per-repository label policies may be wanted later.
+1. Whether per-repository label policies should later replace the single organization issue stream and label list; stage 2 keeps one stream over the organization endpoint.
 2. Whether a webhook-based redesign should key threads by node id instead of `owner/name#n`, which would also absorb repository renames; considered with the App/webhooks phase.

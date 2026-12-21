@@ -121,9 +121,8 @@ function ScopeCard({ settings }: { settings: SettingsView }) {
   // Prefer where the person opened the panel; fall back to the host's loopback origin when the browser has none.
   const origin = window.location.origin
   const panelUrl = origin && origin !== 'null' ? origin : settings.panelUrl
-  // In organization mode, observed streams are off, so configured labels do not admit organization notifications.
-  const labelValue = labels.length ? mode === 'organization' ? `${joined(labels)} — ${t('scopeLabelsNotAppliedOrg')}` : joined(labels)
-    : t('scopeNoLabelFilter')
+  // Admission labels apply to observed repository Issues/PRs and to the organization issue stream.
+  const labelValue = labels.length ? joined(labels) : t('scopeNoLabelFilter')
   return <section className="dt-card" aria-labelledby="dt-scope-title">
     <div className="dt-card-head">
       <div className="dt-row-main">

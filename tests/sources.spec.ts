@@ -107,6 +107,7 @@ function orgGithub(h: ReturnType<typeof host>, notifications: unknown[]): string
     reads.push(path)
     if (path.startsWith('notifications'))
       return args.includes('--include') ? `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(notifications)}` : JSON.stringify(notifications)
+    if (path.startsWith('orgs/')) return args.includes('--include') ? 'HTTP/2.0 200 OK\r\n\r\n[]' : '[]'
     if (path.includes('/comments?') || path.endsWith('/comments')) return '[]'
     const match = /^repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(path)
     if (!match) return '[]'
@@ -641,6 +642,7 @@ it('in organization mode reads account-wide notifications with pagination and sc
       }
       return JSON.stringify(pages)
     }
+    if (path.startsWith('orgs/')) return args.includes('--include') ? 'HTTP/2.0 200 OK\r\n\r\n[]' : '[]'
     const repo = /repos\/([^/]+\/[^/]+)\//.exec(path)?.[1] ?? ''
     const rest = path.slice(`repos/${repo}/`.length)
     const number = Number(/(?:issues|pulls)\/(\d+)/.exec(rest)?.[1])
@@ -760,6 +762,107 @@ it('in organization mode reads account-wide notifications with pagination and sc
     expect(reads.filter(path => path.startsWith('repos/'))).toEqual([])
     expect(h.store.get('github-retry')).toEqual({})
     h.store.close()
+  })
+  describe('organization issue admission', () => {
+    const at = (hour: number) => new Date(Math.floor(Date.now() / 86_400_000 - 2) * 86_400_000 + hour * 3_600_000).toISOString()
+    const issue = (number: number, fields: Partial<GithubIssue> = {}, repository = 'acme/widgets'): GithubIssue => ({
+      id: 1000 + number, number, title: `Issue ${number}`, body: 'details', state: 'open',
+      created_at: at(0), updated_at: at(0), html_url: `https://github.com/${repository}/issues/${number}`,
+      user: { login: 'alice', type: 'User' }, ...fields })
+    const setup = (config: Record<string, unknown> = {}) => {
+      const h = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })
+      orgConfig(h, { organization: 'acme', labels: [{ label: 'ready-for-agent' }, { label: 'agent-ready' }], ...config })
+      h.store.set('github-since', at(-24))
+      h.store.set('github-stream:issues', { since: at(0), started: { issues: at(0) } })
+      return h
+    }
+    function answer(h: ReturnType<typeof host>, issues: () => GithubIssue[]) {
+      const reads: string[] = []
+      vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+        const path = String(args[1])
+        reads.push(path)
+        if (path.startsWith('notifications')) return args.includes('--include') ? 'HTTP/2.0 200 OK\r\n\r\n[]' : '[]'
+        if (path.startsWith('orgs/acme/issues')) {
+          const list = issues()
+          return args.includes('--include') ? `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(list)}` : JSON.stringify(list)
+        }
+        return '[]'
+      })
+      return reads
+    }
+    it('admits open organization Issues by label, suppresses needs-human, and ignores closed Issues and pull requests', async () => {
+      const h = setup()
+      const issues = [
+        issue(4, { labels: [{ name: 'ready-for-agent' }] }),
+        issue(5, { labels: [{ name: 'agent-ready' }] }),
+        issue(6, { labels: [{ name: 'other' }] }),
+        issue(7, { labels: [{ name: 'ready-for-agent' }, { name: 'needs-human' }] }),
+        issue(8, { labels: [{ name: 'agent-ready' }], state: 'closed' }),
+        issue(9, { labels: [{ name: 'ready-for-agent' }], pull_request: { url: 'x' } }),
+      ]
+      const reads = answer(h, () => issues)
+      await pollRound(h)
+      const received = h.receive.mock.calls.map(([trigger]) => trigger)
+      expect(received.map(trigger => trigger.meta.number)).toEqual([4, 5])
+      expect(received[0]).toMatchObject({ id: key('github-issue', 'acme/widgets#4'), threads: [{ source: 'github', id: 'acme/widgets#4' }],
+        actor: { source: 'github', id: 'alice' }, human: true, meta: { number: 4, isPr: false, kind: 'issue' } })
+      expect(received[0]).not.toHaveProperty('addressed')
+      // The organization issue stream observes the issues row, so an allowed sender's unaddressed Issue is an inferred candidate.
+      expect(h.engine.candidate(key('github-issue', 'acme/widgets#4'))?.strength).toBe('inferred')
+      expect(reads.some(path => path.startsWith('orgs/acme/issues?'))).toBe(true)
+      const listed = reads.find(path => path.startsWith('orgs/acme/issues?'))!
+      expect(listed).toContain('filter=all')
+      expect(listed).toContain('state=all')
+      expect(listed).toContain('sort=updated')
+      expect(listed).toContain('direction=asc')
+      h.store.close()
+    })
+    it('admits organization Issues only from admitted repositories of the organization', async () => {
+      const excluded = setup({ excludedRepositories: [{ repository: 'acme/legacy' }] })
+      const issues = [
+        issue(4, { labels: [{ name: 'ready-for-agent' }] }),
+        issue(5, { labels: [{ name: 'ready-for-agent' }] }, 'acme/legacy'),
+        issue(6, { labels: [{ name: 'ready-for-agent' }] }, 'elsewhere/widgets'),
+      ]
+      answer(excluded, () => issues)
+      await pollRound(excluded)
+      expect(excluded.receive.mock.calls.map(([trigger]) => trigger.threads[0]!.id)).toEqual(['acme/widgets#4'])
+      excluded.store.close()
+      const limited = setup({ repositories: [{ repository: 'acme/allowed' }] })
+      answer(limited, () => [issue(4, { labels: [{ name: 'ready-for-agent' }] }, 'acme/allowed'),
+        issue(5, { labels: [{ name: 'ready-for-agent' }] }, 'acme/other')])
+      await pollRound(limited)
+      expect(limited.receive.mock.calls.map(([trigger]) => trigger.threads[0]!.id)).toEqual(['acme/allowed#4'])
+      limited.store.close()
+    })
+    it('keeps one Trigger for an edited organization Issue and stops admitting new work after its label is removed', async () => {
+      const h = setup()
+      let current = [issue(4, { labels: [{ name: 'ready-for-agent' }] })]
+      answer(h, () => current)
+      await pollRound(h)
+      const id = key('github-issue', 'acme/widgets#4')
+      expect(await h.receive.mock.results[0]!.value).toBe('stored')
+      h.store.tickets.save({ ...openTicket('t4'), origin: { triggerId: id, triggerIds: [id] } })
+      // An edit is read again but keeps the same Trigger ID, so no second Trigger or Ticket is created.
+      current = [issue(4, { title: 'Edited', body: 'more details', updated_at: at(1), labels: [{ name: 'ready-for-agent' }] })]
+      await pollRound(h)
+      expect(h.receive).toHaveBeenCalledTimes(2)
+      expect(await h.receive.mock.results[1]!.value).toBe('duplicate')
+      expect(h.store.read.threadTriggers('github:acme/widgets#4', 10).map(trigger => trigger.id)).toEqual([id])
+      expect(h.store.tickets.list().map(ticket => ticket.id)).toEqual(['t4'])
+      // Removing the label stops admission and leaves the live Ticket untouched.
+      current = [issue(4, { title: 'Edited', body: 'more details', updated_at: at(2), labels: [{ name: 'other' }] })]
+      await pollRound(h)
+      expect(h.receive).toHaveBeenCalledTimes(2)
+      expect(h.store.tickets.get('t4')?.ended).toBeUndefined()
+      // Re-adding the label yields the same Trigger ID again and starts no new work.
+      current = [issue(4, { title: 'Edited', body: 'more details', updated_at: at(3), labels: [{ name: 'ready-for-agent' }] })]
+      await pollRound(h)
+      expect(h.receive).toHaveBeenCalledTimes(3)
+      expect(await h.receive.mock.results[2]!.value).toBe('duplicate')
+      expect(h.store.read.threadTriggers('github:acme/widgets#4', 10).map(trigger => trigger.id)).toEqual([id])
+      h.store.close()
+    })
   })
   it('keeps polling a subscribed thread whose repository is filtered out of notifications', async () => {
     const h = host({ deployment: testDeployment({ repository: '', organization: 'acme' }) })

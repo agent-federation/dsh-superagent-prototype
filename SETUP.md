@@ -35,7 +35,7 @@ Ask in this order, one per message, following the flow of work in [docs/001-doma
 **Sources: where requests come from.**
 
 1. **Sources.** Should the agent take requests from GitHub only, or also from Feishu chats? [GitHub only, unless the team works in Feishu.]
-2. **Scope.** Should the agent watch one repository (`owner/name`) or a whole organization (`owner`)? In organization mode it acts only when mentioned, and per-repository push access is granted by the organization's own invitation.
+2. **Scope.** Should the agent watch one repository (`owner/name`) or a whole organization (`owner`)? In organization mode it acts when mentioned and on Issues carrying an admission label (`needs-human` suppresses admission), and per-repository push access is granted by the organization's own invitation.
 3. **Agent account.** Which GitHub user account will the agent act as? [A dedicated account, never the operator's own: everything the agent writes appears under this name.] It may not exist yet; creating it is an operator step.
 4. With Feishu: **which chats,** by name? The agent looks up their ids after the bot is configured.
 
