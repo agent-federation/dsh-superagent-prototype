@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { chmodSync, closeSync, constants, mkdtempSync, openSync, readdirSync, readlinkSync, rmSync, writeFileSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -133,4 +133,24 @@ describe.skipIf(!hasCompiler)('bootstrap release protocol', () => {
       expect(run.output()).toBe('')
     }
   }, 30_000)
+})
+
+
+describe('capability writer (scripts/broker/write-capability.sh)', () => {
+  it('writes stdin to the capability path with mode 0400 and refuses to overwrite', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'capability-writer-'))
+    try {
+      const path = join(dir, 'dsh-capability')
+      const script = join(ROOT, 'scripts', 'broker', 'write-capability.sh')
+      execFileSync('sh', [script, path], { input: 'token-abc', stdio: ['pipe', 'pipe', 'pipe'] })
+      expect(readFileSync(path, 'utf8')).toBe('token-abc')
+      expect((lstatSync(path).mode & 0o777).toString(8)).toBe('400')
+      expect(() => execFileSync('sh', [script, path], { input: 'other', stdio: ['pipe', 'pipe', 'pipe'] })).toThrow()
+      expect(readFileSync(path, 'utf8')).toBe('token-abc')
+      const empty = join(dir, 'empty')
+      writeFileSync(empty, 'pre-existing')
+      chmodSync(empty, 0o400)
+      expect(existsSync(empty)).toBe(true)
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  }, 20_000)
 })
