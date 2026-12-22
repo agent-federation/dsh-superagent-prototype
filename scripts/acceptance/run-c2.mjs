@@ -51,7 +51,7 @@ export function tokenizeExpression(expression) {
         if (current === '\\') {
           const next = expression[index + 1]
           const escapes = { '"': '"', '\\': '\\', n: '\n', t: '\t', r: '\r', b: '\b', f: '\f', '/': '/' }
-          if (next === 'u') { value += String.fromCharCode(parseInt(expression.slice(index + 2, index + 6), 16)); index += 6; continue }
+          if (next === 'u') { value += String.fromCharCode(Number.parseInt(expression.slice(index + 2, index + 6), 16)); index += 6; continue }
           if (next in escapes) { value += escapes[next]; index += 2; continue }
           throw new HarnessError(`Invalid escape in predicate expression: ${expression}`)
         }
@@ -458,7 +458,7 @@ async function main(argv) {
     const passThrough = Object.fromEntries(Object.entries(process.env).filter(([name, value]) => value !== undefined && (name.startsWith('DSH_C2_') || name.startsWith('DSH_ACCEPTANCE_') || name === 'DOCKER_HOST')))
     const env = {
       PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', HOME: process.env.HOME ?? '', LANG: process.env.LANG ?? 'C.UTF-8',
-      LC_ALL: process.env.LC_ALL ?? 'C.UTF-8', TMPDIR: process.env.TMPDIR ?? tmpdir(),
+      LC_ALL: process.env.LC_ALL ?? 'C.UTF-8', TMPDIR: process.env.TMPDIR ?? tmpdir(), // NOSONAR(S5443): passed as TMPDIR only; every row creates its own private mkdtemp directory
       ...passThrough, __manifest: manifest,
     }
     for (const row of rows) {
