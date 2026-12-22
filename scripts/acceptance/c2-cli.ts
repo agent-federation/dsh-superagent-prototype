@@ -498,7 +498,10 @@ async function ac46(): Promise<Record<string, unknown>> {
         recordsLeft: restartRecords.scan().records.length,
       }
     } finally {
-      try { process.kill(Number(readFileSync(childPidFile, 'utf8').trim()), 'SIGKILL') } catch { /* already gone */ }
+      try {
+        const pid = Number(readFileSync(childPidFile, 'utf8').trim())
+        if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGKILL')
+      } catch { /* already gone */ }
       await realGate.killScope(childUnit).catch(() => undefined)
     }
 

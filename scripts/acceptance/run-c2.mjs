@@ -297,19 +297,33 @@ function readJsonStdout(text) {
 
 function runShell(command, { cwd, env, timeoutSeconds, stdoutPath, stderrPath }) {
   return new Promise(resolve => {
-    const stdoutFd = openSync(stdoutPath, 'w', 0o600)
-    const stderrFd = openSync(stderrPath, 'w', 0o600)
+    let stdoutFd
+    let stderrFd
     let child
     try {
+      stdoutFd = openSync(stdoutPath, 'w', 0o600)
+      stderrFd = openSync(stderrPath, 'w', 0o600)
       child = spawn('/bin/sh', ['-c', command], {
         cwd, env, stdio: ['ignore', stdoutFd, stderrFd], detached: process.platform !== 'win32',
       })
     } catch (error) {
-      closeSync(stdoutFd); closeSync(stderrFd)
+      if (stdoutFd !== undefined) try { closeSync(stdoutFd) } catch { /* not open */ }
+      if (stderrFd !== undefined) try { closeSync(stderrFd) } catch { /* not open */ }
       resolve({ exitCode: null, signal: null, timedOut: false, spawnError: String(error) })
       return
     }
+    // The child has its own copies of the descriptors; close the parent's immediately (no leak and
+    // no double close when both 'error' and 'close' fire).
+    try { closeSync(stdoutFd) } catch { /* not open */ }
+    try { closeSync(stderrFd) } catch { /* not open */ }
     let timedOut = false
+    let settled = false
+    const finish = result => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(result)
+    }
     const killTree = signal => {
       try {
         if (process.platform !== 'win32' && child.pid !== undefined) process.kill(-child.pid, signal)
@@ -321,16 +335,8 @@ function runShell(command, { cwd, env, timeoutSeconds, stdoutPath, stderrPath })
       killTree('SIGTERM')
       setTimeout(() => killTree('SIGKILL'), 2000).unref?.()
     }, Math.max(1, Number(timeoutSeconds) || 300) * 1000)
-    child.on('error', error => {
-      clearTimeout(timer)
-      closeSync(stdoutFd); closeSync(stderrFd)
-      resolve({ exitCode: null, signal: null, timedOut, spawnError: String(error) })
-    })
-    child.on('close', (code, signal) => {
-      clearTimeout(timer)
-      closeSync(stdoutFd); closeSync(stderrFd)
-      resolve({ exitCode: code, signal, timedOut })
-    })
+    child.on('error', error => finish({ exitCode: null, signal: null, timedOut, spawnError: String(error) }))
+    child.on('close', (code, signal) => finish({ exitCode: code, signal, timedOut }))
   })
 }
 
