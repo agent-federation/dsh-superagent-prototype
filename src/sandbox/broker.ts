@@ -254,7 +254,9 @@ export class SandboxBroker {
     const spawner = this.options.spawnHelper ?? defaultSpawnHelper
     this.helper = spawner([this.options.helperPath, this.layout.socketPath, this.layout.internalSocket, this.layout.helperSecret],
       { PATH: HOST_PATH, HOME: this.layout.control, LANG: 'C', LC_ALL: 'C' })
-    // Wait for the helper to bind its socket (it is created after the helper has read its secret).
+    // Wait for the helper to publish its socket. The helper binds and listens on a private temporary
+    // name and renames it to this path only after listen(), so the path appearing means the socket
+    // already accepts connections (no ECONNREFUSED window).
     const deadline = Date.now() + 5000
     let exited: { code: number | null } | undefined
     void this.helper.done.then(outcome => { exited = outcome })
