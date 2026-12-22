@@ -40,7 +40,7 @@ Rules:
   remote-only Assignment and no remote fallback for a host-only one.
 - **C-2 stays its own path.** #35 is not blocked on FER and does not reuse the FER protocol. The
   C-2 adapter is `WorkerRuntime: local-rootless-docker`; its evidence remains
-  `docs/acceptance/issue-35-c2-acceptance-harness.md`.
+  [the C-2 acceptance harness](../acceptance/issue-35-c2-acceptance-harness.md).
 - **FER is additive.** M2b is integrated only as a `RemoteExecutionBackend` for non-interactive
   tasks. It is not a Worker session and not a substitute for C-2.
 - **Cloud LLM workers are a separate future adapter.** They require a new design (session protocol,
@@ -110,8 +110,8 @@ Negative / risks:
 2. How are FER artifacts landed into the Assignment workspace without creating a host path or
    executing untrusted bytes?
 3. Which Assignment classes are eligible for P1 (tests/builds/codegen only, or also repo edits)?
-4. For P2: session transport (reverse tunnel vs polling), credential broker, workspace sync, and the
-   LLM egress allowlist.
+4. For P2, what session transport should be used (reverse tunnel vs polling), and how should the
+   credential broker, workspace sync and LLM egress allowlist work?
 5. Who signs the P1/P2 evidence, and which #35 rows remain the Worker-plane gate?
 
 ## 8. Non-goals
