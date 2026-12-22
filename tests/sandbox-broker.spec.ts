@@ -1,8 +1,10 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import net from 'node:net'
+import { Readable } from 'node:stream'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { BrokerLayout } from '../src/sandbox/layout.ts'
 import { BrokerAudit, OperationRecords } from '../src/sandbox/records.ts'
@@ -232,6 +234,47 @@ describe.skipIf(!hasCompiler)('broker with the real peer-identity helper', () =>
       expect(stdout).toBe('gh-ok')
       expect(stderr).toBe('')
       expect(h.calls.gh).toEqual([['pr', 'view', '1', 'stdin=']])
+    } finally { await h.broker.stop() }
+  })
+
+  it('answers a client that half-closes after sending its request', async () => {
+    const h = await harness()
+    try {
+      const { encodeBrokerRequest, readBrokerResponse } = await import('../src/sandbox/protocol.ts')
+      const frame = encodeBrokerRequest({ v: 1, capability: h.capability, op: 'gh', argv: ['pr', 'view', '1'] })
+      const received = await new Promise<Buffer>((resolve, reject) => {
+        const socket = net.connect(h.socketPath, () => { socket.end(frame) })
+        const chunks: Buffer[] = []
+        socket.on('data', chunk => { chunks.push(chunk) })
+        socket.on('close', () => resolve(Buffer.concat(chunks)))
+        socket.on('error', reject)
+      })
+      expect(received.length).toBeGreaterThan(0)
+      expect(await readBrokerResponse(Readable.from([received]))).toEqual({ ok: true, exitCode: 0, stdout: 'gh-ok', stderr: '' })
+      expect(h.calls.gh).toHaveLength(1)
+    } finally { await h.broker.stop() }
+  })
+
+  it('survives a failed bundle stream and keeps serving', async () => {
+    if ((process.getuid?.() ?? 0) === 0) return
+    const h = await harness()
+    try {
+      const readOnly = join(h.layout.work, 'readonly')
+      mkdirSync(readOnly, { recursive: true })
+      chmodSync(readOnly, 0o500)
+      const prepared = join(h.layout.tmp, 'push-stream-error')
+      const original = h.assignment.git.preparePush
+      h.assignment.git.preparePush = () => ({ tempDirectory: prepared, bundlePath: join(readOnly, 'incoming.bundle') })
+      const payload = Buffer.from('bundle-bytes')
+      const response = await brokerRequest({ socketPath: h.socketPath }, { v: 1, capability: h.capability, op: 'git.push',
+        refspecs: [{ src: 'refs/heads/agent/fix-1', dst: 'refs/heads/agent/fix-1' }], bundleBytes: payload.length }, payload)
+      expect(response).toMatchObject({ ok: false })
+      expect(h.calls.push).toHaveLength(0)
+      // The broker is still alive and serves the next request.
+      const next = await brokerRequest({ socketPath: h.socketPath }, { v: 1, capability: h.capability, op: 'gh', argv: ['pr', 'view', '1'] })
+      expect(next).toEqual({ ok: true, exitCode: 0, stdout: 'gh-ok', stderr: '' })
+      h.assignment.git.preparePush = original
+      chmodSync(readOnly, 0o700)
     } finally { await h.broker.stop() }
   })
 

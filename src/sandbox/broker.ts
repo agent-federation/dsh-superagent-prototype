@@ -237,7 +237,15 @@ export class SandboxBroker {
     renameSync(secretTemp, this.layout.helperSecret)
     chmodSync(this.layout.helperSecret, 0o600)
     try { rmSync(this.layout.socketPath, { force: true }) } catch { /* absent */ }
-    this.server = net.createServer(socket => { void this.handleConnection(socket) })
+    // allowHalfOpen: a Worker client may close its write side after sending a request; the broker
+    // must still be able to write its response instead of Node ending the socket and raising EPIPE.
+    this.server = net.createServer({ allowHalfOpen: true }, socket => {
+      // A persistent error listener keeps an abrupt peer reset/EPIPE from becoming an uncaught exception.
+      socket.on('error', (error: Error) => {
+        try { this.options.host.report?.(`broker connection error: ${String(error)}`) } catch { /* never mask */ }
+      })
+      void this.handleConnection(socket)
+    })
     await new Promise<void>((resolve, reject) => {
       this.server!.once('error', reject)
       this.server!.listen(this.layout.internalSocket, () => resolve())
@@ -301,6 +309,7 @@ export class SandboxBroker {
     let pushPrepared = false
     let pushInvoked = false
     let bundleStream: WriteStream | undefined
+    let bundleError: Error | undefined
     let writtenBytes = 0
     let audited = false
     let authenticated = false
@@ -319,6 +328,10 @@ export class SandboxBroker {
       const stream = bundleStream
       bundleStream = undefined
       if (!stream) return
+      if (bundleError) {
+        try { stream.destroy() } catch { /* closed */ }
+        throw bundleError
+      }
       await new Promise<void>((resolve, reject) => {
         stream.once('error', reject)
         stream.end(() => resolve())
@@ -363,21 +376,34 @@ export class SandboxBroker {
           if (value.op === 'git.push') {
             const prepared = assignment.git.preparePush(opId)
             pushPrepared = true
-            // Stream the incoming bundle to the host-owned temp file asynchronously.
-            bundleStream = createWriteStream(prepared.bundlePath, { flags: 'wx', mode: 0o600 })
+            // Stream the incoming bundle to the host-owned temp file asynchronously. The persistent
+            // error listener records ENOSPC/EIO instead of letting an unhandled stream error crash the broker.
+            const stream: WriteStream = createWriteStream(prepared.bundlePath, { flags: 'wx', mode: 0o600 })
+            bundleStream = stream
+            stream.on('error', (error: Error) => {
+              bundleError = error
+              try { this.options.host.report?.(`bundle write error: ${error.message}`) } catch { /* never mask */ }
+            })
             await new Promise<void>((resolve, reject) => {
-              bundleStream!.once('open', () => resolve())
-              bundleStream!.once('error', reject)
+              stream.once('open', () => resolve())
+              stream.once('error', reject)
             })
           }
         },
         onPayload: async (chunk) => {
           writtenBytes += chunk.length
           if (bundleStream) {
+            if (bundleError) throw bundleError
             if (!bundleStream.write(chunk)) {
               await new Promise<void>((resolve, reject) => {
-                bundleStream!.once('drain', () => resolve())
-                bundleStream!.once('error', reject)
+                const onDrain = (): void => { cleanup(); resolve() }
+                const onError = (error: Error): void => { cleanup(); reject(error) }
+                const cleanup = (): void => {
+                  bundleStream?.off('drain', onDrain)
+                  bundleStream?.off('error', onError)
+                }
+                bundleStream!.once('drain', onDrain)
+                bundleStream!.once('error', onError)
               })
             }
             return
@@ -433,8 +459,11 @@ export class SandboxBroker {
     }
     if (authenticated) {
       try {
-        socket.write(encodeBrokerResponse(response ?? { ok: false, error: { code: 'broker_error', message: 'The broker produced no response' } }))
-        socket.end()
+        const frame = encodeBrokerResponse(response ?? { ok: false, error: { code: 'broker_error', message: 'The broker produced no response' } })
+        // Bound how long a peer may keep a half-open connection after its response.
+        socket.setTimeout(10_000, () => { socket.destroy() })
+        // The persistent socket error listener above turns a peer reset into a reported event, never an uncaught EPIPE.
+        socket.end(frame)
       } catch {
         socket.destroy()
       }

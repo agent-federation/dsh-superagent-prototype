@@ -455,7 +455,11 @@ export class ScopeRunner {
     const controlSocket = join(controlDirectory, `${randomBytes(6).toString('hex')}.sock`)
     try { rmSync(controlSocket, { force: true }) } catch { /* absent */ }
     let connection: net.Socket | undefined
-    const server = net.createServer(socket => { connection = socket })
+    const server = net.createServer(socket => {
+      connection = socket
+      // readLine removes its temporary listeners; keep an error listener so a later peer reset never crashes the host.
+      socket.on('error', () => { /* connection closed by the gate */ })
+    })
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)
       server.listen(controlSocket, () => resolve())

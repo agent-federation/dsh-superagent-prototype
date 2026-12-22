@@ -169,6 +169,8 @@ export async function runWorkerLark(argv: string[], options: WorkerCliOptions = 
 /** Parses `--force-with-lease=<ref>:<expected>` into a normalized lease. */
 export function parseLeaseFlag(args: readonly string[]): { ref: string; expected: string } | undefined {
   for (const arg of args) {
+    if (arg === '--force-with-lease')
+      throw new WorkerCliError('lease_mismatch', 'Bare --force-with-lease is not supported; use --force-with-lease=<branch>:<expected>')
     if (!arg.startsWith('--force-with-lease=')) continue
     const value = arg.slice('--force-with-lease='.length)
     const colon = value.indexOf(':')

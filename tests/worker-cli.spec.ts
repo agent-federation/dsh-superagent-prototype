@@ -34,6 +34,7 @@ describe('worker CLI helpers', () => {
     expect(parseLeaseFlag(['origin', 'HEAD:agent/fix-it'])).toBeUndefined()
     expect(() => parseLeaseFlag(['--force-with-lease=agent/fix-it:nothex'])).toThrow(WorkerCliError)
     expect(() => parseLeaseFlag(['--force-with-lease=:abc'])).toThrow(WorkerCliError)
+    expect(() => parseLeaseFlag(['--force-with-lease'])).toThrow(/Bare --force-with-lease/)
   })
 
   it('derives the target branch from push positionals', () => {
@@ -169,11 +170,16 @@ describe('worker git client', () => {
     expect(existsSync(join(dir, 'push.bundle'))).toBe(false)
   })
 
-  it('refuses bare --force and surfaces a broker refusal', async () => {
+  it('refuses bare --force and bare --force-with-lease, and surfaces a broker refusal', async () => {
     const out = outputs()
     const noForce = await runWorkerGit(['push', '--force', 'origin'], { runGit: fakeGit().run, writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(noForce).toBe(1)
     expect(out.stderr()).toMatch(/bare --force is not allowed/)
+    const noBareLease = outputs()
+    const bareLease = await runWorkerGit(['push', '--force-with-lease', 'origin'], { runGit: fakeGit().run,
+      writeStdout: noBareLease.writeStdout, writeStderr: noBareLease.writeStderr })
+    expect(bareLease).toBe(1)
+    expect(noBareLease.stderr()).toMatch(/Bare --force-with-lease is not supported/)
     const dir = mkdtempSync(join(tmpdir(), 'worker-cli-git-')); tempDirs.push(dir)
     const { request } = recorder({ ok: false, error: { code: 'lease_mismatch', message: 'The remote ref changed' } })
     const git = fakeGit(argv => {
