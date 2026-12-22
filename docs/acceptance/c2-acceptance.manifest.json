@@ -850,9 +850,20 @@
         "systemd-user",
         "test-hooks"
       ],
-      "command": null,
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-53",
       "timeoutSeconds": 600,
-      "predicates": [],
+      "predicates": [
+        { "expr": ".outcome == \"ok\"" },
+        { "expr": ".sigtermRefused == true" },
+        { "expr": ".stillRunningAfterSigterm == true" },
+        { "expr": ".terminatedWithinBound == true" },
+        { "expr": ".reservationWhileRunning == true" },
+        { "expr": ".releasedOnlyAfterTermination == true" },
+        { "expr": ".failedKillNotSuccess == true" },
+        { "expr": ".failedKillReservationHeld == true" },
+        { "expr": ".partialStdoutAborted == true" },
+        { "expr": ".partialStdoutIsNotSuccess == true" }
+      ],
       "cleanup": null,
       "negativeControls": [
         "SIGTERM-ignoring process bounded",
@@ -869,9 +880,19 @@
         "test-hooks",
         "systemd-user"
       ],
-      "command": null,
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-54",
       "timeoutSeconds": 600,
-      "predicates": [],
+      "predicates": [
+        { "expr": ".outcome == \"ok\"" },
+        { "expr": ".vanishedClean == true" },
+        { "expr": ".vanishedActiveUnit == true" },
+        { "expr": ".unreadableExisting == true" },
+        { "expr": ".nonEmptyDescendant == true" },
+        { "expr": ".enotdirTreatedAbsent == true" },
+        { "expr": ".normalCleanupRemoved == true" },
+        { "expr": ".normalCleanupQuarantined == true" },
+        { "expr": ".startupSameRule == true" }
+      ],
       "cleanup": null,
       "negativeControls": [
         "vanished scope with leader gone and unit inactive releases",

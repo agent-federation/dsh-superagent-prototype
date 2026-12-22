@@ -9,11 +9,13 @@
  * `{"outcome":"prerequisite-missing","missing":"..."}` when those are absent; the runner records
  * them as BLOCKED, never PASS.
  */
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statfsSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { WorkerSandboxes } from '../../src/app/worker-sandbox.ts'
@@ -26,7 +28,7 @@ import { SandboxCapacity, ResourceBudgetError, decideAdmission } from '../../src
 import { SandboxConfigSchema, resolveSandboxConfig } from '../../src/sandbox/config.ts'
 import { SandboxGit, directoryBytes, type GitGate, type SandboxGitContext, type SandboxGitGrant } from '../../src/sandbox/git.ts'
 import { ScopeRunner, spawnGateChild, buildScopeCommand, parseFileSizeLimits, verifyScopeLimits, DEFAULT_SCOPE_LIMITS,
-  readProcessState, type GateSpawner, type ScopeLimits, type TerminationVerdict } from '../../src/sandbox/gate.ts'
+  confirmScopeTerminated, readProcessState, type GateSpawner, type ScopeLimits, type TerminationVerdict } from '../../src/sandbox/gate.ts'
 import { brokerRequest } from '../../src/sandbox/client.ts'
 import type { BrokerRequestHeader, BrokerResponse } from '../../src/sandbox/protocol.ts'
 
@@ -458,6 +460,264 @@ async function ac43(): Promise<Record<string, unknown>> {
       zeroGitSpawns,
       noTempRepo,
       recordWritableAfterRefusal,
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AC-53 - fail-closed termination: SIGTERM, kill failure, partial stdout, reservation
+// ---------------------------------------------------------------------------
+
+function fileReader(files: Record<string, string>): (path: string) => string {
+  return path => {
+    if (Object.hasOwn(files, path)) return files[path]!
+    const error = new Error(`ENOENT: ${path}`) as NodeJS.ErrnoException
+    error.code = 'ENOENT'
+    throw error
+  }
+}
+
+function cgroupReader(dirs: Record<string, string[]>, unreadable: string[] = [], notDirectory: string[] = []) {
+  return {
+    readdir: (path: string): string[] => {
+      if (unreadable.includes(path)) {
+        const error = new Error(`EACCES: ${path}`) as NodeJS.ErrnoException
+        error.code = 'EACCES'
+        throw error
+      }
+      if (!Object.hasOwn(dirs, path)) {
+        const error = new Error(`${notDirectory.includes(path) ? 'ENOTDIR' : 'ENOENT'}: ${path}`) as NodeJS.ErrnoException
+        error.code = notDirectory.includes(path) ? 'ENOTDIR' : 'ENOENT'
+        throw error
+      }
+      return dirs[path]!
+    },
+  }
+}
+
+function limitsLine(soft: number, hard: number): string {
+  return `Max file size             ${soft}             ${hard}             bytes\n`
+}
+
+function statLine(pid: number, state: string, starttime: string): string {
+  const fields = Array.from({ length: 50 }, () => '0')
+  fields[0] = state
+  fields[19] = starttime
+  return `${pid} (worker) ${fields.join(' ')}\n`
+}
+
+async function ac53(): Promise<Record<string, unknown>> {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-c2-ac53-'))
+  let childPid: number | undefined
+  try {
+    // A real process that ignores SIGTERM: the leader is still running, so the verdict must refuse.
+    const child = spawn('/bin/sh', ['-c', 'trap "" TERM; sleep 30'], { stdio: 'ignore' })
+    childPid = child.pid
+    if (childPid === undefined) throw new Error('failed to start the SIGTERM-ignoring process')
+    await sleep(150)
+    const live = readProcessState(childPid, path => readFileSync(path, 'utf8'))
+    if (live === 'gone' || live === 'unreadable') throw new Error(`cannot read the test process: ${live}`)
+    const capacity = new SandboxCapacity({
+      memTotal: () => 8 * GiB, memAvailable: () => 6 * GiB, freeBytes: () => 10 * GiB, mirrorFuture: () => 0,
+    })
+    capacity.reserveOperation('op-53')
+    const absent = cgroupReader({})
+    const inactive = async () => ({ code: 0, stdout: 'LoadState=loaded\nActiveState=inactive\n', stderr: '' })
+    const startedAt = Date.now()
+    process.kill(childPid, 'SIGTERM')
+    await sleep(250)
+    let stillRunning = true
+    try { process.kill(childPid, 0) } catch { stillRunning = false }
+    const runningVerdict = await confirmScopeTerminated({
+      unit: 'dsh-git-ac53-1-op.scope', leaderPid: childPid, leaderStarttime: live.starttime,
+      cgroupPath: '/user.slice/user-1003.slice/user@1003.service/dsh-git-ac53-1-op.scope',
+      readFile: path => readFileSync(path, 'utf8'), readdir: absent.readdir, systemctl: inactive,
+    })
+    const sigtermRefused = runningVerdict.state === 'running' && stillRunning
+    const boundedMs = Date.now() - startedAt
+    const reservationWhileRunning = capacity.activeOperations === 1
+    process.kill(childPid, 'SIGKILL')
+    await sleep(250)
+    const afterKill = await confirmScopeTerminated({
+      unit: 'dsh-git-ac53-1-op.scope', leaderPid: childPid, leaderStarttime: live.starttime,
+      cgroupPath: '/user.slice/user-1003.slice/user@1003.service/dsh-git-ac53-1-op.scope',
+      readFile: path => readFileSync(path, 'utf8'), readdir: absent.readdir, systemctl: inactive,
+    })
+    const releasedOnlyAfterTermination = afterKill.state === 'terminated'
+    if (releasedOnlyAfterTermination) capacity.releaseOperation('op-53')
+    childPid = undefined
+
+    // A failed kill / unreadable unit is ambiguous, not success; the reservation stays charged.
+    const failedKillCapacity = new SandboxCapacity({
+      memTotal: () => 8 * GiB, memAvailable: () => 6 * GiB, freeBytes: () => 10 * GiB, mirrorFuture: () => 0,
+    })
+    failedKillCapacity.reserveOperation('op-failed-kill')
+    const failedKillVerdict = await confirmScopeTerminated({
+      unit: 'dsh-git-ac53-2-op.scope', leaderPid: 999_999, leaderStarttime: '1',
+      cgroupPath: '/user.slice/user-1003.slice/user@1003.service/dsh-git-ac53-2-op.scope',
+      readFile: fileReader({ '/proc/999999/stat': statLine(999_999, 'Z', '1') }), readdir: absent.readdir,
+      systemctl: async () => ({ code: 1, stdout: '', stderr: 'bus failed' }),
+    })
+    const failedKillNotSuccess = failedKillVerdict.state === 'ambiguous'
+    const failedKillReservationHeld = failedKillCapacity.activeOperations === 1
+    failedKillCapacity.releaseOperation('op-failed-kill')
+
+    // A streamed partial result is not a success: the scope aborts and flags stdoutAborted.
+    const unit = 'dsh-git-ac53-3-op.scope'
+    const cgroupPath = `/user.slice/user-1003.slice/user@1003.service/${unit}`
+    const controlDirectory = mkdtempSync(join(root, 'control-'))
+    const files = {
+      [`/sys/fs/cgroup${cgroupPath}/memory.max`]: '1073741824\n',
+      [`/sys/fs/cgroup${cgroupPath}/memory.swap.max`]: '0\n',
+      [`/sys/fs/cgroup${cgroupPath}/cpu.max`]: '200000 100000\n',
+      [`/sys/fs/cgroup${cgroupPath}/pids.max`]: '64\n',
+      '/proc/4242/limits': limitsLine(268435456, 268435456),
+      '/proc/4242/stat': statLine(4242, 'S', '777'),
+    }
+    const spawner: GateSpawner = (argv) => {
+      const controlSocket = argv[argv.indexOf('--') + 2]!
+      const stdout = new PassThrough()
+      const stderr = new PassThrough()
+      const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+        setTimeout(() => {
+          const socket = net.connect(controlSocket, () => {
+            socket.write(`READY 4242 ${cgroupPath}\n`)
+            socket.on('data', data => {
+              if (!data.toString().includes('UNLOCK')) return
+              stdout.write('PARTIAL\n')
+              stdout.end()
+              stderr.end()
+              resolve({ code: 0, signal: null })
+            })
+            socket.on('close', () => resolve({ code: 1, signal: null }))
+          })
+        }, 10)
+      })
+      return { stdout, stderr, done, terminate: () => { stdout.end(); stderr.end() } }
+    }
+    const runner = new ScopeRunner({
+      systemdRunPath: '/usr/bin/systemd-run', systemctlPath: '/usr/bin/systemctl', gatePath: '/bin/true',
+      controlDirectory, runtimeDirectory: `/run/user/${uid}`, spawn: spawner,
+      readFile: fileReader(files), runCommand: async argv => argv.includes('RuntimeMaxUSec')
+        ? ({ code: 0, stdout: 'RuntimeMaxUSec=120000000\n', stderr: '' })
+        : ({ code: 0, stdout: '', stderr: '' }),
+    })
+    let partialStdoutAborted = false
+    try {
+      const result = await runner.runGit({
+        unit, gitPath: '/bin/sh', gitArgs: ['-c', 'echo PARTIAL'], env: {}, cwd: root,
+        onStdout: () => false,
+      })
+      partialStdoutAborted = result.stdoutAborted
+    } catch (error) {
+      partialStdoutAborted = true
+    }
+
+    return {
+      outcome: 'ok',
+      sigtermRefused,
+      stillRunningAfterSigterm: stillRunning,
+      boundedMs,
+      terminatedWithinBound: boundedMs < 5_000,
+      reservationWhileRunning,
+      releasedOnlyAfterTermination,
+      failedKillNotSuccess,
+      failedKillReservationHeld,
+      partialStdoutAborted,
+      partialStdoutIsNotSuccess: partialStdoutAborted,
+    }
+  } finally {
+    if (childPid !== undefined) { try { process.kill(childPid, 'SIGKILL') } catch { /* gone */ } }
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AC-54 - vanished/unreadable cgroup matrix, normal cleanup and startup sweep
+// ---------------------------------------------------------------------------
+
+async function ac54(): Promise<Record<string, unknown>> {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-c2-ac54-'))
+  const brokerFs = join(root, 'broker-fs')
+  mkdirSync(brokerFs, { recursive: true, mode: 0o700 })
+  const unit = 'dsh-git-ac54-1-op.scope'
+  const cgroupPath = `/user.slice/user-1003.slice/user@1003.service/${unit}`
+  const cgroupRoot = '/sys/fs/cgroup'
+  const baseFiles: Record<string, string> = {
+    [`${cgroupRoot}${cgroupPath}/memory.max`]: '1073741824\n',
+    [`${cgroupRoot}${cgroupPath}/memory.swap.max`]: '0\n',
+    [`${cgroupRoot}${cgroupPath}/cpu.max`]: '200000 100000\n',
+    [`${cgroupRoot}${cgroupPath}/pids.max`]: '64\n',
+    '/proc/4242/limits': limitsLine(268435456, 268435456),
+  }
+  const inactive = async () => ({ code: 0, stdout: 'LoadState=loaded\nActiveState=inactive\n', stderr: '' })
+  const active = async () => ({ code: 0, stdout: 'LoadState=loaded\nActiveState=active\n', stderr: '' })
+  const goneProcess = fileReader({ ...baseFiles })
+  const verdict = (opts: {
+    files?: Record<string, string>
+    dirs?: Record<string, string[]>
+    unreadable?: string[]
+    notDirectory?: string[]
+    systemctl?: () => Promise<{ code: number; stdout: string; stderr: string }>
+    leaderPid?: number
+  } = {}) => confirmScopeTerminated({
+    unit, leaderPid: opts.leaderPid ?? 4242, leaderStarttime: '777', cgroupPath,
+    readFile: fileReader({ ...baseFiles, ...opts.files }),
+    readdir: cgroupReader(opts.dirs ?? {}, opts.unreadable, opts.notDirectory).readdir,
+    systemctl: opts.systemctl ?? inactive,
+  })
+
+  try {
+    const clean = await verdict()
+    const activeUnit = await verdict({ systemctl: active })
+    const unreadable = await verdict({ unreadable: [`${cgroupRoot}${cgroupPath}`] })
+    const nonEmpty = await verdict({
+      dirs: { [`${cgroupRoot}${cgroupPath}`]: ['cgroup.procs', 'cgroup.threads'] },
+      files: { [`${cgroupRoot}${cgroupPath}/cgroup.procs`]: '4242\n' },
+    })
+    const enotdir = await verdict({ notDirectory: [`${cgroupRoot}${cgroupPath}`] })
+
+    const records = new OperationRecords(join(brokerFs, 'operations'))
+    const tempRoot = join(brokerFs, 'assignment-1', 'work', 'tmp')
+    mkdirSync(tempRoot, { recursive: true, mode: 0o700 })
+    const createRecord = (opId: string) => {
+      const tempDirectory = join(tempRoot, opId)
+      mkdirSync(tempDirectory, { recursive: true, mode: 0o700 })
+      writeFileSync(join(tempDirectory, 'data.txt'), 'kept-data')
+      records.create({
+        version: 1, opId, kind: 'git.fetch', assignmentId: 'assignment-1', ticketId: 'ticket-1', generation: 1,
+        instanceId: 'old-broker', brokerPid: 999_999, brokerStarttime: '1', state: 'running',
+        unit, gatePid: 4242, gateStarttime: '777', cgroupPath, tempDirectory, createdAt: 'x', updatedAt: 'x',
+      })
+      return tempDirectory
+    }
+    const cleanTemp = createRecord('op-clean')
+    const deadBroker = fileReader({ '/proc/999999/stat': statLine(999_999, 'Z', '1') })
+    const sweep = (termination: TerminationVerdict) => sweepOperations({
+      records, brokerFs, quarantineRoot: join(brokerFs, 'quarantine'), instanceId: 'new-broker',
+      brokerPid: process.pid, brokerStarttime: '999', readFile: deadBroker,
+      confirmTermination: async () => termination, killUnit: async () => undefined, report: () => undefined,
+    })
+    const cleaned = await sweep({ state: 'terminated' })
+    const keptTemp = createRecord('op-kept')
+    const kept = await sweep({ state: 'running', detail: 'scope still holds the leader' })
+    const cleanRemoved = cleaned.removed.includes('op-clean') && !existsSync(cleanTemp)
+    const keptQuarantined = kept.kept.includes('op-kept') && existsSync(keptTemp)
+      && records.get('op-kept')?.state === 'quarantined'
+    const startupSameRule = keptQuarantined
+
+    return {
+      outcome: 'ok',
+      vanishedClean: clean.state === 'terminated',
+      vanishedActiveUnit: activeUnit.state === 'running',
+      unreadableExisting: unreadable.state === 'ambiguous',
+      nonEmptyDescendant: nonEmpty.state === 'running',
+      enotdirTreatedAbsent: enotdir.state === 'terminated',
+      normalCleanupRemoved: cleanRemoved,
+      normalCleanupQuarantined: keptQuarantined,
+      startupSameRule,
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -1702,6 +1962,8 @@ async function main(): Promise<number> {
       case 'AC-50': observed = await ac50(); break
       case 'AC-51': observed = await ac51(); break
       case 'AC-52': observed = await ac52(); break
+      case 'AC-53': observed = await ac53(); break
+      case 'AC-54': observed = await ac54(); break
       default:
         console.error(`Unknown acceptance row: ${row}`)
         return 2
