@@ -12,7 +12,7 @@
  * Every other git command runs the real image Git unchanged.
  */
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -284,11 +284,12 @@ async function runWorkerGitPush(cli: ResolvedCli, rest: string[], options: Worke
       cli.writeStderr(`dsh-broker: cannot create the push bundle\n${bundle.stderr}`)
       return bundle.code
     }
-    const bytes = readFileSync(bundlePath)
-    if (bytes.length > MAX_BUNDLE_BYTES) {
-      cli.writeStderr(`dsh-broker: the push bundle is ${bytes.length} bytes, above the ${MAX_BUNDLE_BYTES} byte limit\n`)
+    const stats = statSync(bundlePath)
+    if (stats.size > MAX_BUNDLE_BYTES) {
+      cli.writeStderr(`dsh-broker: the push bundle is ${stats.size} bytes, above the ${MAX_BUNDLE_BYTES} byte limit\n`)
       return 1
     }
+    const bytes = readFileSync(bundlePath)
     const response = await cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs },
       { v: 1, capability, op: 'git.push', refspecs: [{ src: ref, dst: ref }], ...lease ? { lease } : {}, bundleBytes: bytes.length }, bytes)
     if (!response.ok) return reportBrokerFailure(cli, response)

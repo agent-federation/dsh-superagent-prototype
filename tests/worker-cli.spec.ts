@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -168,6 +168,26 @@ describe('worker git client', () => {
     expect(Buffer.from(requests[0]!.payload!).toString()).toBe('BUNDLE-BYTES')
     // The temporary bundle directory is cleaned up.
     expect(existsSync(join(dir, 'push.bundle'))).toBe(false)
+  })
+
+  it('refuses an oversized push bundle by file size before reading it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-big-')); tempDirs.push(dir)
+    const { requests, request } = recorder()
+    const git = fakeGit(argv => {
+      if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
+      if (argv[0] === 'bundle' && argv[1] === 'create') {
+        writeFileSync(argv[2]!, '')
+        truncateSync(argv[2]!, 64 * 1024 * 1024 + 1)
+        return { code: 0, stdout: '', stderr: '' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    })
+    const out = outputs()
+    const code = await runWorkerGit(['push', 'origin'], { request, tempRoot: dir, runGit: git.run, readCapability: () => 'cap',
+      writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(1)
+    expect(out.stderr()).toMatch(/above the 67108864 byte limit/)
+    expect(requests).toHaveLength(0)
   })
 
   it('refuses bare --force and bare --force-with-lease, and surfaces a broker refusal', async () => {

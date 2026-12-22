@@ -278,6 +278,17 @@ describe.skipIf(!hasCompiler)('broker with the real peer-identity helper', () =>
     } finally { await h.broker.stop() }
   })
 
+  it('streams a multi-megabyte bundle through the real helper and broker', async () => {
+    const h = await harness()
+    try {
+      const payload = Buffer.alloc(4 * 1024 * 1024, 0x5a)
+      const response = await brokerRequest({ socketPath: h.socketPath }, { v: 1, capability: h.capability, op: 'git.push',
+        refspecs: [{ src: 'refs/heads/agent/fix-1', dst: 'refs/heads/agent/fix-1' }], bundleBytes: payload.length }, payload)
+      expect(response).toEqual({ ok: true, exitCode: 0, stdout: 'pushed-ok', stderr: '' })
+      expect((h.calls.push[0] as { bundle: string }).bundle.length).toBe(payload.length)
+    } finally { await h.broker.stop() }
+  })
+
   it('streams a git.push bundle to the host temp path and dispatches the push', async () => {
     const h = await harness()
     try {

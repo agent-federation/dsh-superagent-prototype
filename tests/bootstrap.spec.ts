@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -147,6 +147,12 @@ describe('capability writer (scripts/broker/write-capability.sh)', () => {
       expect((lstatSync(path).mode & 0o777).toString(8)).toBe('400')
       expect(() => execFileSync('sh', [script, path], { input: 'other', stdio: ['pipe', 'pipe', 'pipe'] })).toThrow()
       expect(readFileSync(path, 'utf8')).toBe('token-abc')
+      // A pre-existing dangling symlink is refused too (a plain [ -e ] check would miss it).
+      const dangling = join(dir, 'dangling')
+      const symlinkTarget = join(dir, 'never-created')
+      symlinkSync(symlinkTarget, dangling)
+      expect(() => execFileSync('sh', [script, dangling], { input: 'evil', stdio: ['pipe', 'pipe', 'pipe'] })).toThrow()
+      expect(existsSync(symlinkTarget)).toBe(false)
       const empty = join(dir, 'empty')
       writeFileSync(empty, 'pre-existing')
       chmodSync(empty, 0o400)

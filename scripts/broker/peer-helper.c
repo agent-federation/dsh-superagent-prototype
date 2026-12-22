@@ -102,9 +102,13 @@ static void relay(int client_fd, int internal_fd) {
   int client_eof = 0, internal_eof = 0, client_shut = 0, internal_shut = 0;
   long long started = monotonic_ms();
   for (;;) {
-    size_t c2i_pending = c2i_len - c2i_off;
-    size_t i2c_pending = i2c_len - i2c_off;
-    if (internal_eof) { client_eof = 1; c2i_len = c2i_off = 0; }
+    /* Compact consumed bytes before sizing the buffers, so a full buffer with a consumed
+     * prefix never stops the read side from being polled. */
+    if (c2i_off > 0) { memmove(c2i, c2i + c2i_off, c2i_len - c2i_off); c2i_len -= c2i_off; c2i_off = 0; }
+    if (i2c_off > 0) { memmove(i2c, i2c + i2c_off, i2c_len - i2c_off); i2c_len -= i2c_off; i2c_off = 0; }
+    size_t c2i_pending = c2i_len;
+    size_t i2c_pending = i2c_len;
+    if (internal_eof) { client_eof = 1; c2i_len = c2i_off = 0; c2i_pending = 0; }
     if (client_eof && c2i_pending == 0 && !internal_shut) { shutdown(internal_fd, SHUT_WR); internal_shut = 1; }
     if (internal_eof && i2c_pending == 0 && !client_shut) { shutdown(client_fd, SHUT_WR); client_shut = 1; }
     if (client_eof && internal_eof && c2i_pending == 0 && i2c_pending == 0) break;
@@ -128,32 +132,30 @@ static void relay(int client_fd, int internal_fd) {
     if (ready == 0) continue;
 
     if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-      if (c2i_off > 0) { memmove(c2i, c2i + c2i_off, c2i_len - c2i_off); c2i_len -= c2i_off; c2i_off = 0; }
       if (c2i_len < BUFFER_SIZE) {
         ssize_t got = read(client_fd, c2i + c2i_len, BUFFER_SIZE - c2i_len);
         if (got > 0) c2i_len += (size_t)got;
         else if (got == 0) client_eof = 1;
-        else if (errno != EINTR) client_eof = 1;
+        else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) client_eof = 1;
       }
     }
     if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
-      if (i2c_off > 0) { memmove(i2c, i2c + i2c_off, i2c_len - i2c_off); i2c_len -= i2c_off; i2c_off = 0; }
       if (i2c_len < BUFFER_SIZE) {
         ssize_t got = read(internal_fd, i2c + i2c_len, BUFFER_SIZE - i2c_len);
         if (got > 0) i2c_len += (size_t)got;
         else if (got == 0) internal_eof = 1;
-        else if (errno != EINTR) internal_eof = 1;
+        else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) internal_eof = 1;
       }
     }
     if (fds[1].revents & POLLOUT) {
       ssize_t sent = write(internal_fd, c2i + c2i_off, c2i_len - c2i_off);
       if (sent > 0) c2i_off += (size_t)sent;
-      else if (sent < 0 && errno != EINTR && errno != EAGAIN) { internal_eof = 1; }
+      else if (sent < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) { internal_eof = 1; }
     }
     if (fds[0].revents & POLLOUT) {
       ssize_t sent = write(client_fd, i2c + i2c_off, i2c_len - i2c_off);
       if (sent > 0) i2c_off += (size_t)sent;
-      else if (sent < 0 && errno != EINTR && errno != EAGAIN) { client_eof = 1; internal_eof = 1; }
+      else if (sent < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) { client_eof = 1; internal_eof = 1; }
     }
     if (client_eof && !internal_shut && c2i_len == c2i_off) { shutdown(internal_fd, SHUT_WR); internal_shut = 1; }
     if (internal_eof && !client_shut && i2c_len == i2c_off) { shutdown(client_fd, SHUT_WR); client_shut = 1; }

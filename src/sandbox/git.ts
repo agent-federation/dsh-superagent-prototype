@@ -393,8 +393,12 @@ export class SandboxGit {
    */
   private async countNewObjects(opId: string, repoGit: string, importedTips: string[], mirrorTips: string[]): Promise<void> {
     const maxObjects = this.ctx.maxObjects ?? MAX_BUNDLE_OBJECTS
-    const args = ['--git-dir', repoGit, 'rev-list', '--objects', '--no-object-names', ...importedTips,
-      ...mirrorTips.length > 0 ? ['--not', ...mirrorTips] : []]
+    const args = ['--git-dir', repoGit, 'rev-list', '--objects', '--no-object-names']
+    for (const tip of importedTips) args.push(tip)
+    if (mirrorTips.length > 0) {
+      args.push('--not')
+      for (const tip of mirrorTips) args.push(tip)
+    }
     let count = 0
     let pending = ''
     let exceeded = false

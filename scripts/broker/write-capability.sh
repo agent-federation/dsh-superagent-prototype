@@ -8,7 +8,8 @@
 set -eu
 umask 077
 path=${1:-/tmp/dsh-capability}
-if [ -e "$path" ]; then
+# -e follows symlinks; -h catches a dangling symlink that [ -e ] would miss.
+if [ -e "$path" ] || [ -h "$path" ]; then
   echo "dsh-write-capability: $path already exists" >&2
   exit 1
 fi
