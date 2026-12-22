@@ -791,7 +791,7 @@ async function ac44(): Promise<Record<string, unknown>> {
     const write = docker(['exec', '-i', containerId, '/usr/local/bin/dsh-write-capability'], token)
     const secondWrite = docker(['exec', '-i', containerId, '/usr/local/bin/dsh-write-capability'], token)
     const inspect = docker(['inspect', containerId])
-    let inspected: { Config?: { Env?: string[]; Cmd?: string[] }; Mounts?: { Type?: string; Target?: string; RW?: boolean }[] } = {}
+    let inspected: { Config?: { Env?: string[]; Cmd?: string[] }; Mounts?: { Type?: string; Destination?: string; RW?: boolean }[] } = {}
     try { inspected = JSON.parse(inspect.stdout) as typeof inspected } catch { /* reported below */ }
     const bindMounts = (inspected.Mounts ?? []).filter(mount => mount.Type === 'bind')
     const logs = docker(['logs', containerId])
@@ -805,7 +805,7 @@ async function ac44(): Promise<Record<string, unknown>> {
     const lines = probe.stdout.split('\n')
     const lineValue = (prefix: string): string | undefined => lines.find(line => line.startsWith(prefix))?.slice(prefix.length)
     const inspectText = `${inspect.stdout}\n${inspect.stderr}\n${logs.stdout}\n${logs.stderr}\n${probe.stdout}\n${probe.stderr}`
-    const bindTargets = bindMounts.map(mount => mount.Target).sort().join(',')
+    const bindTargets = bindMounts.map(mount => mount.Destination).sort().join(',')
     return {
       outcome: 'ok',
       imageDigestPinned: true,
