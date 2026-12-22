@@ -178,6 +178,8 @@ function validateGhApi(args: readonly string[], repository: string): void {
   }
   if (endpoint.startsWith('repos/')) {
     const path = endpoint.split('?')[0] ?? ''
+    // Percent-encoded separators or dot segments could hide `git/refs` or `..` from the checks below.
+    if (path.includes('%') || path.includes('\\')) refused('gh api endpoint may not contain percent-encoded characters or backslashes')
     const parts = path.split('/').filter(part => part !== '')
     const owner = parts[1] ?? '', name = parts[2] ?? ''
     if (`${owner}/${name}`.toLowerCase() !== repository.toLowerCase()) refused(`gh api endpoint ${endpoint} is outside the deployment repository`)

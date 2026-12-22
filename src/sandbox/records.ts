@@ -12,6 +12,7 @@ import { appendFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { readProcessState, type TerminationVerdict } from './gate.ts'
+import { safeSegment } from './layout.ts'
 
 export const OPERATIONS_MODE = 0o700
 export const RECORD_MODE = 0o600
@@ -237,12 +238,15 @@ export async function sweepOperations(context: SweepContext): Promise<SweepResul
     if (record.tempDirectory) referenced.add(record.tempDirectory)
     if (record.instanceId === context.instanceId) { result.kept.push(record.opId); continue }
     const broker = readProcessState(record.brokerPid, readFile)
-    if (broker !== 'gone' && broker !== 'unreadable' && broker.state !== 'Z' && broker.state !== 'X'
+    // A record of an earlier service instance in THIS process has the same live pid/starttime but a
+    // different instanceId; it is not a live broker. Only another live process counts as live.
+    const sameProcess = record.brokerPid === context.brokerPid && record.brokerStarttime === context.brokerStarttime
+    if (!sameProcess && broker !== 'gone' && broker !== 'unreadable' && broker.state !== 'Z' && broker.state !== 'X'
       && broker.starttime === record.brokerStarttime) {
       result.kept.push(record.opId)
       continue
     }
-    if (broker === 'unreadable') {
+    if (!sameProcess && broker === 'unreadable') {
       result.kept.push(record.opId)
       context.report(`operation ${record.opId}: the recorded broker process is unreadable; kept for an operator`)
       continue
@@ -268,6 +272,15 @@ export async function sweepOperations(context: SweepContext): Promise<SweepResul
       if (!isBrokerTempPath(record.tempDirectory, context.brokerFs)) {
         result.kept.push(record.opId)
         context.report(`operation ${record.opId}: temp directory ${record.tempDirectory} is outside the broker temp root; not touching it`)
+        continue
+      }
+      // A fetch that crashed between moving the old mirror aside and moving the refreshed mirror in
+      // leaves the Assignment mirror absent; restore it from the swap directory before sweeping.
+      try {
+        restoreFetchMirror(record, context.brokerFs, context.report)
+      } catch (error) {
+        result.kept.push(record.opId)
+        context.report(`operation ${record.opId}: could not restore the Assignment mirror: ${String(error)}`)
         continue
       }
       try {
@@ -305,6 +318,34 @@ export async function sweepOperations(context: SweepContext): Promise<SweepResul
     }
   }
   return result
+}
+
+/**
+ * Restores an Assignment mirror lost by a crash between the fetch swap's two renames.
+ * When the `swap` marker exists and `<brokerFs>/<assignmentId>/git/origin.git` is absent,
+ * the refreshed `staging.git` (else the previous `old.git`) is moved back into place.
+ * A temp directory without the swap marker (a fetch that failed or crashed before the swap)
+ * is never promoted into the mirror.
+ */
+export function restoreFetchMirror(record: Pick<OperationRecord, 'kind' | 'assignmentId' | 'tempDirectory'>, brokerFs: string,
+  report: (message: string) => void): void {
+  if (record.kind !== 'git.fetch' || !record.tempDirectory) return
+  if (!existsSync(join(record.tempDirectory, 'swap'))) return
+  let mirror: string
+  try {
+    mirror = join(brokerFs, safeSegment(record.assignmentId), 'git', 'origin.git')
+  } catch (error) {
+    throw new Error(`invalid Assignment id in the fetch record: ${String(error)}`)
+  }
+  if (existsSync(mirror)) return
+  for (const [name, label] of [['staging.git', 'refreshed'], ['old.git', 'previous']] as const) {
+    const candidate = join(record.tempDirectory, name)
+    if (!existsSync(candidate)) continue
+    mkdirSync(join(brokerFs, safeSegment(record.assignmentId), 'git'), { recursive: true, mode: 0o700 })
+    renameSync(candidate, mirror)
+    report(`restored the ${label} mirror of ${record.assignmentId} from ${candidate}`)
+    return
+  }
 }
 
 /** Removes a directory tree and reports whether it is gone. Never throws. */

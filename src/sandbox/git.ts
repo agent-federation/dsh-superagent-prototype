@@ -504,6 +504,9 @@ export class SandboxGit {
       if (size > mirrorCap)
         throw new SandboxGitError('mirror_too_large', `The refreshed mirror is ${size} bytes, above the ${mirrorCap} byte cap`)
       // Swap the staging mirror into place; the container only ever sees the parent mount.
+      // The marker lets startup recovery tell a crash between the two renames (staging is complete
+      // and must be restored) from a fetch that failed before the swap (staging may be partial).
+      writeFileSync(join(tempDirectory, 'swap'), `${new Date().toISOString()}\n`, { mode: 0o600 })
       if (existsSync(this.layout.mirror)) renameSync(this.layout.mirror, backup)
       try {
         renameSync(staging, this.layout.mirror)

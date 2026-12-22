@@ -185,3 +185,87 @@ describe('startup sweep', () => {
     expect(isBrokerTempPath(join(root, 'a1', 'socket', 'broker.sock'), root)).toBe(false)
   })
 })
+
+
+describe('fetch mirror swap crash recovery', () => {
+  interface CrashOptions { staging?: boolean; old?: boolean; swap?: boolean; mirror?: boolean }
+  function crashSetup(options: CrashOptions = {}) {
+    const root = temp()
+    const brokerFs = join(root, 'broker-fs')
+    const assignmentId = 'assignment-1'
+    const mirror = join(brokerFs, assignmentId, 'git', 'origin.git')
+    const tempDirectory = join(brokerFs, assignmentId, 'work', 'tmp', 'fetch-crash')
+    mkdirSync(tempDirectory, { recursive: true, mode: 0o700 })
+    if (options.mirror) { mkdirSync(mirror, { recursive: true }); writeFileSync(join(mirror, 'content'), 'existing') }
+    if (options.old) { mkdirSync(join(tempDirectory, 'old.git')); writeFileSync(join(tempDirectory, 'old.git', 'content'), 'old') }
+    if (options.staging) { mkdirSync(join(tempDirectory, 'staging.git')); writeFileSync(join(tempDirectory, 'staging.git', 'content'), 'new') }
+    if (options.swap !== false) writeFileSync(join(tempDirectory, 'swap'), 'swap-started\n')
+    const records = new OperationRecords(join(brokerFs, 'operations'))
+    records.create(record({ opId: 'fetch-crash', kind: 'git.fetch', assignmentId, instanceId: 'old', brokerPid: 111,
+      brokerStarttime: '500', tempDirectory }))
+    return { root, brokerFs, mirror, tempDirectory, records }
+  }
+  async function sweepOf(setup: ReturnType<typeof crashSetup>) {
+    const reports: string[] = []
+    const result = await sweepOperations({
+      records: setup.records, brokerFs: setup.brokerFs, quarantineRoot: join(setup.brokerFs, 'quarantine'),
+      instanceId: 'current', brokerPid: 222, brokerStarttime: '900',
+      readFile: path => path === '/proc/111/stat' ? statLine(111, 'Z', '500') : statLine(999, 'S', '1'),
+      confirmTermination: async () => ({ state: 'terminated' }), killUnit: async () => undefined, report: message => { reports.push(message) },
+    })
+    return { result, reports }
+  }
+
+  it('restores the refreshed mirror after a crash between the two swap renames', async () => {
+    const setup = crashSetup({ staging: true, old: true })
+    const { result, reports } = await sweepOf(setup)
+    expect(existsSync(setup.mirror)).toBe(true)
+    expect(readFileSync(join(setup.mirror, 'content'), 'utf8')).toBe('new')
+    expect(existsSync(join(setup.mirror, 'other'))).toBe(false)
+    expect(existsSync(setup.tempDirectory)).toBe(false)
+    expect(setup.records.scan().records).toEqual([])
+    expect(result.removed).toEqual(['fetch-crash'])
+    expect(reports.join('\n')).toMatch(/restored the refreshed mirror/)
+  })
+
+  it('falls back to the previous mirror when only old.git survived', async () => {
+    const setup = crashSetup({ old: true })
+    await sweepOf(setup)
+    expect(readFileSync(join(setup.mirror, 'content'), 'utf8')).toBe('old')
+    expect(existsSync(setup.tempDirectory)).toBe(false)
+  })
+
+  it('never promotes a partial staging mirror when the swap never started', async () => {
+    const setup = crashSetup({ staging: true, swap: false })
+    await sweepOf(setup)
+    expect(existsSync(setup.mirror)).toBe(false)
+    expect(existsSync(setup.tempDirectory)).toBe(false)
+    expect(setup.records.scan().records).toEqual([])
+  })
+
+  it('keeps an existing mirror and discards the swap copies', async () => {
+    const setup = crashSetup({ mirror: true, staging: true, old: true })
+    await sweepOf(setup)
+    expect(readFileSync(join(setup.mirror, 'content'), 'utf8')).toBe('existing')
+    expect(existsSync(setup.tempDirectory)).toBe(false)
+  })
+
+  it('treats a record of an earlier service instance in the same process as dead, not as a live broker', async () => {
+    const setup = crashSetup({ staging: true })
+    const records = new OperationRecords(join(setup.brokerFs, 'operations'))
+    records.create(record({ opId: 'same-process', kind: 'git.fetch', assignmentId: 'assignment-1', instanceId: 'old-instance',
+      brokerPid: 222, brokerStarttime: '900', tempDirectory: setup.tempDirectory }))
+    // Drop the record created by crashSetup so only the same-process one remains.
+    records.remove('fetch-crash')
+    const result = await sweepOperations({
+      records, brokerFs: setup.brokerFs, quarantineRoot: join(setup.brokerFs, 'quarantine'),
+      instanceId: 'current', brokerPid: 222, brokerStarttime: '900',
+      // The record's pid/starttime are still alive: they are this very process.
+      readFile: path => path === '/proc/222/stat' ? statLine(222, 'S', '900') : statLine(999, 'S', '1'),
+      confirmTermination: async () => ({ state: 'terminated' }), killUnit: async () => undefined, report: () => undefined,
+    })
+    expect(result.kept).toEqual([])
+    expect(result.removed).toEqual(['same-process'])
+    expect(existsSync(setup.tempDirectory)).toBe(false)
+  })
+})
