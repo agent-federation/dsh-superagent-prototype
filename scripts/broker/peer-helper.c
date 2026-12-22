@@ -188,8 +188,8 @@ int main(int argc, char **argv) {
   /* Bind and listen on a private temporary name, then publish it with rename(). The public
    * socket path therefore appears only after listen() succeeded, so the broker can trust its
    * existence as readiness and a client connecting immediately never sees ECONNREFUSED. */
+  if (listen_path[0] != '/') return fail("the listen socket path must be absolute");
   const char *slash = strrchr(listen_path, '/');
-  if (slash == NULL) return fail("the listen socket path must be absolute");
   char temp_path[sizeof(address.sun_path)];
   int temp_length = snprintf(temp_path, sizeof(temp_path), "%.*s/.dsh-helper.tmp",
                              (int)(slash - listen_path), listen_path);
