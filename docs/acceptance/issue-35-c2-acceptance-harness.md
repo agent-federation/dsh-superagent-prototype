@@ -1,8 +1,8 @@
 # U16-C acceptance harness (C-2/G3)
 
-**Status:** design and acceptance checklist. No implementation, no runtime evidence, no pass is
-claimed. The normative source is U16-C implementation specification **revision 13** in
-`agent-federation/dsh-superagent-prototype#35`; this document does not replace it.
+**Status:** runner and the AC-46/AC-48..AC-52 rows implemented; no fleet-host run yet, so no
+runtime pass is claimed. The normative source is U16-C implementation specification **revision 13**
+in `agent-federation/dsh-superagent-prototype#35`; this document does not replace it.
 
 **Scope:** AC-36 and AC-43…AC-54, the runtime-evidence rows that block the C-2/G3 gate. AC-31…AC-42
 not listed here stay governed by their existing definitions in #35.
@@ -33,8 +33,8 @@ docs/acceptance/
   evidence/<run-id>/                  raw logs + per-AC JSON + summary.json (gitignored)
 ```
 
-The runner is `scripts/acceptance/run-c2.sh` (to be added by the implementation together with the
-first executable rows). It reads the manifest, executes one row at a time, and writes:
+The runner is `scripts/acceptance/run-c2.sh` (`scripts/acceptance/run-c2.mjs` plus the acceptance
+CLI `scripts/acceptance/c2-cli.ts`). It reads the manifest, executes one row at a time, and writes:
 
 - `evidence/<run-id>/<AC>.stdout.log`, `<AC>.stderr.log`;
 - `evidence/<run-id>/<AC>.json` — the row result;
@@ -127,10 +127,19 @@ review, not a silent edit during a run.
 
 ## 7. Current status
 
-- Implementation: **none**. All rows are `BLOCKED` with `not-implemented`.
+- Runner: **implemented** (`scripts/acceptance/run-c2.sh`, `scripts/acceptance/run-c2.mjs`,
+  `scripts/acceptance/c2-cli.ts`, `scripts/acceptance/prepare.sh`). Predicate language, exit codes,
+  BLOCKED handling, per-row timeout, cleanup and read-only evidence are covered by
+  `tests/acceptance-runner.spec.ts`.
+- Manifest rows **AC-46, AC-48, AC-49, AC-50, AC-51, AC-52** have commands and predicates. They
+  execute against the real broker, real Git and real systemd user scopes; AC-52 additionally
+  requires rootless Docker, a provisioned `BROKER_FS` mount and the digest-pinned U15 image, and
+  reports `BLOCKED (prerequisite-missing)` until those are set.
+- Rows **AC-36, AC-43, AC-44, AC-45, AC-47, AC-53, AC-54** still have `command: null` and are
+  reported `BLOCKED (not-implemented)`.
+- No fleet-host acceptance run has been performed yet; every row remains unproven at runtime.
 - Provisioned: `BROKER_FS` for the agent-federation deployment (1.5 GiB usable, sentinel checked).
-  AC-52 still needs the full attestation path in code and the negative cases.
-- U15 image: not built/pinned yet; required for AC-36/AC-44/AC-46.
+- U15 image: not built/pinned yet; required for AC-36/AC-44/AC-46/AC-52.
 - The manifest is a contract, not evidence. No row in this document may be cited as passed.
 
 ## 8. Non-goals

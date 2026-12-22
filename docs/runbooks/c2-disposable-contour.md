@@ -62,7 +62,33 @@ Consequences:
 7. Run the acceptance manifest with `--run-id c2-<date>-<n>`; evidence stays outside the production
    state directory.
 
-### 2.3 Safety rules
+### 2.3 Running the acceptance rows
+
+On the fleet host, as uid 1003 (`agent`), from the repository checkout:
+
+```sh
+export DSH_C2_BROKER_FS=/home/agent/.dsh-superagent-c2-acceptance/state/broker-fs
+export DSH_C2_U15_IMAGE='dsh-superagent-worker@sha256:<64 hex digest>'
+export DSH_C2_DOCKER_HOST=unix:///run/user/1003/docker.sock
+scripts/acceptance/run-c2.sh --run-id c2-$(date -u +%F)-1 --evidence-dir /home/agent/.dsh-superagent-c2-acceptance/evidence
+```
+
+- `--only AC-46,AC-48,AC-49,AC-50,AC-51,AC-52` selects rows; without `--only` every manifest row
+  runs. Exit codes: `0` all selected rows PASS, `1` any FAIL, `2` any BLOCKED and none FAIL, `3`
+  harness error.
+- AC-52 uses `DSH_C2_BROKER_FS`, `DSH_C2_U15_IMAGE` and `DSH_C2_DOCKER_HOST`; without them (or
+  without rootless Docker) it reports `BLOCKED (prerequisite-missing)` and performs only the
+  host-side `BROKER_FS` controls.
+- Evidence is written under `<evidence-dir>/<run-id>/` (`<AC>.stdout.log`,
+  `<AC>.stderr.log`, `<AC>.json`, `summary.json`) with mode `0600`, and the run directory is made
+  read-only (`0400`/`0500`) after completion. A rerun needs a new `--run-id`.
+- Rows AC-36, AC-43, AC-44, AC-45, AC-47, AC-53 and AC-54 are still `BLOCKED (not-implemented)`.
+- Do not run the acceptance on the production instance: use the separate state directory,
+  the separate `BROKER_FS` and the ports from section 2.1.
+- A green run is runtime evidence for the C-2/G3 gate only. It does not authorize Worker run,
+  rollout or deployment, does not close the U16 main-process residual and does not close #35.
+
+### 2.4 Safety rules
 
 - No production `stateDir`, no live acceptance store, no operator token, no outbound deployment.
 - The test instance writes only to its own state directory, its own `BROKER_FS` and the evidence
@@ -71,7 +97,7 @@ Consequences:
 - Worker run/rollout/deployment of the production instance remain unauthorized; this contour only
   produces evidence.
 
-### 2.4 Teardown
+### 2.5 Teardown
 
 Stop the test instance, unmount and remove the test `BROKER_FS` (keep its image/evidence if a row
 must be replayed), remove the test state directory, and record the commands in the evidence
