@@ -316,6 +316,92 @@ function createWorkerSandboxes(options: {
 }
 
 // ---------------------------------------------------------------------------
+// AC-43 - capacity and overcommit fail closed before any host Git spawn
+// ---------------------------------------------------------------------------
+
+async function ac43(): Promise<Record<string, unknown>> {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-c2-ac43-'))
+  const requiredDisk = 384 * MiB + 256 * MiB + 64 * MiB
+  const base = { memTotal: 8 * GiB, memAvailable: 6 * GiB, freeBytes: 10 * GiB, mirrorFuture: 0 }
+  try {
+    const lowMemory = decideAdmission({ ...base, activeOperations: 0, activeMemoryBytes: 0, activeDiskBytes: 0, memAvailable: 0 })
+    const lowDisk = decideAdmission({ ...base, activeOperations: 0, activeMemoryBytes: 0, activeDiskBytes: 0, freeBytes: 0 })
+    const equality = decideAdmission({ ...base, activeOperations: 0, activeMemoryBytes: 0, activeDiskBytes: 0, freeBytes: requiredDisk })
+    const oneBlockBelow = decideAdmission({ ...base, activeOperations: 0, activeMemoryBytes: 0, activeDiskBytes: 0, freeBytes: requiredDisk + 4096 })
+
+    const capacity = new SandboxCapacity({
+      memTotal: () => 8 * GiB, memAvailable: () => 6 * GiB, freeBytes: () => requiredDisk + 4096, mirrorFuture: () => 0,
+    })
+    let fillAdmitted = true
+    try { capacity.reserveOperation('op-1') } catch { fillAdmitted = false }
+    let fillRefusedNext = false
+    let refusalCode: string | null = null
+    try {
+      capacity.reserveOperation('op-2')
+    } catch (error) {
+      fillRefusedNext = error instanceof ResourceBudgetError
+      refusalCode = error instanceof ResourceBudgetError ? error.code : null
+    }
+    capacity.releaseOperation('op-1')
+
+    // Exercise the real broker path: the refusal must happen before a Git child or temp repo exists.
+    const fixture = createFixture(join(root, 'fixture'), { files: 1 })
+    const spawnLog: string[][] = []
+    const harness = await createHarness({
+      root: join(root, 'harness'),
+      remoteUrl: fixture.remote,
+      capacity: new SandboxCapacity({
+        memTotal: () => 8 * GiB, memAvailable: () => 0, freeBytes: () => 10 * GiB, mirrorFuture: () => 0,
+      }),
+      spawnLog,
+    })
+    let brokerCode: string | null = null
+    let zeroGitSpawns = false
+    let noTempRepo = false
+    try {
+      const response = await harness.request({ op: 'git.fetch' })
+      brokerCode = response.error?.code ?? null
+      zeroGitSpawns = spawnLog.length === 0
+      const tmpRoot = join(harness.brokerFs, 'assignment-1', 'work', 'tmp')
+      noTempRepo = !existsSync(tmpRoot) || tempDirEntries(tmpRoot).length === 0
+    } finally {
+      await harness.close()
+    }
+
+    const records = new OperationRecords(join(root, 'operations'))
+    let recordWritableAfterRefusal = false
+    try {
+      records.create({
+        version: 1, opId: 'op-x', kind: 'git.push', assignmentId: 'assignment-1', ticketId: 'ticket-1',
+        generation: 1, instanceId: 'acceptance', brokerPid: process.pid, brokerStarttime: '12345',
+        state: 'running', createdAt: 'x', updatedAt: 'x',
+      })
+      recordWritableAfterRefusal = existsSync(join(root, 'operations', 'op-x.json'))
+      records.remove('op-x')
+    } catch {
+      recordWritableAfterRefusal = false
+    }
+
+    return {
+      outcome: 'ok',
+      lowMemoryRefused: !lowMemory.admitted && lowMemory.reason.includes('memory not available'),
+      lowDiskRefused: !lowDisk.admitted && lowDisk.reason.includes('disk not available'),
+      equalityRefused: equality.admitted === false,
+      oneBlockBelowAdmitted: oneBlockBelow.admitted === true,
+      fillAdmitted,
+      fillRefusedNext,
+      refusalCode,
+      brokerCode,
+      zeroGitSpawns,
+      noTempRepo,
+      recordWritableAfterRefusal,
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+// ---------------------------------------------------------------------------
 // AC-46 - peak temp-dir bytes, full thin-bundle pipeline, over-limit pack, leader/child scope
 // ---------------------------------------------------------------------------
 
@@ -1093,6 +1179,7 @@ async function main(): Promise<number> {
   let observed: Record<string, unknown>
   try {
     switch (row) {
+      case 'AC-43': observed = await ac43(); break
       case 'AC-46': observed = await ac46(); break
       case 'AC-48': observed = await ac48(); break
       case 'AC-49': observed = await ac49(); break

@@ -38,9 +38,22 @@
         "broker-fs",
         "test-hooks"
       ],
-      "command": null,
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-43",
       "timeoutSeconds": 300,
-      "predicates": [],
+      "predicates": [
+        { "expr": ".outcome == \"ok\"" },
+        { "expr": ".lowMemoryRefused == true" },
+        { "expr": ".lowDiskRefused == true" },
+        { "expr": ".equalityRefused == true" },
+        { "expr": ".oneBlockBelowAdmitted == true" },
+        { "expr": ".fillAdmitted == true" },
+        { "expr": ".fillRefusedNext == true" },
+        { "expr": ".refusalCode == \"resource_budget_exhausted\"" },
+        { "expr": ".brokerCode == \"resource_budget_exhausted\"" },
+        { "expr": ".zeroGitSpawns == true" },
+        { "expr": ".noTempRepo == true" },
+        { "expr": ".recordWritableAfterRefusal == true" }
+      ],
       "cleanup": null,
       "negativeControls": [
         "equality refuses",
