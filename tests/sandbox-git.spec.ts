@@ -266,9 +266,26 @@ describe('sandbox git fetch and push', () => {
     expect(f.capacity.activeOperations).toBe(0)
   })
 
-  it('refuses an object count over the test limit including trees and blobs', async () => {
+  it('refuses a bundle whose pack header exceeds the test limit before importing anything', async () => {
     const f = fixture()
-    const sandbox = f.make({ maxObjects: 5 })
+    const sandbox = f.make({ maxPackObjects: 5 })
+    await sandbox.fetch()
+    for (let index = 0; index < 7; index++) writeFileSync(join(f.work, `file-${index}.txt`), `content ${index}\n`)
+    git(f.work, ['add', '.'])
+    git(f.work, ['commit', '-qm', 'many objects'])
+    const bundle = thinBundle(f, join(f.root, 'many.bundle'))
+    const callsBefore = f.gate.calls.length
+    await expectRefusal(pushBundle(sandbox, 'push-pack-limit', bundle), 'bundle_too_many_objects')
+    // Refused from the pack header before any Git child ran.
+    expect(f.gate.calls.length).toBe(callsBefore)
+    expect(f.capacity.activeOperations).toBe(0)
+    expect(f.records.scan().records).toEqual([])
+    expect(existsSync(join(f.layout.tmp, 'push-pack-limit'))).toBe(false)
+  })
+
+  it('refuses a reachable object count over the test limit including trees and blobs', async () => {
+    const f = fixture()
+    const sandbox = f.make({ maxObjects: 5, maxPackObjects: 1000 })
     await sandbox.fetch()
     for (let index = 0; index < 7; index++) writeFileSync(join(f.work, `file-${index}.txt`), `content ${index}\n`)
     git(f.work, ['add', '.'])

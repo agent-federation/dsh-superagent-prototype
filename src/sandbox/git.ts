@@ -121,8 +121,10 @@ export interface SandboxGitContext {
   onGit?: (info: { argv: string[]; result: GateRunResult }) => void
   /** Test hook: delay between termination checks. */
   terminationDelayMs?: number
-  /** Test hook: overrides the 200,000-object post-import limit. */
+  /** Test hook: overrides the 200,000-object post-import reachable-object limit. */
   maxObjects?: number
+  /** Test hook: overrides the 200,000-object pre-import pack-header limit. */
+  maxPackObjects?: number
   /** Test hook: overrides the 256 MiB mirror cap. */
   mirrorCapBytes?: number
   /** Test hook: overrides the pinned HTTPS remote URL. */
@@ -355,7 +357,7 @@ export class SandboxGit {
     }
   }
 
-  /** Parses the bold header of a received bundle file; reads at most 64 KiB. */
+  /** Parses the bundle header of a received bundle file; reads at most 64 KiB. */
   parseReceivedBundle(bundlePath: string): BundleHeader {
     const size = statSync(bundlePath).size
     if (size > MAX_BUNDLE_BYTES) throw new SandboxGitError('bundle_too_large', `The bundle is ${size} bytes, above the ${MAX_BUNDLE_BYTES} byte limit`)
@@ -364,7 +366,7 @@ export class SandboxGit {
     const fd = openSync(bundlePath, 'r')
     try {
       const read = readSync(fd, buffer, 0, limit, 0)
-      return parseBundleHeader(buffer.subarray(0, read))
+      return parseBundleHeader(buffer.subarray(0, read), { maxObjects: this.ctx.maxPackObjects ?? MAX_BUNDLE_OBJECTS })
     } finally {
       closeSync(fd)
     }

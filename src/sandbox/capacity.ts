@@ -12,7 +12,7 @@ import { readFileSync, statfsSync } from 'node:fs'
 
 /** Fixed/default capacity constants from the U16-C specification. */
 export const CAPACITY = {
-  /** Disk reservation per active Git operation: 354 MiB hard peak + margin. */
+  /** Disk reservation per active Git operation: covers the conservative 354 MiB peak (64 MiB bundle + 256 MiB pack + two 16 MiB index slots + 2 MiB metadata); the measured peak is <=338 MiB because Git writes one index at a time (as in docs/acceptance AC-46). */
   operationDiskReserveBytes: 384 * 1024 * 1024,
   /** Memory limit / reservation per active gated Git child. */
   memoryReserveBytes: 1024 * 1024 * 1024,
