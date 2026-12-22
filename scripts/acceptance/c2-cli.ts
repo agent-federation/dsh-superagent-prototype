@@ -609,6 +609,7 @@ async function ac53(): Promise<Record<string, unknown>> {
             })
             socket.on('close', () => resolve({ code: 1, signal: null }))
           })
+          socket.on('error', () => { /* the fake gate reports the failure through close/exit */ })
         }, 10)
       })
       return { stdout, stderr, done, terminate: () => { stdout.end(); stderr.end() } }
