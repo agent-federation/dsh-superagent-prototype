@@ -95,8 +95,18 @@ interface ActiveOperation { diskBytes: number }
 export class SandboxCapacity {
   private readonly operations = new Map<string, ActiveOperation>()
   private readonly children = new Map<string, number>()
+  private blocked: string | undefined
 
   constructor(private readonly probes: CapacityProbes) {}
+
+  /** Why the broker is in degraded mode (section of the specification's fail-closed rules), if it is. */
+  get blockedReason(): string | undefined { return this.blocked }
+
+  /** Enters degraded mode: no new operation, child or sandbox may be admitted until an operator resolves it. */
+  block(reason: string): void { this.blocked ??= reason }
+
+  /** Leaves degraded mode (operator resolution or a confirmed clean startup sweep). */
+  unblock(): void { this.blocked = undefined }
 
   get activeOperations(): number { return this.operations.size }
   get activeDiskBytes(): number { let sum = 0; for (const operation of this.operations.values()) sum += operation.diskBytes; return sum }
@@ -105,6 +115,7 @@ export class SandboxCapacity {
 
   /** Current live facts and admission decision without changing anything. */
   admission(): AdmissionDecision {
+    if (this.blocked) return { admitted: false, reason: `broker is degraded: ${this.blocked}` }
     return decideAdmission({ activeOperations: this.activeOperations, activeMemoryBytes: this.activeMemoryBytes,
       activeDiskBytes: this.activeDiskBytes, mirrorFuture: this.probes.mirrorFuture(), memTotal: this.probes.memTotal(),
       memAvailable: this.probes.memAvailable(), freeBytes: this.probes.freeBytes() })
@@ -112,6 +123,7 @@ export class SandboxCapacity {
 
   /** Checks that live memory/disk still leave the fixed headroom; used just before unlocking a Git scope. */
   pressureOk(): string | undefined {
+    if (this.blocked) return `broker is degraded: ${this.blocked}`
     const memTotal = this.probes.memTotal(), memAvailable = this.probes.memAvailable()
     const requiredMemory = memoryHeadroom(memTotal) + CAPACITY.memoryReserveBytes
     if (memAvailable < requiredMemory) return `memory pressure: ${memAvailable} bytes available, need ${requiredMemory}`
@@ -131,6 +143,7 @@ export class SandboxCapacity {
 
   /** Reserves memory for one active gated child; call before creating its systemd scope. */
   reserveChild(operationId: string): void {
+    if (this.blocked) throw new ResourceBudgetError(`broker is degraded: ${this.blocked}`)
     if (!this.operations.has(operationId)) throw new Error(`Operation ${operationId} has no disk reservation`)
     const memTotal = this.probes.memTotal(), memAvailable = this.probes.memAvailable()
     const required = this.activeMemoryBytes + CAPACITY.memoryReserveBytes + memoryHeadroom(memTotal)

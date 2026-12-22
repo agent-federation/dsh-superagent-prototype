@@ -68,7 +68,6 @@ export interface AssignmentLayout {
   control: string
   helperSecret: string
   tmp: string
-  mirrorStaging: string
 }
 
 /**
@@ -119,7 +118,6 @@ export class BrokerLayout {
       control,
       helperSecret: join(control, 'helper-secret'),
       tmp: join(work, 'tmp'),
-      mirrorStaging: join(work, 'mirror-staging'),
     }
   }
 

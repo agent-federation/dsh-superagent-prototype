@@ -146,6 +146,16 @@ export function ghApiPositionals(args: readonly string[]): string[] {
   return out
 }
 
+/**
+ * Validates `gh api` arguments.
+ *
+ * This limits the host call to the deployment repository and refuses operations that would
+ * modify the repository itself or manipulate Git refs directly (which would bypass SandboxGit's
+ * ref grant and force-with-lease). It is NOT a per-Ticket or per-operation grant: under O-C3 the
+ * deployment account's repository-wide GitHub permissions remain an explicit priority-1 residual
+ * (docs/012-federation-boundary.md). Non-root repository reads and writes (other than refs) are
+ * allowed to the deployment account within the deployment repository.
+ */
 function validateGhApi(args: readonly string[], repository: string): void {
   const positionals = ghApiPositionals(args)
   const endpoint = positionals[0]
@@ -167,11 +177,16 @@ function validateGhApi(args: readonly string[], repository: string): void {
     return
   }
   if (endpoint.startsWith('repos/')) {
-    const parts = endpoint.split('/')
+    const path = endpoint.split('?')[0] ?? ''
+    const parts = path.split('/').filter(part => part !== '')
     const owner = parts[1] ?? '', name = parts[2] ?? ''
     if (`${owner}/${name}`.toLowerCase() !== repository.toLowerCase()) refused(`gh api endpoint ${endpoint} is outside the deployment repository`)
     if (parts.length < 3 || parts.some(part => part === '..' || part === '.')) refused('gh api endpoint is invalid')
     if (!['GET', 'POST', 'PATCH', 'PUT', 'DELETE'].includes(method)) refused(`gh api method ${method} is not allowed`)
+    const rest = parts.slice(3)
+    if (rest.length === 0 && method !== 'GET') refused('gh api may not modify the repository itself')
+    if (rest[0] === 'git' && (rest[1] === 'refs' || rest[1] === 'ref'))
+      refused('gh api may not manipulate Git refs directly; use git push through the broker')
     return
   }
   refused(`gh api endpoint ${endpoint} is not allowed`)

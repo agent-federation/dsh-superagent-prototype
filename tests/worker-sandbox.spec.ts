@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -176,6 +176,29 @@ describe('WorkerSandboxes enabled', () => {
       verifyBrokerFs: () => undefined, systemdAvailable: () => false,
     })
     await expect(service2.start()).rejects.toThrow(/systemd user bus is not available/)
+  })
+
+  it('quarantines a record with a unit but no gate identity after a crash and blocks admissions', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-crash-')); tempDirs.push(root)
+    const { service, config } = create(root)
+    const opId = 'crash-op'
+    const operations = join(config.brokerFs, 'operations')
+    mkdirSync(operations, { recursive: true, mode: 0o700 })
+    const tempDirectory = join(config.brokerFs, 'assignment-1', 'work', 'tmp', opId)
+    mkdirSync(tempDirectory, { recursive: true, mode: 0o700 })
+    writeFileSync(join(tempDirectory, 'incoming.bundle'), 'bundle-data')
+    writeFileSync(join(operations, `${opId}.json`), JSON.stringify({
+      version: 1, opId, kind: 'git.push', assignmentId: 'assignment-1', ticketId: 'ticket-1', generation: 1,
+      instanceId: 'dead-broker', brokerPid: 2_147_483_647, brokerStarttime: '1',
+      unit: 'dsh-git-assignment-1-1-crash-op-1.scope', tempDirectory, state: 'running',
+      createdAt: '2026-12-22T00:00:00.000Z', updatedAt: '2026-12-22T00:00:00.000Z',
+    }))
+    await service.start()
+    // The missing gate identity makes the unit-only evidence insufficient: no deletion, no release.
+    expect(existsSync(tempDirectory)).toBe(true)
+    expect(JSON.parse(readFileSync(join(operations, `${opId}.json`), 'utf8')).state).toBe('quarantined')
+    expect(service.degradedReason).toMatch(/previous broker operation/)
+    await expect(service.ensure({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 })).rejects.toThrow(/degraded/)
   })
 
   it('refuses a BROKER_FS without mode 0700', async () => {

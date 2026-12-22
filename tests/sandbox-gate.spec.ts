@@ -244,6 +244,78 @@ describe('scope runner', () => {
       HOME: '/tmp/h', GIT_CONFIG_GLOBAL: '/dev/null' })
   })
 
+  it('calls onVerified with the verified scope identity before unlocking', async () => {
+    const files: Record<string, string> = {
+      [`${CGROUP_ROOT}${CGROUP}/memory.max`]: '1073741824\n',
+      [`${CGROUP_ROOT}${CGROUP}/memory.swap.max`]: '0\n',
+      [`${CGROUP_ROOT}${CGROUP}/cpu.max`]: '200000 100000\n',
+      [`${CGROUP_ROOT}${CGROUP}/pids.max`]: '64\n',
+      '/proc/4242/limits': limitsLine(268435456, 268435456),
+      '/proc/4242/stat': statLine(4242, 'S', '777'),
+    }
+    const events: string[] = []
+    let captured: unknown
+    const spawner: GateSpawner = (argv) => {
+      const controlSocket = argv[argv.indexOf('--') + 2]!
+      const stdout = new PassThrough(), stderr = new PassThrough()
+      const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+        setTimeout(() => {
+          const socket = net.connect(controlSocket, () => {
+            socket.write(`READY 4242 ${CGROUP}\n`)
+            socket.on('data', (data) => {
+              if (data.toString().includes('UNLOCK')) {
+                events.push('unlock')
+                stdout.write('OK\n')
+                stdout.end(); stderr.end()
+                resolve({ code: 0, signal: null })
+              }
+            })
+            socket.on('close', () => { stdout.end(); stderr.end(); resolve({ code: 10, signal: null }) })
+          })
+        }, 10)
+      })
+      return { stdout, stderr, done, terminate: () => { stdout.end(); stderr.end() } }
+    }
+    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: async () => ({ code: 0, stdout: '', stderr: '' }) })
+    const result = await runner.runGit({ unit: UNIT, gitPath: '/usr/bin/git', gitArgs: ['status'], env: {}, cwd: '/tmp',
+      onVerified: (info) => { events.push('verified'); captured = info } })
+    expect(result.code).toBe(0)
+    expect(events).toEqual(['verified', 'unlock'])
+    expect(captured).toEqual({ unit: UNIT, leaderPid: 4242, leaderStarttime: '777', cgroupPath: CGROUP })
+  })
+
+  it('refuses to unlock when onVerified fails, and kills the scope', async () => {
+    const files: Record<string, string> = {
+      [`${CGROUP_ROOT}${CGROUP}/memory.max`]: '1073741824\n',
+      [`${CGROUP_ROOT}${CGROUP}/memory.swap.max`]: '0\n',
+      [`${CGROUP_ROOT}${CGROUP}/cpu.max`]: '200000 100000\n',
+      [`${CGROUP_ROOT}${CGROUP}/pids.max`]: '64\n',
+      '/proc/4242/limits': limitsLine(268435456, 268435456),
+      '/proc/4242/stat': statLine(4242, 'S', '777'),
+    }
+    const calls: string[][] = []
+    let unlocked = false
+    const spawner: GateSpawner = (argv) => {
+      const controlSocket = argv[argv.indexOf('--') + 2]!
+      const stdout = new PassThrough(), stderr = new PassThrough()
+      let finish!: (value: { code: number | null; signal: NodeJS.Signals | null }) => void
+      const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => { finish = resolve })
+      setTimeout(() => {
+        const socket = net.connect(controlSocket, () => {
+          socket.write(`READY 4242 ${CGROUP}\n`)
+          socket.on('data', (data) => { if (data.toString().includes('UNLOCK')) unlocked = true })
+          socket.on('close', () => { stdout.end(); stderr.end(); finish({ code: 10, signal: null }) })
+        })
+      }, 10)
+      return { stdout, stderr, done, terminate: () => { stdout.end(); stderr.end(); finish({ code: null, signal: 'SIGKILL' }) } }
+    }
+    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: async (argv) => { calls.push(argv); return { code: 0, stdout: '', stderr: '' } } })
+    await expect(runner.runGit({ unit: UNIT, gitPath: '/usr/bin/git', gitArgs: ['status'], env: {}, cwd: '/tmp',
+      onVerified: () => { throw new Error('record identity failed') } })).rejects.toThrow('record identity failed')
+    expect(unlocked).toBe(false)
+    expect(calls.some(argv => argv.includes('kill'))).toBe(true)
+  })
+
   it('refuses before unlocking when a scope limit is not applied, and kills the scope', async () => {
     const calls: string[][] = []
     let terminated = false

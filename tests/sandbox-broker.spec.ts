@@ -114,6 +114,7 @@ describe('gh and lark argument validation', () => {
       ['api', '-f', 'query=mutation { resolveReviewThread(input: {threadId: "x"}) { thread { id isResolved } } }', 'graphql'],
       ['api', '-f', 'query=mutation { resolveReviewThread(input: {threadId: "id(with)parens"}) { thread { id isResolved } } }', 'graphql'],
       ['api', `repos/${repo}/pulls/1`],
+      ['api', `repos/${repo}`],
       ['api', 'graphql', '-f', 'query=mutation { resolveReviewThread(input: {threadId: "x"}) { thread { id isResolved } } }'],
     ]
     for (const argv of allowed) expect(() => validateGhArgv(argv, repo), argv.join(' ')).not.toThrow()
@@ -128,6 +129,11 @@ describe('gh and lark argument validation', () => {
       ['extension', 'install', 'x'],
       ['pr', 'merge', '1'],
       ['api', `repos/other/repo/pulls/1`],
+      ['api', `repos/${repo}`, '--method', 'DELETE'],
+      ['api', `repos/${repo}`, '--method', 'PATCH', '-f', 'private=true'],
+      ['api', `repos/${repo}/git/refs`, '--method', 'POST', '-f', 'ref=refs/heads/x', '-f', `sha=${'a'.repeat(40)}`],
+      ['api', `repos/${repo}/git/refs/heads/x`, '--method', 'DELETE'],
+      ['api', `repos/${repo}/git/ref/heads/x`, '--method', 'PATCH'],
       ['api', 'users/someone', '--method', 'POST'],
       ['api', 'graphql', '-f', 'query=mutation { deleteIssue(input: {issueId: "x"}) { clientMutationId } }'],
       ['api', 'orgs/owner'],

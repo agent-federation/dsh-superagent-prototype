@@ -145,7 +145,7 @@ export class SandboxGit {
   /** Creates the layout directories (never the mirror itself, which only a fetch creates). */
   ensureLayout(): void {
     for (const path of [this.layout.socketDirectory, this.layout.gitDirectory, this.layout.work, this.layout.tmp,
-      this.layout.mirrorStaging, this.layout.control]) ensurePrivateDirectory(path, 0o700)
+      this.layout.control]) ensurePrivateDirectory(path, 0o700)
   }
 
   /** The pinned HTTPS remote URL, built from the validated repository name only. */
@@ -188,16 +188,21 @@ export class SandboxGit {
         cwd: home,
         ...options.onStdout ? { onStdout: options.onStdout } : {},
         ...options.maxStdoutBytes ? { maxStdoutBytes: options.maxStdoutBytes } : {},
+        // Persist the full termination identity (unit, leader pid/starttime, cgroup path) BEFORE
+        // the gate is unlocked, so a crash after Git starts cannot leave a unit-only record.
+        onVerified: (info) => {
+          try {
+            this.ctx.records.update(opId, { unit: info.unit, gatePid: info.leaderPid, gateStarttime: info.leaderStarttime,
+              cgroupPath: info.cgroupPath })
+          } catch (error) {
+            throw new SandboxGitError('record_unwritable', `Cannot record the Git scope identity: ${String(error)}`)
+          }
+        },
         beforeUnlock: () => this.ctx.capacity.pressureOk(),
       })
       gitStarted = true
       this.ctx.onGit?.({ argv: gitArgs, result })
       await this.awaitTermination(result)
-      try {
-        this.ctx.records.update(opId, { gatePid: result.leaderPid, gateStarttime: result.leaderStarttime, cgroupPath: result.cgroupPath })
-      } catch (error) {
-        throw new SandboxGitError('record_unwritable', `Cannot record the Git scope result: ${String(error)}`)
-      }
       // The scope is confirmed terminated; only now is the child's memory reservation released.
       this.ctx.capacity.releaseChild(opId)
       return result
@@ -277,6 +282,16 @@ export class SandboxGit {
       result = await this.runPush(opId, tempDirectory, bundlePath, request)
     } catch (error) {
       failure = error
+    }
+    if (isScopeNotTerminated(failure)) {
+      // An unconfirmed scope must never cause temp data to be deleted or the reservation to
+      // be released: the process may still be running and holding those files. Quarantine and
+      // block further admissions until an operator or the startup sweep resolves it.
+      this.ctx.capacity.block(`scope termination was not confirmed for operation ${opId}`)
+      try {
+        this.ctx.records.update(opId, { state: 'quarantined', detail: (failure as Error).message })
+      } catch (error) { this.ctx.report?.(`Could not quarantine operation ${opId}: ${String(error)}`) }
+      throw failure
     }
     if (!removeVerified(tempDirectory)) {
       try {
@@ -446,8 +461,10 @@ export class SandboxGit {
     const opId = `fetch-${randomToken(8)}`
     this.ctx.capacity.reserveOperation(opId)
     const tempDirectory = join(this.layout.tmp, opId)
-    const staging = join(this.layout.mirrorStaging, `${opId}.git`)
-    const backup = join(this.layout.mirrorStaging, `${opId}.old.git`)
+    // Staging and the previous mirror live inside the operation directory, so a quarantine keeps all
+    // of the operation's data together and the startup sweep can find it.
+    const staging = join(tempDirectory, 'staging.git')
+    const backup = join(tempDirectory, 'old.git')
     let failure: unknown
     let result: { code: number; stdout: string; stderr: string } | undefined
     try {
@@ -499,7 +516,14 @@ export class SandboxGit {
     } catch (error) {
       failure = error
     }
-    for (const path of [staging, backup]) rmSync(path, { recursive: true, force: true })
+    if (isScopeNotTerminated(failure)) {
+      // Keep the staging/backup directories, the operation record and the disk reservation.
+      this.ctx.capacity.block(`scope termination was not confirmed for operation ${opId}`)
+      try {
+        this.ctx.records.update(opId, { state: 'quarantined', detail: (failure as Error).message })
+      } catch (error) { this.ctx.report?.(`Could not quarantine operation ${opId}: ${String(error)}`) }
+      throw failure
+    }
     if (!removeVerified(tempDirectory)) {
       try { this.ctx.records.update(opId, { state: 'quarantined', detail: 'fetch temp directory could not be removed' }) } catch { /* reported below */ }
       throw new SandboxGitError('cleanup_failed', `Could not remove fetch temp directory ${tempDirectory}; reservation kept`)
@@ -509,6 +533,11 @@ export class SandboxGit {
     if (failure !== undefined) throw mapGitError(failure)
     return result!
   }
+}
+
+/** True when the failure is an unconfirmed Git scope termination (must keep data and reservations). */
+export function isScopeNotTerminated(error: unknown): boolean {
+  return (error instanceof SandboxGitError ? error.code : (error as { code?: unknown } | null)?.code) === 'scope_not_terminated'
 }
 
 /** Maps low-level refusals to the stable broker error codes. */

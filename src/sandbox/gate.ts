@@ -346,6 +346,12 @@ export interface GateRunInput {
   gitArgs: string[]
   env: Record<string, string>
   cwd: string
+  /**
+   * Called after the scope limits and gate identity are verified and before UNLOCK; the broker
+   * persists the gate's pid/starttime/cgroup path here so a crash before the final update still
+   * leaves the full termination identity in the operation record.
+   */
+  onVerified?: (info: { unit: string; leaderPid: number; leaderStarttime: string; cgroupPath: string }) => Promise<void> | void
   /** Called after limits are verified and before UNLOCK; return a reason to refuse. */
   beforeUnlock?: () => Promise<string | undefined> | string | undefined
   /** Observes stdout chunks; returning false stops the scope at once (streaming object-count abort). */
@@ -515,6 +521,7 @@ export class ScopeRunner {
       const leader = readProcessState(ready.pid, this.readFile)
       if (leader === 'unreadable') throw new GateRefusalError('scope_identity_unreadable', `cannot read /proc/${ready.pid}/stat`)
       if (leader === 'gone') throw new GateRefusalError('scope_exited', `the gate process ${ready.pid} exited before unlock`)
+      if (input.onVerified) await input.onVerified({ unit: input.unit, leaderPid: ready.pid, leaderStarttime: leader.starttime, cgroupPath: ready.cgroupPath })
       if (input.beforeUnlock) {
         const why = await input.beforeUnlock()
         if (why) throw new GateRefusalError('resource_pressure', why)

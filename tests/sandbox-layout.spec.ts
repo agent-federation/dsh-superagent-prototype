@@ -16,7 +16,6 @@ describe('broker layout', () => {
     expect(assignment.control).toBe(join(assignment.work, 'control'))
     expect(assignment.helperSecret).toBe(join(assignment.control, 'helper-secret'))
     expect(assignment.tmp).toBe(join(assignment.work, 'tmp'))
-    expect(assignment.mirrorStaging).toBe(join(assignment.work, 'mirror-staging'))
     expect(layout.operations).toBe(join('/home/agent/state/broker-fs', 'operations'))
     expect(layout.quarantine).toBe(join('/home/agent/state/broker-fs', 'quarantine'))
     // Nothing host-only may live under a mounted directory.

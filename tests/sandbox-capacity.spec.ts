@@ -106,6 +106,22 @@ describe('capacity admission formula', () => {
     expect(() => capacity.reserveOperation('op-3')).not.toThrow()
   })
 
+  it('blocks every admission and child while degraded, until unblocked', () => {
+    const capacity = new SandboxCapacity(probes())
+    capacity.reserveOperation('op-1')
+    capacity.block('scope termination was not confirmed')
+    expect(capacity.blockedReason).toBe('scope termination was not confirmed')
+    expect(capacity.admission()).toMatchObject({ admitted: false })
+    expect(capacity.pressureOk()).toMatch(/degraded/)
+    expect(() => capacity.reserveOperation('op-2')).toThrow(ResourceBudgetError)
+    expect(() => capacity.reserveChild('op-1')).toThrow(ResourceBudgetError)
+    capacity.unblock()
+    expect(capacity.blockedReason).toBeUndefined()
+    expect(() => capacity.reserveChild('op-1')).not.toThrow()
+    capacity.releaseChild('op-1')
+    capacity.releaseOperation('op-1')
+  })
+
   it('reads real /proc/meminfo values', () => {
     const info = readMemInfo()
     expect(info.total).toBeGreaterThan(0)

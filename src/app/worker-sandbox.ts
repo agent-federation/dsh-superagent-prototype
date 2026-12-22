@@ -22,7 +22,7 @@ import { CAPABILITY_PATH, BrokerLayout, safeSegment, type AssignmentLayout } fro
 import { SandboxBroker, type AssignmentServices } from '../sandbox/broker.ts'
 import { SandboxCapacity, CAPACITY } from '../sandbox/capacity.ts'
 import { BrokerAudit, OperationRecords, sweepOperations } from '../sandbox/records.ts'
-import { readProcessState, readUnitState, ScopeRunner, systemdUserScopeAvailable, type TerminationVerdict } from '../sandbox/gate.ts'
+import { readProcessState, ScopeRunner, systemdUserScopeAvailable, type TerminationVerdict } from '../sandbox/gate.ts'
 import { SandboxGit, directoryBytes, type SandboxGitGrant } from '../sandbox/git.ts'
 import { SandboxClis } from '../sandbox/commands.ts'
 import { allowlistedWorkerEnvironment, sandboxGeneration, type ShellTarget, type WorkerSandboxShellHost } from '../sandbox/worker.ts'
@@ -101,6 +101,8 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
 
   /** Whether the Worker sandbox is enabled by configuration. */
   get enabled(): boolean { return this.options.machine.sandbox.enabled }
+  /** Why the sandbox is in degraded mode (no new Git operations or sandboxes), if it is. */
+  get degradedReason(): string | undefined { return this.capacity.blockedReason }
   /** The configured plugin configuration (for diagnostics and tests). */
   get sandboxConfig(): SandboxConfig { return this.options.machine.sandbox }
 
@@ -188,7 +190,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     const state = readProcessState(process.pid, path => readFileSync(path, 'utf8'))
     this.brokerStarttime = state !== 'gone' && state !== 'unreadable' ? state.starttime : '0'
     // 1. Recover broker operations left by a previous broker process.
-    await sweepOperations({
+    const sweep = await sweepOperations({
       records: this.records, brokerFs: this.layout.brokerFs, quarantineRoot: this.layout.quarantine,
       instanceId: this.instanceId, brokerPid: process.pid, brokerStarttime: this.brokerStarttime,
       confirmTermination: record => this.confirmRecordTermination(record),
@@ -207,29 +209,43 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       if (!remaining.has(record.id)) this.removeBrokerRoot(record.generation.assignmentId)
     }
     // Remove runtime socket directories of Assignments that no longer exist (the data root was removed above).
-    const liveAssignments = new Set(this.ledger.list().map(record => record.generation.assignmentId))
+    // Assignments that still have an operation record (for example a quarantined operation) keep their runtime dir.
+    const liveAssignments = new Set([
+      ...this.ledger.list().map(record => record.generation.assignmentId),
+      ...this.records.scan().records.map(record => record.assignmentId),
+    ])
     try {
       for (const entry of readdirSync(this.layout.socketRoot)) {
         if (entry === 'gate' || liveAssignments.has(entry)) continue
         rmSync(join(this.layout.socketRoot, entry), { recursive: true, force: true })
       }
     } catch (error) { this.report(`could not clean stale broker socket directories: ${String(error)}`) }
+    // Anything left ambiguous or quarantined blocks new Git operations and sandbox starts (degraded mode).
+    const leftoverRecords = this.ledger.list()
+    if (sweep.kept.length + sweep.quarantined.length > 0 || leftoverRecords.some(record => record.state === 'quarantined'))
+      this.capacity.block('previous broker operation or sandbox state requires operator resolution')
     this.started = true
   }
 
   private async confirmRecordTermination(record: { unit?: string; gatePid?: number; gateStarttime?: string; cgroupPath?: string }): Promise<TerminationVerdict> {
+    // No unit was ever started: no Git child could have run for this operation.
     if (!record.unit) return { state: 'terminated' }
-    if (this.gate && record.gatePid !== undefined && record.gateStarttime !== undefined && record.cgroupPath !== undefined) {
-      return this.gate.confirmTermination({ unit: record.unit, leaderPid: record.gatePid, leaderStarttime: record.gateStarttime, cgroupPath: record.cgroupPath })
-    }
+    // Unit state alone never proves that a scope is empty. Without the leader identity and cgroup path
+    // persisted at gate-ready time (a crash in that window), fail closed: quarantine, keep data and
+    // reservations blocked.
+    if (record.gatePid === undefined || record.gateStarttime === undefined || record.cgroupPath === undefined)
+      return { state: 'ambiguous', detail: `operation record for unit ${record.unit} has no gate pid, starttime or cgroup path; quarantine` }
     if (!this.gate) return { state: 'ambiguous', detail: 'the gate runner is not initialized' }
-    const state = await readUnitState({ unit: record.unit, systemctl: args => this.gate!.systemctl(args) })
-    if (!state) return { state: 'ambiguous', detail: `cannot read the state of unit ${record.unit}` }
-    if (state.active === 'inactive' || state.active === 'failed') return { state: 'terminated' }
-    return { state: 'running', detail: `unit ${record.unit} is ${state.active}` }
+    return this.gate.confirmTermination({ unit: record.unit, leaderPid: record.gatePid, leaderStarttime: record.gateStarttime, cgroupPath: record.cgroupPath })
   }
 
   private removeBrokerRoot(assignmentId: string): void {
+    // Never delete broker data that a live or quarantined operation record still refers to.
+    const pending = this.records.scan().records.filter(record => record.assignmentId === assignmentId)
+    if (pending.length > 0) {
+      this.report(`keeping broker data of ${assignmentId}: ${pending.length} operation record(s) still need it`)
+      return
+    }
     const id = safeSegment(assignmentId)
     for (const root of [this.layout.brokerFs, this.layout.socketRoot]) {
       try {
@@ -242,6 +258,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
   async ensure(generation: SandboxGeneration): Promise<void> {
     if (!this.enabled) return
     if (!this.started || !this.gate) throw new Error('The Worker sandbox is not initialized')
+    if (this.capacity.blockedReason) throw new Error(`The Worker sandbox is degraded: ${this.capacity.blockedReason}`)
     if (this.active.has(generation.assignmentId)) return
     const previous = this.byTicket.get(generation.ticketId)
     if (previous !== undefined && previous !== generation.assignmentId) {
@@ -254,8 +271,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     if (!directory || !existsSync(directory)) throw new Error(`The Ticket directory does not exist: ${directory}`)
     const config = this.options.machine.sandbox
     const layout = this.layout.forAssignment(generation.assignmentId)
-    for (const path of [layout.root, layout.gitDirectory, layout.work, layout.control, layout.tmp,
-      layout.mirrorStaging, layout.mirror]) {
+    for (const path of [layout.root, layout.gitDirectory, layout.work, layout.control, layout.tmp, layout.mirror]) {
       if (!existsSync(path)) mkdirSync(path, { recursive: true, mode: 0o700 })
     }
     const secret = randomBytes(32)

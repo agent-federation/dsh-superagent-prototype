@@ -21,6 +21,7 @@ afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive:
 /** A direct (non-systemd) gate for functional tests: runs real Git with the broker's sanitized env. */
 class DirectGate implements GitGate {
   readonly calls: { argv: string[]; result: GateRunResult }[] = []
+  constructor(private readonly options: { termination?: TerminationVerdict } = {}) {}
   async runGit(input: GateRunInput): Promise<GateRunResult> {
     return new Promise((resolve, reject) => {
       const child = spawn(input.gitPath, input.gitArgs, { cwd: input.cwd, env: input.env })
@@ -41,16 +42,20 @@ class DirectGate implements GitGate {
       })
       child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < 1024 * 1024) stderr += chunk.toString('utf8') })
       child.on('error', reject)
-      child.on('close', (code) => {
+      child.on('close', async (code) => {
         const result: GateRunResult = { code: code ?? 1, stdout, stderr, unit: input.unit, leaderPid: child.pid ?? 0,
           leaderStarttime: '1', cgroupPath: `/user.slice/user-1001.slice/user@1001.service/app.slice/${input.unit}`,
           stdoutAborted, stdoutBytes }
+        try {
+          await input.onVerified?.({ unit: input.unit, leaderPid: result.leaderPid, leaderStarttime: result.leaderStarttime,
+            cgroupPath: result.cgroupPath })
+        } catch (error) { reject(error); return }
         this.calls.push({ argv: input.gitArgs, result })
         resolve(result)
       })
     })
   }
-  async confirmTermination(): Promise<TerminationVerdict> { return { state: 'terminated' } }
+  async confirmTermination(): Promise<TerminationVerdict> { return this.options.termination ?? { state: 'terminated' } }
   async killScope(): Promise<void> {}
 }
 
@@ -313,6 +318,46 @@ describe('sandbox git fetch and push', () => {
     expect(existsSync(marker)).toBe(false)
   })
 
+  it('keeps temp data, record and disk reservation when scope termination is not confirmed during a push', async () => {
+    const f = fixture()
+    await f.make().fetch()
+    const stuck = new DirectGate({ termination: { state: 'running', detail: 'a descendant is still alive' } })
+    const sandbox = f.make({ gate: stuck, terminationDelayMs: 1 })
+    const bundle = thinBundle(f, join(f.root, 'push-stuck.bundle'))
+    await expectRefusal(pushBundle(sandbox, 'push-stuck', bundle), 'scope_not_terminated')
+    const tempDirectory = join(f.layout.tmp, 'push-stuck')
+    expect(existsSync(tempDirectory)).toBe(true)
+    expect(f.capacity.activeOperations).toBe(1)
+    expect(f.capacity.activeDiskBytes).toBe(384 * 1024 * 1024)
+    expect(f.capacity.blockedReason).toMatch(/scope termination was not confirmed/)
+    const record = f.records.get('push-stuck')!
+    expect(record.state).toBe('quarantined')
+    // The full gate identity was persisted before unlock.
+    expect(record.unit).toBeDefined()
+    expect(record.gatePid).toBeGreaterThan(0)
+    expect(record.gateStarttime).toBe('1')
+    expect(record.cgroupPath).toContain(record.unit!)
+    // No new operation is admitted while degraded, and the remote branch was not created.
+    expect(() => sandbox.preparePush('push-next')).toThrow()
+    expect(git(f.remote, ['show-ref', '--heads'])).not.toContain('agent/fix-1')
+  })
+
+  it('keeps temp data, record and disk reservation when scope termination is not confirmed during a fetch', async () => {
+    const f = fixture()
+    const stuck = new DirectGate({ termination: { state: 'running', detail: 'a descendant is still alive' } })
+    const sandbox = f.make({ gate: stuck, terminationDelayMs: 1 })
+    await expectRefusal(sandbox.fetch(), 'scope_not_terminated')
+    expect(f.capacity.activeOperations).toBe(1)
+    expect(f.capacity.activeDiskBytes).toBe(384 * 1024 * 1024)
+    expect(f.capacity.blockedReason).toMatch(/scope termination was not confirmed/)
+    const records = f.records.scan().records
+    expect(records).toHaveLength(1)
+    expect(records[0]).toMatchObject({ kind: 'git.fetch', state: 'quarantined' })
+    expect(records[0]!.gatePid).toBeGreaterThan(0)
+    expect(existsSync(records[0]!.tempDirectory!)).toBe(true)
+    expect(existsSync(join(records[0]!.tempDirectory!, 'staging.git'))).toBe(true)
+  })
+
   it('refuses a bundle naming a ref that was not requested', async () => {
     const f = fixture()
     const sandbox = f.make({ grant: { ticketId: 'ticket-1', generation: 1, repository: 'owner/name', baseBranch: 'main', headBranch: 'agent/fix-1',
@@ -352,8 +397,8 @@ describe('sandbox git fetch and push', () => {
     expect(refs).toContain(`${secondHead} refs/heads/agent/fix-1`)
     expect(refs).toContain(`${f.base} refs/heads/main`)
     expect(refs).not.toContain('secret-branch')
-    // Old and staging mirrors are gone.
-    expect(readdirSync(f.layout.mirrorStaging)).toEqual([])
+    // No staging or temp mirrors remain.
+    expect(readdirSync(f.layout.tmp)).toEqual([])
   })
 })
 
