@@ -337,8 +337,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sandbox/bundle.ts` | Git bundle header parsing and ref validation: version/pack/object-count caps, prerequisite cap, tag-ref refusal, granted branch prefix and base-branch rules |
 | `src/sandbox/environment.ts` | From-scratch sanitized environments for host Git and host `gh`/`lark-cli` children, and the pinned Git config arguments |
 | `src/sandbox/protocol.ts` | Broker wire protocol (DSHB framing, streaming request reader, response frames), per-Assignment capability issuance/verification and the helper-header parser |
-| `src/sandbox/gate.ts` | `ScopeRunner`: systemd user scope construction, gate handshake, cgroup/file-size verification, `/proc` and cgroup-tree classification and the conjunctive scope-termination predicate |
-| `src/sandbox/capacity.ts` | `SandboxCapacity`: disk/memory reservation accounting and the strict admission rule over live `/proc/meminfo` and `statfs(BROKER_FS)` values |
+| `src/sandbox/gate.ts` | `ScopeRunner`: systemd user scope construction with explicit user-bus environment, gate handshake, cgroup/file-size/`RuntimeMaxSec` verification, `/proc` and cgroup-tree classification and the conjunctive scope-termination predicate |
+| `src/sandbox/capacity.ts` | `SandboxCapacity`: disk/memory reservation accounting, per-Assignment single-operation admission and the strict admission rule over live `/proc/meminfo` and `statfs(BROKER_FS)` values |
 | `src/sandbox/records.ts` | Durable operation records, JSON-lines audit log, quarantine by rename, startup sweep and crash recovery |
 | `src/sandbox/git.ts` | `SandboxGit`: gated host Git, per-Assignment mirror with staging/swap, alternates-based bundle import, explicit object counting, ancestry/lease checks and the atomic `--force-with-lease` push |
 | `src/sandbox/commands.ts` | `SandboxClis`: `gh`/`lark-cli` argument allowlists and sanitized host execution with bounded output |

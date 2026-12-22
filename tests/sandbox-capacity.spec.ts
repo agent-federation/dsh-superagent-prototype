@@ -94,6 +94,18 @@ describe('capacity admission formula', () => {
     expect(tight.activeOperations).toBe(0)
   })
 
+  it('allows at most one active operation per Assignment', () => {
+    const capacity = new SandboxCapacity(probes())
+    capacity.reserveOperation('op-1', 'assignment-a')
+    capacity.reserveOperation('op-2', 'assignment-b')
+    expect(() => capacity.reserveOperation('op-3', 'assignment-a')).toThrow(/already active for Assignment assignment-a/)
+    capacity.releaseOperation('op-1')
+    expect(() => capacity.reserveOperation('op-3', 'assignment-a')).not.toThrow()
+    // Unscoped reservations keep working for callers that do not pass an Assignment.
+    capacity.reserveOperation('op-4')
+    expect(capacity.activeOperations).toBe(3)
+  })
+
   it('makes new admissions fail when mirrorFuture grows', () => {
     let mirrors = 0
     const capacity = new SandboxCapacity(probes({ mirrorFuture: () => mirrors * 256 * MiB, freeBytes: () => 1_200 * MiB }))

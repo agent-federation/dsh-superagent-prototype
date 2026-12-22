@@ -145,6 +145,31 @@ async function expectRefusal(promise: Promise<unknown>, code: string) {
 }
 
 describe('sandbox git fetch and push', () => {
+  it('refuses a second concurrent operation for the same Assignment and releases the guard afterwards', async () => {
+    const f = fixture()
+    const originalRun = f.gate.runGit.bind(f.gate)
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    let entered!: () => void
+    const started = new Promise<void>(resolve => { entered = resolve })
+    let holdFirst = true
+    f.gate.runGit = async input => {
+      if (holdFirst) {
+        holdFirst = false
+        entered()
+        await held
+      }
+      return originalRun(input)
+    }
+    const git = f.make()
+    const first = git.fetch()
+    await started
+    await expect(git.fetch()).rejects.toMatchObject({ code: 'resource_budget_exhausted' })
+    release()
+    await expect(first).resolves.toMatchObject({ code: 0 })
+    await expect(git.fetch()).resolves.toMatchObject({ code: 0 })
+  })
+
   it('fetches only granted refs into the per-Assignment mirror with one ls-remote and one fetch', async () => {
     const f = fixture()
     const sandbox = f.make()

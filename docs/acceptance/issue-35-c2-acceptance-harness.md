@@ -140,19 +140,26 @@ review, not a silent edit during a run.
   `scripts/acceptance/c2-cli.ts`, `scripts/acceptance/prepare.sh`). Predicate language, exit codes,
   BLOCKED handling, per-row timeout, cleanup and read-only evidence are covered by
   `tests/acceptance-runner.spec.ts`.
-- Manifest rows **AC-46, AC-48, AC-49, AC-50, AC-51, AC-52** have commands and predicates. They
-  execute against the real broker, real Git and real systemd user scopes; AC-52 additionally
-  requires rootless Docker, a provisioned `BROKER_FS` mount and the digest-pinned U15 image
-  (`<image>@sha256:<64 hex>`; a mutable tag is refused), and reports `BLOCKED
-  (prerequisite-missing)` until those are set.
-- Rows **AC-36, AC-43, AC-44, AC-45, AC-47, AC-53, AC-54** still have `command: null` and are
-  reported `BLOCKED (not-implemented)`; they were not part of the fleet run below.
+- Manifest rows **AC-43, AC-45, AC-46, AC-47, AC-48, AC-49, AC-50, AC-51, AC-52** have commands
+  and predicates. They execute against the real broker, real Git and real systemd user scopes;
+  AC-52 additionally requires rootless Docker, a provisioned `BROKER_FS` mount and the
+  digest-pinned U15 image (`<image>@sha256:<64 hex>`; a mutable tag is refused), and reports
+  `BLOCKED (prerequisite-missing)` until those are set.
+- Rows **AC-36, AC-44, AC-53, AC-54** still have `command: null` and are reported `BLOCKED
+  (not-implemented)`; they were not part of the fleet run below.
 - **Fleet-host run `c2-2026-12-22-node26`** on the disposable contour under Node `v26.15.1`
   (manifest sha256 `987eed5729aa667086cf71d71862b25285d03aca45356df8d197e0214cd13df5`):
   **AC-46, AC-48, AC-49, AC-50, AC-51, AC-52 PASS** (118/118 predicates), runner exit 0.
   Evidence is kept on the fleet host at
   `/home/agent/.dsh-superagent-c2-acceptance/evidence/c2-2026-12-22-node26` (files `0400`, run
   directory `0500`), including the host fingerprint and the AC-52 image id/repo digest.
+- AC-43, AC-45 and AC-47 were added after that fleet run. Locally, on the development host
+  (uid 1001, Node `v26.15.1`), a run of AC-43, AC-45..AC-51 (AC-52 needs rootless Docker)
+  passed with exit 0: AC-45 40/40 and AC-47 43/43 predicates. This is development evidence only,
+  not fleet acceptance. AC-47's
+  per-Assignment check pauses a real broker push after bundle import and calls the same
+  `SandboxGit.fetch` the broker dispatches to (the peer helper relays one broker connection per
+  Assignment at a time, so a second broker socket would queue behind the paused one).
 - Provisioned: a separate 1.5 GiB `BROKER_FS` mount owned by uid 1003, mode `0700`; the
   production `BROKER_FS` was not used.
 - U15 image: built and pinned by digest in the rootless Docker store of uid 1003 (the digest is

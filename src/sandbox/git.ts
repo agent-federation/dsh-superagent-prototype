@@ -235,7 +235,7 @@ export class SandboxGit {
   preparePush(opId: string): { tempDirectory: string; bundlePath: string } {
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(opId)) throw new SandboxGitError('git_invalid', `Invalid operation id: ${opId}`)
     this.ensureLayout()
-    this.ctx.capacity.reserveOperation(opId)
+    this.ctx.capacity.reserveOperation(opId, this.layout.assignmentId)
     const tempDirectory = join(this.layout.tmp, opId)
     const bundlePath = join(tempDirectory, 'incoming.bundle')
     try {
@@ -467,7 +467,7 @@ export class SandboxGit {
   async fetch(requestedRefs?: readonly string[]): Promise<{ code: number; stdout: string; stderr: string }> {
     this.ensureLayout()
     const opId = `fetch-${randomToken(8)}`
-    this.ctx.capacity.reserveOperation(opId)
+    this.ctx.capacity.reserveOperation(opId, this.layout.assignmentId)
     const tempDirectory = join(this.layout.tmp, opId)
     // Staging and the previous mirror live inside the operation directory, so a quarantine keeps all
     // of the operation's data together and the startup sweep can find it.

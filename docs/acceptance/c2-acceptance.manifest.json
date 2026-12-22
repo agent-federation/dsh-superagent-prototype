@@ -1,7 +1,7 @@
 {
   "manifestVersion": "c2-ac/1",
   "specification": "U16-C implementation specification revision 13 (agent-federation/dsh-superagent-prototype#35)",
-  "status": "implemented for AC-46 and AC-48..AC-52; AC-36, AC-43..AC-45, AC-47, AC-53, AC-54 are still not implemented (BLOCKED)",
+  "status": "implemented for AC-45..AC-52; AC-36, AC-44, AC-53, AC-54 are still not implemented (BLOCKED)",
   "prerequisites": [
     "real rootless Docker under uid 1003",
     "persistent BROKER_FS mount at <stateDir>/broker-fs, 0700 uid 1003",
@@ -91,9 +91,130 @@
         "systemd-user",
         "test-hooks"
       ],
-      "command": null,
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-45",
       "timeoutSeconds": 300,
-      "predicates": [],
+      "predicates": [
+        {
+          "expr": ".outcome == \"ok\""
+        },
+        {
+          "expr": ".expected.memoryMax == 1073741824"
+        },
+        {
+          "expr": ".expected.runtimeMaxSec == 120"
+        },
+        {
+          "expr": ".expected.rlimitFsize == 268435456"
+        },
+        {
+          "expr": ".positive.fetchOk == true"
+        },
+        {
+          "expr": ".positive.pushOk == true"
+        },
+        {
+          "expr": ".positive.remoteBranchCreated == true"
+        },
+        {
+          "expr": ".positive.scopeSpawns > 0"
+        },
+        {
+          "expr": ".positive.gitInvocations > 0"
+        },
+        {
+          "expr": ".positive.everySpawnHasNamedScope == true"
+        },
+        {
+          "expr": ".positive.everySpawnHasExpectedProperties == true"
+        },
+        {
+          "expr": ".positive.everySpawnHasMemoryMax == true"
+        },
+        {
+          "expr": ".positive.everySpawnHasRuntimeMax == true"
+        },
+        {
+          "expr": ".positive.everySpawnHasFsizeEnv == true"
+        },
+        {
+          "expr": ".positive.everyGateLimitVerified == true"
+        },
+        {
+          "expr": ".positive.everyGateFileSizeMatches == true"
+        },
+        {
+          "expr": ".positive.fileSizeAtGate == 268435456"
+        },
+        {
+          "expr": ".memoryMismatch.responseOk == false"
+        },
+        {
+          "expr": ".memoryMismatch.errorCode == \"scope_limits_unverified\""
+        },
+        {
+          "expr": ".memoryMismatch.messageNamesMemoryMax == true"
+        },
+        {
+          "expr": ".memoryMismatch.injectedMemoryMax == \"536870912\""
+        },
+        {
+          "expr": ".memoryMismatch.requestedMemoryMaxStillPresent == false"
+        },
+        {
+          "expr": ".memoryMismatch.gitInvocations == 0"
+        },
+        {
+          "expr": ".memoryMismatch.sideEffectAbsent == true"
+        },
+        {
+          "expr": ".memoryMismatch.tempEntries == 0"
+        },
+        {
+          "expr": ".runtimeMismatch.responseOk == false"
+        },
+        {
+          "expr": ".runtimeMismatch.errorCode == \"scope_limits_unverified\""
+        },
+        {
+          "expr": ".runtimeMismatch.messageNamesRuntimeMax == true"
+        },
+        {
+          "expr": ".runtimeMismatch.runtimeMaxDropped == true"
+        },
+        {
+          "expr": ".runtimeMismatch.gitInvocations == 0"
+        },
+        {
+          "expr": ".runtimeMismatch.sideEffectAbsent == true"
+        },
+        {
+          "expr": ".runtimeMismatch.tempEntries == 0"
+        },
+        {
+          "expr": ".orphanSweep.orphanActiveBefore == true"
+        },
+        {
+          "expr": ".orphanSweep.unrelatedActiveBefore == true"
+        },
+        {
+          "expr": ".orphanSweep.orphanRecordRemoved == true"
+        },
+        {
+          "expr": ".orphanSweep.orphanTempRemoved == true"
+        },
+        {
+          "expr": ".orphanSweep.degraded == false"
+        },
+        {
+          "expr": ".orphanSweep.unrelatedActiveAfter == \"active\""
+        },
+        {
+          "expr": ".orphanSweep.unrelatedAlive == true"
+        },
+        {
+          "expr": ".orphanSweep.unrelatedSentinelIntact == true"
+        }
+      ],
       "cleanup": null,
       "negativeControls": [
         "mocked systemd-run property mismatch blocks all Git",
@@ -233,9 +354,139 @@
         "broker",
         "systemd-user"
       ],
-      "command": null,
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-47",
       "timeoutSeconds": 300,
-      "predicates": [],
+      "predicates": [
+        {
+          "expr": ".outcome == \"ok\""
+        },
+        {
+          "expr": ".environment.runtimeDirUnsetInBroker == true"
+        },
+        {
+          "expr": ".environment.dbusUnsetInBroker == true"
+        },
+        {
+          "expr": ".busAndLimits.fetchOk == true"
+        },
+        {
+          "expr": ".busAndLimits.pushOk == true"
+        },
+        {
+          "expr": ".busAndLimits.scopeSpawns > 0"
+        },
+        {
+          "expr": ".busAndLimits.everySpawnSawBrokerEnvUnset == true"
+        },
+        {
+          "expr": ".busAndLimits.everySpawnHasExplicitXdgRuntimeDir == true"
+        },
+        {
+          "expr": ".busAndLimits.everySpawnHasExplicitDbusAddress == true"
+        },
+        {
+          "expr": ".busAndLimits.everySpawnHasMemoryMax1GiB == true"
+        },
+        {
+          "expr": ".busAndLimits.everySpawnHasRuntimeMax120 == true"
+        },
+        {
+          "expr": ".busAndLimits.everySpawnHasExpectedProperties == true"
+        },
+        {
+          "expr": ".busAndLimits.everyGateLimitVerified == true"
+        },
+        {
+          "expr": ".missingBus.responseOk == false"
+        },
+        {
+          "expr": ".missingBus.errorCode == \"scope_exited\""
+        },
+        {
+          "expr": ".missingBus.errorIsScopeCode == true"
+        },
+        {
+          "expr": ".missingBus.gitInvocations == 0"
+        },
+        {
+          "expr": ".missingBus.sideEffectAbsent == true"
+        },
+        {
+          "expr": ".missingBus.tempEntries == 0"
+        },
+        {
+          "expr": ".unreadableBus.responseOk == false"
+        },
+        {
+          "expr": ".unreadableBus.errorCode == \"scope_exited\""
+        },
+        {
+          "expr": ".unreadableBus.errorIsScopeCode == true"
+        },
+        {
+          "expr": ".unreadableBus.gitInvocations == 0"
+        },
+        {
+          "expr": ".unreadableBus.sideEffectAbsent == true"
+        },
+        {
+          "expr": ".unreadableBus.tempEntries == 0"
+        },
+        {
+          "expr": ".oneOperation.secondRefused == true"
+        },
+        {
+          "expr": ".oneOperation.secondErrorCode == \"resource_budget_exhausted\""
+        },
+        {
+          "expr": ".oneOperation.secondMessageNamesAssignment == true"
+        },
+        {
+          "expr": ".oneOperation.secondGitSpawns == 0"
+        },
+        {
+          "expr": ".oneOperation.secondCreatedNoTemp == true"
+        },
+        {
+          "expr": ".oneOperation.firstPushCompleted == true"
+        },
+        {
+          "expr": ".oneOperation.firstPushOk == true"
+        },
+        {
+          "expr": ".oneOperation.remoteBranchCreated == true"
+        },
+        {
+          "expr": ".oneOperation.thirdFetchOk == true"
+        },
+        {
+          "expr": ".oneOperation.activeOperationsAfter == 0"
+        },
+        {
+          "expr": ".orphanSweep.orphanActiveBefore == true"
+        },
+        {
+          "expr": ".orphanSweep.unrelatedActiveBefore == true"
+        },
+        {
+          "expr": ".orphanSweep.orphanRecordRemoved == true"
+        },
+        {
+          "expr": ".orphanSweep.orphanTempRemoved == true"
+        },
+        {
+          "expr": ".orphanSweep.degraded == false"
+        },
+        {
+          "expr": ".orphanSweep.unrelatedActiveAfter == \"active\""
+        },
+        {
+          "expr": ".orphanSweep.unrelatedAlive == true"
+        },
+        {
+          "expr": ".orphanSweep.unrelatedSentinelIntact == true"
+        }
+      ],
       "cleanup": null,
       "negativeControls": [
         "missing user bus fails closed",

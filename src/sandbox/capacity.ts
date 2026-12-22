@@ -89,7 +89,7 @@ export function decideAdmission(facts: AdmissionFacts): AdmissionDecision {
   return { admitted: true }
 }
 
-interface ActiveOperation { diskBytes: number }
+interface ActiveOperation { diskBytes: number; assignmentId?: string }
 
 /** Tracks admitted operations and active gated children against a live probe set. */
 export class SandboxCapacity {
@@ -133,12 +133,22 @@ export class SandboxCapacity {
     return undefined
   }
 
-  /** Reserves disk for one whole Git operation and checks that one child's memory would fit. */
-  reserveOperation(operationId: string): void {
+  /**
+   * Reserves disk for one whole Git operation and checks that one child's memory would fit.
+   * When `assignmentId` is given, at most one operation per Assignment may be active at a time.
+   */
+  reserveOperation(operationId: string, assignmentId?: string): void {
     if (this.operations.has(operationId)) throw new Error(`Operation ${operationId} already holds a reservation`)
+    if (assignmentId !== undefined) {
+      for (const operation of this.operations.values()) {
+        if (operation.assignmentId === assignmentId)
+          throw new ResourceBudgetError(`an operation is already active for Assignment ${assignmentId}`)
+      }
+    }
     const decision = this.admission()
     if (!decision.admitted) throw new ResourceBudgetError(decision.reason)
-    this.operations.set(operationId, { diskBytes: CAPACITY.operationDiskReserveBytes })
+    this.operations.set(operationId, { diskBytes: CAPACITY.operationDiskReserveBytes,
+      ...assignmentId !== undefined ? { assignmentId } : {} })
   }
 
   /** Reserves memory for one active gated child; call before creating its systemd scope. */
