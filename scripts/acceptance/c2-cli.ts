@@ -22,7 +22,7 @@ import { WorkerSandboxes } from '../../src/app/worker-sandbox.ts'
 import type { Machine } from '../../src/deployment.ts'
 import { BrokerLayout, type AssignmentLayout } from '../../src/sandbox/layout.ts'
 import { isDigestPinnedImage } from './image-pin.ts'
-import { SandboxBroker, type AssignmentServices } from '../../src/sandbox/broker.ts'
+import { SandboxBroker, verifyPeerIdentity, type AssignmentServices } from '../../src/sandbox/broker.ts'
 import { BrokerAudit, OperationRecords, sweepOperations, type OperationRecordsHooks } from '../../src/sandbox/records.ts'
 import { SandboxCapacity, ResourceBudgetError, decideAdmission } from '../../src/sandbox/capacity.ts'
 import { SandboxConfigSchema, resolveSandboxConfig } from '../../src/sandbox/config.ts'
@@ -842,6 +842,99 @@ async function ac44(): Promise<Record<string, unknown>> {
       if (containerId !== undefined && containerId !== '') docker(['rm', '-f', containerId])
       else docker(['rm', '-f', name])
     } catch { /* cleanup must not mask the row result */ }
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AC-36 - real container identity: SO_PEERCRED, cgroup, host/second-container refusal
+// ---------------------------------------------------------------------------
+
+async function ac36(): Promise<Record<string, unknown>> {
+  const image = process.env.DSH_C2_U15_IMAGE ?? ''
+  if (image === '') return prerequisiteMissing('DSH_C2_U15_IMAGE set to the digest-pinned U15 image')
+  if (!isDigestPinnedImage(image)) return { outcome: 'error', error: `DSH_C2_U15_IMAGE is not digest-pinned: ${image}` }
+  if (!existsSync(helperPath)) return prerequisiteMissing(`peer helper binary missing: ${helperPath}`)
+  const dockerHost = process.env.DSH_C2_DOCKER_HOST ?? process.env.DOCKER_HOST ?? `unix:///run/user/${uid}/docker.sock`
+  const dockerBinary = process.env.DSH_C2_DOCKER_BINARY ?? '/usr/bin/docker'
+  const docker = (args: string[], input?: string) =>
+    spawnSync(dockerBinary, ['--host', dockerHost, ...args], { encoding: 'utf8', timeout: 120_000, ...(input === undefined ? {} : { input }) })
+  if (docker(['version']).status !== 0) return prerequisiteMissing(`rootless Docker reachable at ${dockerHost}`)
+
+  const root = mkdtempSync(join(tmpdir(), 'dsh-c2-ac36-'))
+  const brokerFs = join(root, 'broker-fs')
+  mkdirSync(brokerFs, { recursive: true, mode: 0o700 })
+  const socketRoot = join(`/run/user/${uid}`, `dsh-broker-ac36-${randomBytes(4).toString('hex')}`)
+  mkdirSync(socketRoot, { recursive: true, mode: 0o700 })
+  const layout = new BrokerLayout(brokerFs, socketRoot).forAssignment('ac36')
+  mkdirSync(layout.socketDirectory, { recursive: true, mode: 0o700 })
+  mkdirSync(layout.gitDirectory, { recursive: true, mode: 0o700 })
+  mkdirSync(layout.mirror, { recursive: true, mode: 0o700 })
+  const secret = randomBytes(32)
+  const audit = new BrokerAudit(join(brokerFs, 'operations'))
+  const services = {
+    assignmentId: layout.assignmentId, ticketId: 'ticket-ac36', generation: 1,
+    containerId: 'a'.repeat(64), expectedHostUid: uid,
+    git: {} as never,
+    runGh: async () => ({ code: 0, stdout: 'AC36-OK', stderr: '' }),
+    runLark: async () => ({ code: 0, stdout: 'AC36-LARK', stderr: '' }),
+  }
+  const broker = new SandboxBroker({
+    layout, instanceId: `ac36-${process.pid}`, secret, helperPath,
+    host: { assignment: id => id === layout.assignmentId ? services : undefined, audit },
+  })
+  const names: string[] = []
+  let firstId: string | undefined
+  let secondId: string | undefined
+  try {
+    await broker.start()
+    const runContainer = (name: string): { id: string; error?: string } => {
+      names.push(name)
+      const result = docker(['run', '--detach', '--name', name, '--network', 'none', '--user', '0:0',
+        '--read-only', '--tmpfs', '/tmp',
+        '--mount', `type=bind,source=${layout.socketDirectory},target=/run/dsh-broker,readonly`,
+        '--entrypoint', '/bin/sh', image, '-c', 'sleep 300'])
+      const id = result.stdout.trim()
+      return result.status === 0 && id !== '' ? { id } : { id: '', error: result.stderr.trim() || 'docker run failed' }
+    }
+    const first = runContainer(`dsh-c2-ac36-a-${process.pid}-${randomBytes(3).toString('hex')}`)
+    if (first.error) return { outcome: 'error', error: first.error }
+    firstId = first.id
+    services.containerId = firstId
+    const capability = broker.issueCapability({ ticketId: 'ticket-ac36', assignmentId: layout.assignmentId, generation: 1, containerId: firstId })
+    const delivered = docker(['exec', '-i', firstId, '/usr/local/bin/dsh-write-capability'], capability)
+    if (delivered.status !== 0) return { outcome: 'error', error: `capability delivery failed: ${delivered.stderr.trim()}` }
+    const inside = docker(['exec', firstId, 'gh', '--version'])
+    const host = await brokerRequest({ socketPath: layout.socketPath, timeoutMs: 10_000 },
+      { v: 1, capability, op: 'gh', argv: ['--version'] } as BrokerRequestHeader)
+    const second = runContainer(`dsh-c2-ac36-b-${process.pid}-${randomBytes(3).toString('hex')}`)
+    let secondRefused = false
+    if (!second.error) {
+      secondId = second.id
+      const secondDelivered = docker(['exec', '-i', secondId, '/usr/local/bin/dsh-write-capability'], capability)
+      if (secondDelivered.status === 0) {
+        const secondInside = docker(['exec', secondId, 'gh', '--version'])
+        secondRefused = secondInside.status !== 0
+      }
+    }
+    const forged = verifyPeerIdentity({
+      pid: process.pid, uid: uid + 1, gid: uid, expectedHostUid: uid, containerId: firstId,
+    })
+    return {
+      outcome: 'ok',
+      imageDigestPinned: true,
+      insideAccepted: inside.status === 0 && inside.stdout.includes('AC36-OK'),
+      hostRefused: !host.ok && (host.error?.code === 'peer_not_in_container' || host.error?.code === 'peer_uid_mismatch'),
+      hostCode: host.ok ? null : host.error?.code ?? null,
+      secondContainerRefused: secondRefused,
+      forgedUidRejected: !forged.ok && forged.code === 'peer_uid_mismatch',
+      forgedPidRejected: !forged.ok,
+    }
+  } finally {
+    await broker.stop().catch(() => undefined)
+    for (const id of [firstId, secondId]) if (id) try { docker(['rm', '-f', id]) } catch { /* cleanup */ }
+    for (const name of names) try { docker(['rm', '-f', name]) } catch { /* cleanup */ }
+    rmSync(socketRoot, { recursive: true, force: true })
     rmSync(root, { recursive: true, force: true })
   }
 }
@@ -2075,6 +2168,7 @@ async function main(): Promise<number> {
   let observed: Record<string, unknown>
   try {
     switch (row) {
+      case 'AC-36': observed = await ac36(); break
       case 'AC-43': observed = await ac43(); break
       case 'AC-44': observed = await ac44(); break
       case 'AC-45': observed = await ac45(); break

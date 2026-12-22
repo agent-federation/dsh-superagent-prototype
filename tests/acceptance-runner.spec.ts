@@ -151,17 +151,12 @@ describe('C-2 acceptance manifest', () => {
     ])
   })
 
-  it('fills commands and predicates for the implemented rows and leaves unimplemented rows explicitly null', () => {
-    for (const id of ['AC-43', 'AC-44', 'AC-45', 'AC-46', 'AC-47', 'AC-48', 'AC-49', 'AC-50', 'AC-51', 'AC-52', 'AC-53', 'AC-54']) {
+  it('fills commands and predicates for all implemented rows', () => {
+    for (const id of ['AC-36', 'AC-43', 'AC-44', 'AC-45', 'AC-46', 'AC-47', 'AC-48', 'AC-49', 'AC-50', 'AC-51', 'AC-52', 'AC-53', 'AC-54']) {
       const row = manifest.rows.find(candidate => candidate.id === id)!
       expect(row.command, id).toContain('DSH_ACCEPTANCE_CLI')
       expect(row.command, id).toContain(id)
       expect(row.predicates.length, id).toBeGreaterThan(0)
-    }
-    for (const id of ['AC-36']) {
-      const row = manifest.rows.find(candidate => candidate.id === id)!
-      expect(row.command, id).toBeNull()
-      expect(row.predicates, id).toEqual([])
     }
   })
 

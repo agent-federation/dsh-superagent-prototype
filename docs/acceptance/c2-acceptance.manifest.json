@@ -1,7 +1,7 @@
 {
   "manifestVersion": "c2-ac/1",
   "specification": "U16-C implementation specification revision 13 (agent-federation/dsh-superagent-prototype#35)",
-  "status": "implemented for AC-43..AC-54 except AC-36; AC-36 is still not implemented (BLOCKED)",
+  "status": "implemented for all thirteen C-2 rows",
   "prerequisites": [
     "real rootless Docker under uid 1003",
     "persistent BROKER_FS mount at <stateDir>/broker-fs, 0700 uid 1003",
@@ -19,9 +19,17 @@
         "container",
         "u15-image"
       ],
-      "command": null,
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-36",
       "timeoutSeconds": 300,
-      "predicates": [],
+      "predicates": [
+        { "expr": ".outcome == \"ok\"" },
+        { "expr": ".imageDigestPinned == true" },
+        { "expr": ".insideAccepted == true" },
+        { "expr": ".hostRefused == true" },
+        { "expr": ".secondContainerRefused == true" },
+        { "expr": ".forgedUidRejected == true" },
+        { "expr": ".forgedPidRejected == true" }
+      ],
       "cleanup": null,
       "negativeControls": [
         "host process refused",
