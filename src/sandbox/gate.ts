@@ -147,19 +147,32 @@ export function parseSystemdTimespan(text: string): number | undefined {
   const value = text.trim()
   if (value === '' || value === 'infinity') return undefined
   if (/^\d+$/.test(value)) return Number(value)
-  const pattern = /(\d+(?:\.\d+)?)(us|ms|s|min|h|d|w|M|y)/g
+  const isDigit = (character: string | undefined): boolean => character !== undefined && character >= '0' && character <= '9'
+  const isLetter = (character: string | undefined): boolean =>
+    character !== undefined && ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z'))
   let total = 0
-  let consumed = 0
-  let match: RegExpExecArray | null
-  while ((match = pattern.exec(value)) !== null) {
-    if (value.slice(consumed, match.index).trim() !== '') return undefined
-    const factor = SYSTEMD_TIME_UNITS[match[2]!]
+  let index = 0
+  let tokens = 0
+  while (index < value.length) {
+    while (value[index] === ' ') index++
+    if (index >= value.length) break
+    const numberStart = index
+    while (isDigit(value[index])) index++
+    if (value[index] === '.') {
+      index++
+      while (isDigit(value[index])) index++
+    }
+    if (index === numberStart || value.slice(numberStart, index) === '.') return undefined
+    const numberText = value.slice(numberStart, index)
+    const unitStart = index
+    while (isLetter(value[index])) index++
+    const factor = SYSTEMD_TIME_UNITS[value.slice(unitStart, index)]
     if (factor === undefined) return undefined
-    total += Math.round(Number(match[1]) * factor)
-    consumed = pattern.lastIndex
+    if (index < value.length && value[index] !== ' ') return undefined
+    total += Math.round(Number(numberText) * factor)
+    tokens++
   }
-  if (consumed === 0 || value.slice(consumed).trim() !== '') return undefined
-  return total
+  return tokens > 0 ? total : undefined
 }
 
 /** Parses the soft and hard `Max file size` values (bytes) from `/proc/<pid>/limits`. */

@@ -1285,7 +1285,7 @@ function installPushMarker(fixture: Fixture, marker: string): void {
 function expectedScopeProperties(): string[] {
   return scopeProperties(buildScopeCommand({
     systemdRunPath: '/usr/bin/systemd-run', gatePath, unit: 'dsh-git-c2-expected-1-1.scope',
-    controlSocket: '/tmp/dsh-c2-expected.sock', gitPath: GIT, gitArgs: [], childEnv: {},
+    controlSocket: join(tmpdir(), 'dsh-c2-expected.sock'), gitPath: GIT, gitArgs: [], childEnv: {},
   }).argv)
 }
 
