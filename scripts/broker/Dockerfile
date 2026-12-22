@@ -17,7 +17,7 @@ ARG PNPM_VERSION=11.7.0
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
- && npm install -g "pnpm@${PNPM_VERSION}" \
+ && npm install -g --ignore-scripts "pnpm@${PNPM_VERSION}" \
  && npm cache clean --force
 
 WORKDIR /opt/dsh-broker
@@ -30,3 +30,9 @@ COPY scripts/broker/worker/lark-cli /usr/local/bin/lark-cli
 COPY scripts/broker/worker/git /usr/local/bin/git
 
 RUN chmod 0755 /usr/local/bin/dsh-write-capability /usr/local/bin/gh /usr/local/bin/lark-cli /usr/local/bin/git
+
+# The image itself defaults to the non-root `node` user. The U16-C sandbox starts the container
+# explicitly with `--user 0:0`: under rootless Docker that uid 0 is root only inside the user
+# namespace and maps to the host service user, which owns the Assignment directory. The
+# attestation verifies that mapping.
+USER node

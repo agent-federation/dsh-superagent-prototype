@@ -98,6 +98,7 @@ describe('WorkerSandboxes enabled', () => {
     mkdirSync(ticketDirectory, { recursive: true })
     const tickets = options.tickets ?? [ticket(ticketDirectory)]
     const ledgerRecords: string[] = []
+    const capturedOptions: unknown[] = []
     const service = new WorkerSandboxes(new Context(), {
       machine: machine(config), store: memoryStore(tickets) as never,
       environment: () => [
@@ -111,6 +112,7 @@ describe('WorkerSandboxes enabled', () => {
       systemdAvailable: () => true,
       createSandbox: sandboxOptions => ({
         start: async (generation) => {
+          capturedOptions.push(sandboxOptions)
           let record = sandboxOptions.ledger.begin(generation, 'spec', 'nonce', 'dsh-sandbox-test', '/tmp/release')
           record = sandboxOptions.ledger.advance(record.id, 'created', { containerId: 'container-1' })
           record = sandboxOptions.ledger.advance(record.id, 'attested', { attestationDigest: 'digest' })
@@ -125,7 +127,7 @@ describe('WorkerSandboxes enabled', () => {
         },
       }),
     })
-    return { service, config, ticketDirectory, ledgerRecords }
+    return { service, config, ticketDirectory, ledgerRecords, capturedOptions }
   }
 
   it('starts reconciliation with no records and reports unavailable targets before any Assignment starts', async () => {
@@ -138,10 +140,12 @@ describe('WorkerSandboxes enabled', () => {
 
   it('starts an Assignment sandbox, resolves its container and allowlisted environment, and tears it down', async () => {
     const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-run-')); tempDirs.push(root)
-    const { service, config, ticketDirectory, ledgerRecords } = create(root)
+    const { service, config, ticketDirectory, ledgerRecords, capturedOptions } = create(root)
     await service.start()
     await service.ensure({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 })
     expect(ledgerRecords).toHaveLength(1)
+    expect(capturedOptions[0]).toMatchObject({ spec: { containerUser: '0:0',
+      broker: { socketDirectory: join(config.socketRoot, 'assignment-1', 'socket'), gitDirectory: join(config.brokerFs, 'assignment-1', 'git') } } })
     const target = service.targetFor({ workdir: ticketDirectory, sessionId: 'worker-ticket-1' })
     expect(target).toMatchObject({ mode: 'container', containerId: 'container-1', assignmentId: 'assignment-1', ticketId: 'ticket-1', generation: 1,
       environment: { DSH_SUPERAGENT_TICKET: 'ticket-1', DSH_SUPERAGENT_NAME: 'fix-it', DSH_SUPERAGENT_DIR: ticketDirectory },

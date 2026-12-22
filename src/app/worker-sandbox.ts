@@ -280,6 +280,9 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       spec: {
         image: config.image, assignmentDirectory: directory, bootstrapPath: config.bootstrapPath, bootstrapDigest: config.bootstrapDigest,
         releaseDirectory: config.releaseDirectory, releaseTimeoutSeconds: config.releaseTimeoutSeconds,
+        // Explicit container-root: under rootless Docker this is root only inside the user namespace
+        // and maps to the host service user that owns the Assignment directory (verified by attestation).
+        containerUser: '0:0',
         broker: { socketDirectory: layout.socketDirectory, gitDirectory: layout.gitDirectory },
       },
       generationOf: (ticketId: string) => this.currentGeneration(ticketId),
