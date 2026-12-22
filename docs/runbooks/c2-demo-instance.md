@@ -218,7 +218,7 @@ after stopping the service. Do not remove the production state directory or prod
 - It proves the new plugin build starts on DSH `^0.3.0-rc.4` / Node 24/26 with the sandbox enabled,
   and that the Worker shell, broker Git and broker CLI work for one demo Assignment.
 - It does not complete the U16-C C-2/G3 acceptance: AC-46 and AC-48..AC-52 passed run
-  `c2-2026-12-22-1`, but AC-36, AC-43..AC-45, AC-47, AC-53 and AC-54 are not implemented yet and
+  `c2-2026-12-22-node26`, but AC-36, AC-43..AC-45, AC-47, AC-53 and AC-54 are not implemented yet and
   still require a full acceptance run on the disposable contour (tracked in #35).
 - It does not close #35, does not close the accepted U16 main/plugin-process residual, and does not
   change the repo/org-wide GitHub authority residual (O-C3).
