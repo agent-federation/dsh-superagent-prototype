@@ -89,12 +89,33 @@ function graphqlQuery(args: readonly string[]): string | undefined {
   return undefined
 }
 
-/** Lists the field names called as `name(` in a GraphQL document. */
+/**
+ * Lists the field names called as `name(` in a GraphQL document, ignoring
+ * parentheses inside string literals (ordinary and triple-quoted block strings).
+ */
 export function graphqlCalledFields(query: string): string[] {
   const called: string[] = []
-  for (let index = 0; index < query.length; index++) {
-    if (query[index] !== '(') continue
-    let end = index
+  let index = 0
+  while (index < query.length) {
+    const char = query[index]
+    if (char === '"') {
+      if (query.startsWith('"""', index)) {
+        const end = query.indexOf('"""', index + 3)
+        if (end === -1) break
+        index = end + 3
+        continue
+      }
+      index++
+      while (index < query.length) {
+        if (query[index] === '\\') { index += 2; continue }
+        if (query[index] === '"') { index++; break }
+        index++
+      }
+      continue
+    }
+    index++
+    if (char !== '(') continue
+    let end = index - 1
     while (end > 0 && /\s/.test(query[end - 1]!)) end--
     let start = end
     while (start > 0 && /[A-Za-z0-9_]/.test(query[start - 1]!)) start--

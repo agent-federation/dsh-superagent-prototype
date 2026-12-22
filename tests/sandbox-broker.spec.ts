@@ -9,7 +9,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { BrokerLayout } from '../src/sandbox/layout.ts'
 import { BrokerAudit, OperationRecords } from '../src/sandbox/records.ts'
 import { cgroupNamesContainer, parseHelperHeader, SandboxBroker, verifyPeerIdentity, type AssignmentServices } from '../src/sandbox/broker.ts'
-import { validateGhArgv, validateLarkArgv, SandboxCommandError } from '../src/sandbox/commands.ts'
+import { graphqlCalledFields, isResolveReviewThreadMutation, validateGhArgv, validateLarkArgv, SandboxCommandError } from '../src/sandbox/commands.ts'
 import { brokerRequest } from '../src/sandbox/client.ts'
 import { issueCapability, type BrokerRequestHeader } from '../src/sandbox/protocol.ts'
 import type { SandboxGit } from '../src/sandbox/git.ts'
@@ -86,6 +86,14 @@ describe('helper header and peer identity', () => {
 
 describe('gh and lark argument validation', () => {
   const repo = 'owner/name'
+  it('ignores parentheses inside GraphQL string literals', () => {
+    expect(graphqlCalledFields('mutation { resolveReviewThread(input: {threadId: "abc(def)"}) { thread { id isResolved } } }')).toEqual(['resolveReviewThread'])
+    expect(graphqlCalledFields('mutation { deleteIssue(input: {id: "x"}) { clientMutationId } }')).toEqual(['deleteIssue'])
+    expect(graphqlCalledFields('mutation { resolveReviewThread(input: {threadId: "a\\" (evil)"}) { thread { id } } }')).toEqual(['resolveReviewThread'])
+    expect(graphqlCalledFields('mutation { resolveReviewThread(input: {threadId: """x (y)"""}) { thread { id } } }')).toEqual(['resolveReviewThread'])
+    expect(isResolveReviewThreadMutation('mutation { resolveReviewThread(input: {threadId: "x"}) { thread { id } } }')).toBe(true)
+    expect(isResolveReviewThreadMutation('mutation { resolveReviewThread(input: {threadId: "x"}) { thread { id } } deleteIssue(input: {id: "y"}) { clientMutationId } }')).toBe(false)
+  })
   it('allows the commands the Worker prompts use', () => {
     const allowed = [
       ['pr', 'view', '1', '--json', 'baseRefName'],
@@ -104,6 +112,7 @@ describe('gh and lark argument validation', () => {
       ['api', `repos/${repo}/pulls/1/comments/2/replies`, '--method', 'POST', '-f', 'body=hello'],
       ['api', '-X', 'POST', `repos/${repo}/pulls/1/comments/2/replies`, '-f', 'body=hello'],
       ['api', '-f', 'query=mutation { resolveReviewThread(input: {threadId: "x"}) { thread { id isResolved } } }', 'graphql'],
+      ['api', '-f', 'query=mutation { resolveReviewThread(input: {threadId: "id(with)parens"}) { thread { id isResolved } } }', 'graphql'],
       ['api', `repos/${repo}/pulls/1`],
       ['api', 'graphql', '-f', 'query=mutation { resolveReviewThread(input: {threadId: "x"}) { thread { id isResolved } } }'],
     ]
