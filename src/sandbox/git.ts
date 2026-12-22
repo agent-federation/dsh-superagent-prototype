@@ -7,7 +7,7 @@
  * bundle bytes and refspecs over the broker socket; the broker validates them and runs
  * gated Git against host-owned directories only.
  */
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { credentialHelper } from '../infra/environment.ts'
 import { BundleRefusal, isGrantedPushRef, isValidBranchRef, MAX_BUNDLE_BYTES, MAX_BUNDLE_HEADER_BYTES, MAX_BUNDLE_OBJECTS, parseBundleHeader, validateBundleRefs,
@@ -506,7 +506,16 @@ export class SandboxGit {
       // Swap the staging mirror into place; the container only ever sees the parent mount.
       // The marker lets startup recovery tell a crash between the two renames (staging is complete
       // and must be restored) from a fetch that failed before the swap (staging may be partial).
-      writeFileSync(join(tempDirectory, 'swap'), `${new Date().toISOString()}\n`, { mode: 0o600 })
+      // It is fsynced (file and directory) before the renames so a power loss cannot reorder it.
+      const swapFd = openSync(join(tempDirectory, 'swap'), 'wx', 0o600)
+      try {
+        writeSync(swapFd, `${new Date().toISOString()}\n`)
+        fsyncSync(swapFd)
+      } finally { closeSync(swapFd) }
+      try {
+        const directoryFd = openSync(tempDirectory, 'r')
+        try { fsyncSync(directoryFd) } finally { closeSync(directoryFd) }
+      } catch { /* directory fsync is best effort on filesystems that do not support it */ }
       if (existsSync(this.layout.mirror)) renameSync(this.layout.mirror, backup)
       try {
         renameSync(staging, this.layout.mirror)

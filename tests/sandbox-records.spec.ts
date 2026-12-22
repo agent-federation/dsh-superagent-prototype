@@ -257,6 +257,24 @@ describe('fetch mirror swap crash recovery', () => {
     expect(existsSync(setup.tempDirectory)).toBe(false)
   })
 
+  it('keeps the record and temp data when the mirror parent has an insecure mode', async () => {
+    const setup = crashSetup({ old: true })
+    const gitParent = join(setup.brokerFs, 'assignment-1', 'git')
+    mkdirSync(gitParent, { recursive: true })
+    chmodSync(gitParent, 0o755)
+    const reports: string[] = []
+    const result = await sweepOperations({
+      records: setup.records, brokerFs: setup.brokerFs, quarantineRoot: join(setup.brokerFs, 'quarantine'),
+      instanceId: 'current', brokerPid: 222, brokerStarttime: '900',
+      readFile: path => path === '/proc/111/stat' ? statLine(111, 'Z', '500') : statLine(999, 'S', '1'),
+      confirmTermination: async () => ({ state: 'terminated' }), killUnit: async () => undefined, report: message => { reports.push(message) },
+    })
+    expect(result.kept).toEqual(['fetch-crash'])
+    expect(existsSync(setup.tempDirectory)).toBe(true)
+    expect(existsSync(setup.mirror)).toBe(false)
+    expect(reports.join('\n')).toMatch(/mode 755, expected 700/)
+  })
+
   it('treats a record of an earlier service instance in the same process as dead, not as a live broker', async () => {
     const setup = crashSetup({ staging: true })
     const records = new OperationRecords(join(setup.brokerFs, 'operations'))

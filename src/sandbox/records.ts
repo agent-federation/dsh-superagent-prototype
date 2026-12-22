@@ -342,13 +342,21 @@ export function restoreFetchMirror(record: Pick<OperationRecord, 'kind' | 'assig
     throw new Error(`invalid Assignment id in the fetch record: ${String(error)}`)
   }
   if (existsSync(mirror)) return
+  const gitParent = join(brokerFs, safeSegment(record.assignmentId), 'git')
+  if (existsSync(gitParent)) {
+    const stats = lstatSync(gitParent)
+    if (!stats.isDirectory() || stats.isSymbolicLink()) throw new Error(`${gitParent} is not a plain directory`)
+    if (typeof process.getuid === 'function' && stats.uid !== process.getuid()) throw new Error(`${gitParent} is not owned by the service user`)
+    if ((stats.mode & 0o777) !== 0o700) throw new Error(`${gitParent} has mode ${(stats.mode & 0o777).toString(8)}, expected 700`)
+  } else {
+    mkdirSync(gitParent, { recursive: true, mode: 0o700 })
+  }
   const candidates: readonly (readonly [string, string])[] = hasMarker
     ? [['staging.git', 'refreshed'], ['old.git', 'previous']]
     : [['old.git', 'previous']]
   for (const [name, label] of candidates) {
     const candidate = join(record.tempDirectory, name)
     if (!existsSync(candidate)) continue
-    mkdirSync(join(brokerFs, safeSegment(record.assignmentId), 'git'), { recursive: true, mode: 0o700 })
     renameSync(candidate, mirror)
     report(`restored the ${label} mirror of ${record.assignmentId} from ${candidate}`)
     return
