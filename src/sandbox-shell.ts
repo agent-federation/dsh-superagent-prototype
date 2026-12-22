@@ -11,9 +11,9 @@ export const inject = ['subprocess', 'workerSandbox']
 export { Config }
 
 /** Registers the container-backed `ctx.shell` service in the current (isolated) preset scope. */
-export function apply(ctx: Context, config: WorkerShellConfig = {}): void {
+export function apply(ctx: Context, config: WorkerShellConfig = {}): ContainerBashExecutor {
   const host = ctx.get('workerSandbox') as unknown as WorkerSandboxShellHost | undefined
   if (!host || typeof host.targetFor !== 'function')
     throw new Error('dsh-superagent sandbox shell requires the workerSandbox service')
-  new ContainerBashExecutor(ctx, config, host)
+  return new ContainerBashExecutor(ctx, config, host)
 }

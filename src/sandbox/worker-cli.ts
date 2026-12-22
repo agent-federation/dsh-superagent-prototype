@@ -18,9 +18,10 @@ import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { brokerRequest } from './client.ts'
 import { MAX_BUNDLE_BYTES, MAX_BUNDLE_PREREQUISITES } from './bundle.ts'
+import { CAPABILITY_PATH } from './layout.ts'
 
 export const DEFAULT_BROKER_SOCKET = '/run/dsh-broker/broker.sock'
-export const DEFAULT_CAPABILITY_PATH = '/tmp/dsh-capability'
+export const DEFAULT_CAPABILITY_PATH = CAPABILITY_PATH
 export const DEFAULT_MIRROR_PATH = '/run/dsh-git/origin.git'
 export const DEFAULT_REAL_GIT = '/usr/bin/git'
 export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024

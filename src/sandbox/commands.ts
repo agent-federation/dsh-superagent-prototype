@@ -87,12 +87,25 @@ function graphqlQuery(args: readonly string[]): string | undefined {
   return undefined
 }
 
+/** Lists the field names called as `name(` in a GraphQL document. */
+export function graphqlCalledFields(query: string): string[] {
+  const called: string[] = []
+  for (let index = 0; index < query.length; index++) {
+    if (query[index] !== '(') continue
+    let end = index
+    while (end > 0 && /\s/.test(query[end - 1]!)) end--
+    let start = end
+    while (start > 0 && /[A-Za-z0-9_]/.test(query[start - 1]!)) start--
+    if (start < end) called.push(query.slice(start, end))
+  }
+  return called
+}
+
 /** Allows only mutations that resolve one review thread. */
 export function isResolveReviewThreadMutation(query: string): boolean {
-  if (!/^\s*mutation\b/.test(query)) return false
-  if (!/resolveReviewThread\s*\(/.test(query)) return false
-  const called = [...query.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map(match => match[1]!)
-  return called.every(name => name === 'resolveReviewThread')
+  if (!query.trimStart().startsWith('mutation')) return false
+  const called = graphqlCalledFields(query)
+  return called.length === 1 && called[0] === 'resolveReviewThread'
 }
 
 /** Positional arguments of `gh api`, skipping flags and the values of flags that take one. */

@@ -18,8 +18,15 @@ export const MIRROR_DESTINATION = '/run/dsh-git'
 export const BROKER_SOCKET_NAME = 'broker.sock'
 /** Name of the mirrored repository inside the mounted mirror directory. */
 export const MIRROR_NAME = 'origin.git'
+/**
+ * The container's existing writable tmpfs. The container root filesystem is read-only, so the
+ * capability and shell scratch files live here; the capability file is mode 0400 and verified by
+ * the bootstrap before any Worker code runs. This path is inside the attested rootless container,
+ * never on the host.
+ */
+export const CONTAINER_TMP_DIRECTORY = '/tmp' // NOSONAR(S5443): container-private tmpfs, never a host directory
 /** Where the per-Assignment capability is delivered inside the container's existing `/tmp` tmpfs. */
-export const CAPABILITY_PATH = '/tmp/dsh-capability'
+export const CAPABILITY_PATH = `${CONTAINER_TMP_DIRECTORY}/dsh-capability`
 /** Host directory names directly under `BROKER_FS`. */
 export const OPERATIONS_DIRECTORY = 'operations'
 export const QUARANTINE_DIRECTORY = 'quarantine'

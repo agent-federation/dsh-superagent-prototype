@@ -14,6 +14,7 @@ import { ShellExecutor } from '@deepseek-ai/dsh-shell'
 import type { CollectedOutput, ShellExecRequest, ShellExecSpec, ShellExecution, ShellProcessRead,
   ShellProcessStatus, ShellProgram, ShellRunResult } from '@deepseek-ai/dsh-shell'
 import z from '@deepseek-ai/schemastery'
+import { CONTAINER_TMP_DIRECTORY } from './layout.ts'
 import { randomToken } from './protocol.ts'
 import type { ShellTarget, WorkerSandboxShellHost } from './worker.ts'
 
@@ -46,18 +47,19 @@ export const shellQuote = (value: string): string => `'${value.replaceAll("'", "
 
 /** Builds the in-container shell script that records its pid and runs the command. */
 export function containerScript(command: string, jobId: string): string {
-  return `mkdir -p /tmp/dsh-jobs 2>/dev/null; printf '%s\\n' "$$" > /tmp/dsh-jobs/${jobId}.pid 2>/dev/null; exec /bin/bash -c ${shellQuote(command)}`
+  return `mkdir -p ${CONTAINER_TMP_DIRECTORY}/dsh-jobs 2>/dev/null; printf '%s\\n' "$$" > ${CONTAINER_TMP_DIRECTORY}/dsh-jobs/${jobId}.pid 2>/dev/null; exec /bin/bash -c ${shellQuote(command)}`
 }
 
 /** Builds the in-container kill script for one job id. */
 export function containerKillScript(jobId: string): string {
-  return `p=$(cat /tmp/dsh-jobs/${jobId}.pid 2>/dev/null) || exit 0; kill -TERM -"$p" 2>/dev/null; kill -TERM "$p" 2>/dev/null; sleep 1 2>/dev/null || true; kill -KILL -"$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; rm -f /tmp/dsh-jobs/${jobId}.pid`
+  return `p=$(cat ${CONTAINER_TMP_DIRECTORY}/dsh-jobs/${jobId}.pid 2>/dev/null) || exit 0; kill -TERM -"$p" 2>/dev/null; kill -TERM "$p" 2>/dev/null; sleep 1 2>/dev/null || true; kill -KILL -"$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; rm -f ${CONTAINER_TMP_DIRECTORY}/dsh-jobs/${jobId}.pid`
 }
 
 /** Builds the `docker exec` argv for one Worker command. */
 export function containerExecArgv(target: Extract<ShellTarget, { mode: 'container' }>, workdir: string, script: string, stdin: boolean): string[] {
   const env: [string, string][] = [
-    ['HOME', '/tmp'], ['TMPDIR', '/tmp'], ['XDG_CACHE_HOME', '/tmp/.cache'], ['XDG_CONFIG_HOME', '/tmp/.config'],
+    ['HOME', CONTAINER_TMP_DIRECTORY], ['TMPDIR', CONTAINER_TMP_DIRECTORY],
+    ['XDG_CACHE_HOME', `${CONTAINER_TMP_DIRECTORY}/.cache`], ['XDG_CONFIG_HOME', `${CONTAINER_TMP_DIRECTORY}/.config`],
     ...Object.entries(target.environment),
   ]
   return [
