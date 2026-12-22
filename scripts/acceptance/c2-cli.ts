@@ -905,6 +905,7 @@ async function ac36(): Promise<Record<string, unknown>> {
     const delivered = docker(['exec', '-i', firstId, '/usr/local/bin/dsh-write-capability'], capability)
     if (delivered.status !== 0) return { outcome: 'error', error: `capability delivery failed: ${delivered.stderr.trim()}` }
     const inside = docker(['exec', firstId, 'gh', '--version'])
+    const insideWhich = docker(['exec', firstId, 'sh', '-lc', 'command -v gh; head -2 /usr/local/bin/gh'])
     const hostPidText = docker(['inspect', firstId, '--format', '{{.State.Pid}}']).stdout.trim()
     const hostPid = /^\d+$/.test(hostPidText) ? Number(hostPidText) : process.pid
     const host = await brokerRequest({ socketPath: layout.socketPath, timeoutMs: 10_000 },
@@ -933,6 +934,8 @@ async function ac36(): Promise<Record<string, unknown>> {
       imageDigestPinned: true,
       insideAccepted: inside.status === 0 && inside.stdout.includes('AC36-OK'),
       insideStatus: inside.status,
+      insideWhich: insideWhich.stdout.trim().slice(0, 300),
+      auditRows: existsSync(join(brokerFs, 'operations', 'audit.jsonl')) ? readFileSync(join(brokerFs, 'operations', 'audit.jsonl'), 'utf8').trim().split('\n').slice(-3).join('|').slice(0, 500) : null,
       insideStdout: inside.stdout.trim().slice(0, 300),
       insideStderr: inside.stderr.trim().slice(0, 300),
       hostPid,
