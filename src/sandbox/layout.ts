@@ -1,0 +1,108 @@
+/**
+ * Host-only directory layout of the U16-C Worker sandbox (docs/design/issue-35-security-hardening-design.en.md, U16-C
+ * specification revision 13). One fixed-size `BROKER_FS` holds every host-owned broker file: per-Assignment
+ * mirrors, staging mirrors, temporary push repositories, incoming bundles, operation records and quarantine.
+ *
+ * Only two subdirectories are ever mounted into a Worker container, both read-only:
+ * - `<assignment>/socket/` -> `/run/dsh-broker` (contains only `broker.sock`);
+ * - `<assignment>/git/`    -> `/run/dsh-git`    (contains only `origin.git`).
+ * Everything under `<assignment>/work/`, `operations/` and `quarantine/` stays host-only.
+ */
+import { join } from 'node:path'
+
+/** Where the broker socket directory is mounted inside the Worker container. */
+export const BROKER_DESTINATION = '/run/dsh-broker'
+/** Where the read-only Assignment mirror is mounted inside the Worker container. */
+export const MIRROR_DESTINATION = '/run/dsh-git'
+/** Name of the broker socket inside its mounted directory. */
+export const BROKER_SOCKET_NAME = 'broker.sock'
+/** Name of the mirrored repository inside the mounted mirror directory. */
+export const MIRROR_NAME = 'origin.git'
+/** Where the per-Assignment capability is delivered inside the container's existing `/tmp` tmpfs. */
+export const CAPABILITY_PATH = '/tmp/dsh-capability'
+/** Host directory names directly under `BROKER_FS`. */
+export const OPERATIONS_DIRECTORY = 'operations'
+export const QUARANTINE_DIRECTORY = 'quarantine'
+
+/** A container-visible read-only bind mount. */
+export interface BrokerMount {
+  source: string
+  target: string
+  readOnly: true
+}
+
+/** Every host path of one Assignment's broker state. */
+export interface AssignmentLayout {
+  assignmentId: string
+  root: string
+  /** Host directory mounted read-only at /run/dsh-broker; contains only broker.sock. */
+  socketDirectory: string
+  socketPath: string
+  /** Host directory mounted read-only at /run/dsh-git; contains only origin.git. */
+  gitDirectory: string
+  mirror: string
+  /** Never mounted into the container. */
+  work: string
+  control: string
+  internalSocket: string
+  helperSecret: string
+  tmp: string
+  mirrorStaging: string
+  gateSockets: string
+}
+
+/**
+ * Validates one path segment used under BROKER_FS. Assignment ids are internal generated keys; anything outside the
+ * conservative alphabet is refused instead of being escaped or hashed, so a layout path is always exactly interpretable.
+ */
+export function safeSegment(value: string, what = 'assignment id'): string {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(value)) throw new Error(`Invalid ${what} for a broker path segment: ${JSON.stringify(value)}`)
+  return value
+}
+
+/** The fixed-size host filesystem the broker owns, and the layout of each Assignment inside it. */
+export class BrokerLayout {
+  readonly brokerFs: string
+  readonly operations: string
+  readonly quarantine: string
+
+  constructor(brokerFs: string) {
+    if (!brokerFs.startsWith('/')) throw new Error('BROKER_FS must be an absolute path')
+    this.brokerFs = brokerFs
+    this.operations = join(brokerFs, OPERATIONS_DIRECTORY)
+    this.quarantine = join(brokerFs, QUARANTINE_DIRECTORY)
+  }
+
+  /** The host-only path tree of one Assignment. */
+  forAssignment(assignmentId: string): AssignmentLayout {
+    const id = safeSegment(assignmentId)
+    const root = join(this.brokerFs, id)
+    const socketDirectory = join(root, 'socket')
+    const gitDirectory = join(root, 'git')
+    const work = join(root, 'work')
+    const control = join(work, 'control')
+    return {
+      assignmentId: id,
+      root,
+      socketDirectory,
+      socketPath: join(socketDirectory, BROKER_SOCKET_NAME),
+      gitDirectory,
+      mirror: join(gitDirectory, MIRROR_NAME),
+      work,
+      control,
+      internalSocket: join(control, 'broker-internal.sock'),
+      helperSecret: join(control, 'helper-secret'),
+      tmp: join(work, 'tmp'),
+      mirrorStaging: join(work, 'mirror-staging'),
+      gateSockets: join(control, 'gate'),
+    }
+  }
+
+  /** The two read-only mounts a Worker container gets from this Assignment's layout. */
+  mounts(layout: AssignmentLayout): BrokerMount[] {
+    return [
+      { source: layout.socketDirectory, target: BROKER_DESTINATION, readOnly: true },
+      { source: layout.gitDirectory, target: MIRROR_DESTINATION, readOnly: true },
+    ]
+  }
+}
