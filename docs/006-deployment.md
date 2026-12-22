@@ -22,7 +22,7 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 
 - Node.js 22.19+ or 24+, pnpm, git 2.32+, Python 3.8+ and tmux
 - GitHub CLI (`gh`) 2.48 or later. Source CLI fields must point to `gh` or `lark-cli` wrappers; the host relies on their subcommands and output formats.
-- A repository on github.com; GitHub Enterprise Server is not supported. To create a checkout per Ticket, keep a local clone from which the prepare command can add worktrees. Install `git-lfs` if that repository uses Git LFS.
+- A repository on github.com; GitHub Enterprise Server is not supported. To create a checkout per Ticket, keep a local clone from which the prepare command can add worktrees. Install `git-lfs` if that repository uses Git LFS (with the U16-C Worker sandbox enabled, Git LFS is disabled in G3 v1 and LFS-requiring repositories are not supported).
 - A model provider configured for DeepSeek Harness. dsh-superagent uses the profile's default model unless the Eval or Execution settings name another.
 - For Feishu: `lark-cli` (tested with 1.0.90) and a Feishu or Lark app with a bot
 
@@ -103,6 +103,31 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
+
+### Worker execution sandbox (U16-C, optional)
+
+When the Worker sandbox is enabled, each Assignment's Worker shell, background jobs and subagent shells run inside a per-Assignment rootless Docker container, and host `git`/`gh`/`lark-cli` are used only through a per-Assignment broker. It is **disabled by default**: without `sandbox.enabled: true`, Workers keep the host shell behavior described above. Add the `sandbox` block to the `dsh-superagent` entry in the profile's `cordis.patch.yml` (see [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml)):
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `enabled` | no | `true` turns on rootless-Docker Worker sandboxes. Default `false` |
+| `brokerFs` | when enabled | Absolute path of the dedicated fixed-size filesystem (mounted at `<stateDir>/broker-fs`) that holds every host-only broker data file: mirrors, staging mirrors, temp repositories, incoming bundles, operation records and quarantine |
+| `socketRoot` | no | Short absolute directory for Unix sockets (default `/run/user/<uid>/dsh-broker`). The AF_UNIX path limit is 108 bytes, so sockets are not placed under `brokerFs`; per Assignment the socket lives at `<socketRoot>/<assignmentId>/socket/broker.sock` |
+| `image` | when enabled | Immutable Worker toolchain image (U15) pinned by digest: `name@sha256:<64 hex>` or `sha256:<64 hex>` |
+| `bootstrapPath`, `bootstrapDigest` | when enabled | Host-built static bootstrap (`scripts/bootstrap/build.sh`) and its SHA-256 |
+| `helperPath`, `gatePath` | no | Host-only binaries built by `scripts/broker/build.sh`; defaults `<stateDir>/broker/bin/dsh-peer-helper` and `<stateDir>/broker/bin/dsh-git-gate` |
+| `gitPath`, `dockerBinary`, `dockerHost` | no | Absolute host Git and Docker CLI paths, and the pinned rootless Docker endpoint (default `unix:///run/user/<uid>/docker.sock`) |
+| `baseBranch`, `branchPrefix` | no | Base branch mirrored into each Assignment and the prefix of the Ticket branch (`<prefix><ticket execution name>`); defaults `main` and `agent/` |
+| `capabilityTtlSeconds`, `releaseTimeoutSeconds`, `brokerFsBytes`, `releaseDirectory` | no | Capability lifetime (43200 s), bootstrap release timeout (120 s), expected `BROKER_FS` size in bytes (default `1678770176`, the provisioned deployment's mounted `statfs.blocks * bsize`; must match within one block), and the host FIFO directory (`<stateDir>/sandbox/releases`) |
+
+Enabling the sandbox requires host provisioning that `agent` cannot do itself (root/admin):
+
+1. Create a dedicated fixed-size filesystem of `brokerFsBytes` (for example ext4 with `-m 0`, preallocated, not sparse), mounted persistently at `<stateDir>/broker-fs`, owned by the service user with mode `0700`. It must be a separate mount from `stateDir`; startup refuses otherwise. Set `brokerFsBytes` to the mounted `statfs.blocks * bsize` (the default `1678770176` is the deployment's 1664 MiB ext4 image); startup refuses a mismatch beyond one block. The default `socketRoot` is under `/run/user/<uid>`, so socket paths stay below the 108-byte AF_UNIX limit.
+2. Build the host-only helper and gate: `sh scripts/broker/build.sh <stateDir>/broker/bin`.
+3. Build/pin the U15 Worker image (Node `26.15.1`, pnpm `11.7.0`, Git, the broker clients built from `lib/` and `scripts/broker/write-capability.sh` installed as `/usr/local/bin/dsh-write-capability`): `scripts/broker/Dockerfile` with the wrapper scripts under `scripts/broker/worker/` builds it from the repository root after `pnpm build`. The image defaults to the non-root `node` user; the sandbox starts containers with `--user 0:0`, which under rootless Docker maps to the host service user that owns the Assignment directory. Record the image's immutable digest, and keep build/load caches on `/` (not the small `/tmp` tmpfs).
+4. Startup fails closed when a prerequisite is missing: invalid `sandbox` values, an absent/incorrectly sized `BROKER_FS`, missing helper/gate/bootstrap/image, or an unavailable systemd user bus.
+
+With the sandbox enabled, host-visible guarantees are the Worker-plane C-2/G3 boundary from the U16-C specification (revision 13): the container is rootless-only, runs with `--user 0:0` (root only inside the rootless user namespace, mapped to the host service user that owns the Assignment directory; the image itself defaults to the non-root `node` user), has `--network none` by default, no host home/state/Docker socket, only the Assignment directory writable plus read-only bootstrap, release, broker and mirror mounts, and the capability is delivered over stdin into `/tmp/dsh-capability` after attestation and before the release line. If a host Git scope cannot be confirmed empty, the broker keeps the operation's temporary data and disk reservation, enters degraded mode and refuses new Git operations and sandbox starts until an operator resolves it; startup recovery does not treat an inactive unit alone as proof that a scope is empty. Host `git`/`gh`/`lark-cli` run only in sanitized host-owned contexts through the broker. The main/plugin-process residual is accepted for this gate and is not closed: a compromised process running as the service user can still reach host state and the rootless Docker socket. Runtime acceptance rows AC-36 and AC-43..AC-54 require a run on the fleet host; they are not proven by unit tests. Changes to the `sandbox` block apply after restarting dsh-superagent.
 
 The **Settings → Deployment** page also shows a read-only version block: the running DSH, the prototype's git commit, the database schema version and the Node version. If the running DSH version cannot be read, the block shows `unknown` with a note that the `engines.dsh` startup check was skipped, and startup logs a warning. The same facts are in `GET state` under `versions`.
 

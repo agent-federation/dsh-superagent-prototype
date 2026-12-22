@@ -7,6 +7,16 @@
 - id: dsh-superagent
   config:
     stateDir: <absolute path, for example /home/me/.dsh/state/superagent>
+    # U16-C Worker execution sandbox (disabled by default). To enable it, provision the
+    # dedicated BROKER_FS mount, build scripts/broker/build.sh and the bootstrap, and pin
+    # the U15 image digest; see docs/006-deployment.md. Restart after changing it.
+    # sandbox:
+    #   enabled: true
+    #   brokerFs: <absolute path, for example <stateDir>/broker-fs>
+    #   image: <worker-toolchain@sha256:...>
+    #   bootstrapPath: <absolute path of the built bootstrap>
+    #   bootstrapDigest: <sha256 of the bootstrap>
+    #   brokerFsBytes: 1678770176
 # Feishu is optional: uncomment to enable its Source, then set the bot's lark-cli on the Feishu Source.
 # - id: dsh-superagent-feishu
 #   disabled: false

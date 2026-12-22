@@ -1,0 +1,4 @@
+#!/bin/sh
+# Installed in the U15 image as /usr/local/bin/lark-cli.
+# Forwards the command to the per-Assignment U16-C broker (no Feishu credentials exist in the container).
+exec node /opt/dsh-broker/lib/sandbox-worker-cli.js lark "$@"

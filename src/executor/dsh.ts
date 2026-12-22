@@ -14,6 +14,8 @@ import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
+import type { SandboxGeneration } from '../app/sandbox.ts'
+import { sandboxGeneration } from '../sandbox/worker.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -93,6 +95,8 @@ export interface ExecutorHost {
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
   /** Stored Trigger of the message `trigger` replies to, when it replies to one. */
   repliedTo(trigger: Trigger): Trigger | undefined
+  /** Starts and stops the Worker sandbox of an Assignment when the Worker sandbox is enabled. */
+  readonly sandbox?: { ensure(generation: SandboxGeneration): Promise<void>; stop(generation: SandboxGeneration, reason: string): Promise<void> }
 }
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
@@ -379,6 +383,13 @@ export class DshExecutor implements Executor {
       if (!ownTurn) this.host.context.agents.get(sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox: false })
       // Its shell jobs and subagents stop with it, also those of a worker that ends its own turn.
       this.stopWork(ticket.id, reason)
+      if (this.host.sandbox) {
+        const sandbox = this.host.sandbox
+        const generation = sandboxGeneration(ticket, assignment.id)
+        void (this.stopping.get(ticket.id) ?? Promise.resolve()).catch(() => undefined)
+          .then(() => sandbox.stop(generation, reason))
+          .catch((error: unknown) => { this.host.health.set({ state: 'error', detail: `Worker sandbox teardown failed: ${String(error)}`, at: now() }) })
+      }
       this.left.get(ticket.id)?.collect.abort(); this.left.delete(ticket.id); this.personal.delete(ticket.id)
     })
   }
@@ -450,6 +461,10 @@ export class DshExecutor implements Executor {
       await this.prepareDirectory(ticket)
       if (!current()) return
     }
+    if (!current()) return
+    // When the U16-C Worker sandbox is enabled, the container is started and released before
+    // the Worker Session can run a shell command; the shell executor fails closed without it.
+    await this.host.sandbox?.ensure(sandboxGeneration(ticket, assignment.id))
     if (!current()) return
     const sessionId = workerSessionId(ticket.id)
     const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')

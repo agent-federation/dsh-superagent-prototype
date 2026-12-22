@@ -1,0 +1,217 @@
+import { existsSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { BrokerRequestHeader, BrokerResponse } from '../src/sandbox/protocol.ts'
+import { parseLeaseFlag, pushBranchOf, readWorkerCapability, runRealGit, runWorkerGh, runWorkerGit, runWorkerLark, WorkerCliError, type GitResult } from '../src/sandbox/worker-cli.ts'
+
+const BASE = 'a'.repeat(40)
+const tempDirs: string[] = []
+afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+
+function recorder(response: BrokerResponse = { ok: true, exitCode: 0, stdout: 'out', stderr: '' }) {
+  const requests: { header: BrokerRequestHeader; payload?: Uint8Array }[] = []
+  const request: typeof import('../src/sandbox/client.ts').brokerRequest = async (_options, header, payload) => {
+    requests.push({ header, payload })
+    return response
+  }
+  return { requests, request }
+}
+function outputs() {
+  let stdout = '', stderr = ''
+  return { stdout: () => stdout, stderr: () => stderr, writeStdout: (text: string) => { stdout += text }, writeStderr: (text: string) => { stderr += text } }
+}
+const fakeGit = (handler: (argv: string[]) => GitResult = () => ({ code: 0, stdout: '', stderr: '' })): { calls: string[][]; run: (argv: string[]) => Promise<GitResult> } => {
+  const calls: string[][] = []
+  return { calls, run: async argv => { calls.push(argv); return handler(argv) } }
+}
+
+describe('worker CLI helpers', () => {
+  it('parses --force-with-lease into a normalized ref and expected OID', () => {
+    expect(parseLeaseFlag(['--force-with-lease=agent/fix-it:' + BASE])).toEqual({ ref: 'refs/heads/agent/fix-it', expected: BASE })
+    expect(parseLeaseFlag(['--force-with-lease=refs/heads/agent/fix-it:'])).toEqual({ ref: 'refs/heads/agent/fix-it', expected: '' })
+    expect(parseLeaseFlag(['--force-with-lease=origin/agent/fix-it'])).toEqual({ ref: 'refs/heads/origin/agent/fix-it', expected: '' })
+    expect(parseLeaseFlag(['origin', 'HEAD:agent/fix-it'])).toBeUndefined()
+    expect(() => parseLeaseFlag(['--force-with-lease=agent/fix-it:nothex'])).toThrow(WorkerCliError)
+    expect(() => parseLeaseFlag(['--force-with-lease=:abc'])).toThrow(WorkerCliError)
+    expect(() => parseLeaseFlag(['--force-with-lease'])).toThrow(/Bare --force-with-lease/)
+  })
+
+  it('derives the target branch from push positionals', () => {
+    expect(pushBranchOf([], 'agent/fix-it')).toBe('agent/fix-it')
+    expect(pushBranchOf(['origin'], 'agent/fix-it')).toBe('agent/fix-it')
+    expect(pushBranchOf(['origin', 'HEAD:agent/fix-it'], 'agent/fix-it')).toBe('agent/fix-it')
+    expect(pushBranchOf(['origin', 'agent/fix-it'], 'agent/fix-it')).toBe('agent/fix-it')
+    expect(pushBranchOf(['origin', 'other'], 'agent/fix-it')).toBe('other')
+    expect(pushBranchOf(['--force-with-lease=agent/fix-it:' + BASE, 'origin'], 'agent/fix-it')).toBe('agent/fix-it')
+  })
+
+  it('reads the capability file and refuses a missing or empty one', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-')); tempDirs.push(dir)
+    const path = join(dir, 'dsh-capability')
+    writeFileSync(path, 'token-123\n')
+    expect(readWorkerCapability(path)).toBe('token-123')
+    writeFileSync(path, '')
+    expect(() => readWorkerCapability(path)).toThrow(/empty or malformed/)
+    expect(() => readWorkerCapability(join(dir, 'missing'))).toThrow(/Cannot read the Assignment capability/)
+  })
+})
+
+describe('worker real git runner', () => {
+  it('caps collected stdout and stderr bytes', async () => {
+    const result = await runRealGit(['-c', 'head -c 4096 /dev/zero | tr "\\0" "x"'], '/bin/sh', 32)
+    expect(result.code).toBe(0)
+    expect(result.stdout.length).toBe(32)
+  })
+})
+
+describe('worker gh and lark clients', () => {
+  it('sends an allowlisted gh request with stdin and prints the host result', async () => {
+    const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: 'gh-out\n', stderr: 'gh-err\n' })
+    const out = outputs()
+    const code = await runWorkerGh(['pr', 'view', '1'], { request, readCapability: () => 'cap', readStdin: () => Buffer.from('body'),
+      writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(0)
+    expect(out.stdout()).toBe('gh-out\n')
+    expect(out.stderr()).toBe('gh-err\n')
+    expect(requests).toHaveLength(1)
+    expect(requests[0]!.header).toEqual({ v: 1, capability: 'cap', op: 'gh', argv: ['pr', 'view', '1'], stdinBytes: 4 })
+    expect(Buffer.from(requests[0]!.payload!).toString()).toBe('body')
+  })
+
+  it('reports a broker refusal and returns a non-zero exit code', async () => {
+    const { request } = recorder({ ok: false, error: { code: 'gh_operation_refused', message: 'not allowed' } })
+    const out = outputs()
+    const code = await runWorkerGh(['auth', 'token'], { request, readCapability: () => 'cap', readStdin: () => Buffer.alloc(0),
+      writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(1)
+    expect(out.stdout()).toBe('')
+    expect(out.stderr()).toContain('gh_operation_refused')
+  })
+
+  it('sends a lark request and honors the host exit code', async () => {
+    const { requests, request } = recorder({ ok: true, exitCode: 3, stdout: 'lark-out', stderr: '' })
+    const out = outputs()
+    const code = await runWorkerLark(['im', '+messages-mget'], { request, readCapability: () => 'cap', readStdin: () => Buffer.alloc(0),
+      writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(3)
+    expect(requests[0]!.header).toMatchObject({ op: 'lark', argv: ['im', '+messages-mget'] })
+    expect(out.stdout()).toBe('lark-out')
+  })
+
+  it('refuses stdin above the configured bound', async () => {
+    const { requests, request } = recorder()
+    const out = outputs()
+    const code = await runWorkerGh(['pr', 'view', '1'], { request, readCapability: () => 'cap', readStdin: () => Buffer.alloc(11), maxStdinBytes: 10,
+      writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(1)
+    expect(requests).toHaveLength(0)
+    expect(out.stderr()).toMatch(/above the 10 byte limit/)
+  })
+})
+
+describe('worker git client', () => {
+  it('passes ordinary git commands to the real image git', async () => {
+    const git = fakeGit(argv => ({ code: 0, stdout: `ran ${argv.join(' ')}\n`, stderr: '' }))
+    const out = outputs()
+    const code = await runWorkerGit(['status', '--short'], { runGit: git.run, writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(0)
+    expect(git.calls).toEqual([['status', '--short']])
+    expect(out.stdout()).toBe('ran status --short\n')
+  })
+
+  it('refreshes the broker mirror on fetch and fetches from the read-only mirror mount', async () => {
+    const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: '', stderr: '' })
+    const git = fakeGit(() => ({ code: 0, stdout: 'fetched\n', stderr: '' }))
+    const out = outputs()
+    const code = await runWorkerGit(['fetch', 'origin'], { request, mirrorPath: '/run/dsh-git/origin.git', runGit: git.run,
+      readCapability: () => 'cap', writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(0)
+    expect(requests.map(item => item.header.op)).toEqual(['git.fetch'])
+    expect(git.calls).toEqual([['fetch', '--no-tags', '/run/dsh-git/origin.git', '+refs/heads/*:refs/remotes/origin/*']])
+    expect(out.stdout()).toBe('fetched\n')
+    // Explicit refspecs are passed through.
+    const second = outputs()
+    await runWorkerGit(['fetch', 'origin', 'main'], { request, mirrorPath: '/run/dsh-git/origin.git', runGit: git.run,
+      readCapability: () => 'cap', writeStdout: second.writeStdout, writeStderr: second.writeStderr })
+    expect(git.calls.at(-1)).toEqual(['fetch', '--no-tags', '/run/dsh-git/origin.git', 'main'])
+  })
+
+  it('creates a thin bundle of the current branch, sends it with the exact lease, and prints the push result', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-git-')); tempDirs.push(dir)
+    const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: 'pushed\n', stderr: '' })
+    const git = fakeGit(argv => {
+      if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
+      if (argv[0] === '--git-dir' && argv.includes('show-ref')) return { code: 0, stdout: `${BASE} refs/heads/main\n`, stderr: '' }
+      if (argv[0] === 'rev-list') return { code: 0, stdout: `${BASE}\n`, stderr: '' }
+      if (argv[0] === 'bundle' && argv[1] === 'create') {
+        writeFileSync(argv[2]!, 'BUNDLE-BYTES')
+        return { code: 0, stdout: '', stderr: '' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    })
+    const out = outputs()
+    const code = await runWorkerGit(['push', `--force-with-lease=agent/fix-it:${BASE}`, 'origin'], {
+      request, mirrorPath: '/run/dsh-git/origin.git', realGit: '/usr/bin/git', tempRoot: dir, runGit: git.run,
+      readCapability: () => 'cap', writeStdout: out.writeStdout, writeStderr: out.writeStderr,
+    })
+    expect(code).toBe(0)
+    expect(out.stdout()).toBe('pushed\n')
+    const bundleCall = git.calls.find(argv => argv[0] === 'bundle')!
+    expect(bundleCall.slice(0, 3)).toEqual(['bundle', 'create', bundleCall[2]])
+    expect(bundleCall[3]).toBe('refs/heads/agent/fix-it')
+    expect(bundleCall[4]).toBe(`^${BASE}`)
+    expect(requests).toHaveLength(1)
+    expect(requests[0]!.header).toEqual({ v: 1, capability: 'cap', op: 'git.push',
+      refspecs: [{ src: 'refs/heads/agent/fix-it', dst: 'refs/heads/agent/fix-it' }],
+      lease: { ref: 'refs/heads/agent/fix-it', expected: BASE }, bundleBytes: 'BUNDLE-BYTES'.length })
+    expect(Buffer.from(requests[0]!.payload!).toString()).toBe('BUNDLE-BYTES')
+    // The temporary bundle directory is cleaned up.
+    expect(existsSync(join(dir, 'push.bundle'))).toBe(false)
+  })
+
+  it('refuses an oversized push bundle by file size before reading it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-big-')); tempDirs.push(dir)
+    const { requests, request } = recorder()
+    const git = fakeGit(argv => {
+      if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
+      if (argv[0] === 'bundle' && argv[1] === 'create') {
+        writeFileSync(argv[2]!, '')
+        truncateSync(argv[2]!, 64 * 1024 * 1024 + 1)
+        return { code: 0, stdout: '', stderr: '' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    })
+    const out = outputs()
+    const code = await runWorkerGit(['push', 'origin'], { request, tempRoot: dir, runGit: git.run, readCapability: () => 'cap',
+      writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(1)
+    expect(out.stderr()).toMatch(/above the 67108864 byte limit/)
+    expect(requests).toHaveLength(0)
+  })
+
+  it('refuses bare --force and bare --force-with-lease, and surfaces a broker refusal', async () => {
+    const out = outputs()
+    const noForce = await runWorkerGit(['push', '--force', 'origin'], { runGit: fakeGit().run, writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(noForce).toBe(1)
+    expect(out.stderr()).toMatch(/bare --force is not allowed/)
+    const noBareLease = outputs()
+    const bareLease = await runWorkerGit(['push', '--force-with-lease', 'origin'], { runGit: fakeGit().run,
+      writeStdout: noBareLease.writeStdout, writeStderr: noBareLease.writeStderr })
+    expect(bareLease).toBe(1)
+    expect(noBareLease.stderr()).toMatch(/Bare --force-with-lease is not supported/)
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-git-')); tempDirs.push(dir)
+    const { request } = recorder({ ok: false, error: { code: 'lease_mismatch', message: 'The remote ref changed' } })
+    const git = fakeGit(argv => {
+      if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
+      if (argv[0] === 'bundle') { writeFileSync(argv[2]!, 'B'); return { code: 0, stdout: '', stderr: '' } }
+      if (argv[0] === 'rev-list') return { code: 0, stdout: '', stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    })
+    const refused = outputs()
+    const code = await runWorkerGit(['push', 'origin'], { request, tempRoot: dir, runGit: git.run, readCapability: () => 'cap',
+      writeStdout: refused.writeStdout, writeStderr: refused.writeStderr })
+    expect(code).toBe(1)
+    expect(refused.stderr()).toContain('lease_mismatch')
+  })
+})
