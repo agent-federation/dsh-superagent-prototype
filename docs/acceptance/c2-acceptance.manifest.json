@@ -13,7 +13,12 @@
     {
       "id": "AC-36",
       "specRef": "#35 revision 13; AC-36",
-      "requires": ["rootless-docker", "broker", "container", "u15-image"],
+      "requires": [
+        "rootless-docker",
+        "broker",
+        "container",
+        "u15-image"
+      ],
       "command": null,
       "timeoutSeconds": 300,
       "predicates": [],
@@ -28,7 +33,11 @@
     {
       "id": "AC-43",
       "specRef": "#35 revision 13; AC-43",
-      "requires": ["broker", "broker-fs", "test-hooks"],
+      "requires": [
+        "broker",
+        "broker-fs",
+        "test-hooks"
+      ],
       "command": null,
       "timeoutSeconds": 300,
       "predicates": [],
@@ -43,7 +52,12 @@
     {
       "id": "AC-44",
       "specRef": "#35 revision 13; AC-44",
-      "requires": ["rootless-docker", "container", "u15-image", "broker"],
+      "requires": [
+        "rootless-docker",
+        "container",
+        "u15-image",
+        "broker"
+      ],
       "command": null,
       "timeoutSeconds": 300,
       "predicates": [],
@@ -52,13 +66,18 @@
         "extra mount refused",
         "writable mount refused",
         "missing capability fails closed",
+        "second capability write fails",
         "capability absent from argv/env/inspect/logs"
       ]
     },
     {
       "id": "AC-45",
       "specRef": "#35 revision 13; AC-45",
-      "requires": ["broker", "systemd-user", "test-hooks"],
+      "requires": [
+        "broker",
+        "systemd-user",
+        "test-hooks"
+      ],
       "command": null,
       "timeoutSeconds": 300,
       "predicates": [],
@@ -72,21 +91,29 @@
     {
       "id": "AC-46",
       "specRef": "#35 revision 13; AC-46",
-      "requires": ["broker", "broker-fs", "test-hooks", "git"],
+      "requires": [
+        "broker",
+        "broker-fs",
+        "test-hooks",
+        "git"
+      ],
       "command": null,
       "timeoutSeconds": 600,
       "predicates": [],
       "cleanup": null,
       "negativeControls": [
         "over-limit pack refused with EFBIG",
-        "kill failure does not report success",
-        "leader-exits-child-alive keeps reservations"
+        "leader-exits-child-alive keeps reservations",
+        "restart while child alive does not delete or unblock"
       ]
     },
     {
       "id": "AC-47",
       "specRef": "#35 revision 13; AC-47",
-      "requires": ["broker", "systemd-user"],
+      "requires": [
+        "broker",
+        "systemd-user"
+      ],
       "command": null,
       "timeoutSeconds": 300,
       "predicates": [],
@@ -100,7 +127,11 @@
     {
       "id": "AC-48",
       "specRef": "#35 revision 13; AC-48",
-      "requires": ["broker", "test-hooks", "git"],
+      "requires": [
+        "broker",
+        "test-hooks",
+        "git"
+      ],
       "command": null,
       "timeoutSeconds": 300,
       "predicates": [],
@@ -114,7 +145,12 @@
     {
       "id": "AC-49",
       "specRef": "#35 revision 13; AC-49",
-      "requires": ["broker", "broker-fs", "test-hooks", "git"],
+      "requires": [
+        "broker",
+        "broker-fs",
+        "test-hooks",
+        "git"
+      ],
       "command": null,
       "timeoutSeconds": 600,
       "predicates": [],
@@ -127,7 +163,11 @@
     {
       "id": "AC-50",
       "specRef": "#35 revision 13; AC-50",
-      "requires": ["broker", "broker-fs", "test-hooks"],
+      "requires": [
+        "broker",
+        "broker-fs",
+        "test-hooks"
+      ],
       "command": null,
       "timeoutSeconds": 600,
       "predicates": [],
@@ -142,7 +182,11 @@
     {
       "id": "AC-51",
       "specRef": "#35 revision 13; AC-51",
-      "requires": ["broker", "broker-fs", "test-hooks"],
+      "requires": [
+        "broker",
+        "broker-fs",
+        "test-hooks"
+      ],
       "command": null,
       "timeoutSeconds": 300,
       "predicates": [],
@@ -156,7 +200,12 @@
     {
       "id": "AC-52",
       "specRef": "#35 revision 13; AC-52",
-      "requires": ["broker-fs", "rootless-docker", "container", "u15-image"],
+      "requires": [
+        "broker-fs",
+        "rootless-docker",
+        "container",
+        "u15-image"
+      ],
       "command": null,
       "timeoutSeconds": 300,
       "predicates": [],
@@ -165,13 +214,18 @@
         "missing mount refuses before container creation",
         "underlying / path is never bound",
         "wrong device or owner fails closed",
-        "sentinel absent on underlying path"
+        "sentinel absent on underlying path",
+        "mount present but not visible to dockerd fails closed"
       ]
     },
     {
       "id": "AC-53",
       "specRef": "#35 revision 13; AC-53",
-      "requires": ["broker", "systemd-user", "test-hooks"],
+      "requires": [
+        "broker",
+        "systemd-user",
+        "test-hooks"
+      ],
       "command": null,
       "timeoutSeconds": 600,
       "predicates": [],
@@ -186,7 +240,11 @@
     {
       "id": "AC-54",
       "specRef": "#35 revision 13; AC-54",
-      "requires": ["broker", "test-hooks", "systemd-user"],
+      "requires": [
+        "broker",
+        "test-hooks",
+        "systemd-user"
+      ],
       "command": null,
       "timeoutSeconds": 600,
       "predicates": [],
