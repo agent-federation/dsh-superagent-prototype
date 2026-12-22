@@ -92,6 +92,8 @@ scripts/acceptance/run-c2.sh --run-id c2-$(date -u +%F)-1 --evidence-dir /home/a
   the separate `BROKER_FS` and the ports from section 2.1.
 - A green run is runtime evidence for the C-2/G3 gate only. It does not authorize Worker run,
   rollout or deployment, does not close the U16 main-process residual and does not close #35.
+- For starting a demo instance that runs the Worker sandbox after the acceptance rows, see
+  [c2-demo-instance.md](c2-demo-instance.md).
 
 ### 2.4 Safety rules
 
