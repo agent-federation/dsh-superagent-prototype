@@ -294,3 +294,57 @@ describe('fetch mirror swap crash recovery', () => {
     expect(existsSync(setup.tempDirectory)).toBe(false)
   })
 })
+
+
+describe('acceptance test hooks', () => {
+  it('lets an injected beforeWrite hook simulate ENOSPC on create and update without writing', () => {
+    const root = temp()
+    const actions: string[] = []
+    const records = new OperationRecords(join(root, 'operations'), {
+      beforeWrite: action => { actions.push(action); if (action === 'create' || action === 'update') throw new Error('ENOSPC: no space left on device') },
+    })
+    expect(() => records.create(record())).toThrow(/ENOSPC/)
+    expect(existsSync(join(root, 'operations', 'op1.json'))).toBe(false)
+    expect(records.scan().records).toEqual([])
+    expect(actions).toEqual(['create'])
+
+    const ok = new OperationRecords(join(root, 'ok'))
+    ok.create(record())
+    const guarded = new OperationRecords(join(root, 'ok'), {
+      beforeWrite: action => { actions.push(action); if (action === 'update') throw new Error('ENOSPC: no space left on device') },
+    })
+    expect(() => guarded.update('op1', { state: 'quarantined' })).toThrow(/ENOSPC/)
+    expect(guarded.get('op1')?.state).toBe('running')
+    expect(actions).toEqual(['create', 'update'])
+  })
+
+  it('uses an injected quarantine function and keeps the data when it fails', async () => {
+    const root = temp()
+    const brokerFs = join(root, 'broker-fs')
+    const orphan = join(brokerFs, 'assignment-1', 'work', 'tmp', 'leftover')
+    mkdirSync(orphan, { recursive: true, mode: 0o700 })
+    writeFileSync(join(orphan, 'data.txt'), 'kept')
+    const records = new OperationRecords(join(brokerFs, 'operations'))
+    const reports: string[] = []
+    const failed = await sweepOperations({
+      records, brokerFs, quarantineRoot: join(brokerFs, 'quarantine'), instanceId: 'current',
+      brokerPid: process.pid, brokerStarttime: '1',
+      quarantine: () => ({ ok: false, error: 'ENOSPC: no space left on device' }),
+      confirmTermination: async () => ({ state: 'terminated' }), killUnit: async () => undefined,
+      report: message => { reports.push(message) },
+    })
+    expect(failed.quarantined).toEqual([])
+    expect(existsSync(join(orphan, 'data.txt'))).toBe(true)
+    expect(reports.join('\n')).toMatch(/ENOSPC/)
+
+    const quarantined: string[] = []
+    const succeeded = await sweepOperations({
+      records, brokerFs, quarantineRoot: join(brokerFs, 'quarantine'), instanceId: 'current',
+      brokerPid: process.pid, brokerStarttime: '1',
+      quarantine: (source, quarantineRoot, name) => { quarantined.push(`${source}|${quarantineRoot}|${name}`); return { ok: true, path: name } },
+      confirmTermination: async () => ({ state: 'terminated' }), killUnit: async () => undefined, report: () => undefined,
+    })
+    expect(succeeded.quarantined).toEqual([orphan])
+    expect(quarantined).toEqual([`${orphan}|${join(brokerFs, 'quarantine')}|assignment-1-leftover`])
+  })
+})

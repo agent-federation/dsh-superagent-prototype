@@ -129,7 +129,7 @@ export function buildScopeCommand(input: ScopeCommandInput): { argv: string[]; e
     '--', input.gatePath, input.controlSocket, input.gitPath,
     ...input.gitArgs,
   ]
-  const env: Record<string, string> = { ...input.childEnv }
+  const env: Record<string, string> = { ...input.childEnv, DSH_GIT_GATE_FSIZE: String(limits.fileSizeBytes) }
   return { argv, env }
 }
 

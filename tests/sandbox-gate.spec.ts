@@ -44,9 +44,13 @@ describe('scope command construction', () => {
   })
 
   it('builds systemd-run with all limits, the gate and the original Git argv', () => {
-    const { argv } = buildScopeCommand({ systemdRunPath: '/usr/bin/systemd-run', gatePath: '/opt/broker/dsh-git-gate',
+    const { argv, env } = buildScopeCommand({ systemdRunPath: '/usr/bin/systemd-run', gatePath: '/opt/broker/dsh-git-gate',
       unit: UNIT, controlSocket: '/run/broker/control.sock', gitPath: '/usr/bin/git', gitArgs: ['bundle', 'verify', 'x.bundle'],
       childEnv: { HOME: '/tmp/h', GIT_CONFIG_GLOBAL: '/dev/null' } })
+    expect(env).toMatchObject({ HOME: '/tmp/h', GIT_CONFIG_GLOBAL: '/dev/null', DSH_GIT_GATE_FSIZE: '268435456' })
+    expect(buildScopeCommand({ systemdRunPath: '/usr/bin/systemd-run', gatePath: '/opt/broker/dsh-git-gate', unit: UNIT,
+      controlSocket: '/run/broker/control.sock', gitPath: '/usr/bin/git', gitArgs: [], childEnv: {},
+      limits: { ...DEFAULT_SCOPE_LIMITS, fileSizeBytes: 65536 } }).env.DSH_GIT_GATE_FSIZE).toBe('65536')
     expect(argv).toEqual([
       '/usr/bin/systemd-run', '--user', '--scope', '--quiet', `--unit=${UNIT}`,
       '-p', 'MemoryMax=1073741824', '-p', 'MemorySwapMax=0', '-p', 'CPUQuota=200%', '-p', 'TasksMax=64',
@@ -463,6 +467,34 @@ describe.skipIf(!hasCompiler || !canUseSystemd)('real gate under a real systemd 
     } finally {
       await runner.killScope(unit)
       try { process.kill(Number(readFileSync(pidFile, 'utf8').trim()), 'SIGKILL') } catch { /* already gone */ }
+    }
+  }, 30_000)
+
+  it('applies a configured lower file-size limit and refuses an over-limit write', async () => {
+    const uid = process.getuid?.() ?? 0
+    const runner = new ScopeRunner({
+      systemdRunPath: '/usr/bin/systemd-run', systemctlPath: '/usr/bin/systemctl', gatePath,
+      controlDirectory: join(directory, 'control'), runtimeDirectory: `/run/user/${uid}`,
+      readFile: path => readFileSync(path, 'utf8'), readdir: path => readdirSync(path),
+      spawn: spawnGateChild, limits: { ...DEFAULT_SCOPE_LIMITS, fileSizeBytes: 64 * 1024 },
+    })
+    const unit = `dsh-git-ac46-limit-${process.pid}-${Date.now()}.scope`
+    const target = join(directory, 'over-limit.bin')
+    try {
+      const result = await runner.runGit({
+        unit, gitPath: '/bin/sh',
+        gitArgs: ['-c', `head -c 131072 /dev/zero > ${JSON.stringify(target)} || echo WRITE-REFUSED; echo SIZE=$(wc -c < ${JSON.stringify(target)})`],
+        env: { HOME: directory, PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C' },
+        cwd: directory,
+      })
+      expect(result.code).toBe(0)
+      expect(result.stdout).toContain('WRITE-REFUSED')
+      expect(result.stdout).toMatch(/SIZE=(\d+)/)
+      const size = Number(/SIZE=(\d+)/.exec(result.stdout)![1])
+      expect(size).toBeLessThanOrEqual(64 * 1024)
+    } finally {
+      await runner.killScope(unit)
+      rmSync(target, { force: true })
     }
   }, 30_000)
 

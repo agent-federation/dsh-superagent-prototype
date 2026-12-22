@@ -119,6 +119,8 @@ export interface SandboxGitContext {
   report?: (message: string) => void
   /** Called for every host Git argv and its result, for tests/audit. */
   onGit?: (info: { argv: string[]; result: GateRunResult }) => void
+  /** Called at pipeline stage boundaries; AC-49 pauses here after the bundle import. */
+  onStage?: (stage: 'imported', info: { opId: string }) => Promise<void> | void
   /** Test hook: delay between termination checks. */
   terminationDelayMs?: number
   /** Test hook: overrides the 200,000-object post-import reachable-object limit. */
@@ -297,7 +299,7 @@ export class SandboxGit {
       try {
         this.ctx.records.update(opId, { state: 'quarantined', detail: 'temp directory could not be removed after the push' })
       } catch (error) { this.ctx.report?.(`Could not quarantine operation ${opId}: ${String(error)}`) }
-      throw new SandboxGitError('cleanup_failure', `Could not remove temp directory ${tempDirectory}; reservation kept`)
+      throw new SandboxGitError('cleanup_failed', `Could not remove temp directory ${tempDirectory}; reservation kept`)
     }
     this.ctx.capacity.releaseOperation(opId)
     try { this.ctx.records.remove(opId) } catch (error) { this.ctx.report?.(`Could not remove operation record ${opId}: ${String(error)}`) }
@@ -356,9 +358,15 @@ export class SandboxGit {
     }
     const mappings = header.refs.map(item => ({ source: item.ref, importRef: `refs/import/${item.ref.slice(BRANCH_PREFIX.length)}` }))
     const imported = await this.gated(opId, ['--git-dir', repoGit, 'fetch', '--no-tags', bundlePath, ...mappings.map(item => `+${item.source}:${item.importRef}`)])
-    if (imported.code !== 0) throw new SandboxGitError('bundle_invalid', `git fetch from the bundle failed: ${imported.stderr.trim()}`)
+    if (imported.code !== 0) {
+      const text = imported.stderr.trim()
+      if (isFileSizeLimitFailure(text))
+        throw new SandboxGitError('bundle_too_large', `git fetch from the bundle hit the file size limit (EFBIG/SIGXFSZ): ${text}`)
+      throw new SandboxGitError('bundle_invalid', `git fetch from the bundle failed: ${text}`)
+    }
     try { rmSync(bundlePath, { force: true }) } catch { /* checked below */ }
     if (existsSync(bundlePath)) throw new SandboxGitError('cleanup_failed', 'Could not remove the incoming bundle')
+    await this.ctx.onStage?.('imported', { opId })
     await this.countNewObjects(opId, repoGit, header.refs.map(item => item.oid), mirrorTips)
     if (request.lease !== undefined) await this.checkLease(opId, request.lease)
     const pushArgs = ['--git-dir', repoGit, 'push', '--no-verify']
@@ -497,7 +505,12 @@ export class SandboxGit {
       const fetched = refs.filter(ref => existing.has(ref))
       if (fetched.length > 0) {
         const fetchedRef = await this.gated(opId, ['--git-dir', staging, 'fetch', '--no-tags', url, ...fetched.map(ref => `+${ref}:${ref}`)])
-        if (fetchedRef.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `fetch failed: ${fetchedRef.stderr.trim()}`)
+        if (fetchedRef.code !== 0) {
+          const text = fetchedRef.stderr.trim()
+          if (isFileSizeLimitFailure(text))
+            throw new SandboxGitError('mirror_too_large', `mirror fetch hit the file size limit (EFBIG/SIGXFSZ): ${text}`)
+          throw new SandboxGitError('mirror_fetch_failed', `fetch failed: ${text}`)
+        }
       }
       const size = directoryBytes(staging)
       const mirrorCap = this.ctx.mirrorCapBytes ?? CAPACITY.mirrorCapBytes
@@ -545,6 +558,14 @@ export class SandboxGit {
     if (failure !== undefined) throw mapGitError(failure)
     return result!
   }
+}
+
+/**
+ * True when Git was stopped by the OS per-process file size limit (`RLIMIT_FSIZE`): the kernel sends
+ * SIGXFSZ, index-pack dies of signal 25 (or Git reports EFBIG / "File too large").
+ */
+export function isFileSizeLimitFailure(text: string): boolean {
+  return /File too large|EFBIG|SIGXFSZ|died of signal 25\b/i.test(text)
 }
 
 /** True when the failure is an unconfirmed Git scope termination (must keep data and reservations). */

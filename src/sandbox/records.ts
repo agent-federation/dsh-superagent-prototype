@@ -77,9 +77,15 @@ export function ensurePrivateDirectory(path: string, mode: number): void {
   chmodSync(path, mode)
 }
 
+/** Test hooks for operation record durability; production uses the defaults. */
+export interface OperationRecordsHooks {
+  /** Called before each durable record write; throwing simulates ENOSPC/EIO for acceptance tests. */
+  beforeWrite?: (action: 'create' | 'update', opId: string) => void
+}
+
 /** The durable operation records under `<BROKER_FS>/operations/`. */
 export class OperationRecords {
-  constructor(readonly directory: string) {}
+  constructor(readonly directory: string, private readonly hooks: OperationRecordsHooks = {}) {}
 
   private pathOf(opId: string): string {
     if (!/^[A-Za-z0-9_-]{1,96}$/.test(opId)) throw new Error(`Invalid operation id: ${opId}`)
@@ -88,6 +94,7 @@ export class OperationRecords {
 
   create(record: OperationRecord): void {
     ensurePrivateDirectory(this.directory, OPERATIONS_MODE)
+    this.hooks.beforeWrite?.('create', record.opId)
     atomicWriteFile(this.pathOf(record.opId), `${JSON.stringify(record, null, 2)}\n`, RECORD_MODE)
   }
 
@@ -95,6 +102,7 @@ export class OperationRecords {
     const current = this.get(opId)
     if (!current) throw new Error(`Operation record ${opId} does not exist`)
     const next: OperationRecord = { ...current, ...patch, opId: current.opId, version: 1, updatedAt: new Date().toISOString() }
+    this.hooks.beforeWrite?.('update', current.opId)
     atomicWriteFile(this.pathOf(opId), `${JSON.stringify(next, null, 2)}\n`, RECORD_MODE)
     return next
   }
@@ -194,6 +202,10 @@ export function quarantinePath(source: string, quarantineRoot: string, name: str
   }
 }
 
+/** Moves a path into quarantine; tests may inject a failure. */
+export type QuarantineFunction = (source: string, quarantineRoot: string, name: string) =>
+  { ok: true; path: string } | { ok: false; error: string }
+
 export interface SweepContext {
   records: OperationRecords
   brokerFs: string
@@ -201,6 +213,8 @@ export interface SweepContext {
   instanceId: string
   brokerPid: number
   brokerStarttime: string
+  /** Quarantine implementation; defaults to {@link quarantinePath}. */
+  quarantine?: QuarantineFunction
   /** Reads /proc (injectable for tests). */
   readFile?: (path: string) => string
   /** Confirms that a recorded scope ended; defaults to `terminated` when no unit was started. */
@@ -227,9 +241,10 @@ export function isBrokerTempPath(path: string, brokerFs: string): boolean {
 export async function sweepOperations(context: SweepContext): Promise<SweepResult> {
   const result: SweepResult = { kept: [], removed: [], quarantined: [] }
   const readFile = context.readFile ?? (path => readFileSync(path, 'utf8'))
+  const quarantine: QuarantineFunction = context.quarantine ?? quarantinePath
   const { records, malformed } = context.records.scan()
   for (const path of malformed) {
-    const moved = quarantinePath(path, context.quarantineRoot, `malformed-record-${path.split('/').pop()}`)
+    const moved = quarantine(path, context.quarantineRoot, `malformed-record-${path.split('/').pop()}`)
     if (moved.ok) { result.quarantined.push(path); context.report(`malformed operation record moved to ${moved.path}`) }
     else { result.kept.push(path); context.report(`malformed operation record ${path} could not be quarantined: ${moved.error}`) }
   }
@@ -311,7 +326,7 @@ export async function sweepOperations(context: SweepContext): Promise<SweepResul
         let isDirectory = false
         try { isDirectory = statSync(path).isDirectory() } catch { continue }
         if (!isDirectory) continue
-        const moved = quarantinePath(path, context.quarantineRoot, `${assignment}-${entry}`)
+        const moved = quarantine(path, context.quarantineRoot, `${assignment}-${entry}`)
         if (moved.ok) { result.quarantined.push(path); context.report(`unrecorded temp directory quarantined at ${moved.path}`) }
         else { result.kept.push(path); context.report(`unrecorded temp directory ${path} could not be quarantined: ${moved.error}`) }
       }

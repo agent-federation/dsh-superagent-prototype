@@ -1,11 +1,12 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BrokerLayout } from '../src/sandbox/layout.ts'
 import { SandboxCapacity } from '../src/sandbox/capacity.ts'
-import { SandboxGit, SandboxGitError, directoryBytes, fetchRefsOf, mirrorFutureReserve, pushRefsOf, type GitGate, type SandboxGitGrant } from '../src/sandbox/git.ts'
+import { SandboxGit, SandboxGitError, directoryBytes, fetchRefsOf, isFileSizeLimitFailure, mirrorFutureReserve, pushRefsOf, type GitGate, type SandboxGitGrant } from '../src/sandbox/git.ts'
 import { OperationRecords } from '../src/sandbox/records.ts'
 import type { GateRunInput, GateRunResult, TerminationVerdict } from '../src/sandbox/gate.ts'
 
@@ -21,10 +22,15 @@ afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive:
 /** A direct (non-systemd) gate for functional tests: runs real Git with the broker's sanitized env. */
 class DirectGate implements GitGate {
   readonly calls: { argv: string[]; result: GateRunResult }[] = []
-  constructor(private readonly options: { termination?: TerminationVerdict } = {}) {}
+  constructor(private readonly options: { termination?: TerminationVerdict; fileSizeBlocks?: number } = {}) {}
   async runGit(input: GateRunInput): Promise<GateRunResult> {
     return new Promise((resolve, reject) => {
-      const child = spawn(input.gitPath, input.gitArgs, { cwd: input.cwd, env: input.env })
+      // When configured, run Git under a real RLIMIT_FSIZE (512-byte blocks) to exercise the OS
+      // SIGXFSZ/EFBIG path the C gate sets with setrlimit.
+      const child = this.options.fileSizeBlocks !== undefined
+        ? spawn('/bin/sh', ['-c', 'trap \'\' XFSZ; ulimit -f "$1"; shift; exec "$@"', 'sh', String(this.options.fileSizeBlocks), input.gitPath, ...input.gitArgs],
+          { cwd: input.cwd, env: input.env })
+        : spawn(input.gitPath, input.gitArgs, { cwd: input.cwd, env: input.env })
       let stdout = '', stderr = '', stdoutAborted = false, stdoutBytes = 0
       child.stdout.on('data', (chunk: Buffer) => {
         stdoutBytes += chunk.length
@@ -286,6 +292,39 @@ describe('sandbox git fetch and push', () => {
     expect(f.capacity.activeOperations).toBe(0)
     expect(f.records.scan().records).toEqual([])
     expect(existsSync(join(f.layout.tmp, 'push-pack-limit'))).toBe(false)
+  })
+
+  it('maps RLIMIT_FSIZE failures of bundle import to bundle_too_large with the EFBIG/SIGXFSZ cause', async () => {
+    const f = fixture()
+    writeFileSync(join(f.work, 'big.bin'), randomBytes(256 * 1024))
+    git(f.work, ['add', '.'])
+    git(f.work, ['commit', '-qm', 'big file'])
+    const bundle = thinBundle(f, join(f.root, 'big.bundle'))
+    expect(isFileSizeLimitFailure('error: index-pack died of signal 25')).toBe(true)
+    expect(isFileSizeLimitFailure('fatal: unable to write loose object file: File too large')).toBe(true)
+    expect(isFileSizeLimitFailure('fatal: pack is corrupted (SHA1 mismatch)')).toBe(false)
+    const limitedGate = new DirectGate({ fileSizeBlocks: 64 })
+    const sandbox = f.make({ gate: limitedGate })
+    await sandbox.fetch()
+    await expectRefusal(pushBundle(sandbox, 'push-efbig', bundle), 'bundle_too_large')
+    expect(existsSync(join(f.remote, 'refs/heads/agent/fix-1'))).toBe(false)
+    expect(f.capacity.activeOperations).toBe(0)
+    expect(f.records.scan().records).toEqual([])
+    expect(existsSync(join(f.layout.tmp, 'push-efbig'))).toBe(false)
+  })
+
+  it('maps RLIMIT_FSIZE failures of mirror fetch to mirror_too_large', async () => {
+    const f = fixture()
+    writeFileSync(join(f.work, 'big.bin'), randomBytes(256 * 1024))
+    git(f.work, ['add', '.'])
+    git(f.work, ['commit', '-qm', 'big file'])
+    git(f.work, ['push', '-q', 'origin', 'HEAD:refs/heads/main'])
+    const limitedGate = new DirectGate({ fileSizeBlocks: 64 })
+    const sandbox = f.make({ gate: limitedGate })
+    await expectRefusal(sandbox.fetch(), 'mirror_too_large')
+    expect(existsSync(join(f.layout.mirror, 'HEAD'))).toBe(false)
+    expect(f.capacity.activeOperations).toBe(0)
+    expect(f.records.scan().records).toEqual([])
   })
 
   it('refuses a reachable object count over the test limit including trees and blobs', async () => {

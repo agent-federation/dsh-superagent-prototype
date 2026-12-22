@@ -18,11 +18,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #define FILE_SIZE_LIMIT (256ULL * 1024ULL * 1024ULL)
+#define FILE_SIZE_MIN (4096ULL)
+#define FILE_SIZE_MAX (1024ULL * 1024ULL * 1024ULL)
 
 static int fail(const char *message) {
   fprintf(stderr, "dsh-git-gate: %s\n", message);
@@ -70,10 +73,19 @@ int main(int argc, char **argv) {
   const char *control_path = argv[1];
   const char *git_path = argv[2];
 
+  unsigned long long file_size_limit = FILE_SIZE_LIMIT;
+  const char *configured_limit = getenv("DSH_GIT_GATE_FSIZE");
+  if (configured_limit != NULL && configured_limit[0] != '\0') {
+    char *end = NULL;
+    unsigned long long parsed = strtoull(configured_limit, &end, 10);
+    if (end == configured_limit || *end != '\0' || parsed < FILE_SIZE_MIN || parsed > FILE_SIZE_MAX) return fail("invalid DSH_GIT_GATE_FSIZE");
+    file_size_limit = parsed;
+  }
   struct rlimit limit;
-  limit.rlim_cur = FILE_SIZE_LIMIT;
-  limit.rlim_max = FILE_SIZE_LIMIT;
+  limit.rlim_cur = (rlim_t)file_size_limit;
+  limit.rlim_max = (rlim_t)file_size_limit;
   if (setrlimit(RLIMIT_FSIZE, &limit) != 0) return fail("cannot set RLIMIT_FSIZE");
+  unsetenv("DSH_GIT_GATE_FSIZE");
 
   char cgroup[1024];
   if (read_cgroup(cgroup, sizeof(cgroup)) != 0) return fail("cannot read the cgroup path");
@@ -113,6 +125,11 @@ int main(int argc, char **argv) {
 
   unsetenv("XDG_RUNTIME_DIR");
   unsetenv("DBUS_SESSION_BUS_ADDRESS");
+
+  /* Let over-limit writes fail with EFBIG instead of killing the child with SIGXFSZ, so Git reports
+   * the actual cause ("File too large") and the broker can classify it. RLIMIT_FSIZE still enforces
+   * the limit: no byte beyond it can be written. */
+  signal(SIGXFSZ, SIG_IGN);
 
   execv(git_path, &argv[2]);
   fprintf(stderr, "dsh-git-gate: cannot execute %s: %s\n", git_path, strerror(errno));
