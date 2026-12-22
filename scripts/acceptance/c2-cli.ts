@@ -791,6 +791,9 @@ async function ac44(): Promise<Record<string, unknown>> {
     const write = docker(['exec', '-i', containerId, '/usr/local/bin/dsh-write-capability'], token)
     const secondWrite = docker(['exec', '-i', containerId, '/usr/local/bin/dsh-write-capability'], token)
     const inspect = docker(['inspect', containerId])
+    if (inspect.status !== 0) {
+      return { outcome: 'error', error: `docker inspect failed: ${inspect.stderr.trim()}` }
+    }
     type Inspected = { Config?: { Env?: string[]; Cmd?: string[] }; Mounts?: { Type?: string; Destination?: string; RW?: boolean }[] }
     let inspected: Inspected = {}
     try {
@@ -805,6 +808,9 @@ async function ac44(): Promise<Record<string, unknown>> {
       'touch /run/c2-probe 2>/dev/null && echo RUN-WRITABLE || echo RUN-DENIED; ' +
       'touch /run/dsh-broker/c2-probe 2>/dev/null && echo BROKER-WRITABLE || echo BROKER-DENIED; ' +
       'test ! -e /run/dsh-broker/work && test ! -e /run/dsh-broker/operations && test ! -e /run/dsh-broker/quarantine && echo WORK-INVISIBLE || echo WORK-VISIBLE'])
+    if (probe.status !== 0) {
+      return { outcome: 'error', error: `container probe failed: ${probe.stderr.trim()}` }
+    }
     const missingCapability = docker(['exec', '-e', 'DSH_BROKER_CAPABILITY=/nonexistent', containerId, 'gh', '--version'])
     const lines = probe.stdout.split('\n')
     const lineValue = (prefix: string): string | undefined => lines.find(line => line.startsWith(prefix))?.slice(prefix.length)
@@ -832,8 +838,10 @@ async function ac44(): Promise<Record<string, unknown>> {
       capabilityAbsentFromArgv: !(inspected.Config?.Cmd ?? []).some(value => value.includes(token)),
     }
   } finally {
-    if (containerId !== undefined) docker(['rm', '-f', containerId])
-    else docker(['rm', '-f', name])
+    try {
+      if (containerId !== undefined && containerId !== '') docker(['rm', '-f', containerId])
+      else docker(['rm', '-f', name])
+    } catch { /* cleanup must not mask the row result */ }
     rmSync(root, { recursive: true, force: true })
   }
 }
