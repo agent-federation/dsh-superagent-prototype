@@ -6,20 +6,20 @@
  * with the mounted target's identity. The bootstrap is released through a host-held FIFO,
  * so host death closes the last writer and the bootstrap reads EOF.
  */
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, readSync, rmSync, writeSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
-import { promisify } from 'node:util'
 import type { SandboxGeneration, SandboxRecord } from './sandbox.ts'
 import { SandboxLedger, SandboxStateError, current, reconcilePlan, sandboxId, sandboxName } from './sandbox.ts'
-
-const exec = promisify(execFile)
+import { BROKER_DESTINATION, CAPABILITY_PATH, MIRROR_DESTINATION } from '../sandbox/layout.ts'
 
 /** One completed command. A non-zero exit is a result, not a rejection. */
 export interface CommandResult { code: number; stdout: string; stderr: string }
-/** Runs a host command (the Docker CLI in production). */
-export interface SandboxRunner { run(argv: string[], options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<CommandResult> }
+/** Runs a host command (the Docker CLI in production). `env` and `stdin` are optional additions used by the sandbox. */
+export interface SandboxRunner {
+  run(argv: string[], options?: { signal?: AbortSignal; timeoutMs?: number; env?: NodeJS.ProcessEnv; stdin?: string }): Promise<CommandResult>
+}
 /** What a container is created from. `image` is an immutable digest reference. */
 export interface SandboxSpec {
   image: string
@@ -30,6 +30,16 @@ export interface SandboxSpec {
   releaseTimeoutSeconds: number
   /** Container user, when the deployment needs one (a rootful/userns-remap profile); unset under rootless Docker. */
   containerUser?: string
+  /**
+   * Per-Assignment broker mounts (U16-C): the socket directory (containing only broker.sock) is
+   * mounted read-only at /run/dsh-broker, the mirror directory (containing only origin.git) at
+   * /run/dsh-git. Both must already exist before the container starts.
+   */
+  broker?: { socketDirectory: string; gitDirectory: string }
+  /** Path inside the container where the per-Assignment capability is written (default /tmp/dsh-capability). */
+  capabilityPath?: string
+  /** Absolute path inside the image of the host-built capability writer (default /usr/local/bin/dsh-write-capability). */
+  capabilityWriter?: string
 }
 /** Host-side identity of the started init process, bracketed by re-reads. */
 export interface ProcessFacts {
@@ -81,6 +91,8 @@ export interface ExpectedSandbox {
   bootstrapPath: string
   bootstrapDigest: string
   user?: string
+  /** Broker mount sources when the sandbox mounts the broker socket and mirror directories. */
+  broker?: { socketDirectory: string; gitDirectory: string }
 }
 
 /** Where the release FIFO directory is mounted in the container. */
@@ -89,6 +101,10 @@ export const RELEASE_DESTINATION = '/run/dsh-release'
 export const BOOTSTRAP_DESTINATION = '/run/dsh-bootstrap/bootstrap'
 /** Fixed resource limits, applied at creation and attested on the running container. */
 export const SANDBOX_LIMITS = { pids: 512, memoryBytes: 2 * 1024 ** 3, nanoCpus: 2_000_000_000 } as const
+/** Default in-container capability writer, supplied by the digest-pinned Worker image (U15). */
+export const DEFAULT_CAPABILITY_WRITER = '/usr/local/bin/dsh-write-capability'
+/** Default path of the per-Assignment capability inside the container's existing /tmp tmpfs. */
+export const DEFAULT_CAPABILITY_PATH = CAPABILITY_PATH
 
 /** The FIFO creator at a fixed path; PATH is not trusted for host commands. */
 const MKFIFO = ['/usr/bin/mkfifo', '/bin/mkfifo'].find(candidate => existsSync(candidate))
@@ -97,14 +113,36 @@ const sha256 = (value: string | Buffer): string => createHash('sha256').update(v
 
 /** Runs a host command with a timeout, never through a shell. */
 export class NodeRunner implements SandboxRunner {
-  async run(argv: string[], options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<CommandResult> {
-    try {
-      const { stdout, stderr } = await exec(argv[0]!, argv.slice(1), { timeout: options.timeoutMs ?? 60_000, signal: options.signal, maxBuffer: 16 * 1024 * 1024 })
-      return { code: 0, stdout, stderr }
-    } catch (error) {
-      const failure = error as { code?: number; stdout?: string; stderr?: string; message?: string }
-      return { code: typeof failure.code === 'number' ? failure.code : 1, stdout: failure.stdout ?? '', stderr: failure.stderr ?? failure.message ?? String(error) }
-    }
+  async run(argv: string[], options: { signal?: AbortSignal; timeoutMs?: number; env?: NodeJS.ProcessEnv; stdin?: string } = {}): Promise<CommandResult> {
+    return new Promise(resolve => {
+      let child: ReturnType<typeof spawn>
+      try {
+        child = spawn(argv[0]!, argv.slice(1), { env: options.env ?? process.env, stdio: ['pipe', 'pipe', 'pipe'], signal: options.signal })
+      } catch (error) {
+        resolve({ code: 1, stdout: '', stderr: String(error) })
+        return
+      }
+      let stdout = '', stderr = '', settled = false
+      const maxBytes = 16 * 1024 * 1024
+      const finish = (code: number): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve({ code, stdout, stderr })
+      }
+      const timer = setTimeout(() => { try { child.kill('SIGKILL') } catch { /* gone */ } }, options.timeoutMs ?? 60_000)
+      timer.unref?.()
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (stdout.length < maxBytes) stdout += chunk.toString('utf8').slice(0, maxBytes - stdout.length)
+      })
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (stderr.length < maxBytes) stderr += chunk.toString('utf8').slice(0, maxBytes - stderr.length)
+      })
+      child.on('error', error => finish(1))
+      child.on('close', code => finish(typeof code === 'number' ? code : 1))
+      child.stdin?.on('error', () => { /* the child may exit before reading stdin */ })
+      child.stdin?.end(options.stdin !== undefined ? options.stdin : undefined)
+    })
   }
 }
 
@@ -159,6 +197,10 @@ export function attestationRefusal({ inspect, process, probe, expected, held, ho
     [expected.assignmentDirectory, { source: expected.assignmentDirectory, rw: true }],
     [RELEASE_DESTINATION, { source: expected.releaseDirectory, rw: false }],
     [BOOTSTRAP_DESTINATION, { source: expected.bootstrapPath, rw: false }],
+    ...expected.broker ? [
+      [BROKER_DESTINATION, { source: expected.broker.socketDirectory, rw: false }] as const,
+      [MIRROR_DESTINATION, { source: expected.broker.gitDirectory, rw: false }] as const,
+    ] : [],
   ])
   /** Mounts Docker itself adds; anything else must be one of the expected three. */
   const standardMounts = new Set(['/proc', '/dev', '/sys', '/etc/resolv.conf', '/etc/hostname', '/etc/hosts',
@@ -180,6 +222,13 @@ export function attestationRefusal({ inspect, process, probe, expected, held, ho
   if (at.length !== 1) return refuse(`expected one mount at ${expected.assignmentDirectory}, found ${at.length}`)
   if (!at[0]!.options.includes('rw')) return refuse('Assignment mount is not writable')
   if (probe.target.dev !== held.dev || probe.target.ino !== held.ino) return refuse('mounted Assignment target differs from the held directory')
+  if (expected.broker) {
+    for (const destination of [BROKER_DESTINATION, MIRROR_DESTINATION]) {
+      const mounted = mounts.filter(mount => mount.mountPoint === destination)
+      if (mounted.length !== 1) return refuse(`expected one mount at ${destination}, found ${mounted.length}`)
+      if (!mounted[0]!.options.includes('ro') || mounted[0]!.options.includes('rw')) return refuse(`${destination} is not read-only`)
+    }
+  }
   if (!/^0+$/.test(probe.capEff)) return refuse(`effective capabilities are not empty (${probe.capEff})`)
   if (probe.interfaces.join(',') !== 'lo') return refuse(`unexpected network interfaces: ${probe.interfaces.join(',')}`)
   const expectedUser = expected.user === undefined ? undefined : expected.user.split(':')
@@ -262,6 +311,18 @@ export interface DockerSandboxOptions {
   generationOf(ticketId: string): number | undefined
   now?: () => string
   nonce?: () => string
+  /** Absolute path of the Docker CLI (default /usr/bin/docker). */
+  dockerBinary?: string
+  /**
+   * Pinned Docker endpoint (for example unix:///run/user/1003/docker.sock). When set, every Docker
+   * command runs with this DOCKER_HOST and an empty DOCKER_CONTEXT instead of an inherited default.
+   */
+  dockerHost?: string
+  /**
+   * Per-Assignment capability delivered into the container after attestation and before the release
+   * line, through `docker exec -i` stdin. Required when the spec mounts the broker directories.
+   */
+  capability?: { token: string | ((containerId: string) => string); path?: string; writer?: string }
 }
 
 const LABEL = 'dsh-superagent.sandbox'
@@ -273,7 +334,14 @@ export class DockerSandbox {
   private readonly releases = new Map<string, { fd: number; directory: string }>()
   constructor(private readonly options: DockerSandboxOptions) { this.nonce = options.nonce ?? (() => randomBytes(16).toString('hex')) }
 
-  private async docker(argv: string[], timeoutMs = 60_000): Promise<CommandResult> { return this.options.runner.run(['docker', ...argv], { timeoutMs }) }
+  private async docker(argv: string[], timeoutMs = 60_000, options: { stdin?: string } = {}): Promise<CommandResult> {
+    const binary = this.options.dockerBinary ?? '/usr/bin/docker'
+    const env = this.options.dockerHost !== undefined
+      ? { ...process.env, DOCKER_HOST: this.options.dockerHost, DOCKER_CONTEXT: '' }
+      : process.env
+    return this.options.runner.run([binary, ...argv], { timeoutMs, env,
+      ...options.stdin !== undefined ? { stdin: options.stdin } : {} })
+  }
 
   /** Fences an operation: a generation that is no longer current may not start, attest, release or stop anything. */
   private fence(generation: SandboxGeneration): void {
@@ -287,8 +355,13 @@ export class DockerSandbox {
   /** Creates, starts, attests and releases one Assignment sandbox, or fails closed and tears it down. */
   async start(generation: SandboxGeneration): Promise<SandboxRecord> {
     this.fence(generation)
+    const broker = this.options.spec.broker
+    const capability = this.options.capability
+    if (broker && !capability) throw new SandboxStateError('The sandbox broker mounts require a per-Assignment capability')
+    if (!broker && capability) throw new SandboxStateError('A per-Assignment capability requires the broker mounts')
     // The --mount syntax is comma-separated: a comma in a host path would split it.
-    for (const path of [this.options.spec.assignmentDirectory, this.options.spec.releaseDirectory, this.options.spec.bootstrapPath])
+    for (const path of [this.options.spec.assignmentDirectory, this.options.spec.releaseDirectory, this.options.spec.bootstrapPath,
+      ...broker ? [broker.socketDirectory, broker.gitDirectory] : []])
       if (/[,\n]/.test(path)) throw new SandboxStateError(`Sandbox path contains a comma or newline: ${path}`)
     // The pinned digest is the trust anchor for the artifact that becomes the container's
     // entrypoint and probe; a mismatch must refuse before any container exists.
@@ -336,9 +409,13 @@ export class DockerSandbox {
       '--mount', `type=bind,source=${assignment},target=${assignment}`,
       '--mount', `type=bind,source=${releaseDirectory},target=/run/dsh-release,readonly`,
       '--mount', `type=bind,source=${this.options.spec.bootstrapPath},target=/run/dsh-bootstrap/bootstrap,readonly`,
+      ...broker ? [
+        '--mount', `type=bind,source=${broker.socketDirectory},target=${BROKER_DESTINATION},readonly`,
+        '--mount', `type=bind,source=${broker.gitDirectory},target=${MIRROR_DESTINATION},readonly`,
+      ] : [],
       '--entrypoint', '/run/dsh-bootstrap/bootstrap', this.options.spec.image,
       '/run/dsh-release/release', generation.ticketId, generation.assignmentId, String(generation.generation), nonce,
-      String(this.options.spec.releaseTimeoutSeconds)]
+      String(this.options.spec.releaseTimeoutSeconds), ...capability ? [this.capabilityPath()] : []]
     let containerId: string | undefined
     try {
       const created = await this.docker(args)
@@ -356,6 +433,14 @@ export class DockerSandbox {
       this.fence(generation)
       record = this.options.ledger.advance(record.id, 'attested', { attestationDigest },
         { revision: record.revision, fence: candidate => this.fenceRecord(candidate.generation) })
+      if (capability) {
+        // Delivered after attestation and before the release line, over stdin only: never argv or env.
+        const writer = this.options.spec.capabilityWriter ?? DEFAULT_CAPABILITY_WRITER
+        const token = typeof capability.token === 'function' ? capability.token(containerId) : capability.token
+        const delivered = await this.docker(['exec', '-i', containerId, writer], 30_000, { stdin: token })
+        if (delivered.code !== 0) throw new SandboxStateError(`capability delivery failed: ${delivered.stderr.trim()}`)
+        this.fence(generation)
+      }
       writeSync(releaseFd, releaseLine(generation, nonce))
       closeSync(releaseFd)
       this.releases.delete(record.id)
@@ -378,6 +463,11 @@ export class DockerSandbox {
       if (stored) await this.stop(stored, String(error)).catch(() => {})
       throw error
     }
+  }
+
+  /** The in-container path the capability is written to. */
+  private capabilityPath(): string {
+    return this.options.capability?.path ?? this.options.spec.capabilityPath ?? DEFAULT_CAPABILITY_PATH
   }
 
   /** Collects host-side facts for a started container and returns their digest, or throws on any mismatch. */
@@ -409,7 +499,8 @@ export class DockerSandbox {
         hostUid: process.getuid?.() ?? 0, expected: {
         containerId, image: this.options.spec.image, imageId, entrypoint: '/run/dsh-bootstrap/bootstrap',
         args: ['/run/dsh-release/release', record.generation.ticketId, record.generation.assignmentId, String(record.generation.generation), record.nonce,
-          String(this.options.spec.releaseTimeoutSeconds)],
+          String(this.options.spec.releaseTimeoutSeconds), ...this.options.capability ? [this.capabilityPath()] : []],
+        ...this.options.spec.broker ? { broker: this.options.spec.broker } : {},
         labels: { [`${LABEL}.ticket`]: record.generation.ticketId, [`${LABEL}.assignment`]: record.generation.assignmentId,
           [`${LABEL}.generation`]: String(record.generation.generation), [`${LABEL}.nonce`]: record.nonce },
         assignmentDirectory: this.options.spec.assignmentDirectory, releaseDirectory: record.releaseDirectory,

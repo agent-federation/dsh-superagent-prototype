@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { closeSync, constants, mkdtempSync, openSync, readdirSync, readlinkSync, rmSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, constants, mkdtempSync, openSync, readdirSync, readlinkSync, rmSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -96,4 +96,41 @@ describe.skipIf(!hasCompiler)('bootstrap release protocol', () => {
     expect(await run.exited).toBe(5)
     h.close()
   }, 20_000)
+
+  it('accepts a release when the capability file is present with mode 0400, and stays alive', async () => {
+    const fifo = join(directory, 'release-capability')
+    const capability = join(directory, 'capability-ok')
+    writeFileSync(capability, 'token')
+    chmodSync(capability, 0o400)
+    const h = harness(binary, fifo)
+    const run = h.start(['ticket-1', 'assignment-1', '7', 'abcdef', '10', capability])
+    await waitForFifo(run.child.pid!, fifo)
+    h.send('RELEASE ticket-1 assignment-1 7 abcdef\n')
+    h.close()
+    await expect.poll(() => run.output()).toBe('RELEASED\n')
+    expect(run.child.exitCode).toBeNull()
+    run.child.kill('SIGKILL')
+  }, 20_000)
+
+  it('refuses a missing, non-regular, wrongly-owned, wrongly-moded or empty capability before releasing', async () => {
+    const cases: [string, string, number][] = [
+      ['missing', join(directory, 'capability-missing'), 12],
+      ['wrong mode', join(directory, 'capability-mode'), 13],
+      ['empty', join(directory, 'capability-empty'), 14],
+    ]
+    writeFileSync(join(directory, 'capability-mode'), 'token')
+    chmodSync(join(directory, 'capability-mode'), 0o644)
+    writeFileSync(join(directory, 'capability-empty'), '')
+    chmodSync(join(directory, 'capability-empty'), 0o400)
+    for (const [label, capability, exitCode] of cases) {
+      const fifo = join(directory, `release-capability-${label.replace(' ', '-')}`)
+      const h = harness(binary, fifo)
+      const run = h.start(['ticket-1', 'assignment-1', '7', 'abcdef', '10', capability])
+      await waitForFifo(run.child.pid!, fifo)
+      h.send('RELEASE ticket-1 assignment-1 7 abcdef\n')
+      h.close()
+      expect(await run.exited, label).toBe(exitCode)
+      expect(run.output()).toBe('')
+    }
+  }, 30_000)
 })

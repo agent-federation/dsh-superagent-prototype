@@ -3,9 +3,11 @@
  *
  * It runs before any image code: the container's entrypoint is this binary, mounted
  * read-only from the host. It waits for exactly one framed release line on the host-held
- * FIFO, verifies every field in constant time, acknowledges, and then stays alive so the
- * Worker can run through `docker exec`. EOF, a partial line, a bad nonce or the watchdog
- * exit without ever running Worker code.
+ * FIFO, verifies every field in constant time, optionally verifies the per-Assignment
+ * capability written by the host into /tmp/dsh-capability (after the release line, before
+ * Worker code), acknowledges, and then stays alive so the Worker can run through
+ * `docker exec`. EOF, a partial line, a bad nonce, a missing/invalid capability or the
+ * watchdog exit without ever running Worker code.
  */
 #include <errno.h>
 #include <signal.h>
@@ -79,8 +81,8 @@ static int probe_mode(const char *target) {
 
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--probe") == 0) return probe_mode(argv[2]);
-  /* fifo ticket assignment generation nonce timeout */
-  if (argc != 7) return 2;
+  /* fifo ticket assignment generation nonce timeout [capability-path] */
+  if (argc != 7 && argc != 8) return 2;
   const char *fifo = argv[1], *ticket = argv[2], *assignment = argv[3], *generation = argv[4], *nonce = argv[5];
   long timeout = strtol(argv[6], NULL, 10);
   if (timeout <= 0 || timeout > 3600) return 2;
@@ -116,6 +118,17 @@ int main(int argc, char **argv) {
   int length = snprintf(expected, sizeof(expected), "RELEASE %s %s %s %s\n", ticket, assignment, generation, nonce);
   if (length <= 0 || (size_t)length >= sizeof(expected) || used != (size_t)length) return 7;
   if (!constant_time_equal(line, expected, (size_t)length)) return 8;
+  /* The host writes the capability after attestation and before the release line; verify it
+   * now, after consuming the release line and before any Worker code can run. */
+  if (argc == 8) {
+    const char *capability = argv[7];
+    struct stat cap;
+    if (lstat(capability, &cap) != 0) return 12;
+    if (!S_ISREG(cap.st_mode)) return 12;
+    if (cap.st_uid != geteuid()) return 13;
+    if ((cap.st_mode & 0777) != 0400) return 13;
+    if (cap.st_size <= 0) return 14;
+  }
   const char acknowledgement[] = "RELEASED\n";
   if (write(STDOUT_FILENO, acknowledgement, sizeof(acknowledgement) - 1) < 0) return 9;
   for (;;) pause();

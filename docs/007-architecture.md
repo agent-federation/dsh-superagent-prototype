@@ -330,6 +330,23 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
 | `src/app/sandbox.ts` | Sandbox records for Worker execution containers: the lifecycle ledger, generation fencing and the fail-closed reconciliation decisions |
 | `src/app/sandbox-docker.ts` | The rootless Docker backend: container creation, host-side attestation of the running init and its mount, the framed FIFO release, teardown and quarantine |
+| `src/app/worker-sandbox.ts` | `WorkerSandboxes` (the `workerSandbox` service): U16-C configuration checks, BROKER_FS verification, startup sweep and container reconciliation, per-Assignment broker/container lifecycle, container target resolution and teardown; disabled unless `sandbox.enabled` |
+| `src/sandbox-shell.ts` | DSH plugin entry `dsh-superagent/sandbox-shell` that registers the container-backed `ctx.shell` service in the Worker and Worker-subagent presets |
+| `src/sandbox/config.ts` | `SandboxConfigSchema`, stateDir-derived defaults and validation of the U16-C `sandbox` plugin configuration |
+| `src/sandbox/layout.ts` | Host-only `BROKER_FS` layout: per-Assignment socket directory (mounted at `/run/dsh-broker`), mirror directory (mounted at `/run/dsh-git`), never-mounted work/control/tmp/staging paths, operation and quarantine directories |
+| `src/sandbox/bundle.ts` | Git bundle header parsing and ref validation: version/pack/object-count caps, prerequisite cap, tag-ref refusal, granted branch prefix and base-branch rules |
+| `src/sandbox/environment.ts` | From-scratch sanitized environments for host Git and host `gh`/`lark-cli` children, and the pinned Git config arguments |
+| `src/sandbox/protocol.ts` | Broker wire protocol (DSHB framing, streaming request reader, response frames), per-Assignment capability issuance/verification and the helper-header parser |
+| `src/sandbox/gate.ts` | `ScopeRunner`: systemd user scope construction, gate handshake, cgroup/file-size verification, `/proc` and cgroup-tree classification and the conjunctive scope-termination predicate |
+| `src/sandbox/capacity.ts` | `SandboxCapacity`: disk/memory reservation accounting and the strict admission rule over live `/proc/meminfo` and `statfs(BROKER_FS)` values |
+| `src/sandbox/records.ts` | Durable operation records, JSON-lines audit log, quarantine by rename, startup sweep and crash recovery |
+| `src/sandbox/git.ts` | `SandboxGit`: gated host Git, per-Assignment mirror with staging/swap, alternates-based bundle import, explicit object counting, ancestry/lease checks and the atomic `--force-with-lease` push |
+| `src/sandbox/commands.ts` | `SandboxClis`: `gh`/`lark-cli` argument allowlists and sanitized host execution with bounded output |
+| `src/sandbox/broker.ts` | `SandboxBroker`: helper authentication, capability/Assignment/peer-cgroup authorization, one-request-per-connection dispatch, allow/deny audit and revocation by generation |
+| `src/sandbox/client.ts` | Worker-side broker client: one framed request over the Assignment's broker socket, one framed response |
+| `src/sandbox/worker.ts` | Contracts between the runtime and the container shell: `WORKER_ENV_ALLOWLIST`/`allowlistedWorkerEnvironment`, `ShellTarget`, `WorkerSandboxShellHost`, `WORKER_SUBAGENT_PRESET` and `sandboxGeneration` |
+| `src/sandbox/worker-shell.ts` | `ContainerBashExecutor` extending DSH's `ShellExecutor`: container `docker exec` execution with in-container PID tracking and kill, plus the host bash fallback when the sandbox is disabled |
+| `src/sandbox/worker-cli.ts` | In-container Worker CLI clients for `gh`, `lark-cli` and `git`: broker requests for `gh`/`lark`, `git fetch` from the mirror, and thin-bundle `git push` through the broker; built as `./sandbox-worker-cli` for the U15 image |
 | `src/app/guarded-adapter.ts` | The DSH `FileSystem` adapter over `GuardedRoot`: the v1 method surface for `read`/`write`/`edit`, an immutable Assignment identity and its branded check, and an aggregate buffered-read budget |
 | `src/app/guarded-fs.ts` | The containment core of the guarded Worker filesystem: an anchored directory fd, a component-by-component `O_NOFOLLOW` walk, fd-relative reads/writes/edits, bounded resources and the DSH-shaped version token |
 | `src/app/capabilities.ts` | The Worker capability checks: the paths its in-process file tools may touch, the resources it may read, the inter-agent tools it may not use, its subagent depth, and the tool guard that applies them to the Worker and every descendant |
@@ -431,7 +448,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
-`src/sources/github.ts`, `src/sources/feishu.ts` and `src/sources/telegram.ts` are also the entries of the three Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./feishu-watch` and `./telegram-watch`. The bundle's `cordis.patch.yml` inserts the four plugins, with Feishu and Telegram disabled.
+`src/sources/github.ts`, `src/sources/feishu.ts` and `src/sources/telegram.ts` are also the entries of the three Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./feishu-watch` and `./telegram-watch`; `src/sandbox-shell.ts` is the entry of the container-backed Worker shell plugin exported as `./sandbox-shell`. The bundle's `cordis.patch.yml` inserts the four plugins, with Feishu and Telegram disabled, and defines the Worker, Worker-subagent and router presets.
 
 ## Tests
 
@@ -455,6 +472,19 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/cache.spec.ts` | `TextCache` |
 | `tests/sandbox.spec.ts` | Sandbox lifecycle records: legal transitions, generation fencing and reconciliation decisions |
 | `tests/sandbox-docker.spec.ts` | The Docker backend's pure checks: attestation matrix, mountinfo parsing, probe report and release line |
+| `tests/sandbox-layout.spec.ts` | BROKER_FS layout paths, mount separation and path-segment validation |
+| `tests/sandbox-bundle.spec.ts` | Git bundle header parsing (real bundles, thin prerequisites, tags), grant rules, object/ref/prerequisite caps and malformed inputs |
+| `tests/sandbox-environment.spec.ts` | Sanitized host Git and CLI environments; hostile parent variables do not reach real Git |
+| `tests/sandbox-protocol.spec.ts` | Capability tokens, request/response framing, streaming payloads, malformed frames and limits |
+| `tests/sandbox-gate.spec.ts` | systemd scope argv, limit verification, cgroup classification, termination predicate, gate handshake and a real gate under a real systemd user scope |
+| `tests/sandbox-capacity.spec.ts` | Admission formula, exact boundaries, reservation lifetimes and live `/proc/meminfo` values |
+| `tests/sandbox-records.spec.ts` | Atomic operation records, audit log, quarantine and startup-sweep recovery cases |
+| `tests/sandbox-git.spec.ts` | Real-Git pipeline: mirror fetch, thin-bundle import via alternates, push, lease, object-count refusal, grant refusals, mirror cap and refresh |
+| `tests/sandbox-broker.spec.ts` | Peer identity, CLI allowlists and the broker over real Unix sockets with the real peer-identity helper |
+| `tests/sandbox-config.spec.ts` | Sandbox configuration defaults, validation and `machineOf` integration |
+| `tests/worker-shell.spec.ts` | Container-backed shell executor: argv/env allowlist, stdin, local fallback, kill and timeout behavior |
+| `tests/worker-sandbox.spec.ts` | `WorkerSandboxes`: disabled mode, startup prerequisites, sandbox lifecycle and target resolution |
+| `tests/worker-cli.spec.ts` | In-container `gh`/`lark`/`git` clients: lease parsing, branch derivation, fetch-through-mirror, thin-bundle push, refusals and output handling |
 | `tests/sandbox-docker.integration.spec.ts` | The Docker backend against real Docker (skipped unless `DSH_SANDBOX_DOCKER=1`): start, attest, release, stop, wrong bootstrap digest, restart reconciliation and generation fencing |
 | `tests/bootstrap.spec.ts` | The bootstrap release protocol on the built native executable: one valid line, wrong nonce, EOF, partial line and watchdog (skipped without a C compiler) |
 | `tests/guarded-adapter.spec.ts` | The DSH adapter: cwd-bound resolution, reads/streams/edits, synthesized and explicit write intents, symlink refusal, unsupported methods, aggregate buffered-read budget and the five-field identity check |

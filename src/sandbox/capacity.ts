@@ -110,6 +110,17 @@ export class SandboxCapacity {
       memAvailable: this.probes.memAvailable(), freeBytes: this.probes.freeBytes() })
   }
 
+  /** Checks that live memory/disk still leave the fixed headroom; used just before unlocking a Git scope. */
+  pressureOk(): string | undefined {
+    const memTotal = this.probes.memTotal(), memAvailable = this.probes.memAvailable()
+    const requiredMemory = memoryHeadroom(memTotal) + CAPACITY.memoryReserveBytes
+    if (memAvailable < requiredMemory) return `memory pressure: ${memAvailable} bytes available, need ${requiredMemory}`
+    const free = this.probes.freeBytes()
+    const requiredDisk = CAPACITY.diskHeadroomBytes + CAPACITY.bookkeepingReserveBytes
+    if (free < requiredDisk) return `disk pressure: ${free} bytes free, need ${requiredDisk}`
+    return undefined
+  }
+
   /** Reserves disk for one whole Git operation and checks that one child's memory would fit. */
   reserveOperation(operationId: string): void {
     if (this.operations.has(operationId)) throw new Error(`Operation ${operationId} already holds a reservation`)

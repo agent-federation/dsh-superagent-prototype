@@ -17,6 +17,8 @@
     "./github-watch": "./lib/github-watch.js",
     "./feishu-watch": "./lib/feishu-watch.js",
     "./telegram-watch": "./lib/telegram-watch.js",
+    "./sandbox-shell": "./lib/sandbox-shell.js",
+    "./sandbox-worker-cli": "./lib/sandbox-worker-cli.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },

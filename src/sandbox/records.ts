@@ -157,14 +157,16 @@ export interface AuditEntry {
 export class BrokerAudit {
   readonly path: string
   constructor(directory: string, onError?: (error: unknown) => void) {
+    this.directory = directory
     this.path = join(directory, 'audit.jsonl')
     this.onError = onError ?? (() => undefined)
-    try { ensurePrivateDirectory(directory, OPERATIONS_MODE) } catch (error) { this.onError(error) }
   }
+  private readonly directory: string
   private readonly onError: (error: unknown) => void
 
   append(entry: AuditEntry): void {
     try {
+      ensurePrivateDirectory(this.directory, OPERATIONS_MODE)
       const fd = openSync(this.path, 'a', RECORD_MODE)
       try {
         writeSync(fd, `${JSON.stringify(entry)}\n`)

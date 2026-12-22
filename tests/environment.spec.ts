@@ -120,8 +120,10 @@ it('removes every spelling of a directory from PATH and keeps the other entries'
 
 /** Minimal SubprocessRuntime backed by child_process.spawn with an isolated global git config. */
 const subprocess = (config: string): SubprocessRuntime => ({
-  spawn: ({ argv, cwd }: { argv: readonly string[]; cwd: string }) => {
-    const child = spawn(argv[0]!, argv.slice(1), { cwd, env: gitEnv({ GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1' }) })
+  spawn: ({ argv, cwd, env }: { argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }) => {
+    const merged: NodeJS.ProcessEnv = { ...gitEnv({ GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1' }) }
+    for (const [name, value] of Object.entries(env ?? {})) { if (value === undefined) delete merged[name]; else merged[name] = value }
+    const child = spawn(argv[0]!, argv.slice(1), { cwd, env: merged })
     const output = { stdout: '', stderr: '' }
     child.stdout.on('data', chunk => { output.stdout += String(chunk) })
     child.stderr.on('data', chunk => { output.stderr += String(chunk) })
@@ -152,6 +154,20 @@ describe('ticket directory check', () => {
     await git('init', '-q', 'repo')
     writeFileSync(join(dir, 'repo', '.git', 'config'), '[core\n')
     await expect(check('repo')).rejects.toThrow(/bad config/)
+  })
+  it('does not follow include.path from a Worker-writable repository config', async () => {
+    await git('init', '-q', 'repo')
+    writeFileSync(join(dir, 'outside-config'), '[credential]\n\thelper = evil\n')
+    await git('-C', 'repo', 'config', 'include.path', join(dir, 'outside-config'))
+    // Without --no-includes, git config reads the included file and sees credential.helper.
+    await expect(check('repo')).resolves.toBeUndefined()
+  })
+  it('refuses a repository whose .git is a symbolic link', async () => {
+    await git('init', '-q', 'repo')
+    const { mkdirSync, symlinkSync } = await import('node:fs')
+    mkdirSync(join(dir, 'linked'))
+    symlinkSync(join(dir, 'repo', '.git'), join(dir, 'linked', '.git'))
+    await expect(check('linked')).rejects.toThrow(/\.git/)
   })
   it('reports a failed command\'s exit status', async () => {
     const failing = ['sh', '-c', 'echo nope >&2; exit 3']

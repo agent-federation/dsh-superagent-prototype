@@ -208,6 +208,7 @@ export interface CapabilityClaims {
 
 export type CapabilityErrorCode = 'capability_malformed' | 'capability_signature' | 'capability_expired' | 'capability_mismatch'
 
+/** A refused capability token, with a stable reason class. */
 export class CapabilityError extends Error {
   constructor(readonly code: CapabilityErrorCode, message: string) {
     super(message)

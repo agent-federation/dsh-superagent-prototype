@@ -95,9 +95,24 @@ export function isResolveReviewThreadMutation(query: string): boolean {
   return called.every(name => name === 'resolveReviewThread')
 }
 
+/** Positional arguments of `gh api`, skipping flags and the values of flags that take one. */
+export function ghApiPositionals(args: readonly string[]): string[] {
+  const takesValue = new Set(['-X', '--method', '-H', '--header', '-f', '--field', '-F', '--raw-field', '--input', '--jq', '-q',
+    '-t', '--template', '--preview', '--cache'])
+  const out: string[] = []
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!
+    if (arg === '--') { out.push(...args.slice(index + 1)); break }
+    if (takesValue.has(arg)) { index++; continue }
+    if (arg.startsWith('-')) continue
+    out.push(arg)
+  }
+  return out
+}
+
 function validateGhApi(args: readonly string[], repository: string): void {
-  if (args.length === 0) refused('gh api needs an endpoint')
-  const endpoint = args.find(arg => !arg.startsWith('-'))
+  const positionals = ghApiPositionals(args)
+  const endpoint = positionals[0]
   if (!endpoint) refused('gh api needs an endpoint')
   let method = 'GET'
   for (let index = 0; index < args.length; index++) {

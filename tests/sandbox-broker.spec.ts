@@ -11,6 +11,7 @@ import { validateGhArgv, validateLarkArgv, SandboxCommandError } from '../src/sa
 import { brokerRequest } from '../src/sandbox/client.ts'
 import { issueCapability, type BrokerRequestHeader } from '../src/sandbox/protocol.ts'
 import type { SandboxGit } from '../src/sandbox/git.ts'
+import { runWorkerGh } from '../src/sandbox/worker-cli.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const CONTAINER = 'a'.repeat(64)
@@ -99,6 +100,8 @@ describe('gh and lark argument validation', () => {
       ['run', 'list'],
       ['api', 'users/someone', '--jq', '.id'],
       ['api', `repos/${repo}/pulls/1/comments/2/replies`, '--method', 'POST', '-f', 'body=hello'],
+      ['api', '-X', 'POST', `repos/${repo}/pulls/1/comments/2/replies`, '-f', 'body=hello'],
+      ['api', '-f', 'query=mutation { resolveReviewThread(input: {threadId: "x"}) { thread { id isResolved } } }', 'graphql'],
       ['api', `repos/${repo}/pulls/1`],
       ['api', 'graphql', '-f', 'query=mutation { resolveReviewThread(input: {threadId: "x"}) { thread { id isResolved } } }'],
     ]
@@ -214,6 +217,21 @@ describe.skipIf(!hasCompiler)('broker with the real peer-identity helper', () =>
       const auditLines = readFileSync(join(h.root, 'broker-fs', 'operations', 'audit.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
       expect(auditLines).toHaveLength(1)
       expect(auditLines[0]).toMatchObject({ op: 'gh', result: 'allow', assignmentId: 'assignment-1', ticketId: 'ticket-1', generation: 1, exitCode: 0 })
+    } finally { await h.broker.stop() }
+  })
+
+  it('serves the in-container gh client over the real broker socket', async () => {
+    const h = await harness()
+    try {
+      let stdout = '', stderr = ''
+      const code = await runWorkerGh(['pr', 'view', '1'], {
+        socketPath: h.socketPath, readCapability: () => h.capability, readStdin: () => Buffer.alloc(0),
+        writeStdout: text => { stdout += text }, writeStderr: text => { stderr += text },
+      })
+      expect(code).toBe(0)
+      expect(stdout).toBe('gh-ok')
+      expect(stderr).toBe('')
+      expect(h.calls.gh).toEqual([['pr', 'view', '1', 'stdin=']])
     } finally { await h.broker.stop() }
   })
 

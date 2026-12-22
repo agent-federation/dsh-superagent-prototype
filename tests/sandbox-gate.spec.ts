@@ -203,7 +203,9 @@ describe('scope runner', () => {
       '/proc/4242/limits': limitsLine(268435456, 268435456),
       '/proc/4242/stat': statLine(4242, 'S', '777'),
     }
-    const spawner: GateSpawner = (argv) => {
+    let spawnEnv: Record<string, string> | undefined
+    const spawner: GateSpawner = (argv, options) => {
+      spawnEnv = options.env
       const controlSocket = argv[argv.indexOf('--') + 2]!
       const stdout = new PassThrough(), stderr = new PassThrough()
       const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
@@ -223,8 +225,11 @@ describe('scope runner', () => {
       return { stdout, stderr, done, terminate: () => undefined }
     }
     const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: async () => ({ code: 0, stdout: '', stderr: '' }) })
-    const result = await runner.runGit({ unit: UNIT, gitPath: '/usr/bin/git', gitArgs: ['status'], env: { HOME: '/tmp/h' }, cwd: '/tmp' })
+    const result = await runner.runGit({ unit: UNIT, gitPath: '/usr/bin/git', gitArgs: ['status'], env: { HOME: '/tmp/h', GIT_CONFIG_GLOBAL: '/dev/null' }, cwd: '/tmp' })
     expect(result).toMatchObject({ code: 0, stdout: 'EXEC-OK\n', unit: UNIT, leaderPid: 4242, leaderStarttime: '777', cgroupPath: CGROUP })
+    // The user-bus environment is constructed explicitly instead of inherited from the DSH process.
+    expect(spawnEnv).toMatchObject({ XDG_RUNTIME_DIR: '/run/user/1001', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1001/bus',
+      HOME: '/tmp/h', GIT_CONFIG_GLOBAL: '/dev/null' })
   })
 
   it('refuses before unlocking when a scope limit is not applied, and kills the scope', async () => {
@@ -256,6 +261,43 @@ describe('scope runner', () => {
       .rejects.toMatchObject({ code: 'scope_limits_unverified' })
     expect(calls.some(argv => argv[0] === '/usr/bin/systemctl' && argv.includes('kill'))).toBe(true)
     expect(terminated).toBe(true)
+  })
+
+  it('aborts the scope when the stdout observer asks to stop', async () => {
+    const calls: string[][] = []
+    const files: Record<string, string> = {
+      [`${CGROUP_ROOT}${CGROUP}/memory.max`]: '1073741824\n',
+      [`${CGROUP_ROOT}${CGROUP}/memory.swap.max`]: '0\n',
+      [`${CGROUP_ROOT}${CGROUP}/cpu.max`]: '200000 100000\n',
+      [`${CGROUP_ROOT}${CGROUP}/pids.max`]: '64\n',
+      '/proc/4242/limits': limitsLine(268435456, 268435456),
+      '/proc/4242/stat': statLine(4242, 'S', '777'),
+    }
+    const spawner: GateSpawner = (argv) => {
+      const controlSocket = argv[argv.indexOf('--') + 2]!
+      const stdout = new PassThrough(), stderr = new PassThrough()
+      const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+        setTimeout(() => {
+          const socket = net.connect(controlSocket, () => {
+            socket.write(`READY 4242 ${CGROUP}\n`)
+            socket.on('data', (data) => {
+              if (data.toString().includes('UNLOCK')) {
+                stdout.write('one\ntwo\nthree\n')
+                socket.on('close', () => { stdout.end(); stderr.end(); resolve({ code: null, signal: 'SIGKILL' }) })
+              }
+            })
+          })
+        }, 10)
+      })
+      return { stdout, stderr, done, terminate: () => undefined }
+    }
+    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: async (argv) => { calls.push(argv); return { code: 0, stdout: '', stderr: '' } } })
+    let seen = 0
+    const result = await runner.runGit({ unit: UNIT, gitPath: '/usr/bin/git', gitArgs: ['rev-list', '--objects'],
+      env: {}, cwd: '/tmp', onStdout: chunk => { seen += (chunk.match(/\n/g) ?? []).length; return seen < 2 } })
+    expect(result.stdoutAborted).toBe(true)
+    expect(result.stdoutBytes).toBeGreaterThan(0)
+    expect(calls.some(argv => argv.includes('kill') && argv.includes(UNIT))).toBe(true)
   })
 
   it('refuses before unlocking when pressure appears, and when the scope exits early', async () => {

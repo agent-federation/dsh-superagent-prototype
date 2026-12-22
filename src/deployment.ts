@@ -8,6 +8,7 @@ import { z } from 'zod'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra/environment.ts'
 import { SetupError } from './setup.ts'
+import { resolveSandboxConfig, SandboxConfigSchema, validateSandboxConfig, type SandboxConfig } from './sandbox/config.ts'
 import type { TelegramBot } from './sources/telegram-config.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
@@ -21,6 +22,24 @@ export const Config = s.object({
     .description('Pages of thread context one assessment may read.').volatile(),
   admissionContextTimeoutMs: s.number().min(LIMITS.admissionContextTimeoutMs.min).max(LIMITS.admissionContextTimeoutMs.max).step(1)
     .default(15000).description('Time limit of one context read during an assessment, in milliseconds.').volatile(),
+  sandbox: s.object({
+    enabled: s.boolean().default(false).description('Enable rootless-Docker Worker execution sandboxes (U16-C). Off by default.'),
+    brokerFs: s.string().default('').description('Dedicated fixed-size filesystem holding host-only broker data.'),
+    image: s.string().default('').description('Immutable Worker toolchain image reference pinned by digest.'),
+    bootstrapPath: s.string().default('').description('Absolute path of the host-built static bootstrap binary.'),
+    bootstrapDigest: s.string().default('').description('SHA-256 of the bootstrap binary (64 lowercase hex).'),
+    helperPath: s.string().default('').description('Host-only peer-identity helper binary (default <stateDir>/broker/bin/dsh-peer-helper).'),
+    gatePath: s.string().default('').description('Host-only Git gate binary (default <stateDir>/broker/bin/dsh-git-gate).'),
+    gitPath: s.string().default('/usr/bin/git').description('Absolute path of the host Git binary.'),
+    dockerBinary: s.string().default('/usr/bin/docker').description('Absolute path of the Docker CLI.'),
+    dockerHost: s.string().default('').description('Pinned rootless Docker endpoint (default unix:///run/user/<uid>/docker.sock).'),
+    baseBranch: s.string().default('main').description('Base branch mirrored into each Assignment and never pushed to.'),
+    branchPrefix: s.string().default('agent/').description('Prefix of the Ticket branch name.'),
+    capabilityTtlSeconds: s.number().default(43200).description('Lifetime of a per-Assignment capability token, in seconds.'),
+    releaseTimeoutSeconds: s.number().default(120).description('Seconds the bootstrap waits for the release line.'),
+    brokerFsBytes: s.number().default(1610612736).description('Expected total size of BROKER_FS in bytes.'),
+    releaseDirectory: s.string().default('').description('Host directory holding per-sandbox release FIFOs (default <stateDir>/sandbox/releases).'),
+  }).description('U16-C Worker execution sandbox configuration. Disabled by default.'),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
@@ -28,6 +47,7 @@ export interface Machine {
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
+  sandbox: SandboxConfig
 }
 const MOVED: Record<string, string> = {
   repository: 'on the GitHub Source', branchPrefix: 'in the prepare command of the Execution settings', github: 'on the GitHub Source',
@@ -40,7 +60,10 @@ export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
   const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
-  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
+  const sandbox = resolveSandboxConfig(SandboxConfigSchema.parse(config.sandbox ?? {}), stateDir)
+  const problems = validateSandboxConfig(sandbox)
+  if (problems.length) throw new Error(`dsh-superagent sandbox configuration is invalid: ${problems.join('; ')}`)
+  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, sandbox }
 }
 
 export const GithubAccountsSchema = z.object({

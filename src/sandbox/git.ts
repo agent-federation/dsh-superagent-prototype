@@ -186,7 +186,7 @@ export class SandboxGit {
         cwd: home,
         ...options.onStdout ? { onStdout: options.onStdout } : {},
         ...options.maxStdoutBytes ? { maxStdoutBytes: options.maxStdoutBytes } : {},
-        beforeUnlock: () => undefined,
+        beforeUnlock: () => this.ctx.capacity.pressureOk(),
       })
       gitStarted = true
       this.ctx.onGit?.({ argv: gitArgs, result })
@@ -448,11 +448,15 @@ export class SandboxGit {
       mkdirSync(tempDirectory, { mode: 0o700 })
       ensurePrivateDirectory(join(tempDirectory, 'home'), 0o700)
       const now = new Date().toISOString()
-      this.ctx.records.create({
-        version: 1, opId, kind: 'git.fetch', assignmentId: this.layout.assignmentId, ticketId: this.grant.ticketId,
-        generation: this.grant.generation, instanceId: this.ctx.instanceId, brokerPid: this.ctx.brokerPid,
-        brokerStarttime: this.ctx.brokerStarttime, tempDirectory, state: 'running', createdAt: now, updatedAt: now,
-      })
+      try {
+        this.ctx.records.create({
+          version: 1, opId, kind: 'git.fetch', assignmentId: this.layout.assignmentId, ticketId: this.grant.ticketId,
+          generation: this.grant.generation, instanceId: this.ctx.instanceId, brokerPid: this.ctx.brokerPid,
+          brokerStarttime: this.ctx.brokerStarttime, tempDirectory, state: 'running', createdAt: now, updatedAt: now,
+        })
+      } catch (error) {
+        throw new SandboxGitError('record_unwritable', `Cannot record the Git fetch operation: ${String(error)}`)
+      }
       const granted = fetchRefsOf(this.grant)
       const refs = requestedRefs && requestedRefs.length > 0 ? [...requestedRefs] : granted
       for (const ref of refs) {
