@@ -147,13 +147,12 @@ review, not a silent edit during a run.
   (prerequisite-missing)` until those are set.
 - Rows **AC-36, AC-43, AC-44, AC-45, AC-47, AC-53, AC-54** still have `command: null` and are
   reported `BLOCKED (not-implemented)`; they were not part of the fleet run below.
-- **Fleet-host run `c2-2026-12-22-1`** on the disposable contour (manifest sha256
-  `987eed5729aa667086cf71d71862b25285d03aca45356df8d197e0214cd13df5`): **AC-46, AC-48, AC-49,
-  AC-50, AC-51, AC-52 PASS**, runner exit 0. Evidence (including the host fingerprint and the
-  AC-52 image id/repo digest) is kept on the fleet host outside this repository, under the
-  disposable contour's evidence directory. The harness process ran under Node `v22.22.3`; the
-  dsh-superagent plugin runtime itself requires Node `^24.22.3 || >=26.13.1` and DSH
-  `^0.3.0-rc.4` (`package.json` `engines`).
+- **Fleet-host run `c2-2026-12-22-node26`** on the disposable contour under Node `v26.15.1`
+  (manifest sha256 `987eed5729aa667086cf71d71862b25285d03aca45356df8d197e0214cd13df5`):
+  **AC-46, AC-48, AC-49, AC-50, AC-51, AC-52 PASS** (118/118 predicates), runner exit 0.
+  Evidence is kept on the fleet host at
+  `/home/agent/.dsh-superagent-c2-acceptance/evidence/c2-2026-12-22-node26` (files `0400`, run
+  directory `0500`), including the host fingerprint and the AC-52 image id/repo digest.
 - Provisioned: a separate 1.5 GiB `BROKER_FS` mount owned by uid 1003, mode `0700`; the
   production `BROKER_FS` was not used.
 - U15 image: built and pinned by digest in the rootless Docker store of uid 1003 (the digest is
