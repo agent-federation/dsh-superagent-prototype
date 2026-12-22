@@ -235,6 +235,13 @@ describe('fetch mirror swap crash recovery', () => {
     expect(existsSync(setup.tempDirectory)).toBe(false)
   })
 
+  it('restores the previous mirror from old.git even when the swap marker is absent', async () => {
+    const setup = crashSetup({ old: true, staging: true, swap: false })
+    await sweepOf(setup)
+    expect(readFileSync(join(setup.mirror, 'content'), 'utf8')).toBe('old')
+    expect(existsSync(setup.tempDirectory)).toBe(false)
+  })
+
   it('never promotes a partial staging mirror when the swap never started', async () => {
     const setup = crashSetup({ staging: true, swap: false })
     await sweepOf(setup)

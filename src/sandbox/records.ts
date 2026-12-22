@@ -330,7 +330,11 @@ export async function sweepOperations(context: SweepContext): Promise<SweepResul
 export function restoreFetchMirror(record: Pick<OperationRecord, 'kind' | 'assignmentId' | 'tempDirectory'>, brokerFs: string,
   report: (message: string) => void): void {
   if (record.kind !== 'git.fetch' || !record.tempDirectory) return
-  if (!existsSync(join(record.tempDirectory, 'swap'))) return
+  const hasMarker = existsSync(join(record.tempDirectory, 'swap'))
+  const hasOld = existsSync(join(record.tempDirectory, 'old.git'))
+  // The marker proves a swap started in this implementation; an old.git without a marker also proves
+  // the first rename happened, so the previous mirror can be restored safely.
+  if (!hasMarker && !hasOld) return
   let mirror: string
   try {
     mirror = join(brokerFs, safeSegment(record.assignmentId), 'git', 'origin.git')
@@ -338,7 +342,10 @@ export function restoreFetchMirror(record: Pick<OperationRecord, 'kind' | 'assig
     throw new Error(`invalid Assignment id in the fetch record: ${String(error)}`)
   }
   if (existsSync(mirror)) return
-  for (const [name, label] of [['staging.git', 'refreshed'], ['old.git', 'previous']] as const) {
+  const candidates: readonly (readonly [string, string])[] = hasMarker
+    ? [['staging.git', 'refreshed'], ['old.git', 'previous']]
+    : [['old.git', 'previous']]
+  for (const [name, label] of candidates) {
     const candidate = join(record.tempDirectory, name)
     if (!existsSync(candidate)) continue
     mkdirSync(join(brokerFs, safeSegment(record.assignmentId), 'git'), { recursive: true, mode: 0o700 })
