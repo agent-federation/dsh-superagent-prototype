@@ -19,6 +19,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { WorkerSandboxes } from '../../src/app/worker-sandbox.ts'
 import type { Machine } from '../../src/deployment.ts'
 import { BrokerLayout, type AssignmentLayout } from '../../src/sandbox/layout.ts'
+import { isDigestPinnedImage } from './image-pin.ts'
 import { SandboxBroker, type AssignmentServices } from '../../src/sandbox/broker.ts'
 import { BrokerAudit, OperationRecords, sweepOperations, type OperationRecordsHooks } from '../../src/sandbox/records.ts'
 import { SandboxCapacity, ResourceBudgetError, decideAdmission } from '../../src/sandbox/capacity.ts'
@@ -913,11 +914,6 @@ async function ac51(): Promise<Record<string, unknown>> {
 // ---------------------------------------------------------------------------
 // AC-52 - real container with the real U15 image (prerequisites required)
 // ---------------------------------------------------------------------------
-
-/** True when an image reference is pinned by an immutable sha256 digest (never a mutable tag). */
-export function isDigestPinnedImage(reference: string): boolean {
-  return /^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-f]{64}$/.test(reference)
-}
 
 async function ac52(): Promise<Record<string, unknown>> {
   // Host-side BROKER_FS controls always run; the container checks need rootless Docker, a

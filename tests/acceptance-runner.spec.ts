@@ -8,7 +8,7 @@ import {
   HarnessError, evaluateExpression, evaluatePredicates, makeEvidenceReadOnly, parseArgs, predicateExpression,
   tokenizeExpression, validateRunId, type PredicateResult,
 } from '../scripts/acceptance/run-c2.mjs'
-import { isDigestPinnedImage } from '../scripts/acceptance/c2-cli.ts'
+import { isDigestPinnedImage } from '../scripts/acceptance/image-pin.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const RUNNER = join(ROOT, 'scripts', 'acceptance', 'run-c2.mjs')
