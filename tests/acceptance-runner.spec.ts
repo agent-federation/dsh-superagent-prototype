@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   HarnessError, evaluateExpression, evaluatePredicates, makeEvidenceReadOnly, parseArgs, predicateExpression,
-  tokenizeExpression, type PredicateResult,
+  tokenizeExpression, validateRunId, type PredicateResult,
 } from '../scripts/acceptance/run-c2.mjs'
+import { isDigestPinnedImage } from '../scripts/acceptance/c2-cli.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const RUNNER = join(ROOT, 'scripts', 'acceptance', 'run-c2.mjs')
@@ -114,6 +115,21 @@ describe('C-2 acceptance runner arguments', () => {
     expect(() => parseArgs(['--nope'])).toThrow(HarnessError)
     expect(() => parseArgs(['--only'])).toThrow(HarnessError)
     expect(() => parseArgs(['--manifest', '--only', 'AC-46'])).toThrow(HarnessError)
+  })
+  it('accepts only a single safe path component as the run id', () => {
+    for (const valid of ['run-1', 'c2-2026-12-22-1', 'a.b_c', 'A1']) expect(validateRunId(valid)).toBe(valid)
+    for (const invalid of ['', '.', '..', '../escape', 'a/b', 'a\\b', '-lead', '.hidden', 'x'.repeat(129), 'with space'])
+      expect(() => validateRunId(invalid), JSON.stringify(invalid)).toThrow(HarnessError)
+  })
+})
+
+describe('C-2 acceptance image pin validation', () => {
+  it('accepts only an immutable sha256 digest reference', () => {
+    expect(isDigestPinnedImage(`dsh-superagent-worker@sha256:${'a'.repeat(64)}`)).toBe(true)
+    expect(isDigestPinnedImage(`registry.example:5000/ns/worker@sha256:${'0'.repeat(64)}`)).toBe(true)
+    for (const bad of ['dsh-superagent-worker:latest', 'dsh-superagent-worker', '',
+      `worker@sha512:${'a'.repeat(64)}`, `worker@sha256:${'a'.repeat(63)}`, `worker@sha256:${'A'.repeat(64)}`,
+      `one@two@sha256:${'a'.repeat(64)}`]) expect(isDigestPinnedImage(bad), bad).toBe(false)
   })
 })
 
@@ -258,6 +274,18 @@ describe('C-2 acceptance runner execution', () => {
     const keep = run(path, join(evidence, 'keep'), ['--keep-going'])
     expect(keep.status).toBe(1)
     expect(existsSync(join(evidence, 'keep', 'run-1', 'AC-98.json'))).toBe(true)
+  })
+
+  it('returns 3 for a run id that would escape the evidence root, and creates nothing outside it', () => {
+    const parent = temp('c2-runner-parent-')
+    const evidence = join(parent, 'evidence')
+    const path = manifest([row({ command: `printf '{"outcome":"ok"}'`, predicates: [{ expr: '.outcome == "ok"' }] })])
+    for (const runId of ['../escape', '..', '.', 'a/b']) {
+      const result = spawnSync(process.execPath, [RUNNER, '--manifest', path, '--run-id', runId, '--evidence-dir', evidence], { cwd: ROOT, encoding: 'utf8' })
+      expect(result.status, runId).toBe(3)
+    }
+    expect(existsSync(join(parent, 'escape'))).toBe(false)
+    expect(existsSync(evidence)).toBe(false)
   })
 
   it('returns 3 for an unknown AC id, a missing manifest or an existing run directory', () => {

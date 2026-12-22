@@ -409,22 +409,43 @@
           "expr": ".updateFailure.records == 0"
         },
         {
-          "expr": ".quarantineRenameFailure.kept >= 1"
+          "expr": ".quarantineFailure.degraded == true"
         },
         {
-          "expr": ".quarantineRenameFailure.tempRetained == true"
+          "expr": ".quarantineFailure.ensureRefused == true"
         },
         {
-          "expr": ".quarantineRenameFailure.reportedEnospc == true"
+          "expr": ".quarantineFailure.leftoverRetained == true"
         },
         {
-          "expr": ".recordlessLeftover.quarantined == true"
+          "expr": ".quarantineFailure.brokerSocketAbsent == true"
         },
         {
-          "expr": ".recordlessLeftover.tempRemoved == true"
+          "expr": ".quarantineFailure.dockerNotCalled == true"
         },
         {
-          "expr": ".recordlessLeftover.contentPreserved == true"
+          "expr": ".quarantineFailure.reportsQuarantineFailure == true"
+        },
+        {
+          "expr": ".afterQuarantineSweep.degraded == true"
+        },
+        {
+          "expr": ".afterQuarantineSweep.tempRemoved == true"
+        },
+        {
+          "expr": ".afterQuarantineSweep.quarantinedEntries >= 1"
+        },
+        {
+          "expr": ".afterQuarantineSweep.quarantinedContentPreserved == true"
+        },
+        {
+          "expr": ".afterOperatorReview.degraded == false"
+        },
+        {
+          "expr": ".afterOperatorReview.ensureNotDegraded == true"
+        },
+        {
+          "expr": ".afterOperatorReview.quarantineStillPreserved == true"
         }
       ],
       "cleanup": null,
@@ -495,6 +516,12 @@
       "predicates": [
         {
           "expr": ".outcome == \"ok\""
+        },
+        {
+          "expr": ".imageDigestPinned == true"
+        },
+        {
+          "expr": ".imageId != null"
         },
         {
           "expr": ".hostChecks.missingMountRefused == true"

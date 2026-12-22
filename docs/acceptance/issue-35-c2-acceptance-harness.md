@@ -21,8 +21,9 @@ not listed here stay governed by their existing definitions in #35.
 4. **No production state.** The harness uses the disposable contour in
    `docs/runbooks/c2-disposable-contour.md`; it never writes to the live acceptance store, live
    tickets or the production state directory.
-5. **Raw evidence is immutable.** After a run, the evidence directory is read-only; a rerun creates
-   a new `run-id`.
+5. **Raw evidence is not appended to.** After a run, the evidence directory is marked read-only
+   (`0400` files, `0500` directories) and a rerun creates a new `run-id`. This is a convenience
+   guard, not tamper-proof immutability: the owner can restore write permissions with `chmod`.
 
 ## 2. Layout
 
@@ -133,8 +134,9 @@ review, not a silent edit during a run.
   `tests/acceptance-runner.spec.ts`.
 - Manifest rows **AC-46, AC-48, AC-49, AC-50, AC-51, AC-52** have commands and predicates. They
   execute against the real broker, real Git and real systemd user scopes; AC-52 additionally
-  requires rootless Docker, a provisioned `BROKER_FS` mount and the digest-pinned U15 image, and
-  reports `BLOCKED (prerequisite-missing)` until those are set.
+  requires rootless Docker, a provisioned `BROKER_FS` mount and the digest-pinned U15 image
+  (`<image>@sha256:<64 hex>`; a mutable tag is refused), and reports `BLOCKED
+  (prerequisite-missing)` until those are set.
 - Rows **AC-36, AC-43, AC-44, AC-45, AC-47, AC-53, AC-54** still have `command: null` and are
   reported `BLOCKED (not-implemented)`.
 - No fleet-host acceptance run has been performed yet; every row remains unproven at runtime.

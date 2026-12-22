@@ -15,6 +15,7 @@ export function evaluateExpression(expression: string, observed: Record<string, 
 export function predicateExpression(predicate: string | { expr: string }): string
 export function evaluatePredicates(predicates: (string | { expr: string })[], observed: Record<string, unknown>): PredicateResult[]
 export function parseArgs(argv: string[]): RunOptions
+export function validateRunId(runId: string): string
 export function hostFingerprint(manifest: { specification?: string }, env: NodeJS.ProcessEnv): Record<string, unknown>
 export function buildAcceptanceTools(root: string): { ok: true; cli: string; bin: string } | { ok: false; error: string }
 export function makeEvidenceReadOnly(runDir: string): void

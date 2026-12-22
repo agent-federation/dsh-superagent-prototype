@@ -18,7 +18,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs'
 import { arch, hostname, release, tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url)
@@ -230,6 +230,14 @@ export function parseArgs(argv) {
     else throw new HarnessError(`Unknown argument: ${arg}`)
   }
   return options
+}
+
+/** A run id is one safe path component under the evidence root (no separators, not '.' or '..'). */
+export function validateRunId(runId) {
+  if (typeof runId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId))
+    throw new HarnessError(`Invalid run id ${JSON.stringify(runId)}: use 1-128 characters from [A-Za-z0-9._-], starting with a letter or digit`)
+  if (runId === '.' || runId === '..') throw new HarnessError(`Invalid run id ${JSON.stringify(runId)}`)
+  return runId
 }
 
 const README = `Usage: scripts/acceptance/run-c2.sh [options]
@@ -444,8 +452,14 @@ async function main(argv) {
   }
   if (rows.length === 0) { console.error('No rows selected'); return 3 }
   const evidenceRoot = resolve(options.evidenceDir ?? join(REPO_ROOT, 'docs', 'acceptance', 'evidence'))
-  const runId = options.runId ?? `c2-${new Date().toISOString().replace(/[-:]/g, '').replace(/\\.\\d+Z$/, 'Z')}`
-  const runDir = join(evidenceRoot, runId)
+  const runId = options.runId ?? `c2-${new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}`
+  try { validateRunId(runId) } catch (error) { console.error(error.message); return 3 }
+  const runDir = resolve(evidenceRoot, runId)
+  const insideRoot = relative(evidenceRoot, runDir)
+  if (insideRoot === '' || insideRoot.startsWith('..') || isAbsolute(insideRoot)) {
+    console.error(`The run id ${JSON.stringify(runId)} resolves outside the evidence root ${evidenceRoot}`)
+    return 3
+  }
   if (existsSync(runDir)) { console.error(`Evidence directory already exists (reruns need a new --run-id): ${runDir}`); return 3 }
   mkdirSync(runDir, { recursive: true, mode: 0o700 })
   const startedAt = new Date().toISOString()

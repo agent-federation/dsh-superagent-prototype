@@ -282,6 +282,34 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
   }
 }
 
+/** Minimal deployment/store fakes for a real `WorkerSandboxes` startup sweep (no Ticket is exposed). */
+function createWorkerSandboxes(options: {
+  root: string; brokerFs: string; socketRoot: string; instanceId: string
+  dockerBinary?: string; report?: (message: string) => void
+}): WorkerSandboxes {
+  const stateDirectory = join(options.root, 'state')
+  mkdirSync(stateDirectory, { recursive: true, mode: 0o700 })
+  const dockerBinary = options.dockerBinary ?? join(options.root, 'docker')
+  const config = resolveSandboxConfig(SandboxConfigSchema.parse({
+    enabled: true, brokerFs: options.brokerFs, socketRoot: options.socketRoot,
+    image: `worker@sha256:${'a'.repeat(64)}`,
+    bootstrapPath: join(options.root, 'bootstrap'), bootstrapDigest: 'b'.repeat(64),
+    helperPath: join(options.root, 'helper'), gatePath: join(options.root, 'gate'),
+    gitPath: join(options.root, 'git'), dockerBinary,
+  }), stateDirectory)
+  for (const path of [config.bootstrapPath, config.helperPath, config.gatePath, config.gitPath, config.dockerBinary]) writeFileSync(path, 'x')
+  const machine = {
+    stateDir: stateDirectory, sandbox: config,
+    promptMaxChars: { get: () => 100000 }, admissionContextMaxPages: { get: () => 10 }, admissionContextTimeoutMs: { get: () => 15000 },
+  } as unknown as Machine
+  const store = { get: () => undefined, set: () => undefined, delete: () => undefined, keys: () => [], atomic: <T,>(operation: () => T): T => operation() }
+  return new WorkerSandboxes(new Context(), {
+    machine, store: store as never, environment: () => [], deployment: () => ({} as never),
+    verifyBrokerFs: () => undefined, systemdAvailable: () => true, instanceId: options.instanceId,
+    report: options.report ?? (() => undefined),
+  })
+}
+
 // ---------------------------------------------------------------------------
 // AC-46 - peak temp-dir bytes, full thin-bundle pipeline, over-limit pack, leader/child scope
 // ---------------------------------------------------------------------------
@@ -448,31 +476,9 @@ async function ac46(): Promise<Record<string, unknown>> {
       gatePid: childResult.leaderPid, gateStarttime: childResult.leaderStarttime, cgroupPath: childResult.cgroupPath,
       tempDirectory: restartTemp, state: 'running', createdAt: now, updatedAt: now,
     })
-    const restartOptions = (instanceId: string) => {
-      const stateDirectory = join(root, 'restart-harness', 'state')
-      mkdirSync(stateDirectory, { recursive: true })
-      const config = resolveSandboxConfig(SandboxConfigSchema.parse({
-        enabled: true, brokerFs: restartBrokerFs, socketRoot: restartSocketRoot,
-        image: `worker@sha256:${'a'.repeat(64)}`,
-        bootstrapPath: join(root, 'restart-harness', 'bootstrap'), bootstrapDigest: 'b'.repeat(64),
-        helperPath: join(root, 'restart-harness', 'helper'), gatePath: join(root, 'restart-harness', 'gate'),
-        gitPath: join(root, 'restart-harness', 'git'), dockerBinary: join(root, 'restart-harness', 'docker'),
-      }), stateDirectory)
-      for (const path of [config.bootstrapPath, config.helperPath, config.gatePath, config.gitPath, config.dockerBinary]) writeFileSync(path, 'x')
-      return resolveSandboxConfig(config, stateDirectory)
-    }
-    const createService = (instanceId: string) => {
-      const config = restartOptions(instanceId)
-      const machine = {
-        stateDir: join(root, 'restart-harness', 'state'), sandbox: config,
-        promptMaxChars: { get: () => 100000 }, admissionContextMaxPages: { get: () => 10 }, admissionContextTimeoutMs: { get: () => 15000 },
-      } as unknown as Machine
-      const store = { get: () => undefined, set: () => undefined, delete: () => undefined, keys: () => [], atomic: <T,>(operation: () => T): T => operation() }
-      return new WorkerSandboxes(new Context(), {
-        machine, store: store as never, environment: () => [], deployment: () => ({} as never),
-        verifyBrokerFs: () => undefined, systemdAvailable: () => true, instanceId, report: () => undefined,
-      })
-    }
+    const createService = (instanceId: string) => createWorkerSandboxes({
+      root: join(root, 'restart-harness'), brokerFs: restartBrokerFs, socketRoot: restartSocketRoot, instanceId,
+    })
     const restarted = createService('restarted-while-alive')
     let restartWhileAlive: Record<string, unknown>
     let afterChildEnds: Record<string, unknown>
@@ -780,44 +786,72 @@ async function ac50(): Promise<Record<string, unknown>> {
       await h2.close()
     }
 
-    // 3. Quarantine failure: temp data is retained, not deleted.
+    // 3. Quarantine failure: the leftover is retained, the real WorkerSandboxes startup sweep blocks
+    // admission (degraded) and refuses a new sandbox/Git start without calling Docker or starting a
+    // broker. Removing the obstacle lets the next startup sweep quarantine the leftover with its
+    // content preserved; a further restart after operator review unblocks.
     const brokerFs3 = join(root, 'broker-fs-3')
     mkdirSync(brokerFs3, { recursive: true, mode: 0o700 })
-    const records3 = new OperationRecords(join(brokerFs3, 'operations'))
     const orphan = join(brokerFs3, 'assignment-1', 'work', 'tmp', 'leftover')
     mkdirSync(orphan, { recursive: true, mode: 0o700 })
     writeFileSync(join(orphan, 'data.txt'), 'kept-data')
-    const reports: string[] = []
-    const quarantineFailed = await sweepOperations({
-      records: records3, brokerFs: brokerFs3, quarantineRoot: join(brokerFs3, 'quarantine'), instanceId: 'current',
-      brokerPid: process.pid, brokerStarttime: '12345',
-      quarantine: () => ({ ok: false, error: 'ENOSPC: no space left on device' }),
-      confirmTermination: async () => ({ state: 'terminated' }), killUnit: async () => undefined, report: message => { reports.push(message) },
-    })
-    const quarantineRenameFailure = {
-      kept: quarantineFailed.kept.length,
-      quarantined: quarantineFailed.quarantined.length,
-      tempRetained: existsSync(join(orphan, 'data.txt')),
-      reportedEnospc: reports.some(message => message.includes('ENOSPC')),
-    }
-
-    // 4. Restart sweep with a recordless leftover: quarantined, content preserved.
     const quarantineRoot = join(brokerFs3, 'quarantine')
-    const recovered = await sweepOperations({
-      records: records3, brokerFs: brokerFs3, quarantineRoot, instanceId: 'current',
-      brokerPid: process.pid, brokerStarttime: '12345',
-      confirmTermination: async () => ({ state: 'terminated' }), killUnit: async () => undefined, report: () => undefined,
-    })
+    // A regular file where the quarantine directory must be makes the quarantine rename fail.
+    writeFileSync(quarantineRoot, 'blocks quarantine creation')
+    const serviceRoot = join(root, 'sandbox-service')
+    const socketRoot = join(serviceRoot, 'run')
+    const dockerMarker = join(serviceRoot, 'docker-called')
+    const dockerScript = join(serviceRoot, 'docker-fake')
+    mkdirSync(serviceRoot, { recursive: true, mode: 0o700 })
+    writeFileSync(dockerScript, `#!/bin/sh\ntouch ${JSON.stringify(dockerMarker)}\nexit 1\n`, { mode: 0o755 })
+    const reports: string[] = []
+    const degradedService = createWorkerSandboxes({ root: serviceRoot, brokerFs: brokerFs3, socketRoot,
+      instanceId: 'ac50-degraded', dockerBinary: dockerScript, report: message => { reports.push(message) } })
+    await degradedService.start()
+    let ensureError: string | undefined
+    try {
+      await degradedService.ensure({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 })
+    } catch (error) { ensureError = error instanceof Error ? error.message : String(error) }
+    const quarantineFailure = {
+      degraded: degradedService.degradedReason !== undefined,
+      degradedReason: degradedService.degradedReason ?? null,
+      ensureRefused: ensureError !== undefined && /degraded/i.test(ensureError),
+      leftoverRetained: existsSync(join(orphan, 'data.txt')),
+      brokerSocketAbsent: !existsSync(join(socketRoot, 'assignment-1', 'socket', 'broker.sock')),
+      dockerNotCalled: !existsSync(dockerMarker),
+      reportsQuarantineFailure: reports.some(message => /could not be quarantined/i.test(message)),
+    }
+    // The operator removes the obstacle; the next startup sweep quarantines the leftover.
+    rmSync(quarantineRoot, { force: true })
+    const quarantiningService = createWorkerSandboxes({ root: serviceRoot, brokerFs: brokerFs3, socketRoot,
+      instanceId: 'ac50-quarantined', dockerBinary: dockerScript })
+    await quarantiningService.start()
     const quarantinedDirectories = existsSync(quarantineRoot) ? readdirSync(quarantineRoot) : []
     const preserved = quarantinedDirectories.some(name => existsSync(join(quarantineRoot, name, 'data.txt'))
       && readFileSync(join(quarantineRoot, name, 'data.txt'), 'utf8') === 'kept-data')
-    const recordlessLeftover = {
-      quarantined: recovered.quarantined.length > 0,
+    const afterQuarantineSweep = {
+      // Anything quarantined at startup keeps admission blocked until a later clean start.
+      degraded: quarantiningService.degradedReason !== undefined,
       tempRemoved: !existsSync(orphan),
-      contentPreserved: preserved,
+      quarantinedEntries: quarantinedDirectories.length,
+      quarantinedContentPreserved: preserved,
+    }
+    // A further restart after the operator has seen the quarantined data has a clean sweep.
+    const cleanService = createWorkerSandboxes({ root: serviceRoot, brokerFs: brokerFs3, socketRoot,
+      instanceId: 'ac50-clean', dockerBinary: dockerScript })
+    await cleanService.start()
+    let cleanEnsureError: string | undefined
+    try {
+      await cleanService.ensure({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 })
+    } catch (error) { cleanEnsureError = error instanceof Error ? error.message : String(error) }
+    const afterOperatorReview = {
+      degraded: cleanService.degradedReason !== undefined,
+      // Without a Ticket in the fake store, ensure reaches the Ticket check (not the degraded refusal).
+      ensureNotDegraded: cleanEnsureError !== undefined && !/degraded/i.test(cleanEnsureError),
+      quarantineStillPreserved: existsSync(quarantineRoot) && readdirSync(quarantineRoot).length >= 1,
     }
 
-    return { outcome: 'ok', createFailure, updateFailure, quarantineRenameFailure, recordlessLeftover }
+    return { outcome: 'ok', createFailure, updateFailure, quarantineFailure, afterQuarantineSweep, afterOperatorReview }
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -880,6 +914,11 @@ async function ac51(): Promise<Record<string, unknown>> {
 // AC-52 - real container with the real U15 image (prerequisites required)
 // ---------------------------------------------------------------------------
 
+/** True when an image reference is pinned by an immutable sha256 digest (never a mutable tag). */
+export function isDigestPinnedImage(reference: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-f]{64}$/.test(reference)
+}
+
 async function ac52(): Promise<Record<string, unknown>> {
   // Host-side BROKER_FS controls always run; the container checks need rootless Docker, a
   // provisioned BROKER_FS mount and the digest-pinned U15 image.
@@ -933,6 +972,13 @@ async function ac52(): Promise<Record<string, unknown>> {
 
     const brokerFs = process.env.DSH_C2_BROKER_FS ?? ''
     const image = process.env.DSH_C2_U15_IMAGE ?? ''
+    const imageDigestPinned = image !== '' && isDigestPinnedImage(image)
+    if (image !== '' && !imageDigestPinned) {
+      return {
+        outcome: 'error', error: `DSH_C2_U15_IMAGE must be pinned by an immutable digest (<image>@sha256:<64 hex>), got ${JSON.stringify(image)}`,
+        imageDigestPinned: false, imageId: null, repoDigests: [], hostChecks,
+      }
+    }
     const dockerHost = process.env.DSH_C2_DOCKER_HOST ?? process.env.DOCKER_HOST ?? `unix:///run/user/${uid}/docker.sock`
     const dockerBinary = process.env.DSH_C2_DOCKER_BINARY ?? '/usr/bin/docker'
     const docker = (args: string[]) => spawnSync(dockerBinary, ['--host', dockerHost, ...args], { encoding: 'utf8', timeout: 120_000 })
@@ -942,7 +988,24 @@ async function ac52(): Promise<Record<string, unknown>> {
     if (brokerFs === '' || !existsSync(brokerFs)) missing.push('DSH_C2_BROKER_FS set to a provisioned BROKER_FS mount')
     if (image === '') missing.push('DSH_C2_U15_IMAGE set to the digest-pinned U15 image')
     if (!rootlessDockerAvailable) missing.push(`rootless Docker reachable at ${dockerHost}`)
-    if (missing.length > 0) return { outcome: 'prerequisite-missing', missing: missing.join('; '), hostChecks }
+    if (missing.length > 0) return { outcome: 'prerequisite-missing', missing: missing.join('; '), hostChecks, imageDigestPinned }
+
+    // The pinned reference must resolve to a local image before anything runs; record its image
+    // id and repository digests as part of the evidence.
+    const imageInspect = docker(['image', 'inspect', image, '--format', '{{.Id}}'])
+    const imageId = imageInspect.status === 0 ? imageInspect.stdout.trim() : ''
+    if (imageId === '') {
+      return {
+        outcome: 'error', error: `Cannot resolve the pinned U15 image ${image}: ${imageInspect.stderr.trim() || 'docker image inspect failed'}`,
+        imageDigestPinned, imageId: null, repoDigests: [], hostChecks,
+      }
+    }
+    const repoDigestsInspect = docker(['image', 'inspect', image, '--format', '{{json .RepoDigests}}'])
+    let repoDigests: string[] = []
+    try {
+      const parsed = JSON.parse(repoDigestsInspect.stdout)
+      if (Array.isArray(parsed)) repoDigests = parsed.filter((item): item is string => typeof item === 'string')
+    } catch { /* reported as empty */ }
 
     // Real BROKER_FS: separate mount, uid/mode/statfs, and a sentinel visible in a container with
     // a read-only bind while absent from the underlying parent filesystem.
@@ -989,6 +1052,7 @@ async function ac52(): Promise<Record<string, unknown>> {
     const hostOk = hostChecks.missingMountRefused && hostChecks.sameDeviceRefused && hostChecks.wrongModeRefused
     return {
       outcome: hostOk && containerOk ? 'ok' : 'error',
+      imageDigestPinned, imageId, repoDigests,
       hostChecks,
       containerChecks,
       // Wrong-owner and mount-not-visible-to-dockerd cases need a root-owned mount and rootlesskit

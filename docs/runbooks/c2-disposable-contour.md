@@ -78,10 +78,15 @@ scripts/acceptance/run-c2.sh --run-id c2-$(date -u +%F)-1 --evidence-dir /home/a
   harness error.
 - AC-52 uses `DSH_C2_BROKER_FS`, `DSH_C2_U15_IMAGE` and `DSH_C2_DOCKER_HOST`; without them (or
   without rootless Docker) it reports `BLOCKED (prerequisite-missing)` and performs only the
-  host-side `BROKER_FS` controls.
+  host-side `BROKER_FS` controls. `DSH_C2_U15_IMAGE` must be digest-pinned
+  (`<image>@sha256:<64 hex>`); a mutable tag is refused with a row FAIL, and the resolved image id
+  and repository digests are recorded in `AC-52.json`.
 - Evidence is written under `<evidence-dir>/<run-id>/` (`<AC>.stdout.log`,
   `<AC>.stderr.log`, `<AC>.json`, `summary.json`) with mode `0600`, and the run directory is made
-  read-only (`0400`/`0500`) after completion. A rerun needs a new `--run-id`.
+  read-only (`0400`/`0500`) after completion. This is a convenience guard, not tamper-proof
+  immutability (the owner can `chmod` it back). `--run-id` must be one safe path component
+  (`[A-Za-z0-9._-]`, not `.`/`..`) and the resolved path must stay inside `<evidence-dir>`. A rerun
+  needs a new `--run-id`.
 - Rows AC-36, AC-43, AC-44, AC-45, AC-47, AC-53 and AC-54 are still `BLOCKED (not-implemented)`.
 - Do not run the acceptance on the production instance: use the separate state directory,
   the separate `BROKER_FS` and the ports from section 2.1.
