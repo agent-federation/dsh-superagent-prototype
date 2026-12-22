@@ -509,20 +509,18 @@ function statLine(pid: number, state: string, starttime: string): string {
 }
 
 async function ac53(): Promise<Record<string, unknown>> {
+  const missing = systemdPrerequisites()
+  if (missing) return prerequisiteMissing(missing)
   const root = mkdtempSync(join(tmpdir(), 'dsh-c2-ac53-'))
   let childPid: number | undefined
   try {
     // A real process that ignores SIGTERM: the leader is still running, so the verdict must refuse.
-    const child = spawn('/bin/sh', ['-c', 'trap "" TERM; sleep 30'], { stdio: 'ignore' })
+    const child = spawn('/bin/sh', ['-c', 'trap "" TERM; sleep 30'], { stdio: 'ignore', detached: true })
     childPid = child.pid
     if (childPid === undefined) throw new Error('failed to start the SIGTERM-ignoring process')
     await sleep(150)
     const live = readProcessState(childPid, path => readFileSync(path, 'utf8'))
     if (live === 'gone' || live === 'unreadable') throw new Error(`cannot read the test process: ${live}`)
-    const capacity = new SandboxCapacity({
-      memTotal: () => 8 * GiB, memAvailable: () => 6 * GiB, freeBytes: () => 10 * GiB, mirrorFuture: () => 0,
-    })
-    capacity.reserveOperation('op-53')
     const absent = cgroupReader({})
     const inactive = async () => ({ code: 0, stdout: 'LoadState=loaded\nActiveState=inactive\n', stderr: '' })
     const startedAt = Date.now()
@@ -537,7 +535,6 @@ async function ac53(): Promise<Record<string, unknown>> {
     })
     const sigtermRefused = runningVerdict.state === 'running' && stillRunning
     const boundedMs = Date.now() - startedAt
-    const reservationWhileRunning = capacity.activeOperations === 1
     process.kill(childPid, 'SIGKILL')
     await sleep(250)
     const afterKill = await confirmScopeTerminated({
@@ -545,15 +542,7 @@ async function ac53(): Promise<Record<string, unknown>> {
       cgroupPath: '/user.slice/user-1003.slice/user@1003.service/dsh-git-ac53-1-op.scope',
       readFile: path => readFileSync(path, 'utf8'), readdir: absent.readdir, systemctl: inactive,
     })
-    const releasedOnlyAfterTermination = afterKill.state === 'terminated'
-    if (releasedOnlyAfterTermination) capacity.releaseOperation('op-53')
-    childPid = undefined
-
     // A failed kill / unreadable unit is ambiguous, not success; the reservation stays charged.
-    const failedKillCapacity = new SandboxCapacity({
-      memTotal: () => 8 * GiB, memAvailable: () => 6 * GiB, freeBytes: () => 10 * GiB, mirrorFuture: () => 0,
-    })
-    failedKillCapacity.reserveOperation('op-failed-kill')
     const failedKillVerdict = await confirmScopeTerminated({
       unit: 'dsh-git-ac53-2-op.scope', leaderPid: 999_999, leaderStarttime: '1',
       cgroupPath: '/user.slice/user-1003.slice/user@1003.service/dsh-git-ac53-2-op.scope',
@@ -561,8 +550,35 @@ async function ac53(): Promise<Record<string, unknown>> {
       systemctl: async () => ({ code: 1, stdout: '', stderr: 'bus failed' }),
     })
     const failedKillNotSuccess = failedKillVerdict.state === 'ambiguous'
-    const failedKillReservationHeld = failedKillCapacity.activeOperations === 1
-    failedKillCapacity.releaseOperation('op-failed-kill')
+
+    // Production reservation path: a running termination verdict keeps the disk reservation;
+    // a confirmed verdict releases it after cleanup.
+    const fixture = createFixture(join(root, 'fixture'), { files: 1 })
+    const heldHarness = await createHarness({
+      root: join(root, 'held'), remoteUrl: fixture.remote,
+      terminationVerdict: { state: 'running', detail: 'acceptance scope still holds the leader' },
+      terminationDelayMs: 1,
+    })
+    let heldCode: string | null = null
+    let productionReservationHeld = false
+    try {
+      const held = await heldHarness.request({ op: 'git.fetch' })
+      heldCode = held.error?.code ?? null
+      productionReservationHeld = heldCode === 'scope_not_terminated' && heldHarness.capacity.activeOperations === 1
+    } finally {
+      await heldHarness.close()
+    }
+    const releasedHarness = await createHarness({
+      root: join(root, 'released'), remoteUrl: fixture.remote,
+      terminationVerdict: { state: 'terminated' }, terminationDelayMs: 1,
+    })
+    let productionReleasedAfterTermination = false
+    try {
+      const released = await releasedHarness.request({ op: 'git.fetch' })
+      productionReleasedAfterTermination = released.ok && releasedHarness.capacity.activeOperations === 0
+    } finally {
+      await releasedHarness.close()
+    }
 
     // A streamed partial result is not a success: the scope aborts and flags stdoutAborted.
     const unit = 'dsh-git-ac53-3-op.scope'
@@ -604,16 +620,12 @@ async function ac53(): Promise<Record<string, unknown>> {
         ? ({ code: 0, stdout: 'RuntimeMaxUSec=120000000\n', stderr: '' })
         : ({ code: 0, stdout: '', stderr: '' }),
     })
-    let partialStdoutAborted = false
-    try {
-      const result = await runner.runGit({
-        unit, gitPath: '/bin/sh', gitArgs: ['-c', 'echo PARTIAL'], env: {}, cwd: root,
-        onStdout: () => false,
-      })
-      partialStdoutAborted = result.stdoutAborted
-    } catch (error) {
-      partialStdoutAborted = true
-    }
+    const partialResult = await runner.runGit({
+      unit, gitPath: '/bin/sh', gitArgs: ['-c', 'echo PARTIAL'], env: {}, cwd: root,
+      onStdout: () => false,
+    })
+    const partialStdoutAborted = partialResult.stdoutAborted
+    const partialStdoutCode = partialResult.code
 
     return {
       outcome: 'ok',
@@ -621,15 +633,16 @@ async function ac53(): Promise<Record<string, unknown>> {
       stillRunningAfterSigterm: stillRunning,
       boundedMs,
       terminatedWithinBound: boundedMs < 5_000,
-      reservationWhileRunning,
-      releasedOnlyAfterTermination,
       failedKillNotSuccess,
-      failedKillReservationHeld,
+      heldCode,
+      productionReservationHeld,
+      productionReleasedAfterTermination,
       partialStdoutAborted,
-      partialStdoutIsNotSuccess: partialStdoutAborted,
+      partialStdoutCode,
+      partialStdoutNotSuccess: partialStdoutAborted && partialStdoutCode === 0,
     }
   } finally {
-    if (childPid !== undefined) { try { process.kill(childPid, 'SIGKILL') } catch { /* gone */ } }
+    if (childPid !== undefined) { try { process.kill(-childPid, 'SIGKILL') } catch { /* gone */ } }
     rmSync(root, { recursive: true, force: true })
   }
 }
@@ -678,6 +691,18 @@ async function ac54(): Promise<Record<string, unknown>> {
       files: { [`${cgroupRoot}${cgroupPath}/cgroup.procs`]: '4242\n' },
     })
     const enotdir = await verdict({ notDirectory: [`${cgroupRoot}${cgroupPath}`] })
+    const descendant = await verdict({
+      dirs: {
+        [`${cgroupRoot}${cgroupPath}`]: ['cgroup.procs', 'cgroup.threads', 'child.scope'],
+        [`${cgroupRoot}${cgroupPath}/child.scope`]: ['cgroup.procs', 'cgroup.threads'],
+      },
+      files: {
+        [`${cgroupRoot}${cgroupPath}/cgroup.procs`]: '',
+        [`${cgroupRoot}${cgroupPath}/cgroup.threads`]: '',
+        [`${cgroupRoot}${cgroupPath}/child.scope/cgroup.procs`]: '4242\n',
+        [`${cgroupRoot}${cgroupPath}/child.scope/cgroup.threads`]: '',
+      },
+    })
 
     const records = new OperationRecords(join(brokerFs, 'operations'))
     const tempRoot = join(brokerFs, 'assignment-1', 'work', 'tmp')
@@ -706,8 +731,6 @@ async function ac54(): Promise<Record<string, unknown>> {
     const cleanRemoved = cleaned.removed.includes('op-clean') && !existsSync(cleanTemp)
     const keptQuarantined = kept.kept.includes('op-kept') && existsSync(keptTemp)
       && records.get('op-kept')?.state === 'quarantined'
-    const startupSameRule = keptQuarantined
-
     return {
       outcome: 'ok',
       vanishedClean: clean.state === 'terminated',
@@ -715,9 +738,9 @@ async function ac54(): Promise<Record<string, unknown>> {
       unreadableExisting: unreadable.state === 'ambiguous',
       nonEmptyDescendant: nonEmpty.state === 'running',
       enotdirTreatedAbsent: enotdir.state === 'terminated',
+      descendantNonEmpty: descendant.state === 'running',
       normalCleanupRemoved: cleanRemoved,
       normalCleanupQuarantined: keptQuarantined,
-      startupSameRule,
     }
   } finally {
     rmSync(root, { recursive: true, force: true })

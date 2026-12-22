@@ -1,7 +1,7 @@
 {
   "manifestVersion": "c2-ac/1",
   "specification": "U16-C implementation specification revision 13 (agent-federation/dsh-superagent-prototype#35)",
-  "status": "implemented for AC-45..AC-52; AC-36, AC-44, AC-53, AC-54 are still not implemented (BLOCKED)",
+  "status": "implemented for AC-43, AC-45..AC-54; AC-36 and AC-44 are still not implemented (BLOCKED)",
   "prerequisites": [
     "real rootless Docker under uid 1003",
     "persistent BROKER_FS mount at <stateDir>/broker-fs, 0700 uid 1003",
@@ -857,12 +857,12 @@
         { "expr": ".sigtermRefused == true" },
         { "expr": ".stillRunningAfterSigterm == true" },
         { "expr": ".terminatedWithinBound == true" },
-        { "expr": ".reservationWhileRunning == true" },
-        { "expr": ".releasedOnlyAfterTermination == true" },
+        { "expr": ".heldCode == \"scope_not_terminated\"" },
+        { "expr": ".productionReservationHeld == true" },
+        { "expr": ".productionReleasedAfterTermination == true" },
         { "expr": ".failedKillNotSuccess == true" },
-        { "expr": ".failedKillReservationHeld == true" },
         { "expr": ".partialStdoutAborted == true" },
-        { "expr": ".partialStdoutIsNotSuccess == true" }
+        { "expr": ".partialStdoutNotSuccess == true" }
       ],
       "cleanup": null,
       "negativeControls": [
@@ -889,9 +889,9 @@
         { "expr": ".unreadableExisting == true" },
         { "expr": ".nonEmptyDescendant == true" },
         { "expr": ".enotdirTreatedAbsent == true" },
+        { "expr": ".descendantNonEmpty == true" },
         { "expr": ".normalCleanupRemoved == true" },
-        { "expr": ".normalCleanupQuarantined == true" },
-        { "expr": ".startupSameRule == true" }
+        { "expr": ".normalCleanupQuarantined == true" }
       ],
       "cleanup": null,
       "negativeControls": [
