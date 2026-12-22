@@ -863,6 +863,7 @@ async function ac36(): Promise<Record<string, unknown>> {
   const docker = (args: string[], input?: string): Promise<{ status: number | null; stdout: string; stderr: string }> =>
     new Promise(resolve => {
       const child = spawn(dockerBinary, ['--host', dockerHost, ...args], { stdio: ['pipe', 'pipe', 'pipe'] })
+      child.stdin.on('error', () => { /* the command may exit before reading its input */ })
       let stdout = '', stderr = ''
       child.stdout.setEncoding('utf8')
       child.stderr.setEncoding('utf8')
