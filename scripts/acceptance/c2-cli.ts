@@ -791,8 +791,12 @@ async function ac44(): Promise<Record<string, unknown>> {
     const write = docker(['exec', '-i', containerId, '/usr/local/bin/dsh-write-capability'], token)
     const secondWrite = docker(['exec', '-i', containerId, '/usr/local/bin/dsh-write-capability'], token)
     const inspect = docker(['inspect', containerId])
-    let inspected: { Config?: { Env?: string[]; Cmd?: string[] }; Mounts?: { Type?: string; Destination?: string; RW?: boolean }[] } = {}
-    try { inspected = JSON.parse(inspect.stdout) as typeof inspected } catch { /* reported below */ }
+    type Inspected = { Config?: { Env?: string[]; Cmd?: string[] }; Mounts?: { Type?: string; Destination?: string; RW?: boolean }[] }
+    let inspected: Inspected = {}
+    try {
+      const parsed = JSON.parse(inspect.stdout) as Inspected | Inspected[]
+      inspected = Array.isArray(parsed) ? (parsed[0] ?? {}) : parsed
+    } catch { /* reported below */ }
     const bindMounts = (inspected.Mounts ?? []).filter(mount => mount.Type === 'bind')
     const logs = docker(['logs', containerId])
     const probe = docker(['exec', containerId, 'sh', '-lc',
