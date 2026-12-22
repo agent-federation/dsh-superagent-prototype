@@ -13,12 +13,28 @@
 FROM node:26.15.1-bookworm-slim
 
 ARG PNPM_VERSION=11.7.0
+ARG PNPM_STORE_DIR=/opt/pnpm-store
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && npm install -g --ignore-scripts "pnpm@${PNPM_VERSION}" \
  && npm cache clean --force
+
+# Pre-populated pnpm store so Worker shell commands can run `pnpm install --offline` inside the
+# --network none container. The store is warmed from this repository's lockfile; to warm another
+# target project, copy its package.json/pnpm-lock.yaml into /opt/pnpm-warm as well and rerun the
+# same install step during the image build.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml /opt/pnpm-warm/
+RUN pnpm --dir /opt/pnpm-warm install --frozen-lockfile --ignore-scripts --store-dir "${PNPM_STORE_DIR}" \
+ && rm -rf /opt/pnpm-warm
+
+# Worker shell commands use the warm store and never attempt network access. The lockfile comes
+# from the Worker's own checkout inside the sandbox, so the registry metadata re-check of pnpm's
+# supply-chain verification is skipped: with --network none it would only retry DNS failures.
+ENV pnpm_config_store_dir="${PNPM_STORE_DIR}" \
+    pnpm_config_offline=true \
+    pnpm_config_trust_lockfile=true
 
 WORKDIR /opt/dsh-broker
 
