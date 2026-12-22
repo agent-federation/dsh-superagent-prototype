@@ -749,6 +749,104 @@ async function ac54(): Promise<Record<string, unknown>> {
 }
 
 // ---------------------------------------------------------------------------
+// AC-44 - real U15 container: broker/mirror mounts, capability, read-only /run
+// ---------------------------------------------------------------------------
+
+async function ac44(): Promise<Record<string, unknown>> {
+  const image = process.env.DSH_C2_U15_IMAGE ?? ''
+  if (image === '') return prerequisiteMissing('DSH_C2_U15_IMAGE set to the digest-pinned U15 image')
+  if (!isDigestPinnedImage(image)) return { outcome: 'error', error: `DSH_C2_U15_IMAGE is not digest-pinned: ${image}` }
+  const dockerHost = process.env.DSH_C2_DOCKER_HOST ?? process.env.DOCKER_HOST ?? `unix:///run/user/${uid}/docker.sock`
+  const dockerBinary = process.env.DSH_C2_DOCKER_BINARY ?? '/usr/bin/docker'
+  const docker = (args: string[], input?: string) =>
+    spawnSync(dockerBinary, ['--host', dockerHost, ...args], { encoding: 'utf8', timeout: 120_000, ...(input === undefined ? {} : { input }) })
+  if (docker(['version', '--format', '{{.Server.Version}}']).status !== 0)
+    return prerequisiteMissing(`rootless Docker reachable at ${dockerHost}`)
+  const resolved = docker(['image', 'inspect', image, '--format', '{{.Id}}'])
+  if (resolved.status !== 0 || resolved.stdout.trim() === '')
+    return { outcome: 'error', error: `Cannot resolve the pinned U15 image ${image}: ${resolved.stderr.trim()}` }
+
+  const root = mkdtempSync(join(tmpdir(), 'dsh-c2-ac44-'))
+  const socketDirectory = join(root, 'socket')
+  const gitDirectory = join(root, 'git')
+  const mirror = join(gitDirectory, 'origin.git')
+  mkdirSync(socketDirectory, { recursive: true, mode: 0o700 })
+  mkdirSync(mirror, { recursive: true, mode: 0o700 })
+  writeFileSync(join(socketDirectory, 'broker.sock'), '', { mode: 0o600 })
+  writeFileSync(join(mirror, 'HEAD'), 'ref: refs/heads/main\n', { mode: 0o600 })
+  const token = randomBytes(32).toString('hex')
+  const name = `dsh-c2-ac44-${process.pid}-${randomBytes(4).toString('hex')}`
+  let containerId: string | undefined
+  try {
+    const run = docker(['run', '--detach', '--name', name, '--network', 'none', '--user', '0:0',
+      '--read-only', '--tmpfs', '/tmp',
+      '--mount', `type=bind,source=${socketDirectory},target=/run/dsh-broker,readonly`,
+      '--mount', `type=bind,source=${gitDirectory},target=/run/dsh-git,readonly`,
+      '--entrypoint', '/bin/sh', image, '-c', 'sleep 300'])
+    if (run.status !== 0) {
+      return { outcome: 'error', error: `docker run failed: ${run.stderr.trim()}` }
+    }
+    containerId = run.stdout.trim()
+    if (containerId === '') return { outcome: 'error', error: 'docker run returned no container id' }
+    const write = docker(['exec', '-i', containerId, '/usr/local/bin/dsh-write-capability'], token)
+    const secondWrite = docker(['exec', '-i', containerId, '/usr/local/bin/dsh-write-capability'], token)
+    const inspect = docker(['inspect', containerId])
+    if (inspect.status !== 0) {
+      return { outcome: 'error', error: `docker inspect failed: ${inspect.stderr.trim()}` }
+    }
+    type Inspected = { Config?: { Env?: string[]; Cmd?: string[] }; Mounts?: { Type?: string; Destination?: string; RW?: boolean }[] }
+    let inspected: Inspected = {}
+    try {
+      const parsed = JSON.parse(inspect.stdout) as Inspected | Inspected[]
+      inspected = Array.isArray(parsed) ? (parsed[0] ?? {}) : parsed
+    } catch { /* reported below */ }
+    const bindMounts = (inspected.Mounts ?? []).filter(mount => mount.Type === 'bind')
+    const logs = docker(['logs', containerId])
+    const probe = docker(['exec', containerId, 'sh', '-lc',
+      'echo BROKER=$(ls -A /run/dsh-broker); echo MIRROR=$(ls -A /run/dsh-git); ' +
+      'echo CAP=$(stat -c "%u:%a" /tmp/dsh-capability 2>/dev/null); ' +
+      'touch /run/c2-probe 2>/dev/null && echo RUN-WRITABLE || echo RUN-DENIED; ' +
+      'touch /run/dsh-broker/c2-probe 2>/dev/null && echo BROKER-WRITABLE || echo BROKER-DENIED; ' +
+      'test ! -e /run/dsh-broker/work && test ! -e /run/dsh-broker/operations && test ! -e /run/dsh-broker/quarantine && echo WORK-INVISIBLE || echo WORK-VISIBLE'])
+    if (probe.status !== 0) {
+      return { outcome: 'error', error: `container probe failed: ${probe.stderr.trim()}` }
+    }
+    const missingCapability = docker(['exec', '-e', 'DSH_BROKER_CAPABILITY=/nonexistent', containerId, 'gh', '--version'])
+    const lines = probe.stdout.split('\n')
+    const lineValue = (prefix: string): string | undefined => lines.find(line => line.startsWith(prefix))?.slice(prefix.length)
+    const inspectText = `${inspect.stdout}\n${inspect.stderr}\n${logs.stdout}\n${logs.stderr}\n${probe.stdout}\n${probe.stderr}`
+    const bindTargets = bindMounts.map(mount => mount.Destination).sort((left, right) => String(left).localeCompare(String(right))).join(',')
+    return {
+      outcome: 'ok',
+      imageDigestPinned: true,
+      imageId: resolved.stdout.trim(),
+      brokerListing: lineValue('BROKER=') ?? null,
+      mirrorListing: lineValue('MIRROR=') ?? null,
+      capabilityOwnership: lineValue('CAP=') ?? null,
+      runWritable: lines.includes('RUN-WRITABLE'),
+      runWriteDenied: lines.includes('RUN-DENIED'),
+      brokerWritable: lines.includes('BROKER-WRITABLE'),
+      brokerWriteDenied: lines.includes('BROKER-DENIED'),
+      workInvisible: lines.includes('WORK-INVISIBLE'),
+      bindTargets,
+      bindMountsReadOnly: bindMounts.length === 2 && bindMounts.every(mount => mount.RW === false),
+      capabilityWriteSucceeded: write.status === 0,
+      secondCapabilityWriteRefused: secondWrite.status !== 0,
+      missingCapabilityFailsClosed: missingCapability.status !== 0,
+      capabilityAbsentFromInspectAndLogs: !inspectText.includes(token),
+      capabilityAbsentFromEnv: !(inspected.Config?.Env ?? []).some(value => value.includes(token)),
+      capabilityAbsentFromArgv: !(inspected.Config?.Cmd ?? []).some(value => value.includes(token)),
+    }
+  } finally {
+    try {
+      if (containerId !== undefined && containerId !== '') docker(['rm', '-f', containerId])
+      else docker(['rm', '-f', name])
+    } catch { /* cleanup must not mask the row result */ }
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+// ---------------------------------------------------------------------------
 // AC-46 - peak temp-dir bytes, full thin-bundle pipeline, over-limit pack, leader/child scope
 // ---------------------------------------------------------------------------
 
@@ -1978,6 +2076,7 @@ async function main(): Promise<number> {
   try {
     switch (row) {
       case 'AC-43': observed = await ac43(); break
+      case 'AC-44': observed = await ac44(); break
       case 'AC-45': observed = await ac45(); break
       case 'AC-46': observed = await ac46(); break
       case 'AC-47': observed = await ac47(); break

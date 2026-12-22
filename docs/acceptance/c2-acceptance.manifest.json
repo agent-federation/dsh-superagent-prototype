@@ -1,7 +1,7 @@
 {
   "manifestVersion": "c2-ac/1",
   "specification": "U16-C implementation specification revision 13 (agent-federation/dsh-superagent-prototype#35)",
-  "status": "implemented for AC-43, AC-45..AC-54; AC-36 and AC-44 are still not implemented (BLOCKED)",
+  "status": "implemented for AC-43..AC-54 except AC-36; AC-36 is still not implemented (BLOCKED)",
   "prerequisites": [
     "real rootless Docker under uid 1003",
     "persistent BROKER_FS mount at <stateDir>/broker-fs, 0700 uid 1003",
@@ -71,9 +71,26 @@
         "u15-image",
         "broker"
       ],
-      "command": null,
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-44",
       "timeoutSeconds": 300,
-      "predicates": [],
+      "predicates": [
+        { "expr": ".outcome == \"ok\"" },
+        { "expr": ".imageDigestPinned == true" },
+        { "expr": ".brokerListing == \"broker.sock\"" },
+        { "expr": ".mirrorListing == \"origin.git\"" },
+        { "expr": ".capabilityOwnership == \"0:400\"" },
+        { "expr": ".runWriteDenied == true" },
+        { "expr": ".brokerWriteDenied == true" },
+        { "expr": ".workInvisible == true" },
+        { "expr": ".bindTargets == \"/run/dsh-broker,/run/dsh-git\"" },
+        { "expr": ".bindMountsReadOnly == true" },
+        { "expr": ".capabilityWriteSucceeded == true" },
+        { "expr": ".secondCapabilityWriteRefused == true" },
+        { "expr": ".missingCapabilityFailsClosed == true" },
+        { "expr": ".capabilityAbsentFromInspectAndLogs == true" },
+        { "expr": ".capabilityAbsentFromEnv == true" },
+        { "expr": ".capabilityAbsentFromArgv == true" }
+      ],
       "cleanup": null,
       "negativeControls": [
         "extra mount refused",
