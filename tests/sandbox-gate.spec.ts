@@ -7,8 +7,8 @@ import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { buildScopeCommand, classifyCgroup, confirmScopeTerminated, DEFAULT_SCOPE_LIMITS, parseFileSizeLimits,
-  readProcessState, scopeUnitName, ScopeRunner, spawnGateChild, systemdUserScopeAvailable, verifyScopeLimits,
-  type CommandResult, type GateSpawner } from '../src/sandbox/gate.ts'
+  parseSystemdTimespan, readProcessState, scopeUnitName, ScopeRunner, spawnGateChild, systemdUserScopeAvailable,
+  verifyScopeLimits, type CommandResult, type GateSpawner } from '../src/sandbox/gate.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const tempDirs: string[] = []
@@ -25,6 +25,13 @@ function statLine(pid: number, state: string, starttime: string): string {
   return `${pid} (git) ${fields.join(' ')}\n`
 }
 const limitsLine = (soft: number, hard: number) => `Max file size             ${soft}             ${hard}             bytes\n`
+type RunCommand = NonNullable<ConstructorParameters<typeof ScopeRunner>[0]['runCommand']>
+/** Fake systemctl runner: records calls and answers the RuntimeMaxSec inquiry from a real scope. */
+const scopeCommand = (runtimeMax = '2min', calls?: string[][]): RunCommand => async argv => {
+  calls?.push(argv)
+  if (argv[argv.indexOf('-p') + 1] === 'RuntimeMaxUSec') return { code: 0, stdout: `RuntimeMaxUSec=${runtimeMax}\n`, stderr: '' }
+  return { code: 0, stdout: '', stderr: '' }
+}
 
 /** A readFile fake backed by a map; missing paths throw ENOENT. */
 function fakeFiles(files: Record<string, string>): (path: string) => string {
@@ -87,6 +94,17 @@ describe('scope limit verification', () => {
     const missing = Object.fromEntries(Object.entries(files).filter(([path]) => !path.endsWith('memory.max')))
     expect(verifyScopeLimits({ readFile: fakeFiles(missing), cgroupPath: CGROUP, unit: UNIT, leaderPid: 4242, cgroupRoot: CGROUP_ROOT })).toMatch(/memory\.max is unreadable/)
     expect(verifyScopeLimits({ readFile: fakeFiles({}), cgroupPath: CGROUP, unit: UNIT, leaderPid: 0, cgroupRoot: CGROUP_ROOT })).toMatch(/pid/)
+  })
+
+  it('parses systemd time spans for RuntimeMaxSec', () => {
+    expect(parseSystemdTimespan('2min')).toBe(120_000_000)
+    expect(parseSystemdTimespan('120s')).toBe(120_000_000)
+    expect(parseSystemdTimespan('1min 30s')).toBe(90_000_000)
+    expect(parseSystemdTimespan('120000000')).toBe(120_000_000)
+    expect(parseSystemdTimespan('1500ms')).toBe(1_500_000)
+    expect(parseSystemdTimespan('infinity')).toBeUndefined()
+    expect(parseSystemdTimespan('')).toBeUndefined()
+    expect(parseSystemdTimespan('2min junk')).toBeUndefined()
   })
 
   it('parses /proc/<pid>/limits Max file size', () => {
@@ -240,7 +258,7 @@ describe('scope runner', () => {
       })
       return { stdout, stderr, done, terminate: () => undefined }
     }
-    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: async () => ({ code: 0, stdout: '', stderr: '' }) })
+    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: scopeCommand() })
     const result = await runner.runGit({ unit: UNIT, gitPath: '/usr/bin/git', gitArgs: ['status'], env: { HOME: '/tmp/h', GIT_CONFIG_GLOBAL: '/dev/null' }, cwd: '/tmp' })
     expect(result).toMatchObject({ code: 0, stdout: 'EXEC-OK\n', unit: UNIT, leaderPid: 4242, leaderStarttime: '777', cgroupPath: CGROUP })
     // The user-bus environment is constructed explicitly instead of inherited from the DSH process.
@@ -280,7 +298,7 @@ describe('scope runner', () => {
       })
       return { stdout, stderr, done, terminate: () => { stdout.end(); stderr.end() } }
     }
-    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: async () => ({ code: 0, stdout: '', stderr: '' }) })
+    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: scopeCommand() })
     const result = await runner.runGit({ unit: UNIT, gitPath: '/usr/bin/git', gitArgs: ['status'], env: {}, cwd: '/tmp',
       onVerified: (info) => { events.push('verified'); captured = info } })
     expect(result.code).toBe(0)
@@ -313,7 +331,7 @@ describe('scope runner', () => {
       }, 10)
       return { stdout, stderr, done, terminate: () => { stdout.end(); stderr.end(); finish({ code: null, signal: 'SIGKILL' }) } }
     }
-    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: async (argv) => { calls.push(argv); return { code: 0, stdout: '', stderr: '' } } })
+    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: scopeCommand('2min', calls) })
     await expect(runner.runGit({ unit: UNIT, gitPath: '/usr/bin/git', gitArgs: ['status'], env: {}, cwd: '/tmp',
       onVerified: () => { throw new Error('record identity failed') } })).rejects.toThrow('record identity failed')
     expect(unlocked).toBe(false)
@@ -344,11 +362,42 @@ describe('scope runner', () => {
       [`${CGROUP_ROOT}${CGROUP}/pids.max`]: '64\n',
       '/proc/4242/limits': limitsLine(268435456, 268435456),
     }
-    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: async (argv) => { calls.push(argv); return { code: 0, stdout: '', stderr: '' } } })
+    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: scopeCommand('2min', calls) })
     await expect(runner.runGit({ unit: UNIT, gitPath: '/usr/bin/git', gitArgs: ['status'], env: {}, cwd: '/tmp' }))
       .rejects.toMatchObject({ code: 'scope_limits_unverified' })
     expect(calls.some(argv => argv[0] === '/usr/bin/systemctl' && argv.includes('kill'))).toBe(true)
     expect(terminated).toBe(true)
+  })
+
+  it('refuses before unlocking when RuntimeMaxSec was silently dropped or changed, and kills the scope', async () => {
+    const files: Record<string, string> = {
+      [`${CGROUP_ROOT}${CGROUP}/memory.max`]: '1073741824\n',
+      [`${CGROUP_ROOT}${CGROUP}/memory.swap.max`]: '0\n',
+      [`${CGROUP_ROOT}${CGROUP}/cpu.max`]: '200000 100000\n',
+      [`${CGROUP_ROOT}${CGROUP}/pids.max`]: '64\n',
+      '/proc/4242/limits': limitsLine(268435456, 268435456),
+    }
+    const makeSpawner = (): GateSpawner => (argv) => {
+      const controlSocket = argv[argv.indexOf('--') + 2]!
+      const stdout = new PassThrough(), stderr = new PassThrough()
+      const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+        setTimeout(() => {
+          const socket = net.connect(controlSocket, () => {
+            socket.write(`READY 4242 ${CGROUP}\n`)
+            socket.on('data', () => { stdout.end(); stderr.end(); resolve({ code: 10, signal: null }) })
+            socket.on('close', () => { stdout.end(); stderr.end(); resolve({ code: 10, signal: null }) })
+          })
+        }, 10)
+      })
+      return { stdout, stderr, done, terminate: () => undefined }
+    }
+    for (const runtimeMax of ['infinity', '30s']) {
+      const calls: string[][] = []
+      const runner = baseRunner({ spawn: makeSpawner(), readFile: fakeFiles(files), runCommand: scopeCommand(runtimeMax, calls) })
+      await expect(runner.runGit({ unit: UNIT, gitPath: '/usr/bin/git', gitArgs: ['status'], env: {}, cwd: '/tmp' }))
+        .rejects.toMatchObject({ code: 'scope_limits_unverified' })
+      expect(calls.some(argv => argv[0] === '/usr/bin/systemctl' && argv.includes('kill'))).toBe(true)
+    }
   })
 
   it('aborts the scope when the stdout observer asks to stop', async () => {
@@ -379,7 +428,7 @@ describe('scope runner', () => {
       })
       return { stdout, stderr, done, terminate: () => undefined }
     }
-    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: async (argv) => { calls.push(argv); return { code: 0, stdout: '', stderr: '' } } })
+    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: scopeCommand('2min', calls) })
     let seen = 0
     const result = await runner.runGit({ unit: UNIT, gitPath: '/usr/bin/git', gitArgs: ['rev-list', '--objects'],
       env: {}, cwd: '/tmp', onStdout: chunk => { seen += (chunk.match(/\n/g) ?? []).length; return seen < 2 } })
@@ -411,13 +460,13 @@ describe('scope runner', () => {
       })
       return { stdout, stderr, done, terminate: () => undefined }
     }
-    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: async () => ({ code: 0, stdout: '', stderr: '' }) })
+    const runner = baseRunner({ spawn: spawner, readFile: fakeFiles(files), runCommand: scopeCommand() })
     await expect(runner.runGit({ unit: UNIT, gitPath: '/usr/bin/git', gitArgs: ['status'], env: {}, cwd: '/tmp', beforeUnlock: () => 'memory is low' }))
       .rejects.toMatchObject({ code: 'resource_pressure' })
     const exited = baseRunner({ spawn: () => {
       const stdout = new PassThrough(), stderr = new PassThrough()
       return { stdout, stderr, done: Promise.resolve({ code: 1, signal: null }), terminate: () => undefined }
-    }, readFile: fakeFiles(files), runCommand: async () => ({ code: 0, stdout: '', stderr: '' }) })
+    }, readFile: fakeFiles(files), runCommand: scopeCommand() })
     await expect(exited.runGit({ unit: UNIT, gitPath: '/usr/bin/git', gitArgs: ['status'], env: {}, cwd: '/tmp' }))
       .rejects.toMatchObject({ code: 'scope_exited' })
   })

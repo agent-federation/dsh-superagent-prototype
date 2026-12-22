@@ -133,6 +133,35 @@ export function buildScopeCommand(input: ScopeCommandInput): { argv: string[]; e
   return { argv, env }
 }
 
+const SYSTEMD_TIME_UNITS: Record<string, number> = {
+  us: 1, ms: 1_000, s: 1_000_000, min: 60_000_000, h: 3_600_000_000, d: 86_400_000_000,
+  w: 604_800_000_000, M: 2_629_800_000_000, y: 31_557_600_000_000,
+}
+
+/**
+ * Parses a systemd time span as printed by `systemctl show` (for example `2min` or `1min 30s`)
+ * into microseconds. Raw integer microseconds are accepted as-is; `infinity` and malformed spans
+ * return undefined.
+ */
+export function parseSystemdTimespan(text: string): number | undefined {
+  const value = text.trim()
+  if (value === '' || value === 'infinity') return undefined
+  if (/^\d+$/.test(value)) return Number(value)
+  const pattern = /(\d+(?:\.\d+)?)(us|ms|s|min|h|d|w|M|y)/g
+  let total = 0
+  let consumed = 0
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(value)) !== null) {
+    if (value.slice(consumed, match.index).trim() !== '') return undefined
+    const factor = SYSTEMD_TIME_UNITS[match[2]!]
+    if (factor === undefined) return undefined
+    total += Math.round(Number(match[1]) * factor)
+    consumed = pattern.lastIndex
+  }
+  if (consumed === 0 || value.slice(consumed).trim() !== '') return undefined
+  return total
+}
+
 /** Parses the soft and hard `Max file size` values (bytes) from `/proc/<pid>/limits`. */
 export function parseFileSizeLimits(limitsText: string): { soft: number; hard: number } | undefined {
   const line = limitsText.split('\n').find(entry => entry.startsWith('Max file size'))
@@ -435,6 +464,22 @@ export class ScopeRunner {
     return this.runHost([this.systemctlPath, '--user', ...args], { env: this.busEnv(), cwd: '/', timeoutMs: 15_000 })
   }
 
+  /**
+   * Verifies the unit's RuntimeMaxSec through the user manager, so a systemd-run that silently
+   * drops or changes the property is refused before the gate is unlocked.
+   */
+  private async verifyRuntimeLimit(unit: string): Promise<string | undefined> {
+    const result = await this.systemctl(['show', unit, '-p', 'RuntimeMaxUSec'])
+    if (result.code !== 0) return `the scope RuntimeMaxSec is unavailable: ${result.stderr.trim() || `systemctl exited ${result.code}`}`
+    const line = result.stdout.split('\n').find(entry => entry.startsWith('RuntimeMaxUSec='))
+    if (!line) return 'the scope has no RuntimeMaxUSec property'
+    const actualText = line.slice('RuntimeMaxUSec='.length)
+    const actual = parseSystemdTimespan(actualText)
+    const expected = this.timeoutSeconds * 1_000_000
+    if (actual !== expected) return `the scope RuntimeMaxSec is ${actualText}, expected ${this.timeoutSeconds}s`
+    return undefined
+  }
+
   /** Best-effort scope kill using systemd's user manager. */
   async killScope(unit: string): Promise<void> {
     await this.systemctl(['kill', '--kill-whom=all', unit]).catch(() => undefined)
@@ -518,6 +563,8 @@ export class ScopeRunner {
       const refusal = verifyScopeLimits({ readFile: this.readFile, cgroupPath: ready.cgroupPath, unit: input.unit,
         leaderPid: ready.pid, ...this.options.cgroupRoot ? { cgroupRoot: this.options.cgroupRoot } : {}, limits: this.limits })
       if (refusal) throw new GateRefusalError('scope_limits_unverified', refusal)
+      const runtimeRefusal = await this.verifyRuntimeLimit(input.unit)
+      if (runtimeRefusal) throw new GateRefusalError('scope_limits_unverified', runtimeRefusal)
       const leader = readProcessState(ready.pid, this.readFile)
       if (leader === 'unreadable') throw new GateRefusalError('scope_identity_unreadable', `cannot read /proc/${ready.pid}/stat`)
       if (leader === 'gone') throw new GateRefusalError('scope_exited', `the gate process ${ready.pid} exited before unlock`)
