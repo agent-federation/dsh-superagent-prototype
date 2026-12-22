@@ -486,7 +486,7 @@ export class ScopeRunner {
     if (result.code !== 0) return `the scope RuntimeMaxSec is unavailable: ${result.stderr.trim() || `systemctl exited ${result.code}`}`
     const line = result.stdout.split('\n').find(entry => entry.startsWith('RuntimeMaxUSec='))
     if (!line) return 'the scope has no RuntimeMaxUSec property'
-    const actualText = line.slice('RuntimeMaxUSec='.length)
+    const actualText = line.slice('RuntimeMaxUSec='.length).trim()
     const actual = parseSystemdTimespan(actualText)
     const expected = this.timeoutSeconds * 1_000_000
     if (actual !== expected) return `the scope RuntimeMaxSec is ${actualText}, expected ${this.timeoutSeconds}s`
