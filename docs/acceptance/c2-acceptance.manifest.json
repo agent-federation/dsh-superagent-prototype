@@ -1,0 +1,203 @@
+{
+  "manifestVersion": "c2-ac/1",
+  "specification": "U16-C implementation specification revision 13 (agent-federation/dsh-superagent-prototype#35)",
+  "status": "design; commands are filled by the implementation",
+  "prerequisites": [
+    "real rootless Docker under uid 1003",
+    "persistent BROKER_FS mount at <stateDir>/broker-fs, 0700 uid 1003",
+    "digest-pinned U15 Worker image",
+    "isolated test stateDir and no production acceptance store",
+    "test hooks for capacity, kill and cgroup-absence scenarios"
+  ],
+  "rows": [
+    {
+      "id": "AC-36",
+      "specRef": "#35 revision 13; AC-36",
+      "requires": ["rootless-docker", "broker", "container", "u15-image"],
+      "command": null,
+      "timeoutSeconds": 300,
+      "predicates": [],
+      "cleanup": null,
+      "negativeControls": [
+        "host process refused",
+        "second container refused",
+        "forged pid/uid ignored",
+        "missing cgroup refused"
+      ]
+    },
+    {
+      "id": "AC-43",
+      "specRef": "#35 revision 13; AC-43",
+      "requires": ["broker", "broker-fs", "test-hooks"],
+      "command": null,
+      "timeoutSeconds": 300,
+      "predicates": [],
+      "cleanup": null,
+      "negativeControls": [
+        "equality refuses",
+        "one block below admits",
+        "zero Git children on refusal",
+        "record writable after refusal"
+      ]
+    },
+    {
+      "id": "AC-44",
+      "specRef": "#35 revision 13; AC-44",
+      "requires": ["rootless-docker", "container", "u15-image", "broker"],
+      "command": null,
+      "timeoutSeconds": 300,
+      "predicates": [],
+      "cleanup": null,
+      "negativeControls": [
+        "extra mount refused",
+        "writable mount refused",
+        "missing capability fails closed",
+        "capability absent from argv/env/inspect/logs"
+      ]
+    },
+    {
+      "id": "AC-45",
+      "specRef": "#35 revision 13; AC-45",
+      "requires": ["broker", "systemd-user", "test-hooks"],
+      "command": null,
+      "timeoutSeconds": 300,
+      "predicates": [],
+      "cleanup": null,
+      "negativeControls": [
+        "mocked systemd-run property mismatch blocks all Git",
+        "orphan scope killed at startup",
+        "unrelated unit untouched"
+      ]
+    },
+    {
+      "id": "AC-46",
+      "specRef": "#35 revision 13; AC-46",
+      "requires": ["broker", "broker-fs", "test-hooks", "git"],
+      "command": null,
+      "timeoutSeconds": 600,
+      "predicates": [],
+      "cleanup": null,
+      "negativeControls": [
+        "over-limit pack refused with EFBIG",
+        "kill failure does not report success",
+        "leader-exits-child-alive keeps reservations"
+      ]
+    },
+    {
+      "id": "AC-47",
+      "specRef": "#35 revision 13; AC-47",
+      "requires": ["broker", "systemd-user"],
+      "command": null,
+      "timeoutSeconds": 300,
+      "predicates": [],
+      "cleanup": null,
+      "negativeControls": [
+        "missing user bus fails closed",
+        "second concurrent operation refused",
+        "dead broker scope swept at startup"
+      ]
+    },
+    {
+      "id": "AC-48",
+      "specRef": "#35 revision 13; AC-48",
+      "requires": ["broker", "test-hooks", "git"],
+      "command": null,
+      "timeoutSeconds": 300,
+      "predicates": [],
+      "cleanup": null,
+      "negativeControls": [
+        "six objects under a test cap of five refused",
+        "spoofed pack header refused",
+        "low cap with more trees/blobs refused after counting"
+      ]
+    },
+    {
+      "id": "AC-49",
+      "specRef": "#35 revision 13; AC-49",
+      "requires": ["broker", "broker-fs", "test-hooks", "git"],
+      "command": null,
+      "timeoutSeconds": 600,
+      "predicates": [],
+      "cleanup": null,
+      "negativeControls": [
+        "second admission counts retained reservation",
+        "failed cleanup keeps reservation and quarantine visible"
+      ]
+    },
+    {
+      "id": "AC-50",
+      "specRef": "#35 revision 13; AC-50",
+      "requires": ["broker", "broker-fs", "test-hooks"],
+      "command": null,
+      "timeoutSeconds": 600,
+      "predicates": [],
+      "cleanup": null,
+      "negativeControls": [
+        "ENOSPC on record create",
+        "ENOSPC on record update",
+        "ENOSPC on quarantine rename",
+        "no deletion while reservation is charged"
+      ]
+    },
+    {
+      "id": "AC-51",
+      "specRef": "#35 revision 13; AC-51",
+      "requires": ["broker", "broker-fs", "test-hooks"],
+      "command": null,
+      "timeoutSeconds": 300,
+      "predicates": [],
+      "cleanup": null,
+      "negativeControls": [
+        "equality refuses",
+        "one block below admits",
+        "freeBytes uses bavail * bsize"
+      ]
+    },
+    {
+      "id": "AC-52",
+      "specRef": "#35 revision 13; AC-52",
+      "requires": ["broker-fs", "rootless-docker", "container", "u15-image"],
+      "command": null,
+      "timeoutSeconds": 300,
+      "predicates": [],
+      "cleanup": null,
+      "negativeControls": [
+        "missing mount refuses before container creation",
+        "underlying / path is never bound",
+        "wrong device or owner fails closed",
+        "sentinel absent on underlying path"
+      ]
+    },
+    {
+      "id": "AC-53",
+      "specRef": "#35 revision 13; AC-53",
+      "requires": ["broker", "systemd-user", "test-hooks"],
+      "command": null,
+      "timeoutSeconds": 600,
+      "predicates": [],
+      "cleanup": null,
+      "negativeControls": [
+        "SIGTERM-ignoring process bounded",
+        "kill failure never reports success",
+        "partial stdout is not success",
+        "reservation held until termination is confirmed"
+      ]
+    },
+    {
+      "id": "AC-54",
+      "specRef": "#35 revision 13; AC-54",
+      "requires": ["broker", "test-hooks", "systemd-user"],
+      "command": null,
+      "timeoutSeconds": 600,
+      "predicates": [],
+      "cleanup": null,
+      "negativeControls": [
+        "vanished scope with leader gone and unit inactive releases",
+        "vanished scope with active unit quarantines",
+        "unreadable existing cgroup quarantines",
+        "non-empty or ENOTDIR behaves per the table",
+        "startup sweep applies the same rule"
+      ]
+    }
+  ]
+}
