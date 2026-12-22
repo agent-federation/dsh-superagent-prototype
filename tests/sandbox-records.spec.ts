@@ -58,11 +58,11 @@ describe('operation records and audit', () => {
     expect(scan.malformed).toEqual([join(root, 'operations', 'broken.json')])
   })
 
-  it('appends JSON-lines audit entries with private mode', () => {
+  it('appends JSON-lines audit entries with private mode', async () => {
     const root = temp()
     const audit = new BrokerAudit(join(root, 'operations'))
-    audit.append({ at: '2026-12-22T00:00:00.000Z', op: 'gh', result: 'allow', assignmentId: 'a1', exitCode: 0 })
-    audit.append({ at: '2026-12-22T00:00:01.000Z', op: 'git.push', result: 'deny', code: 'lease_mismatch' })
+    await audit.append({ at: '2026-12-22T00:00:00.000Z', op: 'gh', result: 'allow', assignmentId: 'a1', exitCode: 0 })
+    await audit.append({ at: '2026-12-22T00:00:01.000Z', op: 'git.push', result: 'deny', code: 'lease_mismatch' })
     const lines = readFileSync(join(root, 'operations', 'audit.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
     expect(lines).toEqual([
       { at: '2026-12-22T00:00:00.000Z', op: 'gh', result: 'allow', assignmentId: 'a1', exitCode: 0 },

@@ -467,14 +467,14 @@ export class SandboxGit {
       const init = await this.gated(opId, ['init', '--bare', `--template=${template}`, staging])
       if (init.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `git init failed: ${init.stderr.trim()}`)
       const url = this.remoteUrl()
-      const fetched: string[] = []
-      for (const ref of refs) {
-        const listed = await this.gated(opId, ['ls-remote', '--refs', url, ref])
-        if (listed.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `ls-remote of ${ref} failed: ${listed.stderr.trim()}`)
-        if (listed.stdout.trim() === '') continue
-        const fetchedRef = await this.gated(opId, ['--git-dir', staging, 'fetch', '--no-tags', url, `+${ref}:${ref}`])
-        if (fetchedRef.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `fetch of ${ref} failed: ${fetchedRef.stderr.trim()}`)
-        fetched.push(ref)
+      // One ls-remote and one fetch for all granted refs instead of 2*N roundtrips.
+      const listed = await this.gated(opId, ['ls-remote', '--refs', url, ...refs])
+      if (listed.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `ls-remote failed: ${listed.stderr.trim()}`)
+      const existing = new Set(listed.stdout.split('\n').map(line => line.split('\t')[1]).filter((ref): ref is string => ref !== undefined))
+      const fetched = refs.filter(ref => existing.has(ref))
+      if (fetched.length > 0) {
+        const fetchedRef = await this.gated(opId, ['--git-dir', staging, 'fetch', '--no-tags', url, ...fetched.map(ref => `+${ref}:${ref}`)])
+        if (fetchedRef.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `fetch failed: ${fetchedRef.stderr.trim()}`)
       }
       const size = directoryBytes(staging)
       const mirrorCap = this.ctx.mirrorCapBytes ?? CAPACITY.mirrorCapBytes

@@ -128,6 +128,12 @@ describe('cgroup classification', () => {
     expect(classifyCgroup(CGROUP, { ...fakeCgroup({}), cgroupRoot: CGROUP_ROOT })).toBe('absent')
     expect(classifyCgroup(CGROUP, { ...fakeCgroup({ [start]: {} }, [start]), cgroupRoot: CGROUP_ROOT })).toBe('unreadable')
     expect(classifyCgroup('../x', { ...fakeCgroup({}), cgroupRoot: CGROUP_ROOT })).toBe('unreadable')
+    // With isDirectory, control files are never probed with readdir.
+    const probed: string[] = []
+    const tree = fakeCgroup({ [start]: {}, [`${start}/child`]: { procs: '7\n' } })
+    expect(classifyCgroup(CGROUP, { ...tree, isDirectory: path => path === start || path === `${start}/child`,
+      readdir: path => { probed.push(path); return tree.readdir(path) }, cgroupRoot: CGROUP_ROOT })).toBe('nonempty')
+    expect(probed).toEqual([start, `${start}/child`])
   })
 
   it('reads process state and starttime from /proc/<pid>/stat', () => {

@@ -12,7 +12,7 @@
  * One request per connection: the broker sends one response frame and closes.
  */
 import { spawn } from 'node:child_process'
-import { chmodSync, closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs'
+import { chmodSync, createWriteStream, existsSync, readFileSync, renameSync, rmSync, writeFileSync, type WriteStream } from 'node:fs'
 import net from 'node:net'
 import { timingSafeEqual } from 'node:crypto'
 import { CapabilityError, encodeBrokerResponse, issueCapability, randomToken, readBrokerRequest, readCapability, verifyCapability,
@@ -300,20 +300,29 @@ export class SandboxBroker {
     let opId: string | undefined
     let pushPrepared = false
     let pushInvoked = false
-    let pushFd: number | undefined
+    let bundleStream: WriteStream | undefined
     let writtenBytes = 0
     let audited = false
     let authenticated = false
-    const audit = (result: 'allow' | 'deny', code: string | undefined, exitCode?: number | null): void => {
+    const audit = async (result: 'allow' | 'deny', code: string | undefined, exitCode?: number | null): Promise<void> => {
       if (audited) return
       audited = true
       try {
-        this.options.host.audit.append({
+        await this.options.host.audit.append({
           at: new Date(this.now()).toISOString(), op: header?.op ?? 'unknown', result,
           ...assignment ? { assignmentId: assignment.assignmentId, ticketId: assignment.ticketId, generation: assignment.generation } : {},
           ...code !== undefined ? { code } : {}, ...exitCode !== undefined ? { exitCode } : {}, bytes: writtenBytes,
         })
       } catch { /* audit failure never changes the decision */ }
+    }
+    const closeBundle = async (): Promise<void> => {
+      const stream = bundleStream
+      bundleStream = undefined
+      if (!stream) return
+      await new Promise<void>((resolve, reject) => {
+        stream.once('error', reject)
+        stream.end(() => resolve())
+      })
     }
     let response: BrokerResponse | undefined
     try {
@@ -350,53 +359,60 @@ export class SandboxBroker {
           if (value.op === 'git.push') {
             const prepared = assignment.git.preparePush(opId)
             pushPrepared = true
-            pushFd = openSync(prepared.bundlePath, 'wx', 0o600)
+            // Stream the incoming bundle to the host-owned temp file asynchronously.
+            bundleStream = createWriteStream(prepared.bundlePath, { flags: 'wx', mode: 0o600 })
+            await new Promise<void>((resolve, reject) => {
+              bundleStream!.once('open', () => resolve())
+              bundleStream!.once('error', reject)
+            })
           }
         },
-        onPayload: (chunk) => {
+        onPayload: async (chunk) => {
           writtenBytes += chunk.length
-          if (pushFd !== undefined) {
-            writeSync(pushFd, chunk)
+          if (bundleStream) {
+            if (!bundleStream.write(chunk)) {
+              await new Promise<void>((resolve, reject) => {
+                bundleStream!.once('drain', () => resolve())
+                bundleStream!.once('error', reject)
+              })
+            }
             return
           }
           chunks.push(chunk)
         },
       })
-      if (pushFd !== undefined) {
-        closeSync(pushFd)
-        pushFd = undefined
-      }
+      await closeBundle()
       switch (header!.op) {
         case 'git.push': {
           pushInvoked = true
           const result = await assignment!.git.push(opId!, { refspecs: header!.refspecs, ...header!.lease ? { lease: header!.lease } : {} })
           response = { ok: true, exitCode: result.code, stdout: result.stdout, stderr: result.stderr }
-          audit('allow', undefined, result.code)
+          await audit('allow', undefined, result.code)
           break
         }
         case 'git.fetch': {
           const result = await assignment!.git.fetch(header!.refs)
           response = { ok: true, exitCode: result.code, stdout: result.stdout, stderr: result.stderr }
-          audit('allow', undefined, result.code)
+          await audit('allow', undefined, result.code)
           break
         }
         case 'gh': {
           const result = await assignment!.runGh(header!.argv, Buffer.concat(chunks).toString('utf8'))
           response = { ok: true, exitCode: result.code, stdout: result.stdout, stderr: result.stderr }
-          audit('allow', undefined, result.code)
+          await audit('allow', undefined, result.code)
           break
         }
         case 'lark': {
           const result = await assignment!.runLark(header!.argv, Buffer.concat(chunks).toString('utf8'))
           response = { ok: true, exitCode: result.code, stdout: result.stdout, stderr: result.stderr }
-          audit('allow', undefined, result.code)
+          await audit('allow', undefined, result.code)
           break
         }
       }
     } catch (error) {
-      if (pushFd !== undefined) {
-        try { closeSync(pushFd) } catch { /* closed */ }
-        pushFd = undefined
+      if (bundleStream) {
+        try { bundleStream.destroy() } catch { /* closed */ }
+        bundleStream = undefined
       }
       if (pushPrepared && !pushInvoked && assignment && opId) {
         try { assignment.git.abortPush(opId) } catch { /* best effort */ }
@@ -406,10 +422,10 @@ export class SandboxBroker {
       const message = error instanceof Error ? error.message : String(error)
       response = { ok: false, error: { code: errorCode, message } }
       try { this.options.host.report?.(`broker refused ${header?.op ?? 'request'}: ${errorCode}: ${message}`) } catch { /* never mask */ }
-      audit('deny', errorCode)
+      await audit('deny', errorCode)
     }
-    if (pushFd !== undefined) {
-      try { closeSync(pushFd) } catch { /* closed */ }
+    if (bundleStream) {
+      try { bundleStream.destroy() } catch { /* closed */ }
     }
     if (authenticated) {
       try {

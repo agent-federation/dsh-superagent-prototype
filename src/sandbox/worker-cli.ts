@@ -90,13 +90,19 @@ const resolveOptions = (options: WorkerCliOptions): ResolvedCli => ({
   timeoutMs: options.timeoutMs ?? 180_000,
 })
 
-/** Runs a real Git command inside the container and collects its output. */
-export function runRealGit(argv: string[], binary = DEFAULT_REAL_GIT): Promise<GitResult> {
+/** Largest stdout/stderr retained by the in-container Git client (bytes). */
+export const MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024
+
+/** Runs a real Git command inside the container and collects bounded output. */
+export function runRealGit(argv: string[], binary = DEFAULT_REAL_GIT, maxBytes = MAX_GIT_OUTPUT_BYTES): Promise<GitResult> {
   return new Promise(resolve => {
     const child = spawn(binary, argv, { stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = '', stderr = ''
-    child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8') })
-    child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8') })
+    const collect = (current: string, chunk: Buffer): string => current.length >= maxBytes
+      ? current
+      : current + chunk.toString('utf8').slice(0, maxBytes - current.length)
+    child.stdout.on('data', (chunk: Buffer) => { stdout = collect(stdout, chunk) })
+    child.stderr.on('data', (chunk: Buffer) => { stderr = collect(stderr, chunk) })
     child.on('error', error => resolve({ code: 127, stdout, stderr: `${stderr}${String(error)}` }))
     child.on('close', code => resolve({ code: code ?? 1, stdout, stderr }))
   })

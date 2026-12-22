@@ -134,10 +134,15 @@ async function expectRefusal(promise: Promise<unknown>, code: string) {
 }
 
 describe('sandbox git fetch and push', () => {
-  it('fetches only granted refs into the per-Assignment mirror', async () => {
+  it('fetches only granted refs into the per-Assignment mirror with one ls-remote and one fetch', async () => {
     const f = fixture()
     const sandbox = f.make()
+    const calls: string[][] = []
     const result = await sandbox.fetch()
+    calls.push(...f.gate.calls.map(call => call.argv))
+    expect(calls.filter(argv => argv.includes('ls-remote'))).toHaveLength(1)
+    expect(calls.filter(argv => argv.includes('fetch'))).toHaveLength(1)
+    expect(calls.find(argv => argv.includes('ls-remote'))).toEqual(expect.arrayContaining(['refs/heads/main', 'refs/heads/agent/fix-1']))
     expect(result.code).toBe(0)
     const refs = git(f.layout.mirror, ['show-ref'])
     expect(refs).toContain(`${f.base} refs/heads/main`)

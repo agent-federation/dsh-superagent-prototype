@@ -7,7 +7,8 @@
  * bundle are confirmed gone. Age never deletes anything: recovery removes only
  * data whose scope is confirmed terminated; ambiguous leftovers are quarantined.
  */
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeSync, closeSync, fsyncSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeSync } from 'node:fs'
+import { appendFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { readProcessState, type TerminationVerdict } from './gate.ts'
@@ -164,15 +165,11 @@ export class BrokerAudit {
   private readonly directory: string
   private readonly onError: (error: unknown) => void
 
-  append(entry: AuditEntry): void {
+  /** Appends one audit row without blocking the event loop. */
+  async append(entry: AuditEntry): Promise<void> {
     try {
       ensurePrivateDirectory(this.directory, OPERATIONS_MODE)
-      const fd = openSync(this.path, 'a', RECORD_MODE)
-      try {
-        writeSync(fd, `${JSON.stringify(entry)}\n`)
-      } finally {
-        closeSync(fd)
-      }
+      await appendFile(this.path, `${JSON.stringify(entry)}\n`, { mode: RECORD_MODE })
     } catch (error) {
       this.onError(error)
     }

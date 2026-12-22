@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { BrokerRequestHeader, BrokerResponse } from '../src/sandbox/protocol.ts'
-import { parseLeaseFlag, pushBranchOf, readWorkerCapability, runWorkerGh, runWorkerGit, runWorkerLark, WorkerCliError, type GitResult } from '../src/sandbox/worker-cli.ts'
+import { parseLeaseFlag, pushBranchOf, readWorkerCapability, runRealGit, runWorkerGh, runWorkerGit, runWorkerLark, WorkerCliError, type GitResult } from '../src/sandbox/worker-cli.ts'
 
 const BASE = 'a'.repeat(40)
 const tempDirs: string[] = []
@@ -53,6 +53,14 @@ describe('worker CLI helpers', () => {
     writeFileSync(path, '')
     expect(() => readWorkerCapability(path)).toThrow(/empty or malformed/)
     expect(() => readWorkerCapability(join(dir, 'missing'))).toThrow(/Cannot read the Assignment capability/)
+  })
+})
+
+describe('worker real git runner', () => {
+  it('caps collected stdout and stderr bytes', async () => {
+    const result = await runRealGit(['-c', 'head -c 4096 /dev/zero | tr "\\0" "x"'], '/bin/sh', 32)
+    expect(result.code).toBe(0)
+    expect(result.stdout.length).toBe(32)
   })
 })
 

@@ -12,7 +12,7 @@
  * gone), the unit must not be active, and temp files must be removed.
  */
 import { spawn as spawnChild } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import net from 'node:net'
 import { join } from 'node:path'
 import type { Readable } from 'node:stream'
@@ -188,7 +188,8 @@ export type CgroupState = 'empty' | 'nonempty' | 'unreadable' | 'absent'
  * `unreadable` on any other read error, `nonempty` when any cgroup in the subtree lists a
  * process or thread, and `empty` only when the whole subtree is verifiably empty.
  */
-export function classifyCgroup(cgroupPath: string, options: { readFile(path: string): string; readdir(path: string): string[]; cgroupRoot?: string }): Exclude<CgroupState, 'unreadable'> | 'unreadable' {
+export function classifyCgroup(cgroupPath: string, options: { readFile(path: string): string; readdir(path: string): string[];
+  isDirectory?: (path: string) => boolean; cgroupRoot?: string }): Exclude<CgroupState, 'unreadable'> | 'unreadable' {
   if (!cgroupPath.startsWith('/') || cgroupPath.split('/').includes('..')) return 'unreadable'
   const root = options.cgroupRoot ?? '/sys/fs/cgroup'
   const start = `${root}${cgroupPath}`
@@ -218,8 +219,9 @@ export function classifyCgroup(cgroupPath: string, options: { readFile(path: str
       }
     }
     for (const entry of item.entries) {
-      // cgroup-v2 control files are files; listing them fails with ENOTDIR and is skipped.
       const child = join(item.path, entry)
+      // Only descend into sub-cgroup directories; control files are skipped without a syscall when isDirectory is given.
+      if (options.isDirectory && !options.isDirectory(child)) continue
       const listing = readDirectory(child)
       if (listing === 'unreadable') return 'unreadable'
       if (listing !== 'absent') queue.push({ path: child, entries: listing })
@@ -241,6 +243,8 @@ export interface TerminationInput {
   cgroupRoot?: string
   readFile(path: string): string
   readdir(path: string): string[]
+  /** Returns true when `path` is a directory; without it every entry is probed with readdir. */
+  isDirectory?: (path: string) => boolean
   /** Runs `systemctl --user ...` and resolves with its result. */
   systemctl(args: string[]): Promise<CommandResult>
 }
@@ -289,7 +293,8 @@ export async function confirmScopeTerminated(input: TerminationInput): Promise<T
   if (!unit) return { state: 'ambiguous', detail: `cannot read the state of unit ${input.unit}` }
   const unitInactive = unit.active === 'inactive' || unit.active === 'failed'
   if (!unitInactive) return { state: 'running', detail: `unit ${input.unit} is ${unit.active}` }
-  const cgroup = classifyCgroup(input.cgroupPath, { readFile: input.readFile, readdir: input.readdir, ...input.cgroupRoot ? { cgroupRoot: input.cgroupRoot } : {} })
+  const cgroup = classifyCgroup(input.cgroupPath, { readFile: input.readFile, readdir: input.readdir,
+    ...input.isDirectory ? { isDirectory: input.isDirectory } : {}, ...input.cgroupRoot ? { cgroupRoot: input.cgroupRoot } : {} })
   if (cgroup === 'nonempty') return { state: 'running', detail: `the scope cgroup ${input.cgroupPath} still holds processes` }
   if (cgroup === 'unreadable') return { state: 'ambiguous', detail: `the scope cgroup ${input.cgroupPath} is unreadable` }
   // `empty` or `absent` with the leader gone and the unit inactive: terminated. Cgroup absence
@@ -313,6 +318,7 @@ export interface ScopeRunnerOptions {
   spawn?: GateSpawner
   readFile?: (path: string) => string
   readdir?: (path: string) => string[]
+  isDirectory?: (path: string) => boolean
   /** Clock for expiry of the overall run. */
   now?: () => number
 }
@@ -379,6 +385,7 @@ export class ScopeRunner {
   private readonly runHost: NonNullable<ScopeRunnerOptions['runCommand']>
   private readonly readFile: (path: string) => string
   private readonly readdir: (path: string) => string[]
+  private readonly isDirectory: (path: string) => boolean
 
   constructor(private readonly options: ScopeRunnerOptions) {
     this.limits = options.limits ?? DEFAULT_SCOPE_LIMITS
@@ -387,6 +394,7 @@ export class ScopeRunner {
     this.spawner = options.spawn ?? spawnGateChild
     this.readFile = options.readFile ?? (path => readFileSync(path, 'utf8'))
     this.readdir = options.readdir ?? (path => readdirSync(path))
+    this.isDirectory = options.isDirectory ?? (path => { try { return lstatSync(path).isDirectory() } catch { return false } })
     this.runHost = options.runCommand ?? defaultRunCommand
   }
 
@@ -415,7 +423,7 @@ export class ScopeRunner {
     return confirmScopeTerminated({
       unit: result.unit, leaderPid: result.leaderPid, leaderStarttime: result.leaderStarttime, cgroupPath: result.cgroupPath,
       ...this.options.cgroupRoot ? { cgroupRoot: this.options.cgroupRoot } : {},
-      readFile: this.readFile, readdir: this.readdir, systemctl: args => this.systemctl(args),
+      readFile: this.readFile, readdir: this.readdir, isDirectory: this.isDirectory, systemctl: args => this.systemctl(args),
     })
   }
 

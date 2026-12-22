@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define BUFFER_SIZE 65536
@@ -76,6 +77,12 @@ static int read_secret(const char *path, char *buffer, size_t size) {
   return (int)got;
 }
 
+static long long monotonic_ms(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (long long)now.tv_sec * 1000LL + (long long)now.tv_nsec / 1000000LL;
+}
+
 static int connect_unix(const char *path) {
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return -1;
@@ -93,7 +100,7 @@ static void relay(int client_fd, int internal_fd) {
   char c2i[BUFFER_SIZE], i2c[BUFFER_SIZE];
   size_t c2i_len = 0, c2i_off = 0, i2c_len = 0, i2c_off = 0;
   int client_eof = 0, internal_eof = 0, client_shut = 0, internal_shut = 0;
-  long long elapsed = 0;
+  long long started = monotonic_ms();
   for (;;) {
     size_t c2i_pending = c2i_len - c2i_off;
     size_t i2c_pending = i2c_len - i2c_off;
@@ -101,7 +108,7 @@ static void relay(int client_fd, int internal_fd) {
     if (client_eof && c2i_pending == 0 && !internal_shut) { shutdown(internal_fd, SHUT_WR); internal_shut = 1; }
     if (internal_eof && i2c_pending == 0 && !client_shut) { shutdown(client_fd, SHUT_WR); client_shut = 1; }
     if (client_eof && internal_eof && c2i_pending == 0 && i2c_pending == 0) break;
-    if (stopping || elapsed >= CONNECTION_TIMEOUT_MS) break;
+    if (stopping || monotonic_ms() - started >= CONNECTION_TIMEOUT_MS) break;
 
     struct pollfd fds[2];
     memset(fds, 0, sizeof(fds));
@@ -118,8 +125,7 @@ static void relay(int client_fd, int internal_fd) {
       if (errno == EINTR) continue;
       break;
     }
-    if (ready == 0) { elapsed += 1000; continue; }
-    elapsed += 1;
+    if (ready == 0) continue;
 
     if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
       if (c2i_off > 0) { memmove(c2i, c2i + c2i_off, c2i_len - c2i_off); c2i_len -= c2i_off; c2i_off = 0; }
