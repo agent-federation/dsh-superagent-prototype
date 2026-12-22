@@ -44,8 +44,10 @@ export const runHostCommand: HostCommandRunner = (argv, options) => new Promise(
   }
   timer = setTimeout(() => { try { child.kill('SIGKILL') } catch { /* gone */ } }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   timer.unref?.()
-  child.stdout.on('data', (chunk: Buffer) => { if (stdout.length < limit) stdout += chunk.toString('utf8').slice(0, limit - stdout.length) })
-  child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < limit) stderr += chunk.toString('utf8').slice(0, limit - stderr.length) })
+  child.stdout.setEncoding('utf8')
+  child.stderr.setEncoding('utf8')
+  child.stdout.on('data', (chunk: string) => { if (stdout.length < limit) stdout += chunk.slice(0, limit - stdout.length) })
+  child.stderr.on('data', (chunk: string) => { if (stderr.length < limit) stderr += chunk.slice(0, limit - stderr.length) })
   child.on('error', error => finish({ code: 127, stdout, stderr: stderr || String(error) }))
   child.on('close', code => finish({ code: code ?? 1, stdout, stderr }))
   if (options.stdin !== undefined) child.stdin.end(options.stdin)

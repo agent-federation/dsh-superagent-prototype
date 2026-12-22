@@ -142,7 +142,7 @@ describe('worker git client', () => {
     const git = fakeGit(argv => {
       if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
       if (argv[0] === '--git-dir' && argv.includes('show-ref')) return { code: 0, stdout: `${BASE} refs/heads/main\n`, stderr: '' }
-      if (argv[0] === 'cat-file') return { code: 0, stdout: '', stderr: '' }
+      if (argv[0] === 'rev-list') return { code: 0, stdout: `${BASE}\n`, stderr: '' }
       if (argv[0] === 'bundle' && argv[1] === 'create') {
         writeFileSync(argv[2]!, 'BUNDLE-BYTES')
         return { code: 0, stdout: '', stderr: '' }
@@ -179,7 +179,7 @@ describe('worker git client', () => {
     const git = fakeGit(argv => {
       if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
       if (argv[0] === 'bundle') { writeFileSync(argv[2]!, 'B'); return { code: 0, stdout: '', stderr: '' } }
-      if (argv[0] === 'cat-file') return { code: 1, stdout: '', stderr: '' }
+      if (argv[0] === 'rev-list') return { code: 0, stdout: '', stderr: '' }
       return { code: 0, stdout: '', stderr: '' }
     })
     const refused = outputs()

@@ -8,9 +8,14 @@
  */
 import { z } from 'zod'
 import { isValidBranchName } from './bundle.ts'
+import { defaultSocketRoot } from './layout.ts'
 
-/** Default fixed-size filesystem for broker data (1.5 GiB). */
-export const DEFAULT_BROKER_FS_BYTES = 1536 * 1024 * 1024
+/**
+ * Default fixed-size filesystem for broker data: the size of the provisioned BROKER_FS on the fleet
+ * deployment (1664 MiB ext4 backing image, `-m 0`, mounted total `409856 * 4096 = 1,678,770,176` bytes,
+ * 1.563 GiB). Startup compares the mounted `statfs` total with this value (+/- one block).
+ */
+export const DEFAULT_BROKER_FS_BYTES = 1_678_770_176
 /** Default path of the host-only peer-identity helper binary under stateDir. */
 export const DEFAULT_HELPER_PATH = 'broker/bin/dsh-peer-helper'
 /** Default path of the host-only Git gate binary under stateDir. */
@@ -22,6 +27,8 @@ export const SandboxConfigSchema = z.object({
   enabled: z.boolean().default(false),
   /** Dedicated fixed-size filesystem (mounted) holding every host-only broker file. */
   brokerFs: z.string().trim().default(''),
+  /** Short directory for Unix sockets (AF_UNIX limit is 108 bytes); default `/run/user/<uid>/dsh-broker`. */
+  socketRoot: z.string().trim().default(''),
   /** Immutable Worker toolchain image reference (U15), e.g. `name@sha256:<64 hex>` or `sha256:<64 hex>`. */
   image: z.string().trim().default(''),
   /** Absolute host path of the host-built static bootstrap binary. */
@@ -59,6 +66,7 @@ export function resolveSandboxConfig(config: SandboxConfig, stateDir: string): S
   const uid = typeof process.getuid === 'function' ? process.getuid() : 0
   return {
     ...config,
+    socketRoot: config.socketRoot || defaultSocketRoot(uid),
     helperPath: config.helperPath || `${stateDir}/${DEFAULT_HELPER_PATH}`,
     gatePath: config.gatePath || `${stateDir}/${DEFAULT_GATE_PATH}`,
     dockerHost: config.dockerHost || `unix:///run/user/${uid}/docker.sock`,
@@ -71,6 +79,7 @@ export function validateSandboxConfig(config: SandboxConfig): string[] {
   if (!config.enabled) return []
   const problems: string[] = []
   if (!config.brokerFs.startsWith('/')) problems.push('sandbox.brokerFs must be an absolute path')
+  if (!config.socketRoot.startsWith('/')) problems.push('sandbox.socketRoot must be an absolute path')
   if (!/^(?:[A-Za-z0-9][A-Za-z0-9._/:@-]*@sha256:[0-9a-f]{64}|sha256:[0-9a-f]{64})$/.test(config.image))
     problems.push('sandbox.image must be pinned to an immutable digest (name@sha256:<64 hex> or sha256:<64 hex>)')
   if (!config.bootstrapPath.startsWith('/')) problems.push('sandbox.bootstrapPath must be an absolute path')

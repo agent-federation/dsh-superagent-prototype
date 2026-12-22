@@ -27,7 +27,9 @@ describe('sandbox configuration', () => {
       gitPath: '/usr/bin/git', dockerBinary: '/usr/bin/docker', dockerHost: `unix:///run/user/${process.getuid?.() ?? 0}/docker.sock`,
       baseBranch: 'main', branchPrefix: 'agent/', capabilityTtlSeconds: 12 * 3600, releaseTimeoutSeconds: 120,
       brokerFsBytes: DEFAULT_BROKER_FS_BYTES, releaseDirectory: `${stateDir}/sandbox/releases`,
+      socketRoot: `/run/user/${process.getuid?.() ?? 0}/dsh-broker`,
     })
+    expect(DEFAULT_BROKER_FS_BYTES).toBe(1_678_770_176)
     expect(validateSandboxConfig(resolved)).toEqual([])
   })
 
@@ -38,12 +40,13 @@ describe('sandbox configuration', () => {
 
   it('names every problem of an invalid enabled configuration', () => {
     const problems = validateSandboxConfig({
-      ...validEnabled(), brokerFs: 'relative/broker-fs', image: 'worker:latest', bootstrapPath: 'bootstrap',
+      ...validEnabled(), brokerFs: 'relative/broker-fs', socketRoot: 'relative/run', image: 'worker:latest', bootstrapPath: 'bootstrap',
       bootstrapDigest: 'xyz', helperPath: 'helper', gatePath: 'gate', gitPath: 'git', dockerBinary: 'docker',
       dockerHost: 'tcp://127.0.0.1:2375', baseBranch: 'bad..branch', branchPrefix: '',
     })
     const text = problems.join('\n')
     expect(text).toMatch(/sandbox\.brokerFs must be an absolute path/)
+    expect(text).toMatch(/sandbox\.socketRoot must be an absolute path/)
     expect(text).toMatch(/sandbox\.image must be pinned to an immutable digest/)
     expect(text).toMatch(/sandbox\.bootstrapPath must be an absolute path/)
     expect(text).toMatch(/sandbox\.bootstrapDigest must be 64 lowercase hex/)

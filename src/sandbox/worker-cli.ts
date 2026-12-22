@@ -98,11 +98,13 @@ export function runRealGit(argv: string[], binary = DEFAULT_REAL_GIT, maxBytes =
   return new Promise(resolve => {
     const child = spawn(binary, argv, { stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = '', stderr = ''
-    const collect = (current: string, chunk: Buffer): string => current.length >= maxBytes
+    const collect = (current: string, chunk: string): string => current.length >= maxBytes
       ? current
-      : current + chunk.toString('utf8').slice(0, maxBytes - current.length)
-    child.stdout.on('data', (chunk: Buffer) => { stdout = collect(stdout, chunk) })
-    child.stderr.on('data', (chunk: Buffer) => { stderr = collect(stderr, chunk) })
+      : current + chunk.slice(0, maxBytes - current.length)
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => { stdout = collect(stdout, chunk) })
+    child.stderr.on('data', (chunk: string) => { stderr = collect(stderr, chunk) })
     child.on('error', error => resolve({ code: 127, stdout, stderr: `${stderr}${String(error)}` }))
     child.on('close', code => resolve({ code: code ?? 1, stdout, stderr }))
   })
@@ -257,16 +259,22 @@ async function runWorkerGitPush(cli: ResolvedCli, rest: string[], options: Worke
   const temp = mkdtempSync(join(cli.tempRoot, 'dsh-push-'))
   try {
     const bundlePath = join(temp, 'push.bundle')
-    // Thin bundle: exclude objects already in the read-only mirror (prerequisites), that exist locally.
+    // Thin bundle: exclude objects already in the read-only mirror (prerequisites) that exist locally.
+    // One `rev-list --ignore-missing --no-walk` resolves which mirror tips are present instead of one
+    // `cat-file -e` spawn per tip.
     const mirrorList = await cli.runGit(['--git-dir', cli.mirrorPath, 'show-ref'], cli.realGit)
     const tips: string[] = []
     if (mirrorList.code === 0) {
-      for (const line of mirrorList.stdout.split('\n')) {
-        const oid = line.split(' ')[0] ?? ''
-        if (!/^[0-9a-f]{40}$/.test(oid) || tips.includes(oid)) continue
-        if (tips.length >= MAX_BUNDLE_PREREQUISITES) break
-        const present = await cli.runGit(['cat-file', '-e', oid], cli.realGit)
-        if (present.code === 0) tips.push(oid)
+      const candidates = [...new Set(mirrorList.stdout.split('\n').map(line => line.split(' ')[0] ?? '')
+        .filter(oid => /^[0-9a-f]{40}$/.test(oid)))].slice(0, MAX_BUNDLE_PREREQUISITES)
+      if (candidates.length > 0) {
+        const present = await cli.runGit(['rev-list', '--ignore-missing', '--no-walk', ...candidates], cli.realGit)
+        if (present.code === 0) {
+          for (const line of present.stdout.split('\n')) {
+            const oid = line.trim()
+            if (/^[0-9a-f]{40}$/.test(oid) && !tips.includes(oid)) tips.push(oid)
+          }
+        }
       }
     }
     const bundle = await cli.runGit(['bundle', 'create', bundlePath, ref, ...tips.map(oid => `^${oid}`)], cli.realGit)

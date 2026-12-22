@@ -99,7 +99,7 @@ function fixture(): Fixture {
   const head = git(work, ['rev-parse', 'HEAD'])
   const brokerFs = join(root, 'broker-fs')
   mkdirSync(brokerFs, { mode: 0o700 })
-  const layout = new BrokerLayout(brokerFs).forAssignment('assignment-1')
+  const layout = new BrokerLayout(brokerFs, join(root, 'run')).forAssignment('assignment-1')
   const records = new OperationRecords(join(brokerFs, 'operations'))
   const capacity = new SandboxCapacity({ memTotal: () => 8 * 1024 ** 3, memAvailable: () => 4 * 1024 ** 3, freeBytes: () => 100 * 1024 ** 3, mirrorFuture: () => 0 })
   const gate = new DirectGate()

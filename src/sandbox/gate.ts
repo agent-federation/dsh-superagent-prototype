@@ -12,6 +12,7 @@
  * gone), the unit must not be active, and temp files must be removed.
  */
 import { spawn as spawnChild } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import net from 'node:net'
 import { join } from 'node:path'
@@ -68,13 +69,29 @@ export type GateSpawner = (argv: string[], options: { env: Record<string, string
 /** Spawns a host command for a scope (default: node:child_process). */
 export const spawnGateChild: GateSpawner = (argv, options) => {
   const child = spawnChild(argv[0]!, argv.slice(1), { env: options.env, cwd: options.cwd, stdio: ['ignore', 'pipe', 'pipe'] })
+  let settled = false
+  let grace: NodeJS.Timeout | undefined
+  let resolveDone!: (value: { code: number | null; signal: NodeJS.Signals | null }) => void
+  const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => { resolveDone = resolve })
+  const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
+    if (settled) return
+    settled = true
+    clearTimeout(grace)
+    child.stdout.destroy()
+    child.stderr.destroy()
+    resolveDone({ code, signal })
+  }
+  child.on('exit', (code, signal) => {
+    // Give the pipes a brief moment to drain output, then stop waiting for descendants that inherited them.
+    grace = setTimeout(() => finish(code, signal), 100)
+    grace.unref?.()
+  })
+  child.on('close', (code, signal) => { clearTimeout(grace); finish(code, signal) })
+  child.on('error', () => { clearTimeout(grace); finish(null, null) })
   return {
     stdout: child.stdout,
     stderr: child.stderr,
-    done: new Promise(resolve => {
-      child.on('close', (code, signal) => resolve({ code, signal }))
-      child.on('error', () => resolve({ code: null, signal: null }))
-    }),
+    done,
     terminate: () => { try { child.kill('SIGKILL') } catch { /* already gone */ } },
   }
 }
@@ -434,7 +451,8 @@ export class ScopeRunner {
   async runGit(input: GateRunInput): Promise<GateRunResult> {
     const controlDirectory = this.options.controlDirectory
     mkdirSync(controlDirectory, { recursive: true, mode: 0o700 })
-    const controlSocket = join(controlDirectory, `${input.unit}.sock`)
+    // A short random name: the unit name plus the deployment path can exceed the 108-byte AF_UNIX limit.
+    const controlSocket = join(controlDirectory, `${randomBytes(6).toString('hex')}.sock`)
     try { rmSync(controlSocket, { force: true }) } catch { /* absent */ }
     let connection: net.Socket | undefined
     const server = net.createServer(socket => { connection = socket })
@@ -462,11 +480,13 @@ export class ScopeRunner {
     const child = this.spawner(argv, { env: { ...env, ...this.busEnv() }, cwd: input.cwd })
     const maxStdout = input.maxStdoutBytes ?? GATE_LIMITS.outputBytes
     let stdout = '', stderr = '', stdoutAborted = false, stdoutBytes = 0
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdoutBytes += chunk.length
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      stdoutBytes += Buffer.byteLength(chunk, 'utf8')
       if (stdoutAborted) return
       if (input.onStdout) {
-        const keep = input.onStdout(chunk.toString('utf8'))
+        const keep = input.onStdout(chunk)
         if (keep === false) {
           stdoutAborted = true
           void this.killScope(input.unit)
@@ -474,9 +494,9 @@ export class ScopeRunner {
           return
         }
       }
-      if (stdout.length < maxStdout) stdout += chunk.toString('utf8').slice(0, maxStdout - stdout.length)
+      if (stdout.length < maxStdout) stdout += chunk.slice(0, maxStdout - stdout.length)
     })
-    child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < GATE_LIMITS.outputBytes) stderr += chunk.toString('utf8').slice(0, GATE_LIMITS.outputBytes - stderr.length) })
+    child.stderr.on('data', (chunk: string) => { if (stderr.length < GATE_LIMITS.outputBytes) stderr += chunk.slice(0, GATE_LIMITS.outputBytes - stderr.length) })
     const closed = child.done
     let settled = false
     const finish = (): Promise<{ code: number | null; signal: NodeJS.Signals | null }> => new Promise(resolve => { void closed.then(resolve) })

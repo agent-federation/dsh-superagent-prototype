@@ -5,12 +5,14 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { buildScopeCommand, classifyCgroup, confirmScopeTerminated, DEFAULT_SCOPE_LIMITS, parseFileSizeLimits,
   readProcessState, scopeUnitName, ScopeRunner, spawnGateChild, systemdUserScopeAvailable, verifyScopeLimits,
   type CommandResult, type GateSpawner } from '../src/sandbox/gate.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
+const tempDirs: string[] = []
+afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 const UNIT = 'dsh-git-abc123-1-op1.scope'
 const CGROUP = `/user.slice/user-1001.slice/user@1001.service/app.slice/${UNIT}`
 const CGROUP_ROOT = '/sys/fs/cgroup'
@@ -194,11 +196,15 @@ describe('scope termination predicate', () => {
 })
 
 describe('scope runner', () => {
-  const baseRunner = (over: Partial<ConstructorParameters<typeof ScopeRunner>[0]> = {}) => new ScopeRunner({
-    systemdRunPath: '/usr/bin/systemd-run', gatePath: '/opt/broker/dsh-git-gate',
-    controlDirectory: '/tmp/unused-control', runtimeDirectory: '/run/user/1001',
-    ...over,
-  })
+  const baseRunner = (over: Partial<ConstructorParameters<typeof ScopeRunner>[0]> = {}) => {
+    const controlDirectory = mkdtempSync(join(tmpdir(), 'sandbox-gate-control-'))
+    tempDirs.push(controlDirectory)
+    return new ScopeRunner({
+      systemdRunPath: '/usr/bin/systemd-run', gatePath: '/opt/broker/dsh-git-gate',
+      controlDirectory, runtimeDirectory: '/run/user/1001',
+      ...over,
+    })
+  }
 
   it('handshakes with a gate, verifies limits and unlocks', async () => {
     const files: Record<string, string> = {
@@ -354,6 +360,39 @@ describe.skipIf(!hasCompiler || !canUseSystemd)('real gate under a real systemd 
     gatePath = join(directory, 'bin', 'dsh-git-gate')
   })
   afterAll(() => rmSync(directory, { recursive: true, force: true }))
+
+  it('reports a scope still holding a descendant as running and terminates only after the whole scope is empty', async () => {
+    const uid = process.getuid?.() ?? 0
+    const runner = new ScopeRunner({
+      systemdRunPath: '/usr/bin/systemd-run', systemctlPath: '/usr/bin/systemctl', gatePath,
+      controlDirectory: join(directory, 'control'), runtimeDirectory: `/run/user/${uid}`,
+      readFile: path => readFileSync(path, 'utf8'), readdir: path => readdirSync(path),
+      spawn: spawnGateChild,
+    })
+    const unit = `dsh-git-ac54-${process.pid}-${Date.now()}.scope`
+    const pidFile = join(directory, `child-${Date.now()}.pid`)
+    try {
+      // The leader exits at once, a background descendant stays in the same scope.
+      const result = await runner.runGit({
+        unit, gitPath: '/bin/sh', gitArgs: ['-c', `sleep 30 & echo $! > ${pidFile}; echo LEADER-DONE`],
+        env: { HOME: directory, PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C' }, cwd: directory,
+      })
+      expect(result.code).toBe(0)
+      expect(result.stdout).toContain('LEADER-DONE')
+      const verdict = await runner.confirmTermination(result)
+      expect(verdict.state).toBe('running')
+      await runner.killScope(unit)
+      let after = await runner.confirmTermination(result)
+      for (let attempt = 0; attempt < 40 && after.state !== 'terminated'; attempt++) {
+        await new Promise(resolveWait => setTimeout(resolveWait, 100))
+        after = await runner.confirmTermination(result)
+      }
+      expect(after.state).toBe('terminated')
+    } finally {
+      await runner.killScope(unit)
+      try { process.kill(Number(readFileSync(pidFile, 'utf8').trim()), 'SIGKILL') } catch { /* already gone */ }
+    }
+  }, 30_000)
 
   it('sets limits, reports cgroup, unlocks and lets the command run', async () => {
     const uid = process.getuid?.() ?? 0

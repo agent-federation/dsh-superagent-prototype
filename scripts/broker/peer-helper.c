@@ -199,7 +199,7 @@ int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
 
   while (!stopping) {
-    int client_fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+    int client_fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (client_fd < 0) {
       if (errno == EINTR) continue;
       if (stopping) break;
@@ -224,6 +224,9 @@ int main(int argc, char **argv) {
       close(client_fd);
       continue;
     }
+    /* The header write above is blocking; the relay itself uses poll() and expects non-blocking fds. */
+    int internal_flags = fcntl(internal_fd, F_GETFL, 0);
+    if (internal_flags >= 0) fcntl(internal_fd, F_SETFL, internal_flags | O_NONBLOCK);
     relay(client_fd, internal_fd);
     close(internal_fd);
     close(client_fd);

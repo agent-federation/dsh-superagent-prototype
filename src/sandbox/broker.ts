@@ -327,10 +327,14 @@ export class SandboxBroker {
     let response: BrokerResponse | undefined
     try {
       const helperLine = await readHelperLine(socket, 4096, 10_000)
-      if (!helperLine) return
+      if (!helperLine) {
+        socket.destroy()
+        return
+      }
       const helper = parseHelperHeader(helperLine.line)
       if (!helper || !constantTimeEquals(helper.secretHex, this.secretHex)) {
         // Unauthenticated helper: close without sending anything.
+        socket.destroy()
         return
       }
       authenticated = true

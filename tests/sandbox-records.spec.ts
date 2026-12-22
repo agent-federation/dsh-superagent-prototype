@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -39,6 +39,7 @@ describe('operation records and audit', () => {
   it('refuses a symlink as a record target and wrong directory modes', () => {
     const root = temp()
     mkdirSync(join(root, 'operations'), { mode: 0o755 })
+    chmodSync(join(root, 'operations'), 0o755)
     expect(() => ensurePrivateDirectory(join(root, 'operations'), 0o700)).toThrow(/mode/)
     const dir = join(root, 'ok')
     ensurePrivateDirectory(dir, 0o700)

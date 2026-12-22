@@ -1,0 +1,7 @@
+#!/bin/sh
+# Installed in the U15 image as /usr/local/bin/git.
+# fetch and push go through the per-Assignment broker; every other command runs the image's real Git.
+case "$1" in
+  fetch|push) exec node /opt/dsh-broker/lib/sandbox-worker-cli.js git "$@" ;;
+  *) exec /usr/bin/git "$@" ;;
+esac

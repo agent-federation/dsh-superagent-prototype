@@ -34,6 +34,7 @@ function sandboxConfig(root: string, over: Record<string, unknown> = {}) {
   return resolveSandboxConfig(SandboxConfigSchema.parse({
     enabled: true,
     brokerFs: join(root, 'broker-fs'),
+    socketRoot: join(root, 'run'),
     image: `worker@sha256:${'a'.repeat(64)}`,
     bootstrapPath: join(root, 'bootstrap'),
     bootstrapDigest: 'b'.repeat(64),
@@ -171,6 +172,18 @@ describe('WorkerSandboxes enabled', () => {
       verifyBrokerFs: () => undefined, systemdAvailable: () => false,
     })
     await expect(service2.start()).rejects.toThrow(/systemd user bus is not available/)
+  })
+
+  it('refuses a BROKER_FS without mode 0700', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-mode-')); tempDirs.push(root)
+    const config = sandboxConfig(root)
+    mkdirSync(config.brokerFs, { recursive: true, mode: 0o700 })
+    chmodSync(config.brokerFs, 0o755)
+    const service = new WorkerSandboxes(new Context(), {
+      machine: machine(config), store: memoryStore([]) as never, environment: () => [], deployment: () => testDeployment(),
+      systemdAvailable: () => true,
+    })
+    await expect(service.start()).rejects.toThrow(/has mode 755, expected 700/)
   })
 
   it('refuses a BROKER_FS that is not a separate filesystem mount', async () => {

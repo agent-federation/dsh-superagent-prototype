@@ -174,7 +174,7 @@ describe.skipIf(!hasCompiler)('broker with the real peer-identity helper', () =>
     tempDirs.push(root)
     const brokerFs = join(root, 'broker-fs')
     mkdirSync(brokerFs, { mode: 0o700 })
-    const layout = new BrokerLayout(brokerFs).forAssignment('assignment-1')
+    const layout = new BrokerLayout(brokerFs, join(root, 'run')).forAssignment('assignment-1')
     const audit = new BrokerAudit(join(brokerFs, 'operations'))
     const calls: Harness['calls'] = { gh: [], lark: [], fetch: [], push: [], aborted: [] }
     const containerId = options.containerId ?? CONTAINER
@@ -255,7 +255,7 @@ describe.skipIf(!hasCompiler)('broker with the real peer-identity helper', () =>
     tempDirs.push(root)
     const brokerFs = join(root, 'broker-fs')
     mkdirSync(brokerFs, { mode: 0o700 })
-    const layout = new BrokerLayout(brokerFs).forAssignment('assignment-1')
+    const layout = new BrokerLayout(brokerFs, join(root, 'run')).forAssignment('assignment-1')
     const audit = new BrokerAudit(join(brokerFs, 'operations'))
     const fakeGit = {} as unknown as SandboxGit
     const assignment: AssignmentServices = { assignmentId: 'assignment-1', ticketId: 'ticket-1', generation: 1, containerId: CONTAINER, git: fakeGit,

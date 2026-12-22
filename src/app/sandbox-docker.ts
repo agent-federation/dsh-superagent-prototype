@@ -132,11 +132,13 @@ export class NodeRunner implements SandboxRunner {
       }
       const timer = setTimeout(() => { try { child.kill('SIGKILL') } catch { /* gone */ } }, options.timeoutMs ?? 60_000)
       timer.unref?.()
-      child.stdout?.on('data', (chunk: Buffer) => {
-        if (stdout.length < maxBytes) stdout += chunk.toString('utf8').slice(0, maxBytes - stdout.length)
+      child.stdout?.setEncoding('utf8')
+      child.stderr?.setEncoding('utf8')
+      child.stdout?.on('data', (chunk: string) => {
+        if (stdout.length < maxBytes) stdout += chunk.slice(0, maxBytes - stdout.length)
       })
-      child.stderr?.on('data', (chunk: Buffer) => {
-        if (stderr.length < maxBytes) stderr += chunk.toString('utf8').slice(0, maxBytes - stderr.length)
+      child.stderr?.on('data', (chunk: string) => {
+        if (stderr.length < maxBytes) stderr += chunk.slice(0, maxBytes - stderr.length)
       })
       child.on('error', error => finish(1))
       child.on('close', code => finish(typeof code === 'number' ? code : 1))
@@ -435,7 +437,7 @@ export class DockerSandbox {
         { revision: record.revision, fence: candidate => this.fenceRecord(candidate.generation) })
       if (capability) {
         // Delivered after attestation and before the release line, over stdin only: never argv or env.
-        const writer = this.options.spec.capabilityWriter ?? DEFAULT_CAPABILITY_WRITER
+        const writer = capability.writer ?? this.options.spec.capabilityWriter ?? DEFAULT_CAPABILITY_WRITER
         const token = typeof capability.token === 'function' ? capability.token(containerId) : capability.token
         const delivered = await this.docker(['exec', '-i', containerId, writer], 30_000, { stdin: token })
         if (delivered.code !== 0) throw new SandboxStateError(`capability delivery failed: ${delivered.stderr.trim()}`)

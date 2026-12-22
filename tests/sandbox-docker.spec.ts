@@ -418,7 +418,7 @@ describe('broker mounts and capability delivery', () => {
         if (argv[1] === 'info') return { code: 0, stdout: '["name=rootless"]', stderr: '' }
         if (argv[1] === 'run') return { code: 0, stdout: 'cid-1', stderr: '' }
         if (argv[1] === 'start') return { code: 0, stdout: '', stderr: '' }
-        if (argv[1] === 'exec' && argv.includes('/usr/local/bin/dsh-write-capability')) return { code: 0, stdout: '', stderr: '' }
+        if (argv[1] === 'exec' && argv.includes('/opt/custom/writer')) return { code: 0, stdout: '', stderr: '' }
         if (argv[1] === 'rm') return { code: 0, stdout: '', stderr: '' }
         return { code: 0, stdout: '', stderr: '' }
       } }
@@ -427,7 +427,7 @@ describe('broker mounts and capability delivery', () => {
         spec: { image: `worker@sha256:${'a'.repeat(64)}`, assignmentDirectory, bootstrapPath: bootstrap, bootstrapDigest: digest,
           releaseDirectory, releaseTimeoutSeconds: 10, broker: { socketDirectory, gitDirectory } },
         generationOf: () => 1, nonce: () => 'nonce-1', dockerBinary: '/usr/bin/docker',
-        dockerHost: 'unix:///run/user/1003/docker.sock', capability: { token: 'capability-token' } })
+        dockerHost: 'unix:///run/user/1003/docker.sock', capability: { token: 'capability-token', writer: '/opt/custom/writer' } })
       sandbox.attest = async () => 'attestation-digest'
       // Keep a reader open on the release FIFO while the sandbox starts, so the release line stays readable.
       const fifo = join(releaseDirectory, sandboxId({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 }), 'release')
@@ -442,7 +442,7 @@ describe('broker mounts and capability delivery', () => {
         '--mount', `type=bind,source=${gitDirectory},target=/run/dsh-git,readonly`,
         '/run/dsh-release/release', 'ticket-1', 'assignment-1', '1', 'nonce-1', '10', '/tmp/dsh-capability',
       ]))
-      const writerIndex = calls.findIndex(call => call.argv[1] === 'exec' && call.argv.includes('/usr/local/bin/dsh-write-capability'))
+      const writerIndex = calls.findIndex(call => call.argv[1] === 'exec' && call.argv.includes('/opt/custom/writer'))
       expect(writerIndex).toBeGreaterThan(calls.findIndex(call => call.argv[1] === 'start'))
       expect(calls[writerIndex]!.options.stdin).toBe('capability-token')
       // Every Docker call is pinned to the rootless endpoint and clears an inherited context.

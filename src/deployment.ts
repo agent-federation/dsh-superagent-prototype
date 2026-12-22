@@ -25,6 +25,7 @@ export const Config = s.object({
   sandbox: s.object({
     enabled: s.boolean().default(false).description('Enable rootless-Docker Worker execution sandboxes (U16-C). Off by default.'),
     brokerFs: s.string().default('').description('Dedicated fixed-size filesystem holding host-only broker data.'),
+    socketRoot: s.string().default('').description('Short directory for broker Unix sockets (default /run/user/<uid>/dsh-broker).'),
     image: s.string().default('').description('Immutable Worker toolchain image reference pinned by digest.'),
     bootstrapPath: s.string().default('').description('Absolute path of the host-built static bootstrap binary.'),
     bootstrapDigest: s.string().default('').description('SHA-256 of the bootstrap binary (64 lowercase hex).'),

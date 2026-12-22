@@ -3,10 +3,15 @@
  * specification revision 13). One fixed-size `BROKER_FS` holds every host-owned broker file: per-Assignment
  * mirrors, staging mirrors, temporary push repositories, incoming bundles, operation records and quarantine.
  *
+ * Unix domain socket paths are limited to 108 bytes including the terminating NUL, while the real deployment's
+ * `BROKER_FS` path plus a 32-hex Assignment id is longer than that. Socket files therefore live under a short
+ * per-user runtime root (`/run/user/<uid>/dsh-broker/<assignmentId>/...`) on tmpfs; all data files stay under
+ * `BROKER_FS`.
+ *
  * Only two subdirectories are ever mounted into a Worker container, both read-only:
- * - `<assignment>/socket/` -> `/run/dsh-broker` (contains only `broker.sock`);
- * - `<assignment>/git/`    -> `/run/dsh-git`    (contains only `origin.git`).
- * Everything under `<assignment>/work/`, `operations/` and `quarantine/` stays host-only.
+ * - `<runtime>/<assignment>/socket/` -> `/run/dsh-broker` (contains only `broker.sock`);
+ * - `<brokerFs>/<assignment>/git/`     -> `/run/dsh-git`     (contains only `origin.git`).
+ * Everything under `<brokerFs>/<assignment>/work/`, `operations/` and `quarantine/` stays host-only.
  */
 import { join } from 'node:path'
 
@@ -30,6 +35,11 @@ export const CAPABILITY_PATH = `${CONTAINER_TMP_DIRECTORY}/dsh-capability`
 /** Host directory names directly under `BROKER_FS`. */
 export const OPERATIONS_DIRECTORY = 'operations'
 export const QUARANTINE_DIRECTORY = 'quarantine'
+/** Directory name of the short per-user socket root under `/run/user/<uid>`. */
+export const SOCKET_ROOT_NAME = 'dsh-broker'
+/** Default short socket root for the current service uid. */
+export const defaultSocketRoot = (uid = typeof process.getuid === 'function' ? process.getuid() : 0): string =>
+  `/run/user/${uid}/${SOCKET_ROOT_NAME}`
 
 /** A container-visible read-only bind mount. */
 export interface BrokerMount {
@@ -41,26 +51,30 @@ export interface BrokerMount {
 /** Every host path of one Assignment's broker state. */
 export interface AssignmentLayout {
   assignmentId: string
+  /** Data root under BROKER_FS (never mounted as a whole). */
   root: string
+  /** Short runtime root under the socket root (tmpfs). */
+  runtimeRoot: string
   /** Host directory mounted read-only at /run/dsh-broker; contains only broker.sock. */
   socketDirectory: string
   socketPath: string
+  /** Host-only internal socket between the peer-identity helper and the broker. */
+  internalSocket: string
   /** Host directory mounted read-only at /run/dsh-git; contains only origin.git. */
   gitDirectory: string
   mirror: string
   /** Never mounted into the container. */
   work: string
   control: string
-  internalSocket: string
   helperSecret: string
   tmp: string
   mirrorStaging: string
-  gateSockets: string
 }
 
 /**
- * Validates one path segment used under BROKER_FS. Assignment ids are internal generated keys; anything outside the
- * conservative alphabet is refused instead of being escaped or hashed, so a layout path is always exactly interpretable.
+ * Validates one path segment used under a broker root. Assignment ids are internal generated keys;
+ * anything outside the conservative alphabet is refused instead of being escaped or hashed, so a
+ * layout path is always exactly interpretable.
  */
 export function safeSegment(value: string, what = 'assignment id'): string {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(value)) throw new Error(`Invalid ${what} for a broker path segment: ${JSON.stringify(value)}`)
@@ -70,12 +84,15 @@ export function safeSegment(value: string, what = 'assignment id'): string {
 /** The fixed-size host filesystem the broker owns, and the layout of each Assignment inside it. */
 export class BrokerLayout {
   readonly brokerFs: string
+  readonly socketRoot: string
   readonly operations: string
   readonly quarantine: string
 
-  constructor(brokerFs: string) {
+  constructor(brokerFs: string, socketRoot: string = defaultSocketRoot()) {
     if (!brokerFs.startsWith('/')) throw new Error('BROKER_FS must be an absolute path')
+    if (!socketRoot.startsWith('/')) throw new Error('The broker socket root must be an absolute path')
     this.brokerFs = brokerFs
+    this.socketRoot = socketRoot
     this.operations = join(brokerFs, OPERATIONS_DIRECTORY)
     this.quarantine = join(brokerFs, QUARANTINE_DIRECTORY)
   }
@@ -84,24 +101,25 @@ export class BrokerLayout {
   forAssignment(assignmentId: string): AssignmentLayout {
     const id = safeSegment(assignmentId)
     const root = join(this.brokerFs, id)
-    const socketDirectory = join(root, 'socket')
+    const runtimeRoot = join(this.socketRoot, id)
+    const socketDirectory = join(runtimeRoot, 'socket')
     const gitDirectory = join(root, 'git')
     const work = join(root, 'work')
     const control = join(work, 'control')
     return {
       assignmentId: id,
       root,
+      runtimeRoot,
       socketDirectory,
       socketPath: join(socketDirectory, BROKER_SOCKET_NAME),
+      internalSocket: join(runtimeRoot, 'internal.sock'),
       gitDirectory,
       mirror: join(gitDirectory, MIRROR_NAME),
       work,
       control,
-      internalSocket: join(control, 'broker-internal.sock'),
       helperSecret: join(control, 'helper-secret'),
       tmp: join(work, 'tmp'),
       mirrorStaging: join(work, 'mirror-staging'),
-      gateSockets: join(control, 'gate'),
     }
   }
 

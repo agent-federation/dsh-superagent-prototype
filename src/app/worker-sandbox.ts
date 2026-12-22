@@ -9,7 +9,7 @@
 import { Service } from '@deepseek-ai/cordis'
 import type { Context } from '@deepseek-ai/cordis'
 import { randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { Ticket } from '../core/index.ts'
@@ -87,7 +87,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
 
   constructor(ctx: Context, private readonly options: WorkerSandboxesOptions) {
     super(ctx, 'workerSandbox')
-    this.layout = new BrokerLayout(options.machine.sandbox.brokerFs || '/nonexistent')
+    this.layout = new BrokerLayout(options.machine.sandbox.brokerFs || '/nonexistent', options.machine.sandbox.socketRoot || undefined)
     this.ledger = new SandboxLedger(options.store)
     this.runner = options.runner ?? new NodeRunner()
     this.instanceId = options.instanceId ?? randomToken(16)
@@ -123,6 +123,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     const stats = lstatSync(config.brokerFs)
     if (!stats.isDirectory() || stats.isSymbolicLink()) throw new Error(`BROKER_FS ${config.brokerFs} is not a plain directory`)
     if (typeof process.getuid === 'function' && stats.uid !== process.getuid()) throw new Error(`BROKER_FS ${config.brokerFs} is not owned by the service user`)
+    if ((stats.mode & 0o777) !== 0o700) throw new Error(`BROKER_FS ${config.brokerFs} has mode ${(stats.mode & 0o777).toString(8)}, expected 700`)
     const parent = dirname(config.brokerFs)
     if (existsSync(parent) && statSync(parent).dev === stats.dev) throw new Error(`BROKER_FS ${config.brokerFs} is not a separate filesystem mount`)
     const fs = statfsSync(config.brokerFs)
@@ -167,9 +168,22 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     const systemdAvailable = this.options.systemdAvailable ?? (() => systemdUserScopeAvailable(runtimeDirectory))
     if (!systemdAvailable())
       throw new Error(`U16-C sandbox is enabled but the systemd user bus is not available at ${runtimeDirectory}/bus`)
+    // Short runtime socket root: the AF_UNIX path limit (108 bytes) is smaller than the BROKER_FS path plus an
+    // Assignment id, so socket files live under /run/user/<uid>/dsh-broker/<assignmentId>/... by default.
+    if (existsSync(this.layout.socketRoot)) {
+      const rootStats = lstatSync(this.layout.socketRoot)
+      if (!rootStats.isDirectory() || rootStats.isSymbolicLink() || rootStats.uid !== uid)
+        throw new Error(`The broker socket root ${this.layout.socketRoot} is not a directory owned by the service user`)
+      if ((rootStats.mode & 0o777) !== 0o700)
+        throw new Error(`The broker socket root ${this.layout.socketRoot} has mode ${(rootStats.mode & 0o777).toString(8)}, expected 700`)
+    } else {
+      mkdirSync(this.layout.socketRoot, { recursive: true, mode: 0o700 })
+    }
+    // Stale gate control sockets from a previous run are removed before new scopes start.
+    try { rmSync(join(this.layout.socketRoot, 'gate'), { recursive: true, force: true }) } catch { /* best effort */ }
     this.gate = new ScopeRunner({
       systemdRunPath: '/usr/bin/systemd-run', systemctlPath: '/usr/bin/systemctl', gatePath: config.gatePath,
-      controlDirectory: join(this.layout.brokerFs, '.control'), runtimeDirectory,
+      controlDirectory: join(this.layout.socketRoot, 'gate'), runtimeDirectory,
     })
     const state = readProcessState(process.pid, path => readFileSync(path, 'utf8'))
     this.brokerStarttime = state !== 'gone' && state !== 'unreadable' ? state.starttime : '0'
@@ -192,6 +206,14 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     for (const record of before) {
       if (!remaining.has(record.id)) this.removeBrokerRoot(record.generation.assignmentId)
     }
+    // Remove runtime socket directories of Assignments that no longer exist (the data root was removed above).
+    const liveAssignments = new Set(this.ledger.list().map(record => record.generation.assignmentId))
+    try {
+      for (const entry of readdirSync(this.layout.socketRoot)) {
+        if (entry === 'gate' || liveAssignments.has(entry)) continue
+        rmSync(join(this.layout.socketRoot, entry), { recursive: true, force: true })
+      }
+    } catch (error) { this.report(`could not clean stale broker socket directories: ${String(error)}`) }
     this.started = true
   }
 
@@ -208,9 +230,12 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
   }
 
   private removeBrokerRoot(assignmentId: string): void {
-    try {
-      rmSync(join(this.layout.brokerFs, safeSegment(assignmentId)), { recursive: true, force: true })
-    } catch (error) { this.report(`could not remove the broker directory of ${assignmentId}: ${String(error)}`) }
+    const id = safeSegment(assignmentId)
+    for (const root of [this.layout.brokerFs, this.layout.socketRoot]) {
+      try {
+        rmSync(join(root, id), { recursive: true, force: true })
+      } catch (error) { this.report(`could not remove the broker directory of ${assignmentId} under ${root}: ${String(error)}`) }
+    }
   }
 
   /** Starts (or reuses) the sandbox of an Assignment. */
@@ -229,7 +254,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     if (!directory || !existsSync(directory)) throw new Error(`The Ticket directory does not exist: ${directory}`)
     const config = this.options.machine.sandbox
     const layout = this.layout.forAssignment(generation.assignmentId)
-    for (const path of [layout.root, layout.socketDirectory, layout.gitDirectory, layout.work, layout.control, layout.tmp,
+    for (const path of [layout.root, layout.gitDirectory, layout.work, layout.control, layout.tmp,
       layout.mirrorStaging, layout.mirror]) {
       if (!existsSync(path)) mkdirSync(path, { recursive: true, mode: 0o700 })
     }
