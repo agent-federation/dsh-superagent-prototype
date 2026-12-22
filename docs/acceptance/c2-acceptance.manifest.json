@@ -116,6 +116,18 @@
           "expr": ".pipeline.peakMiB <= 338"
         },
         {
+          "expr": ".pipeline.peakAtGitBoundaryBytes >= .pipeline.bundleBytes"
+        },
+        {
+          "expr": ".pipeline.samples >= 10"
+        },
+        {
+          "expr": ".pipeline.bundleBytes <= 67108864"
+        },
+        {
+          "expr": ".pipeline.bundleBytes >= 50000000"
+        },
+        {
           "expr": ".pipeline.onlyPackAndIdx == true"
         },
         {

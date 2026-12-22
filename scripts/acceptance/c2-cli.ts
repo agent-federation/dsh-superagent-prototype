@@ -31,6 +31,10 @@ import type { BrokerRequestHeader, BrokerResponse } from '../../src/sandbox/prot
 
 const MiB = 1024 * 1024
 const GiB = 1024 * MiB
+/** AC-46 fixture: a thin bundle close to the 64 MiB `MAX_BUNDLE_BYTES` limit. */
+const AC46_FIXTURE_FILES = 5
+const AC46_FIXTURE_FILE_BYTES = 12 * MiB
+const AC46_SAMPLING_INTERVAL_MS = 10
 const GIT = '/usr/bin/git'
 const CONTAINER_ID = 'a'.repeat(64)
 const uid = typeof process.getuid === 'function' ? process.getuid() : 0
@@ -323,12 +327,27 @@ async function ac46(): Promise<Record<string, unknown>> {
   try {
     // 1. Full thin-bundle pipeline: thin bundle whose prerequisite is only in the mirror; sample the
     // aggregate temp-dir size continuously from stream start through cleanup.
-    const fixture = createFixture(join(root, 'fixture'), { files: 5, fileBytes: 2 * 1024 * 1024, random: true })
+    const fixture = createFixture(join(root, 'fixture'), { files: AC46_FIXTURE_FILES, fileBytes: AC46_FIXTURE_FILE_BYTES, random: true })
     const tmpRoot = join(root, 'harness', 'broker-fs', 'assignment-1', 'work', 'tmp')
     let pushState: { bundleAbsent: boolean; objectFiles: string[] } | undefined
+    let peakBytes = 0
+    let peakAtGitBoundaryBytes = 0
+    let samples = 0
+    // Every host Git invocation is in-process, so sampling right after it completes (plus a 10 ms
+    // timer and the stage boundaries) catches the peak at the end of bundle import, when the
+    // incoming bundle, the imported pack and its index all exist at once.
+    const sample = (): number => {
+      let bytes = 0
+      try { bytes = directoryBytes(tmpRoot) } catch { /* absent */ }
+      samples++
+      if (bytes > peakBytes) peakBytes = bytes
+      return bytes
+    }
     const harness = await createHarness({
       root: join(root, 'harness'), remoteUrl: fixture.remote,
       onGit: ({ argv }) => {
+        const bytes = sample()
+        if (bytes > peakAtGitBoundaryBytes) peakAtGitBoundaryBytes = bytes
         if (!argv.includes('push')) return
         const directories = tempDirEntries(tmpRoot)
         const repo = directories.map(directory => join(directory, 'repo.git')).find(candidate => existsSync(candidate))
@@ -337,18 +356,15 @@ async function ac46(): Promise<Record<string, unknown>> {
           objectFiles: repo ? listFiles(join(repo, 'objects')) : [],
         }
       },
+      onStage: () => { sample() },
     })
-    let peakBytes = 0
     let pipeline: Record<string, unknown>
     try {
       const fetch = await harness.request({ op: 'git.fetch' })
       if (!fetch.ok) throw new Error(`git.fetch failed: ${JSON.stringify(fetch)}`)
       const bundlePath = thinBundle(fixture, join(root, 'push.bundle'))
       const bundleBytes = readFileSync(bundlePath)
-      const sample = (): void => {
-        try { peakBytes = Math.max(peakBytes, directoryBytes(tmpRoot)) } catch { /* absent */ }
-      }
-      const timer = setInterval(sample, 10)
+      const timer = setInterval(sample, AC46_SAMPLING_INTERVAL_MS)
       sample()
       let push: BrokerResponse
       try {
@@ -363,8 +379,17 @@ async function ac46(): Promise<Record<string, unknown>> {
         pushOk: push.ok,
         pushExitCode: push.exitCode ?? null,
         remoteBranchCreated: remoteBranchOid(fixture.remote) === fixture.head,
+        fixtureFiles: AC46_FIXTURE_FILES,
+        fixtureFileMiB: AC46_FIXTURE_FILE_BYTES / MiB,
+        bundleBytes: bundleBytes.length,
+        bundleMiB: bundleBytes.length / MiB,
+        samples,
+        samplingIntervalMs: AC46_SAMPLING_INTERVAL_MS,
         peakBytes,
         peakMiB: peakBytes / MiB,
+        peakAtGitBoundaryBytes,
+        peakAtGitBoundaryMiB: peakAtGitBoundaryBytes / MiB,
+        peakMeasurement: 'sampled: 10 ms timer + after every host Git invocation + stage boundaries',
         onlyPackAndIdx: objectFiles.length > 0 && objectFiles.every(file => file === 'info/alternates' || /^pack\/[^/]+\.(pack|idx)$/.test(file)),
         noLooseOrRev: !objectFiles.some(file => file.endsWith('.rev') || /^[0-9a-f]{2}\//.test(file)),
         bundleAbsentBeforePush: pushState?.bundleAbsent === true,

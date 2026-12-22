@@ -105,6 +105,14 @@ them verbatim so a review sees the same set in both files.
 | **AC-53** | Fail-closed termination: a process ignoring SIGTERM or a failed kill produces a refusal within the bounded timeout; partial stdout is never success; reservation is not released before termination is confirmed; cleanup after termination/quarantine | Start a test scope whose process ignores SIGTERM; force a kill failure; close stdout mid-stream; inspect reservation and cleanup | Refusal within the timeout; no success from partial output; reservation charged until leader gone + scope empty + unit inactive + temp removed; cleanup only after | SIGTERM-ignoring process bounded; kill failure never reports success; partial stdout is not success; reservation held until termination is confirmed |
 | **AC-54** | Vanished vs unreadable cgroup matrix, normal cleanup and startup sweep: vanished + leader gone + unit inactive → empty/clean; vanished + active unit/leader → quarantine; unreadable existing cgroup → quarantine; non-empty/descendant → quarantine; `ENOTDIR` same rule; normal cleanup releases only when empty | Simulate each row by removing/renaming the scope directory, injecting `EACCES`/`EIO`, keeping a child alive, and making the path prefix a file; run both normal cleanup and the startup sweep | Each row produces the expected `released / quarantined` verdict with the reservation state; no deletion on quarantine; no release on unreadable/non-empty | vanished scope with leader gone and unit inactive releases; vanished scope with active unit quarantines; unreadable existing cgroup quarantines; non-empty or ENOTDIR behaves per the table; startup sweep applies the same rule |
 
+**AC-46 measurement note.** AC-46 measures a sampled peak: a 10 ms timer plus one sample right
+after every host Git invocation and at the `imported` stage, over a thin bundle of 5 × 12 MiB
+(about 60 MiB, near the 64 MiB `MAX_BUNDLE_BYTES` cap). The post-import Git boundary captures the
+moment the incoming bundle, the imported pack and its index all exist. This demonstrates the
+sampled peak for this fixture and the absence of loose objects; it is not a formal upper bound for
+arbitrary execution. The hard limits are the 64 MiB bundle cap and the 384 MiB per-operation disk
+reservation, and the sampled peak is compared against the 338 MiB predicate.
+
 ## 6. Manifest
 
 `c2-acceptance.manifest.json` is the machine-readable form. Each row has:
