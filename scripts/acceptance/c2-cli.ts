@@ -809,7 +809,7 @@ async function ac44(): Promise<Record<string, unknown>> {
     const lines = probe.stdout.split('\n')
     const lineValue = (prefix: string): string | undefined => lines.find(line => line.startsWith(prefix))?.slice(prefix.length)
     const inspectText = `${inspect.stdout}\n${inspect.stderr}\n${logs.stdout}\n${logs.stderr}\n${probe.stdout}\n${probe.stderr}`
-    const bindTargets = bindMounts.map(mount => mount.Destination).sort().join(',')
+    const bindTargets = bindMounts.map(mount => mount.Destination).sort((left, right) => String(left).localeCompare(String(right))).join(',')
     return {
       outcome: 'ok',
       imageDigestPinned: true,
