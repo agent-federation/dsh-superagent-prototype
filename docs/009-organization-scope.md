@@ -88,6 +88,15 @@ Subscribed Threads are polled through the shared `pollThreads` helper (`src/sour
 
 The last poll attempt of each active or dormant Thread is recorded in `KV.poll.at`, so the pace survives a restart; live-ticket Threads need no pace record and write none, and records are dropped when their Thread leaves the horizon, is unsubscribed, or is deleted. A failed attempt is still paced and keeps its `pollError` until a later poll succeeds. The existing contracts stay intact: a PR whose subscribed Tickets have all ended is not re-read by thread polling, and later human comments still arrive through the notification stream, which is not paced by thread polling. Feishu topics use the same helper.
 
+### Notification read window
+
+A notification's `updated_at` is not a reliable lower bound for the Issue or PR activity it announces: GitHub can stamp it a few seconds after the comment it reports, so a read window starting at the cursor can land between the comment and its notification and skip the comment. The notification read-window rule is therefore:
+
+- A notified Issue or PR starts its read window at the later of its stored per-thread cursor (`github-cursor:<ref>`) and the global notification cursor (`github-since`), then steps back to at most 60 seconds before the notification's own `updated_at` (`NOTIFICATION_LAG_MS`) so the announced activity is still reached.
+- The lookback is bounded: it never steps more than one hour behind that base cursor (`NOTIFICATION_LOOKBACK_MS`), and the migration watermark (`KV.migration.watermark`) is a hard lower bound. Overlap re-reads are safe because Trigger IDs deduplicate.
+- When the notification's `updated_at` is absent or unreadable, the read keeps the existing base-cursor window unchanged.
+- The per-thread cursor advances to five seconds before the round start (`cursorAt(round.started)`) only after the Issue or PR and all of its comment reads succeed; a failed read keeps the previous cursor, and its pending retry reuses the window originally computed for the notification. The global notification cursor advances to the same round boundary only after the round's notification items have been processed.
+
 ### Branch CI identity
 
 `branchCiTrigger` uses the thread ref `ci:<branch>`, not an Issue/PR number, and the baseline lives in one KV record (`github-branch-ci`). This is deliberate and stays:
