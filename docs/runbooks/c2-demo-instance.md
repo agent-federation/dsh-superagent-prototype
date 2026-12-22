@@ -98,8 +98,8 @@ Use a separate profile name; do not run `--from-default-profile` on an existing 
 configuration you want to keep, because it replaces the profile.
 
 ```sh
-dsh superagent-demo --from-default-profile web --dump-config > /dev/null
-dsh plugin --profile superagent-demo add "link:$PWD"
+~/.local/bin/dsh superagent-demo --from-default-profile web --dump-config > /dev/null
+~/.local/bin/dsh plugin --profile superagent-demo add "link:$PWD"
 ```
 
 Write `~/.dsh/profiles/superagent-demo/cordis.patch.yml` (or
@@ -209,8 +209,9 @@ tail -n 20 "$state/broker-fs/operations/audit.jsonl" | jq -c .
 scripts/dsh-superagent --profile superagent-demo --url http://127.0.0.1:3085 stop
 ```
 
-If the demo profile is disposable, remove `~/.dsh/profiles/superagent-demo` and the demo
-`stateDir` after the evidence is reviewed. If `BROKER_FS` was mounted only for this run, unmount it
+If the demo profile is disposable, remove the profile directory
+(`~/.dsh/profiles/superagent-demo`, or `$DSH_HOME/profiles/superagent-demo` when a custom
+`DSH_HOME` is used) and the demo `stateDir` after the evidence is reviewed. If `BROKER_FS` was mounted only for this run, unmount it
 after stopping the service. Do not remove the production state directory or production `BROKER_FS`.
 
 ## 8. What a successful demo does and does not prove
