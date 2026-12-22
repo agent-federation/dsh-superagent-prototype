@@ -905,28 +905,43 @@ async function ac36(): Promise<Record<string, unknown>> {
     const delivered = docker(['exec', '-i', firstId, '/usr/local/bin/dsh-write-capability'], capability)
     if (delivered.status !== 0) return { outcome: 'error', error: `capability delivery failed: ${delivered.stderr.trim()}` }
     const inside = docker(['exec', firstId, 'gh', '--version'])
+    const hostPidText = docker(['inspect', firstId, '--format', '{{.State.Pid}}']).stdout.trim()
+    const hostPid = /^\d+$/.test(hostPidText) ? Number(hostPidText) : process.pid
     const host = await brokerRequest({ socketPath: layout.socketPath, timeoutMs: 10_000 },
       { v: 1, capability, op: 'gh', argv: ['--version'] } as BrokerRequestHeader)
     const second = runContainer(`dsh-c2-ac36-b-${process.pid}-${randomBytes(3).toString('hex')}`)
     let secondRefused = false
+    let secondDeliveryStatus: number | null = null
+    let secondInsideStatus: number | null = null
+    let secondInsideStderr = ''
     if (!second.error) {
       secondId = second.id
       const secondDelivered = docker(['exec', '-i', secondId, '/usr/local/bin/dsh-write-capability'], capability)
+      secondDeliveryStatus = secondDelivered.status
       if (secondDelivered.status === 0) {
         const secondInside = docker(['exec', secondId, 'gh', '--version'])
+        secondInsideStatus = secondInside.status
+        secondInsideStderr = secondInside.stderr.trim().slice(0, 300)
         secondRefused = secondInside.status !== 0
       }
     }
     const forged = verifyPeerIdentity({
-      pid: process.pid, uid: uid + 1, gid: uid, expectedHostUid: uid, containerId: firstId,
+      pid: hostPid, uid: uid + 1, gid: uid, expectedHostUid: uid, containerId: firstId,
     })
     return {
       outcome: 'ok',
       imageDigestPinned: true,
       insideAccepted: inside.status === 0 && inside.stdout.includes('AC36-OK'),
+      insideStatus: inside.status,
+      insideStdout: inside.stdout.trim().slice(0, 300),
+      insideStderr: inside.stderr.trim().slice(0, 300),
+      hostPid,
       hostRefused: !host.ok && (host.error?.code === 'peer_not_in_container' || host.error?.code === 'peer_uid_mismatch'),
       hostCode: host.ok ? null : host.error?.code ?? null,
       secondContainerRefused: secondRefused,
+      secondDeliveryStatus,
+      secondInsideStatus,
+      secondInsideStderr,
       forgedUidRejected: !forged.ok && forged.code === 'peer_uid_mismatch',
       forgedPidRejected: !forged.ok,
     }
