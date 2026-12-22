@@ -318,10 +318,12 @@ function runShell(command, { cwd, env, timeoutSeconds, stdoutPath, stderrPath })
     try { closeSync(stderrFd) } catch { /* not open */ }
     let timedOut = false
     let settled = false
+    let killTimer
     const finish = result => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      if (killTimer !== undefined) clearTimeout(killTimer)
       resolve(result)
     }
     const killTree = signal => {
@@ -333,7 +335,8 @@ function runShell(command, { cwd, env, timeoutSeconds, stdoutPath, stderrPath })
     const timer = setTimeout(() => {
       timedOut = true
       killTree('SIGTERM')
-      setTimeout(() => killTree('SIGKILL'), 2000).unref?.()
+      killTimer = setTimeout(() => killTree('SIGKILL'), 2000)
+      killTimer.unref?.()
     }, Math.max(1, Number(timeoutSeconds) || 300) * 1000)
     child.on('error', error => finish({ exitCode: null, signal: null, timedOut, spawnError: String(error) }))
     child.on('close', (code, signal) => finish({ exitCode: code, signal, timedOut }))

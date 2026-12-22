@@ -319,10 +319,14 @@ async function ac46(): Promise<Record<string, unknown>> {
       const sample = (): void => {
         try { peakBytes = Math.max(peakBytes, directoryBytes(tmpRoot)) } catch { /* absent */ }
       }
-      const timer = setInterval(sample, 2)
+      const timer = setInterval(sample, 10)
       sample()
-      const push = await harness.request({ op: 'git.push', refspecs: [{ src: 'refs/heads/agent/fix-it', dst: 'refs/heads/agent/fix-it' }], bundleBytes: bundleBytes.length }, bundleBytes)
-      clearInterval(timer)
+      let push: BrokerResponse
+      try {
+        push = await harness.request({ op: 'git.push', refspecs: [{ src: 'refs/heads/agent/fix-it', dst: 'refs/heads/agent/fix-it' }], bundleBytes: bundleBytes.length }, bundleBytes)
+      } finally {
+        clearInterval(timer)
+      }
       sample()
       const objectFiles = pushState?.objectFiles ?? []
       pipeline = {

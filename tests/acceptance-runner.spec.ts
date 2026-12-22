@@ -21,14 +21,18 @@ afterEach(() => {
   }
 })
 function makeWritable(path: string): void {
-  if (!existsSync(path)) return
-  const stats = statSync(path)
-  if (!stats.isDirectory()) {
-    try { chmodSync(path, 0o600) } catch { /* gone */ }
-    return
+  try {
+    if (!existsSync(path)) return
+    const stats = statSync(path)
+    if (!stats.isDirectory()) {
+      chmodSync(path, 0o600)
+      return
+    }
+    chmodSync(path, 0o700)
+    for (const entry of readdirSync(path)) makeWritable(join(path, entry))
+  } catch {
+    /* best effort cleanup */
   }
-  try { chmodSync(path, 0o700) } catch { /* gone */ }
-  for (const entry of readdirSync(path)) makeWritable(join(path, entry))
 }
 function temp(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
