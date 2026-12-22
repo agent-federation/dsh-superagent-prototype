@@ -1,5 +1,5 @@
-import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -227,6 +227,38 @@ describe.skipIf(!hasCompiler)('broker with the real peer-identity helper', () =>
       expiresAt: Date.now() + (options.expireInMs ?? 3600_000) })
     return { root, layout, broker, audit, assignment, calls, capability, socketPath: layout.socketPath }
   }
+
+  it('publishes the helper listen socket only after it is listening and leaves no temporary socket', async () => {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const root = mkdtempSync(join(tmpdir(), 'sandbox-helper-ready-'))
+      tempDirs.push(root)
+      const socketPath = join(root, 'broker.sock')
+      const internalPath = join(root, 'internal.sock')
+      const secretPath = join(root, 'secret')
+      writeFileSync(secretPath, `${'a'.repeat(32)}\n`, { mode: 0o600 })
+      const helper = spawn(helperPath, [socketPath, internalPath, secretPath], { stdio: ['ignore', 'ignore', 'pipe'] })
+      try {
+        const deadline = Date.now() + 5000
+        while (!existsSync(socketPath)) {
+          if (helper.exitCode !== null) throw new Error('the helper exited before publishing the socket')
+          if (Date.now() > deadline) throw new Error('the helper did not publish the socket')
+          await new Promise(resolve => setTimeout(resolve, 1))
+        }
+        // The path must not exist before listen(): a connection right when it appears must succeed.
+        const connected = await new Promise<boolean>(resolve => {
+          const client = net.connect(socketPath)
+          client.once('connect', () => { client.destroy(); resolve(true) })
+          client.once('error', () => resolve(false))
+        })
+        expect(connected, `attempt ${attempt}: the published socket must accept a connection`).toBe(true)
+        expect(readdirSync(root).filter(name => name.includes('.dsh-helper-'))).toEqual([])
+      } finally {
+        helper.kill('SIGTERM')
+        await new Promise<void>(resolve => helper.once('close', () => resolve()))
+        expect(existsSync(socketPath)).toBe(false)
+      }
+    }
+  })
 
   it('accepts an authorized gh request from the container cgroup and audits it', async () => {
     const h = await harness()

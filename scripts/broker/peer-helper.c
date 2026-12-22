@@ -181,16 +181,27 @@ int main(int argc, char **argv) {
   }
 
   umask(077);
-  listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (listen_fd < 0) return fail("cannot create the listen socket");
   struct sockaddr_un address;
   memset(&address, 0, sizeof(address));
   address.sun_family = AF_UNIX;
   if (strlen(listen_path) >= sizeof(address.sun_path)) return fail("the listen socket path is too long");
-  strcpy(address.sun_path, listen_path);
+  /* Bind and listen on a private temporary name, then publish it with rename(). The public
+   * socket path therefore appears only after listen() succeeded, so the broker can trust its
+   * existence as readiness and a client connecting immediately never sees ECONNREFUSED. */
+  if (listen_path[0] != '/') return fail("the listen socket path must be absolute");
+  const char *slash = strrchr(listen_path, '/');
+  char temp_path[sizeof(address.sun_path)];
+  int temp_length = snprintf(temp_path, sizeof(temp_path), "%.*s/.dsh-helper.tmp",
+                             (int)(slash - listen_path), listen_path);
+  if (temp_length <= 0 || (size_t)temp_length >= sizeof(temp_path)) return fail("the listen socket path is too long");
+  if (unlink(temp_path) != 0 && errno != ENOENT) return fail("cannot remove the stale temporary listen socket");
+  listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (listen_fd < 0) return fail("cannot create the listen socket");
+  strcpy(address.sun_path, temp_path);
   if (bind(listen_fd, (struct sockaddr *)&address, sizeof(address)) != 0) return fail("cannot bind the listen socket");
-  if (chmod(listen_path, 0660) != 0) return fail("cannot set the listen socket mode");
-  if (listen(listen_fd, 16) != 0) return fail("cannot listen on the broker socket");
+  if (chmod(temp_path, 0660) != 0) { unlink(temp_path); return fail("cannot set the listen socket mode"); }
+  if (listen(listen_fd, 16) != 0) { unlink(temp_path); return fail("cannot listen on the broker socket"); }
+  if (rename(temp_path, listen_path) != 0) { unlink(temp_path); return fail("cannot publish the listen socket"); }
 
   struct sigaction action;
   memset(&action, 0, sizeof(action));
