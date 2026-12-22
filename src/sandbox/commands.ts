@@ -1,0 +1,191 @@
+/**
+ * Host `gh` / `lark-cli` execution for the U16-C broker.
+ *
+ * The Worker's argv is untrusted input: the broker validates the exact command form
+ * against an allowlist, pins the repository, runs the host CLI from a host-owned empty
+ * working directory under a sanitized environment (never the Assignment directory or
+ * its git config), and returns bounded output.
+ */
+import { spawn } from 'node:child_process'
+import { hostCliEnvironment, HOST_PATH } from './environment.ts'
+
+export interface HostCommandResult { code: number; stdout: string; stderr: string }
+
+/** A refused CLI operation. */
+export class SandboxCommandError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message)
+    this.name = 'SandboxCommandError'
+  }
+}
+
+export interface HostCommandRunner {
+  (argv: string[], options: { cwd: string; env: Record<string, string>; stdin?: string; timeoutMs?: number; maxBufferBytes?: number }): Promise<HostCommandResult>
+}
+
+const MAX_ARG_BYTES = 8192
+const MAX_ARGS = 256
+const DEFAULT_TIMEOUT_MS = 120_000
+const DEFAULT_MAX_BUFFER = 1024 * 1024
+
+/** Runs an absolute-path host command with bounded input/output and a hard timeout. */
+export const runHostCommand: HostCommandRunner = (argv, options) => new Promise(resolve => {
+  const [program, ...args] = argv
+  if (!program || !program.startsWith('/')) { resolve({ code: 127, stdout: '', stderr: 'command must be an absolute path' }); return }
+  const limit = options.maxBufferBytes ?? DEFAULT_MAX_BUFFER
+  let stdout = '', stderr = '', settled = false
+  let timer: NodeJS.Timeout | undefined
+  const child = spawn(program, args, { cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'pipe'] })
+  const finish = (result: HostCommandResult): void => {
+    if (settled) return
+    settled = true
+    if (timer) clearTimeout(timer)
+    resolve(result)
+  }
+  timer = setTimeout(() => { try { child.kill('SIGKILL') } catch { /* gone */ } }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+  timer.unref?.()
+  child.stdout.on('data', (chunk: Buffer) => { if (stdout.length < limit) stdout += chunk.toString('utf8').slice(0, limit - stdout.length) })
+  child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < limit) stderr += chunk.toString('utf8').slice(0, limit - stderr.length) })
+  child.on('error', error => finish({ code: 127, stdout, stderr: stderr || String(error) }))
+  child.on('close', code => finish({ code: code ?? 1, stdout, stderr }))
+  if (options.stdin !== undefined) child.stdin.end(options.stdin)
+  else child.stdin.end()
+})
+
+const GH_GROUPS: Readonly<Record<string, readonly string[]>> = {
+  pr: ['view', 'list', 'create', 'edit', 'comment', 'close', 'reopen', 'ready', 'checks', 'diff', 'status', 'merge'],
+  issue: ['view', 'list', 'create', 'comment', 'close', 'reopen', 'edit'],
+  repo: ['view'],
+  search: ['issues', 'prs', 'code'],
+  run: ['list', 'view'],
+  release: ['list', 'view'],
+  label: ['list'],
+  status: [],
+}
+
+function refused(message: string): never {
+  throw new SandboxCommandError('gh_operation_refused', message)
+}
+
+function assertArgvShape(argv: readonly string[]): void {
+  if (argv.length === 0 || argv.length > MAX_ARGS) refused('gh needs 1 to 256 arguments')
+  for (const arg of argv) {
+    if (typeof arg !== 'string' || arg.length === 0 || arg.length > MAX_ARG_BYTES || arg.includes('\0')) refused('gh argument is invalid')
+    if (arg === '--hostname' || arg.startsWith('--hostname=')) refused('gh --hostname is not allowed')
+  }
+}
+
+/** Extracts the GraphQL query string from `gh api graphql -f query=...` arguments. */
+function graphqlQuery(args: readonly string[]): string | undefined {
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!
+    if (arg === '-f' || arg === '--field' || arg === '-F' || arg === '--raw-field') {
+      const value = args[index + 1] ?? ''
+      if (value.startsWith('query=')) return value.slice('query='.length)
+    } else if (arg.startsWith('query=')) return arg.slice('query='.length)
+  }
+  return undefined
+}
+
+/** Allows only mutations that resolve one review thread. */
+export function isResolveReviewThreadMutation(query: string): boolean {
+  if (!/^\s*mutation\b/.test(query)) return false
+  if (!/resolveReviewThread\s*\(/.test(query)) return false
+  const called = [...query.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map(match => match[1]!)
+  return called.every(name => name === 'resolveReviewThread')
+}
+
+function validateGhApi(args: readonly string[], repository: string): void {
+  if (args.length === 0) refused('gh api needs an endpoint')
+  const endpoint = args.find(arg => !arg.startsWith('-'))
+  if (!endpoint) refused('gh api needs an endpoint')
+  let method = 'GET'
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!
+    if (arg === '-X' || arg === '--method') method = (args[index + 1] ?? 'GET').toUpperCase()
+    else if (arg.startsWith('--method=')) method = arg.slice('--method='.length).toUpperCase()
+    else if (arg.startsWith('-X') && arg.length > 2) method = arg.slice(2).toUpperCase()
+  }
+  if (endpoint === 'graphql') {
+    const query = graphqlQuery(args)
+    if (!query || !isResolveReviewThreadMutation(query)) refused('gh api graphql is limited to resolveReviewThread mutations')
+    return
+  }
+  if (/^users\/[A-Za-z0-9-]+$/.test(endpoint)) {
+    if (method !== 'GET') refused('gh api users/<login> only allows GET')
+    return
+  }
+  if (endpoint.startsWith('repos/')) {
+    const parts = endpoint.split('/')
+    const owner = parts[1] ?? '', name = parts[2] ?? ''
+    if (`${owner}/${name}`.toLowerCase() !== repository.toLowerCase()) refused(`gh api endpoint ${endpoint} is outside the deployment repository`)
+    if (parts.length < 3 || parts.some(part => part === '..' || part === '.')) refused('gh api endpoint is invalid')
+    if (!['GET', 'POST', 'PATCH', 'PUT', 'DELETE'].includes(method)) refused(`gh api method ${method} is not allowed`)
+    return
+  }
+  refused(`gh api endpoint ${endpoint} is not allowed`)
+}
+
+/** Validates a `gh` argv against the broker's allowlist before any host process starts. */
+export function validateGhArgv(argv: readonly string[], repository: string): void {
+  assertArgvShape(argv)
+  const [group, sub] = argv
+  if (group === 'api') { validateGhApi(argv.slice(1), repository); return }
+  if (group === 'pr' || group === 'issue' || group === 'repo' || group === 'search' || group === 'run' || group === 'release' || group === 'label' || group === 'status') {
+    const allowed = GH_GROUPS[group]!
+    if (allowed.length === 0) {
+      if (sub !== undefined) refused(`gh ${group} takes no subcommand`)
+      return
+    }
+    if (!sub || !allowed.includes(sub)) refused(`gh ${group} ${sub ?? ''} is not allowed`)
+    if (group === 'pr' && sub === 'merge' && !argv.includes('--auto') && !argv.includes('--disable-auto'))
+      refused('gh pr merge is only allowed with --auto or --disable-auto')
+    return
+  }
+  refused(`gh ${group ?? ''} is not allowed`)
+}
+
+/** Validates a `lark-cli` argv. Feishu is unverified for the current deployment (O-C4). */
+export function validateLarkArgv(argv: readonly string[]): void {
+  assertArgvShape(argv)
+  if (argv[0] !== 'im' && argv[0] !== 'api') throw new SandboxCommandError('lark_operation_refused', `lark-cli ${argv[0] ?? ''} is not allowed`)
+}
+
+export interface SandboxCliOptions {
+  repository: string
+  ghCli: string
+  larkCli?: string
+  /** Host home holding the CLI configuration (never a broker temp dir). */
+  hostHome: string
+  ghConfigDir?: string
+  /** Host-owned empty working directory, outside every Assignment directory. */
+  cwd: string
+  run?: HostCommandRunner
+}
+
+/** Runs host `gh` and `lark-cli` for one Assignment under the broker's sanitized environment. */
+export class SandboxClis {
+  private readonly run: HostCommandRunner
+  constructor(private readonly options: SandboxCliOptions) {
+    this.run = options.run ?? runHostCommand
+  }
+
+  async runGh(argv: readonly string[], stdin = ''): Promise<HostCommandResult> {
+    validateGhArgv(argv, this.options.repository)
+    return this.run([this.options.ghCli, ...argv], {
+      cwd: this.options.cwd,
+      env: hostCliEnvironment({ home: this.options.hostHome, repository: this.options.repository,
+        ...this.options.ghConfigDir ? { ghConfigDir: this.options.ghConfigDir } : {}, path: HOST_PATH }),
+      stdin,
+    })
+  }
+
+  async runLark(argv: readonly string[], stdin = ''): Promise<HostCommandResult> {
+    if (!this.options.larkCli) throw new SandboxCommandError('lark_unavailable', 'This deployment has no Feishu bot; lark-cli is unavailable')
+    validateLarkArgv(argv)
+    return this.run([this.options.larkCli, ...argv], {
+      cwd: this.options.cwd,
+      env: hostCliEnvironment({ home: this.options.hostHome, path: HOST_PATH }), stdin,
+    })
+  }
+}

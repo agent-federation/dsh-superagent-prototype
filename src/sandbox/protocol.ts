@@ -151,19 +151,16 @@ export async function readBrokerRequest(stream: AsyncIterable<Buffer>, options: 
     remaining -= chunk.length
     if (options.onPayload) await options.onPayload(chunk)
   }
-  try {
-    if (pending.length > 0) await emit(pending)
+  if (pending.length > 0) await emit(pending)
+  pending = Buffer.alloc(0)
+  while (remaining > 0) {
+    if (!await pull()) throw new ProtocolError('truncated_request', 'The request ended inside its payload')
+    await emit(pending)
     pending = Buffer.alloc(0)
-    while (remaining > 0) {
-      if (!await pull()) throw new ProtocolError('truncated_request', 'The request ended inside its payload')
-      await emit(pending)
-      pending = Buffer.alloc(0)
-    }
-    // One request per connection: trailing bytes are a protocol violation.
-    if (await pull()) throw new ProtocolError('invalid_request', 'The request carries bytes beyond its declared payload')
-  } finally {
-    await iterator.return?.()
   }
+  // Trailing bytes already received in the same read are a protocol violation. Later bytes are
+  // ignored: one request per connection, and the broker closes the connection after its response.
+  if (pending.length > 0) throw new ProtocolError('invalid_request', 'The request carries bytes beyond its declared payload')
   return { header, payloadBytes }
 }
 
@@ -236,10 +233,10 @@ export interface CapabilityExpectation {
 }
 
 /**
- * Verifies signature, shape, expiry and Assignment binding. The signature is
- * checked in constant time; anything malformed fails closed.
+ * Verifies a capability token's signature, shape and expiry, without an Assignment expectation.
+ * Used by the broker to learn which Assignment a request names before looking it up.
  */
-export function verifyCapability(token: string, secret: Buffer, expected: CapabilityExpectation, now: number): CapabilityClaims {
+export function readCapability(token: string, secret: Buffer, now: number): CapabilityClaims {
   if (typeof token !== 'string' || token.length === 0 || token.length > MAX_CAPABILITY_BYTES) throw new CapabilityError('capability_malformed', 'The capability is malformed')
   const dot = token.indexOf('.')
   if (dot <= 0 || dot !== token.lastIndexOf('.') || dot === token.length - 1) throw new CapabilityError('capability_malformed', 'The capability is malformed')
@@ -265,6 +262,12 @@ export function verifyCapability(token: string, secret: Buffer, expected: Capabi
     throw new CapabilityError('capability_malformed', 'The capability claims are incomplete')
   const parsed = claims as unknown as CapabilityClaims
   if (parsed.expiresAt <= now) throw new CapabilityError('capability_expired', 'The capability has expired')
+  return parsed
+}
+
+/** Verifies signature, shape, expiry and Assignment binding in constant time; anything malformed fails closed. */
+export function verifyCapability(token: string, secret: Buffer, expected: CapabilityExpectation, now: number): CapabilityClaims {
+  const parsed = readCapability(token, secret, now)
   if (parsed.instanceId !== expected.instanceId || parsed.assignmentId !== expected.assignmentId
     || parsed.generation !== expected.generation || parsed.containerId !== expected.containerId
     || (expected.ticketId !== undefined && parsed.ticketId !== expected.ticketId))
