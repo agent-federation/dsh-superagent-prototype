@@ -1,8 +1,8 @@
 # U16-C acceptance harness (C-2/G3)
 
-**Status:** design and acceptance checklist. No implementation, no runtime evidence, no pass is
-claimed. The normative source is U16-C implementation specification **revision 13** in
-`agent-federation/dsh-superagent-prototype#35`; this document does not replace it.
+**Status:** runner and the AC-46/AC-48..AC-52 rows implemented; no fleet-host run yet, so no
+runtime pass is claimed. The normative source is U16-C implementation specification **revision 13**
+in `agent-federation/dsh-superagent-prototype#35`; this document does not replace it.
 
 **Scope:** AC-36 and AC-43…AC-54, the runtime-evidence rows that block the C-2/G3 gate. AC-31…AC-42
 not listed here stay governed by their existing definitions in #35.
@@ -21,8 +21,9 @@ not listed here stay governed by their existing definitions in #35.
 4. **No production state.** The harness uses the disposable contour in
    `docs/runbooks/c2-disposable-contour.md`; it never writes to the live acceptance store, live
    tickets or the production state directory.
-5. **Raw evidence is immutable.** After a run, the evidence directory is read-only; a rerun creates
-   a new `run-id`.
+5. **Raw evidence is not appended to.** After a run, the evidence directory is marked read-only
+   (`0400` files, `0500` directories) and a rerun creates a new `run-id`. This is a convenience
+   guard, not tamper-proof immutability: the owner can restore write permissions with `chmod`.
 
 ## 2. Layout
 
@@ -33,8 +34,8 @@ docs/acceptance/
   evidence/<run-id>/                  raw logs + per-AC JSON + summary.json (gitignored)
 ```
 
-The runner is `scripts/acceptance/run-c2.sh` (to be added by the implementation together with the
-first executable rows). It reads the manifest, executes one row at a time, and writes:
+The runner is `scripts/acceptance/run-c2.sh` (`scripts/acceptance/run-c2.mjs` plus the acceptance
+CLI `scripts/acceptance/c2-cli.ts`). It reads the manifest, executes one row at a time, and writes:
 
 - `evidence/<run-id>/<AC>.stdout.log`, `<AC>.stderr.log`;
 - `evidence/<run-id>/<AC>.json` — the row result;
@@ -104,6 +105,14 @@ them verbatim so a review sees the same set in both files.
 | **AC-53** | Fail-closed termination: a process ignoring SIGTERM or a failed kill produces a refusal within the bounded timeout; partial stdout is never success; reservation is not released before termination is confirmed; cleanup after termination/quarantine | Start a test scope whose process ignores SIGTERM; force a kill failure; close stdout mid-stream; inspect reservation and cleanup | Refusal within the timeout; no success from partial output; reservation charged until leader gone + scope empty + unit inactive + temp removed; cleanup only after | SIGTERM-ignoring process bounded; kill failure never reports success; partial stdout is not success; reservation held until termination is confirmed |
 | **AC-54** | Vanished vs unreadable cgroup matrix, normal cleanup and startup sweep: vanished + leader gone + unit inactive → empty/clean; vanished + active unit/leader → quarantine; unreadable existing cgroup → quarantine; non-empty/descendant → quarantine; `ENOTDIR` same rule; normal cleanup releases only when empty | Simulate each row by removing/renaming the scope directory, injecting `EACCES`/`EIO`, keeping a child alive, and making the path prefix a file; run both normal cleanup and the startup sweep | Each row produces the expected `released / quarantined` verdict with the reservation state; no deletion on quarantine; no release on unreadable/non-empty | vanished scope with leader gone and unit inactive releases; vanished scope with active unit quarantines; unreadable existing cgroup quarantines; non-empty or ENOTDIR behaves per the table; startup sweep applies the same rule |
 
+**AC-46 measurement note.** AC-46 measures a sampled peak: a 10 ms timer plus one sample right
+after every host Git invocation and at the `imported` stage, over a thin bundle of 5 × 12 MiB
+(about 60 MiB, near the 64 MiB `MAX_BUNDLE_BYTES` cap). The post-import Git boundary captures the
+moment the incoming bundle, the imported pack and its index all exist. This demonstrates the
+sampled peak for this fixture and the absence of loose objects; it is not a formal upper bound for
+arbitrary execution. The hard limits are the 64 MiB bundle cap and the 384 MiB per-operation disk
+reservation, and the sampled peak is compared against the 338 MiB predicate.
+
 ## 6. Manifest
 
 `c2-acceptance.manifest.json` is the machine-readable form. Each row has:
@@ -127,10 +136,20 @@ review, not a silent edit during a run.
 
 ## 7. Current status
 
-- Implementation: **none**. All rows are `BLOCKED` with `not-implemented`.
+- Runner: **implemented** (`scripts/acceptance/run-c2.sh`, `scripts/acceptance/run-c2.mjs`,
+  `scripts/acceptance/c2-cli.ts`, `scripts/acceptance/prepare.sh`). Predicate language, exit codes,
+  BLOCKED handling, per-row timeout, cleanup and read-only evidence are covered by
+  `tests/acceptance-runner.spec.ts`.
+- Manifest rows **AC-46, AC-48, AC-49, AC-50, AC-51, AC-52** have commands and predicates. They
+  execute against the real broker, real Git and real systemd user scopes; AC-52 additionally
+  requires rootless Docker, a provisioned `BROKER_FS` mount and the digest-pinned U15 image
+  (`<image>@sha256:<64 hex>`; a mutable tag is refused), and reports `BLOCKED
+  (prerequisite-missing)` until those are set.
+- Rows **AC-36, AC-43, AC-44, AC-45, AC-47, AC-53, AC-54** still have `command: null` and are
+  reported `BLOCKED (not-implemented)`.
+- No fleet-host acceptance run has been performed yet; every row remains unproven at runtime.
 - Provisioned: `BROKER_FS` for the agent-federation deployment (1.5 GiB usable, sentinel checked).
-  AC-52 still needs the full attestation path in code and the negative cases.
-- U15 image: not built/pinned yet; required for AC-36/AC-44/AC-46.
+- U15 image: not built/pinned yet; required for AC-36/AC-44/AC-46/AC-52.
 - The manifest is a contract, not evidence. No row in this document may be cited as passed.
 
 ## 8. Non-goals

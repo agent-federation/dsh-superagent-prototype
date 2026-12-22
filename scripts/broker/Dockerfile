@@ -13,12 +13,33 @@
 FROM node:26.15.1-bookworm-slim
 
 ARG PNPM_VERSION=11.7.0
+ARG PNPM_STORE_DIR=/opt/pnpm-store
+ARG PNPM_CACHE_DIR=/opt/pnpm-cache
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && npm install -g --ignore-scripts "pnpm@${PNPM_VERSION}" \
  && npm cache clean --force
+
+# Pre-populated pnpm store and metadata cache so Worker shell commands can run
+# `pnpm install --offline` inside the --network none container. Both are warmed from this
+# repository's lockfile; pnpm's lockfile verification stays enabled and is answered from the
+# metadata cache for this lockfile instead of the network. To warm another target project, add
+# its package.json/pnpm-lock.yaml/pnpm-workspace.yaml to /opt/pnpm-warm as well and rerun the
+# same install step during the image build. A lockfile that was not warmed still fails closed.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml /opt/pnpm-warm/
+RUN pnpm_config_store_dir="${PNPM_STORE_DIR}" pnpm_config_cache_dir="${PNPM_CACHE_DIR}" \
+    pnpm --dir /opt/pnpm-warm install --frozen-lockfile --ignore-scripts \
+ && rm -rf /opt/pnpm-warm
+
+# Worker shell commands use the warm store/cache and never attempt network access. The lockfile
+# is NOT trusted: pnpm's supply-chain verification stays active (do not set
+# pnpm_config_trust_lockfile=true here).
+ENV pnpm_config_store_dir="${PNPM_STORE_DIR}" \
+    pnpm_config_cache_dir="${PNPM_CACHE_DIR}" \
+    pnpm_config_offline=true \
+    pnpm_config_fetch_retries=0
 
 WORKDIR /opt/dsh-broker
 
