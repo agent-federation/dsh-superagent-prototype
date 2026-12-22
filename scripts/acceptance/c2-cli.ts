@@ -857,14 +857,29 @@ async function ac36(): Promise<Record<string, unknown>> {
   if (!existsSync(helperPath)) return prerequisiteMissing(`peer helper binary missing: ${helperPath}`)
   const dockerHost = process.env.DSH_C2_DOCKER_HOST ?? process.env.DOCKER_HOST ?? `unix:///run/user/${uid}/docker.sock`
   const dockerBinary = process.env.DSH_C2_DOCKER_BINARY ?? '/usr/bin/docker'
-  const docker = (args: string[], input?: string) =>
-    spawnSync(dockerBinary, ['--host', dockerHost, ...args], { encoding: 'utf8', timeout: 120_000, ...(input === undefined ? {} : { input }) })
-  if (docker(['version']).status !== 0) return prerequisiteMissing(`rootless Docker reachable at ${dockerHost}`)
+  // The broker runs in this process, so every Docker command whose in-container command talks to the
+  // broker must be asynchronous: a spawnSync here would block the broker's event loop and deadlock
+  // the container request until the exec is killed.
+  const docker = (args: string[], input?: string): Promise<{ status: number | null; stdout: string; stderr: string }> =>
+    new Promise(resolve => {
+      const child = spawn(dockerBinary, ['--host', dockerHost, ...args], { stdio: ['pipe', 'pipe', 'pipe'] })
+      let stdout = '', stderr = ''
+      child.stdout.setEncoding('utf8')
+      child.stderr.setEncoding('utf8')
+      child.stdout.on('data', (chunk: string) => { stdout += chunk })
+      child.stderr.on('data', (chunk: string) => { stderr += chunk })
+      const timer = setTimeout(() => { try { child.kill('SIGKILL') } catch { /* gone */ } }, 120_000)
+      child.on('error', error => { clearTimeout(timer); resolve({ status: null, stdout, stderr: stderr || String(error) }) })
+      child.on('close', code => { clearTimeout(timer); resolve({ status: code, stdout, stderr }) })
+      if (input !== undefined) child.stdin.end(input)
+      else child.stdin.end()
+    })
+  if ((await docker(['version'])).status !== 0) return prerequisiteMissing(`rootless Docker reachable at ${dockerHost}`)
 
   const root = mkdtempSync(join(tmpdir(), 'dsh-c2-ac36-'))
   const brokerFs = join(root, 'broker-fs')
   mkdirSync(brokerFs, { recursive: true, mode: 0o700 })
-  const socketRoot = join(`/run/user/${uid}`, `dsh-broker-ac36-${randomBytes(4).toString('hex')}`)
+  const socketRoot = join(root, 'run')
   mkdirSync(socketRoot, { recursive: true, mode: 0o700 })
   const layout = new BrokerLayout(brokerFs, socketRoot).forAssignment('ac36')
   mkdirSync(layout.socketDirectory, { recursive: true, mode: 0o700 })
@@ -888,39 +903,39 @@ async function ac36(): Promise<Record<string, unknown>> {
   let secondId: string | undefined
   try {
     await broker.start()
-    const runContainer = (name: string): { id: string; error?: string } => {
+    const runContainer = async (name: string): Promise<{ id: string; error?: string }> => {
       names.push(name)
-      const result = docker(['run', '--detach', '--name', name, '--network', 'none', '--user', '0:0',
+      const result = await docker(['run', '--detach', '--name', name, '--network', 'none', '--user', '0:0',
         '--read-only', '--tmpfs', '/tmp',
         '--mount', `type=bind,source=${layout.socketDirectory},target=/run/dsh-broker,readonly`,
         '--entrypoint', '/bin/sh', image, '-c', 'sleep 300'])
       const id = result.stdout.trim()
       return result.status === 0 && id !== '' ? { id } : { id: '', error: result.stderr.trim() || 'docker run failed' }
     }
-    const first = runContainer(`dsh-c2-ac36-a-${process.pid}-${randomBytes(3).toString('hex')}`)
+    const first = await runContainer(`dsh-c2-ac36-a-${process.pid}-${randomBytes(3).toString('hex')}`)
     if (first.error) return { outcome: 'error', error: first.error }
     firstId = first.id
     services.containerId = firstId
     const capability = broker.issueCapability({ ticketId: 'ticket-ac36', assignmentId: layout.assignmentId, generation: 1, containerId: firstId })
-    const delivered = docker(['exec', '-i', firstId, '/usr/local/bin/dsh-write-capability'], capability)
+    const delivered = await docker(['exec', '-i', firstId, '/usr/local/bin/dsh-write-capability'], capability)
     if (delivered.status !== 0) return { outcome: 'error', error: `capability delivery failed: ${delivered.stderr.trim()}` }
-    const inside = docker(['exec', firstId, 'gh', '--version'])
-    const insideWhich = docker(['exec', firstId, 'sh', '-lc', 'command -v gh; head -2 /usr/local/bin/gh'])
-    const hostPidText = docker(['inspect', firstId, '--format', '{{.State.Pid}}']).stdout.trim()
+    const inside = await docker(['exec', firstId, 'gh', '--version'])
+    const insideWhich = await docker(['exec', firstId, 'sh', '-lc', 'command -v gh; head -2 /usr/local/bin/gh'])
+    const hostPidText = (await docker(['inspect', firstId, '--format', '{{.State.Pid}}'])).stdout.trim()
     const hostPid = /^\d+$/.test(hostPidText) ? Number(hostPidText) : process.pid
     const host = await brokerRequest({ socketPath: layout.socketPath, timeoutMs: 10_000 },
       { v: 1, capability, op: 'gh', argv: ['--version'] } as BrokerRequestHeader)
-    const second = runContainer(`dsh-c2-ac36-b-${process.pid}-${randomBytes(3).toString('hex')}`)
+    const second = await runContainer(`dsh-c2-ac36-b-${process.pid}-${randomBytes(3).toString('hex')}`)
     let secondRefused = false
     let secondDeliveryStatus: number | null = null
     let secondInsideStatus: number | null = null
     let secondInsideStderr = ''
     if (!second.error) {
       secondId = second.id
-      const secondDelivered = docker(['exec', '-i', secondId, '/usr/local/bin/dsh-write-capability'], capability)
+      const secondDelivered = await docker(['exec', '-i', secondId, '/usr/local/bin/dsh-write-capability'], capability)
       secondDeliveryStatus = secondDelivered.status
       if (secondDelivered.status === 0) {
-        const secondInside = docker(['exec', secondId, 'gh', '--version'])
+        const secondInside = await docker(['exec', secondId, 'gh', '--version'])
         secondInsideStatus = secondInside.status
         secondInsideStderr = secondInside.stderr.trim().slice(0, 300)
         secondRefused = secondInside.status !== 0
@@ -928,6 +943,9 @@ async function ac36(): Promise<Record<string, unknown>> {
     }
     const forged = verifyPeerIdentity({
       pid: hostPid, uid: uid + 1, gid: uid, expectedHostUid: uid, containerId: firstId,
+    })
+    const forgedPid = verifyPeerIdentity({
+      pid: process.pid, uid, gid: uid, expectedHostUid: uid, containerId: firstId,
     })
     return {
       outcome: 'ok',
@@ -946,12 +964,16 @@ async function ac36(): Promise<Record<string, unknown>> {
       secondInsideStatus,
       secondInsideStderr,
       forgedUidRejected: !forged.ok && forged.code === 'peer_uid_mismatch',
-      forgedPidRejected: !forged.ok,
+      forgedPidRejected: !forgedPid.ok && forgedPid.code === 'peer_not_in_container',
     }
   } finally {
     await broker.stop().catch(() => undefined)
-    for (const id of [firstId, secondId]) if (id) try { docker(['rm', '-f', id]) } catch { /* cleanup */ }
-    for (const name of names) try { docker(['rm', '-f', name]) } catch { /* cleanup */ }
+    for (const id of [firstId, secondId]) if (id) {
+      try { await docker(['rm', '-f', id]) } catch { /* cleanup */ }
+    }
+    for (const name of names) {
+      try { await docker(['rm', '-f', name]) } catch { /* cleanup */ }
+    }
     rmSync(socketRoot, { recursive: true, force: true })
     rmSync(root, { recursive: true, force: true })
   }
