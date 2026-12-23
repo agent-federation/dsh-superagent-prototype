@@ -27,13 +27,17 @@ function localLinks(file: string): string[] {
 
 function tableRows(file: string, header: string): string[][] {
   const lines = readFileSync(file, 'utf8').split('\n')
-  const start = lines.findIndex(line => line.trim() === header)
+  const headerCells = header.split('|').map(cell => cell.trim()).filter(Boolean)
+  const start = lines.findIndex(line => {
+    const cells = line.split('|').map(cell => cell.trim()).filter(Boolean)
+    return cells.length === headerCells.length && cells.every((cell, index) => cell === headerCells[index])
+  })
   if (start < 0) throw new Error(`table not found in ${relative(ROOT, file)}: ${header}`)
   const rows: string[][] = []
   for (const line of lines.slice(start + 1)) {
     if (!line.trim().startsWith('|')) break
-    const cells = line.trim().replace(/^\||\|$/g, '').split('|').map(cell => cell.trim())
-    if (cells.every(cell => /^:?-{3,}:?$/.test(cell))) continue
+    const cells = line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(cell => cell.trim())
+    if (cells.every(cell => /^:?-+:?$/.test(cell))) continue
     rows.push(cells)
   }
   return rows
@@ -44,15 +48,16 @@ function capabilityStatuses(file: string, header: string): Map<string, string> {
 }
 
 function reachableDocuments(): Set<string> {
-  const seen = new Set<string>()
+  const seen = new Set<string>([INDEX])
   const queue = [INDEX]
   while (queue.length > 0) {
     const file = queue.pop()!
-    if (seen.has(file)) continue
-    seen.add(file)
     for (const target of localLinks(file)) {
       const resolved = resolve(dirname(file), target)
-      if (resolved.endsWith('.md') && existsSync(resolved)) queue.push(resolved)
+      if (resolved.endsWith('.md') && !seen.has(resolved) && existsSync(resolved)) {
+        seen.add(resolved)
+        queue.push(resolved)
+      }
     }
   }
   return seen
@@ -67,8 +72,8 @@ describe('documentation entry points', () => {
     expect(missing).toEqual([])
   })
 
-  it('resolves every local link in docs/README.md and the capability pages', () => {
-    const missing = [INDEX, ...markdownFiles(FEATURES)].flatMap(file =>
+  it('resolves every local link in all documentation files', () => {
+    const missing = [join(ROOT, 'README.md'), join(ROOT, 'SETUP.md'), ...markdownFiles(DOCS)].flatMap(file =>
       localLinks(file)
         .filter(target => !existsSync(resolve(dirname(file), target)))
         .map(target => `${relative(ROOT, file)} → ${target}`),
@@ -91,8 +96,8 @@ describe('documentation entry points', () => {
     expect(statuses.filter(status => !STATUS.test(status))).toEqual([])
   })
 
-  it('leaves no merge conflict markers in the entry points', () => {
-    const files = [INDEX, join(FEATURES, 'README.md'), ...markdownFiles(FEATURES)]
+  it('leaves no merge conflict markers in any document', () => {
+    const files = markdownFiles(DOCS)
     const bad = files.filter(file => /^(<{7}|>{7}) /m.test(readFileSync(file, 'utf8')))
     expect(bad.map(file => relative(ROOT, file))).toEqual([])
   })

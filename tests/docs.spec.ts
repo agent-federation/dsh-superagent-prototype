@@ -83,7 +83,9 @@ describe('documentation', () => {
     expect(tests.filter(path => !existsSync(join(ROOT, path)))).toEqual([])
   })
   it('lists every module and test once', () => {
-    expect(new Set(listed('Modules')).size).toBe(listed('Modules').length)
-    expect(new Set(listed('Tests')).size).toBe(listed('Tests').length)
+    const modules = listed('Modules')
+    const tests = listed('Tests')
+    expect(new Set(modules).size).toBe(modules.length)
+    expect(new Set(tests).size).toBe(tests.length)
   })
 })
