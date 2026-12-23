@@ -13,18 +13,19 @@
  * Every other git command runs the real image Git unchanged.
  *
  * A shallow prepare clone, or a broker restarted with an empty mirror, must still
- * produce a push the broker can import. The bundle therefore excludes only the
- * mirror's tips (never the clone's own unpublished commits), and `git bundle
- * create` copies the checkout's shallow boundary into the bundle so the broker
- * knows where the sent history ends.
+ * produce a push the broker can import. A checkout that is not shallow sends a
+ * thin bundle excluding only the mirror tips (never its own unpublished commits);
+ * a shallow checkout sends a complete bundle, because Git then records its boundary
+ * commit as a prerequisite without a shallow-boundary list, and the broker must never
+ * have to supply a commit its mirror might not hold.
  */
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { brokerRequest } from './client.ts'
-import { MAX_BUNDLE_BYTES, MAX_BUNDLE_PREREQUISITES } from './bundle.ts'
+import { MAX_BUNDLE_BYTES, MAX_BUNDLE_HEADER_BYTES, MAX_BUNDLE_PREREQUISITES, parseBundleHeader } from './bundle.ts'
 import { CAPABILITY_PATH } from './layout.ts'
 import { PROTOCOL_VERSION, requestNonce, type BrokerRequestEnvelope, type BrokerResponse, type RequestScope } from './protocol.ts'
 
@@ -495,11 +496,23 @@ async function runWorkerGitPush(cli: ResolvedCli, rest: string[], options: Worke
     const refresh = () => cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs },
       { ...envelopeOf(credential, { refs: credential.binding.fetchRefs.filter(ref => pushed.includes(ref)) }), op: 'git.fetch',
         refs: credential.binding.fetchRefs.filter(ref => pushed.includes(ref)) })
-    const first = await refresh()
-    if (!first.ok) return reportBrokerFailure(cli, first)
+    const refreshed = async () => {
+      const again = await refresh()
+      if (!again.ok) reportBrokerFailure(cli, again)
+      return again.ok
+    }
+    if (!await refreshed()) return 1
     for (let attempt = 1; attempt <= PUSH_ATTEMPTS; attempt++) {
       const bundle = await bundleForPush(cli, temp, ref, attempt)
       if ('problem' in bundle) {
+        // A bundle Git refuses here is refused for what this attempt asked of it: a mirror tip it could not
+        // exclude in a list Git caps, or a complete bundle too large. The next attempt refreshes the mirror
+        // and builds the bundle again from it, exactly as after a `bundle_invalid` refusal.
+        if (attempt < PUSH_ATTEMPTS) {
+          if (!await refreshed()) return 1
+          cli.writeStderr(`dsh-broker: ${bundle.problem}; retrying after refreshing the mirror\n`)
+          continue
+        }
         cli.writeStderr(`dsh-broker: ${bundle.problem}\n`)
         return 1
       }
@@ -512,8 +525,7 @@ async function runWorkerGitPush(cli: ResolvedCli, rest: string[], options: Worke
       // mirror that changed between this clone's refresh and the push. The next attempt refreshes the mirror
       // again and rebuilds the bundle from it; every other refusal is reported as it is.
       if (attempt < PUSH_ATTEMPTS && response.error?.code === 'bundle_invalid') {
-        const again = await refresh()
-        if (!again.ok) return reportBrokerFailure(cli, again)
+        if (!await refreshed()) return 1
         cli.writeStderr(`dsh-broker: the broker refused the push bundle (${response.error.message}); retrying after refreshing the mirror\n`)
         continue
       }
@@ -538,36 +550,101 @@ async function sendBundle(cli: ResolvedCli, bundle: PushBundle, credential: Work
 }
 
 /**
+ * The commits a bundle names as prerequisites, or `undefined` when its header cannot be read. `git bundle
+ * list-heads` prints only the refs, so the header itself is parsed: it leads the file, and a header larger than
+ * the bounded read is one Git would refuse here anyway. `undefined` means "not established", never "none": a
+ * caller that could not read the header must not treat the bundle as lacking prerequisites.
+ */
+export function bundlePrerequisites(path: string): string[] | undefined {
+  let fd: number | undefined
+  try {
+    fd = openSync(path, 'r')
+    const buffer = Buffer.alloc(MAX_BUNDLE_HEADER_BYTES)
+    const read = readSync(fd, buffer, 0, buffer.length, 0)
+    return parseBundleHeader(buffer.subarray(0, read)).prerequisites
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
+const nothingToPush = (ref: string): { problem: string } => ({ problem: `nothing to push: the broker already holds everything ${ref} adds` })
+
+/**
  * Builds one push attempt's bundle for `ref`.
  *
- * Thin only against what the broker holds: the mirror's tips. The commits this checkout publishes are
- * excluded too, unless that makes the bundle unbuildable, which happens when a local-only commit or a
- * rewrite makes published history part of what must be sent; that case keeps it and lets the broker's
- * object limit decide. `git bundle create` also copies this checkout's own shallow boundary into the
- * bundle, so the broker knows where the sent history ends; a shallow clone's boundary commit becomes a
- * prerequisite the broker's mirror supplies, which is why the push refreshes the mirror first.
+ * A checkout that is not shallow sends a thin bundle excluding the mirror's tips. A shallow checkout sends a
+ * complete bundle: `git bundle create` records the checkout's boundary commit as a prerequisite without a
+ * trailing shallow-boundary list, which leaves the broker walking into a boundary whose parent no repository
+ * holds unless its mirror first supplies that commit. A complete bundle names no prerequisite, so it needs
+ * nothing from a mirror that may be empty after a restart, or that may not hold the boundary commit at all
+ * once the base branch moved on.
+ *
+ * The commits this checkout publishes are excluded from a thin bundle too, unless that makes the bundle
+ * unbuildable, which happens when a local-only commit or a rewrite makes published history part of what
+ * must be sent; that case keeps it and lets the broker's object limit decide.
  */
-async function bundleForPush(cli: ResolvedCli, temp: string, ref: string, attempt: number): Promise<PushBundle | { problem: string }> {
+export async function bundleForPush(cli: ResolvedCli, temp: string, ref: string, attempt: number): Promise<PushBundle | { problem: string }> {
+  const shallow = await cli.runGit(['rev-parse', '--is-shallow-repository'], cli.realGit)
+  const path = join(temp, `push-${attempt}.bundle`)
+  // Only a checkout Git proves not to be shallow may send a thin bundle. A failed query, or any answer other
+  // than `true` or `false`, leaves the depth unknown, and unknown depth is not read as "not shallow": the
+  // complete bundle needs no prerequisite, so it is correct for either depth and is what such a checkout sends.
+  const depth = shallow.code === 0 ? shallow.stdout.trim() : ''
+  if (depth === 'true') return completeBundle(cli, path, ref)
+  if (depth !== 'false') {
+    // A bundle this checkout has nothing to add to is still the answer here: the failed query only means the
+    // push was not sent as the thin bundle a proven non-shallow checkout may send.
+    const complete = await completeBundle(cli, path, ref)
+    if ('problem' in complete) return complete
+    cli.writeStderr(`dsh-broker: cannot read whether the checkout is shallow (${shallow.code === 0 ? `rev-parse said ${JSON.stringify(depth)}` : shallow.stderr.trim() || 'rev-parse failed'}); sending a complete bundle\n`)
+    return complete
+  }
   const mirror = await cli.runGit(['--git-dir', cli.mirrorPath, 'show-ref'], cli.realGit)
   const mirrorTips = mirror.code === 0 ? publishedTips(mirror.stdout).slice(0, MAX_BUNDLE_PREREQUISITES) : []
   const publishes = await cli.runGit(['for-each-ref', '--format=%(objectname) %(refname)'], cli.realGit)
   const published = publishes.code === 0 ? publishedTips(publishes.stdout).slice(0, MAX_BUNDLE_PREREQUISITES) : []
+  // A tip listed twice is one exclusion; repeating it would spend the broker's prerequisite budget twice.
   const create = (file: string, tips: readonly string[]) =>
     cli.runGit(['bundle', 'create', file, ...[...new Set(tips)].map(oid => `^${oid}`), ref], cli.realGit)
-  const path = join(temp, `push-${attempt}.bundle`)
   let result = await create(path, [...mirrorTips, ...published])
   if (result.code !== 0 && published.some(oid => !mirrorTips.includes(oid))) {
     const whole = join(temp, `push-${attempt}-whole.bundle`)
-    const second = await create(whole, mirrorTips)
-    if (second.code === 0) return { path: whole }
-    result = second
+    result = await create(whole, mirrorTips)
+    if (result.code === 0) return { path: whole }
   }
   if (result.code !== 0) {
-    if (/Refusing to create empty bundle/i.test(`${result.stderr}\n${result.stdout}`))
-      return { problem: `nothing to push: the broker already holds everything ${ref} adds` }
+    if (/Refusing to create empty bundle/i.test(`${result.stderr}\n${result.stdout}`)) return nothingToPush(ref)
     return { problem: `cannot create the push bundle\n${result.stderr.trim()}` }
   }
+  // Excluding the mirror's tips only keeps a bundle small. One that still names a prerequisite grew past
+  // `bundle.create.maxPrerequisites` (512 unless configured), and the broker refuses it however many of those
+  // commits its mirror holds; the complete bundle is what such a push can send instead. A header this client
+  // cannot read is not evidence of "no prerequisites" either: the bundle is not sent untested.
+  const prerequisites = bundlePrerequisites(path)
+  if (prerequisites === undefined || prerequisites.length > 0) {
+    const complete = await completeBundle(cli, path, ref)
+    if ('path' in complete) cli.writeStderr(prerequisites === undefined
+      ? `dsh-broker: cannot read the push bundle's prerequisites, so ${ref} is sent as a complete bundle\n`
+      : `dsh-broker: ${ref} adds history beyond ${MAX_BUNDLE_PREREQUISITES} mirror tips; sending a complete bundle\n`)
+    return complete
+  }
   return { path }
+}
+
+/**
+ * Creates the complete bundle for `ref` at `path`: the branch and all the history this checkout holds, with
+ * no prerequisite for the broker's mirror to supply.
+ */
+async function completeBundle(cli: ResolvedCli, path: string, ref: string): Promise<PushBundle | { problem: string }> {
+  // Whatever a previous attempt left at this path is not the bundle sent: Git removes a failed create's file,
+  // and a file this client cannot read must not become the push input if the complete bundle cannot be built.
+  rmSync(path, { force: true })
+  const result = await cli.runGit(['bundle', 'create', path, ref], cli.realGit)
+  if (result.code === 0) return { path }
+  if (/Refusing to create empty bundle/i.test(`${result.stderr}\n${result.stdout}`)) return nothingToPush(ref)
+  return { problem: `cannot create the push bundle\n${result.stderr.trim()}` }
 }
 
 /** CLI entry: `node worker-cli.js <gh|lark|git> [args...]`. */
