@@ -5,10 +5,11 @@ import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
+import { realpathSync } from 'node:fs'
 import { dirname, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
-import { MAX_SUBAGENT_DEPTH, WORKER_FILE_TOOLS, capabilityDenial, capabilityRoots } from './capabilities.ts'
+import { MAX_SUBAGENT_DEPTH, REVIEWER_TOOLS, WORKER_FILE_TOOLS, capabilityDenial, capabilityRoots, reviewerCapabilityDenial } from './capabilities.ts'
 import { CapabilityDenials } from './capability-denials.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -64,8 +65,8 @@ const MAX_LINEAGE_DEPTH = 64
 
 
 
-/** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
-export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
+/** The agent presets Executor Sessions, the main Session and reviewer Sessions are created with, which the bundle's patch defines. */
+export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router', REVIEWER_PRESET = 'dsh-superagent-reviewer'
 declare module '@deepseek-ai/cordis' {
   interface Events {
     /** DSH's agent preset registry selected `agentPreset` for a Session. */
@@ -281,7 +282,10 @@ export class Sessions {
     const host = this.host
     const master = agent.id === host.masterId
     const ticket = master ? undefined : this.ticketOf(agent)
-    if (!master && !ticket) { await this.limitSubagent(agent); return }
+    if (!master && !ticket) {
+      if (this.presetOf(agent) === REVIEWER_PRESET) { this.reviewerOnly(agent); return }
+      await this.limitSubagent(agent); return
+    }
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
@@ -326,6 +330,34 @@ export class Sessions {
         : projections?.stateOf?.(agent.session, 'agentPreset')
       return (selected ?? agent.session.header.agentPreset) === ROUTER_PRESET
     } catch { return false }
+  }
+  /** The preset DSH selected for `agent`, or its creation header when the registry has no projection. */
+  private presetOf(agent: Agent): string | undefined {
+    try {
+      const presets = this.ctx.get('agentPresets') as { presetForSession?: (session: Agent['session']) => string | null } | undefined
+      const projections = this.ctx.get('sessionProjections') as { stateOf?: (session: Agent['session'], key: string) => unknown } | undefined
+      const selected = typeof presets?.presetForSession === 'function' ? presets.presetForSession(agent.session)
+        : projections?.stateOf?.(agent.session, 'agentPreset')
+      return (selected ?? agent.session.header.agentPreset) as string | undefined
+    } catch { return agent.session.header.agentPreset }
+  }
+  /**
+   * A manually selected reviewer Session: keep its read/search surface and install
+   * the host guard that refuses writes and every non-review tool. It has no Ticket
+   * workspace, so its root is the Session cwd; no dsh-superagent prompt is injected.
+   */
+  private reviewerOnly(agent: Agent): void {
+    const cwd = agent.session.header.cwd
+    const root = (() => { try { return cwd ? realpathSync.native(cwd) : undefined } catch { return undefined } })()
+    const binding: SessionBinding = { disposers: [
+      agent.ctx.tools.restrict({ allow: REVIEWER_TOOLS as string[] }),
+      agent.ctx.tools.guard(execution => execution
+        ? (root === undefined
+            ? 'Capability denied: the reviewer workspace is not available'
+            : reviewerCapabilityDenial(execution.name, execution.arguments, root)?.message)
+        : undefined),
+    ] }
+    this.bindings.set(agent, binding)
   }
   /**
    * An Executor Session's tools: only the profile's work tools, which DSH requires to be known, and none once its ticket
