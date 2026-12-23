@@ -1528,6 +1528,38 @@ static int handle_special_step(sqlite3 *db, const dsh_sql_step_definition *def) 
     out_line("DONE ok");
     return 0;
   }
+  if (strcmp(def->id, "diagnostic_probe.memory") == 0) {
+    /* Allocate and touch memory directly. RANDOMBLOB spends CPU generating
+     * bytes, so a loaded machine can hit RLIMIT_CPU before memory.max; this
+     * probe must isolate the memory cap from the CPU cap. The process is
+     * expected to be OOM-killed while touching the pages. */
+    struct sb b;
+    size_t size = 300000000;
+    volatile unsigned char *memory;
+    size_t offset;
+    sb_init(&b);
+    if (sb_puts(&b, "COL ") != 0 || sb_puthex(&b, (const unsigned char *)"n", 1) != 0 || sb_putc(&b, '\n') != 0) {
+      sb_free(&b);
+      out_line("ERR sqlite");
+      return 1;
+    }
+    write_all(1, b.p, b.len);
+    sb_free(&b);
+    memory = malloc(size);
+    if (memory == NULL) {
+      out_line("ROW I0");
+      out_line("DONE ok");
+      return 0;
+    }
+    /* A plain memset/free pair can be optimized away as a dead store. Touch
+     * every page through a volatile pointer so the cgroup actually charges
+     * the allocation. */
+    for (offset = 0; offset < size; offset += 4096) memory[offset] = 0x5a;
+    free(memory);
+    out_line("ROW I300000000");
+    out_line("DONE ok");
+    return 0;
+  }
   if (strcmp(def->id, "diagnostic_probe.syscalls") == 0) {
     size_t index;
     size_t count = sizeof forbidden_probe_names / sizeof forbidden_probe_names[0];

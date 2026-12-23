@@ -403,10 +403,13 @@ function spawnWorker(job: RunWorkerJob | VerifyWorkerJob, timeoutMs: number): Pr
       clearTimer()
       // `unref()` only removes the thread from the event loop's reference count;
       // it does not stop a native addon from keeping the forks child alive. The
-      // result is already delivered, so terminate deterministically before the
-      // test runner (or the host) waits for the child to exit.
-      void worker.terminate().catch(() => { /* the worker may have exited after posting */ })
-      resolvePromise({ kind: 'message', message })
+      // result is already delivered, so terminate deterministically and only
+      // settle after the thread has stopped. `terminate()` rejects when the
+      // worker already exited after posting; that is not a failure.
+      worker.terminate().then(
+        () => resolvePromise({ kind: 'message', message }),
+        () => resolvePromise({ kind: 'message', message }),
+      )
     })
     timer = setTimeout(() => {
       if (settled) return

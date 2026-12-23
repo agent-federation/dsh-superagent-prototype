@@ -177,9 +177,13 @@ export const SQL_STEPS: Readonly<Record<string, SqlStepDefinition>> = Object.fre
   },
   'diagnostic_probe.memory': {
     id: 'diagnostic_probe.memory',
-    sql: 'SELECT LENGTH(RANDOMBLOB(300000000)) AS n LIMIT ?',
+    // The helper allocates and touches the memory itself: RANDOMBLOB spends
+    // enough CPU generating bytes that a loaded machine can hit RLIMIT_CPU
+    // before the cgroup memory cap, making the memory-limit test flaky.
+    sql: '',
     params: [],
     probe: true,
+    special: true,
   },
   'diagnostic_probe.write': {
     id: 'diagnostic_probe.write',
