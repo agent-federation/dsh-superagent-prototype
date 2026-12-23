@@ -127,13 +127,20 @@ export interface ReviewJob {
 export interface ReviewJobKey { repository: string; prNumber: number; headSha: string; engineFingerprint: string }
 
 const pathText = (rule: string) => z.string().trim().min(1, rule).max(REVIEW_LIMITS.path, rule)
-/** A finding's file: a POSIX path inside the repository, never absolute, never escaping through '..' or a backslash. */
-const REPOSITORY_PATH = /^(?![A-Za-z]:)(?![\\/])(?![\\/]{2})[^\\/\x00](?:[^\\/\x00]*[^\\/\x00])*(?:\/[^\\/\x00]+)*$/
+/**
+ * Whether a string is a repository-relative POSIX path: no backslash, no NUL, no Windows drive, not rooted, and no
+ * empty, '.' or '..' segment. One pass over the segments, so no input makes the check quadratic.
+ */
+export function isRepositoryPath(value: string): boolean {
+  if (value === '' || value.includes('\\') || value.includes('\x00') || /^[A-Za-z]:/.test(value)) return false
+  if (value.startsWith('/')) return false
+  return value.split('/').every(segment => segment !== '' && segment !== '.' && segment !== '..')
+}
 const repositoryPath = (name: string) => z.string().max(REVIEW_LIMITS.path, `${name} must be at most ${REVIEW_LIMITS.path} characters`)
   .refine(value => !value.includes('\\'), { message: `${name} must use forward slashes, not backslashes` })
   .refine(value => !value.startsWith('/') && !/^[A-Za-z]:/.test(value), { message: `${name} must be repository-relative, not absolute` })
   .refine(value => !value.split('/').some(segment => segment === '' || segment === '.' || segment === '..'), { message: `${name} must not contain empty, '.' or '..' segments` })
-  .refine(value => REPOSITORY_PATH.test(value) && !/\x00/.test(value), { message: `${name} must be a repository-relative path` })
+  .refine(value => isRepositoryPath(value), { message: `${name} must be a repository-relative path` })
 const graphPath = (name: 'path' | 'sourceRoot') => pathText(`${name} must be a path inside the review runtime`)
   .refine(value => !value.includes('\\'), { message: `${name} must not contain backslashes; use forward slashes` })
   .refine(value => !value.startsWith('/') && !/^[A-Za-z]:/.test(value), { message: `${name} must be relative, not absolute` })
@@ -229,7 +236,8 @@ const FindingInputSchema = z.strictObject({
   const raw = finding as unknown as Record<string, unknown>
   if (raw.title === undefined && raw.problem === undefined) ctx.addIssue({ code: 'custom', path: ['problem'], message: 'a finding needs problem or title' })
   // Both spellings of a field may be present only when they agree; neither wins silently.
-  for (const [canonical, alias] of [['impactScore', 'impact_score'], ['evidenceKind', 'evidence_kind'], ['reproCommand', 'repro_command'], ['evidenceRef', 'evidence_ref']] as const) {
+  const aliases: [string, string][] = [['impactScore', 'impact_score'], ['evidenceKind', 'evidence_kind'], ['reproCommand', 'repro_command'], ['evidenceRef', 'evidence_ref']]
+  for (const [canonical, alias] of aliases) {
     const left = raw[canonical]
     const right = raw[alias]
     const present = (value: unknown) => value !== undefined && value !== null
