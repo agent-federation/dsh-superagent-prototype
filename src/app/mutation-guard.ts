@@ -293,10 +293,10 @@ export class ConfigurationGuard {
   admit(call: ToolCall, request: { readonly block: string; readonly value: unknown; readonly triggerId?: string | undefined
     readonly approval?: string | undefined }): { trigger: Trigger; actor: GuardActor; authorization: GuardAuthorization } {
     const path = mutationPath(call.tool)
-    if (!path) throw new ConfigurationRefusal('unknown-path', call.tool, `${call.tool} is not a configured mutation path`)
+    if (!path) throw new ConfigurationRefusal('unknown-path', call.tool, `${call.tool} is not a configured mutation`)
     try {
       if (call.agent.id !== this.host.masterId) throw new ConfigurationRefusal('main-session-only', call.tool,
-        `${call.tool} changes the instance's configuration and runs only in the main Session, not in a Worker, subagent or reviewer Session`)
+        `${call.tool} saves configuration and runs only in the main Session`)
       const trigger = this.explicitRequest(call.tool, request.triggerId)
       const approval = request.approval?.trim() === '' ? undefined : request.approval?.trim()
       // The settings tool names its blocks by the tool's own names; the prompts tool saves one path and names no block.
@@ -305,7 +305,7 @@ export class ConfigurationGuard {
       const block = isToolBlock(request.block) ? TOOL_BLOCKS[request.block] : ''
       const current = this.host.current()
       if (toolNeedsApproval(block, request.value, block === 'executor' ? current.executor : undefined) && approval === undefined) throw new ConfigurationRefusal('approval-required', call.tool,
-        `${request.block} is a widening change that needs approval: the reason a person gave for it`)
+        `${request.block} is a widening change: cite the approval reason`)
       const sender = `${trigger.actor.source}:${trigger.actor.id}`
       return { trigger, actor: sessionActor(trigger), authorization: { principal: 'main-session',
         scope: 'main-session', trigger: trigger.id, thread: threadKey(trigger.threads[0]!), sender,
@@ -340,7 +340,7 @@ export class ConfigurationGuard {
    */
   private explicitRequest(tool: string, triggerId: string | undefined): Trigger {
     const refuse = (detail: string) => new ConfigurationRefusal('explicit-request', tool,
-      `${tool} needs trigger_id naming a person's explicit request for this change; ${detail}`)
+      `${tool} needs trigger_id naming a person's explicit request; ${detail}`)
     if (triggerId === undefined || triggerId.trim() === '') throw refuse('the call cites none')
     const trigger = this.host.store.triggers.get(triggerId)
     if (!trigger) throw refuse(`${triggerId} is not a Trigger of this instance`)
@@ -348,7 +348,7 @@ export class ConfigurationGuard {
     const disposition = this.host.store.triggers.disposition(triggerId)
     const decision = disposition?.decisionId ? this.host.store.decisions.get(disposition.decisionId) : undefined
     if (!decision || decision.strength !== 'explicit' || !(decision.triggerIds ?? []).includes(triggerId)) throw refuse(
-      `${triggerId} did not reach a Decision as an explicit request from a sender on the Source's list`)
+      `${triggerId} did not reach an explicit request from a listed sender`)
     return trigger
   }
 }

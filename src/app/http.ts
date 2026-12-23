@@ -94,7 +94,7 @@ function hasApprovalField(value: unknown): boolean {
   return typeof value === 'object' && value !== null && Object.hasOwn(value, 'approval')
 }
 /** A capability-expanding or security-weakening settings save that cited no approval reason; answered `400 approvalRequired`. */
-class ApprovalRequiredError extends Error { constructor(readonly block: string) { super(`${block} is a widening change that needs an approval reason`) } }
+class ApprovalRequiredError extends Error { constructor(readonly block: string) { super(`${block} is a widening change: cite the approval reason`) } }
 /**
  * Where one request's settings save leaves the record it took over from the settings service, so the request guard that
  * admitted the save writes it with the principal, scope and approval it admitted. One change, one record: the settings service

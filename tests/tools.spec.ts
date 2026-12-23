@@ -291,7 +291,7 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id, onl
   expect(h.runtime.store.settings().paused).toBe(true)
   // Resuming is a widening change, and it names its own request: the Trigger that asked to pause is not one that asks to
   // resume, so citing it is refused before the save runs, as is resuming without the approval reason.
-  await expect(resume({ block: 'pause', value: { paused: false }, revision: 0 })).rejects.toThrow(/widening change that needs approval/)
+  await expect(resume({ block: 'pause', value: { paused: false }, revision: 0 })).rejects.toThrow(/widening change/)
   // A save that names no request never runs, even with a reason; the guard or the tool's schema answers it.
   await expect(h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0,
     approval: 'zaebee asked to resume processing' })).rejects.toThrow()
@@ -513,7 +513,7 @@ it('answers a policy sync with the counts and what changed, not the whole list, 
   const { trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   // A sync replaces the senders the Policy admits, so it is a widening change: the request alone is not enough.
   await expect(h.runTool(h.runtime.masterId, 'orchestrator_sync', { source: 'feishu', trigger_id: trigger.id }))
-    .rejects.toThrow(/widening change that needs approval/)
+    .rejects.toThrow(/widening change/)
   expect(await h.runTool(h.runtime.masterId, 'orchestrator_sync', { source: 'feishu', trigger_id: trigger.id,
     approval: 'zaebee asked to sync the Feishu chat' })).toEqual({ source: 'feishu', allowed: 2, added: ['Bob'], removed: [] })
   // Without the request it never runs either.
