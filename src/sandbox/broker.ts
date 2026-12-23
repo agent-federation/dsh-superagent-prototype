@@ -363,6 +363,9 @@ export class SandboxBroker {
         if (derived.scope.head !== undefined && header.scope.head !== undefined
           && header.scope.head.replace(/^refs\/heads\//, '') !== derived.scope.head.replace(/^refs\/heads\//, ''))
           return { scope: {}, refusal: 'the declared scope head differs from the head the payload names' }
+        if (derived.scope.repository !== undefined && header.scope.repository !== undefined
+          && header.scope.repository.toLowerCase() !== derived.scope.repository.toLowerCase())
+          return { scope: {}, refusal: 'the declared scope repository differs from the repository the payload names' }
         return { scope: derived.scope }
       }
       case 'lark': {

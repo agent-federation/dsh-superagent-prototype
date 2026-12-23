@@ -257,12 +257,16 @@ export function ghRequestScope(argv: readonly string[]): { ok: true; scope: GhRe
   if (repository === 'invalid') return { ok: false, message: 'gh names a repository that is not owner/name' }
   const [group] = argv
   if (group === 'api') {
-    const endpoint = ghApiPositionals(argv.slice(1))[0] ?? ''
-    if (/^repos\/([^/%\\]+)\/([^/%\\]+)(?:\/|$)/.test(endpoint)) {
-      const [, owner, name] = /^repos\/([^/%\\]+)\/([^/%\\]+)(?:\/|$)/.exec(endpoint)!
+    // `gh api` also accepts a leading slash on an endpoint ("/repos/..."), which the K-11.2 allowlist
+    // refuses; normalizing here as well keeps the derived scope right for every accepted spelling,
+    // so a form the allowlist ever admits cannot slip through as an empty (unscoped) repository.
+    const raw = ghApiPositionals(argv.slice(1))[0] ?? ''
+    const endpoint = raw.replace(/^\/+/, '')
+    const match = /^repos\/([^/%\\]+)\/([^/%\\]+)(?:\/|$)/.exec(endpoint)
+    if (match) {
       const path = endpoint.split('?')[0] ?? ''
       const head = /^repos\/[^/%\\]+\/[^/%\\]+\/git\/refs\/heads\/(.+)$/.exec(path)
-      return { ok: true, scope: { repository: `${owner}/${name}`, ...head ? { head: head[1]!.startsWith('refs/heads/') ? head[1]! : `refs/heads/${head[1]}` } : {} } }
+      return { ok: true, scope: { repository: `${match[1]}/${match[2]}`, ...head ? { head: head[1]!.startsWith('refs/heads/') ? head[1]! : `refs/heads/${head[1]}` } : {} } }
     }
     return { ok: true, scope: {} }
   }

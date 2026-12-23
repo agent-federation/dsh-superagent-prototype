@@ -177,6 +177,9 @@ describe('gh and lark argument validation', () => {
     // Endpoints with no attributable repository (users, graphql) carry no repository scope here.
     expect(ghRequestScope(['api', 'users/someone'])).toEqual({ ok: true, scope: {} })
     expect(ghRequestScope([])).toMatchObject({ ok: false })
+    // A leading slash is the same endpoint: the derived scope must not silently become empty.
+    expect(ghRequestScope(['api', `/repos/${repo}/pulls/1`])).toEqual({ ok: true, scope: { repository: repo } })
+    expect(ghRequestScope(['api', `/repos/${repo}/git/refs/heads/agent/fix`])).toEqual({ ok: true, scope: { repository: repo, head: 'refs/heads/agent/fix' } })
   })
 
   it('allows only im/api for lark-cli', () => {
@@ -697,6 +700,9 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
       // The derived head (with its refs/heads/ prefix) must be the one the request declares.
       expect(await h.request({ op: 'gh', argv: ['api', `repos/owner/name/git/refs/heads/agent/fix-1`, '--method', 'POST'],
         scope: { repository: 'owner/name', head: 'refs/heads/agent/fix-1' } })).toEqual({ ok: true, exitCode: 0, stdout: 'gh-ok', stderr: '' })
+      // A declared repository that is not the one the payload names is a contradiction, refused before the grant.
+      expect(await h.request({ op: 'gh', argv: ['api', 'repos/owner/name/pulls/1'], scope: { repository: 'other/repo' } }))
+        .toMatchObject({ ok: false, error: { code: 'grant_scope' } })
       // Pushing a ref the grant does not push to, and fetching a ref it does not fetch.
       expect(await h.request({ op: 'git.push', scope: { refs: ['refs/heads/main'] },
         refspecs: [{ src: 'refs/heads/main', dst: 'refs/heads/main' }], bundleBytes: 4 }, Buffer.from('data')))

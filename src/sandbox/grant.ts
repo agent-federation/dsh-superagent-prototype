@@ -251,6 +251,11 @@ export class GrantReplayCache {
   /** Drops every nonce of a retired Assignment generation. */
   forget(key: string): void { this.entries.delete(key) }
 
+  /** Drops every nonce of an Assignment (all its generations), when the Assignment is retired. */
+  forgetAssignment(assignmentId: string): void {
+    for (const key of [...this.entries.keys()]) if (key.startsWith(`${assignmentId}:`)) this.entries.delete(key)
+  }
+
   /** Number of nonces held for one key (tests and diagnostics). */
   size(key: string): number { return this.entries.get(key)?.size ?? 0 }
 }
@@ -387,12 +392,12 @@ export class GrantAuthorityStore implements GrantAuthority {
   /** Every stored grant, oldest first (for the panel and diagnostics). */
   list(): GrantRecord[] { return [...this.records.values()] }
 
-  /** Revokes a grant: from the next request on it is refused per request. */
+  /** Revokes a grant: from the next request on it is refused per request. A second revocation keeps the first. */
   revoke(grantId: string, at: number, reason: string): GrantRecord | undefined {
     const current = this.records.get(grantId)
     if (!current) return undefined
-    const next: GrantRecord = { ...current, revision: current.revision + 1,
-      revokedAt: current.revokedAt ?? at, revocationReason: current.revocationReason ?? reason }
+    if (current.revokedAt !== undefined) return current
+    const next: GrantRecord = { ...current, revision: current.revision + 1, revokedAt: at, revocationReason: reason }
     this.records.set(grantId, next)
     return next
   }

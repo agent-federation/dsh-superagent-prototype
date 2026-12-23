@@ -200,6 +200,14 @@ describe('point-of-use binding', () => {
     expect(replay.size('k')).toBe(2)
     replay.forget('k')
     expect(replay.size('k')).toBe(0)
+    // Retiring an Assignment drops every generation of it and leaves other Assignments alone.
+    replay.record('assignment-1:1', 'a', NOW)
+    replay.record('assignment-1:2', 'b', NOW)
+    replay.record('assignment-2:1', 'a', NOW)
+    replay.forgetAssignment('assignment-1')
+    expect(replay.size('assignment-1:1')).toBe(0)
+    expect(replay.size('assignment-1:2')).toBe(0)
+    expect(replay.size('assignment-2:1')).toBe(1)
   })
 })
 
@@ -222,9 +230,11 @@ describe('grant authority store', () => {
     const grant = grantRecordFor(POLICY, NOW, { instanceId: 'instance-1' })
     const store = new GrantAuthorityStore(tickets())
     store.issue(grant)
-    store.revoke(grant.grantId, NOW + 10, 'first')
+    const revoked = store.revoke(grant.grantId, NOW + 10, 'first')!
+    expect(revoked.revision).toBe(1)
+    // Revoking again is a no-op: the first revocation, its reason and its revision stand.
     const again = store.revoke(grant.grantId, NOW + 20, 'second')!
-    expect(again.revision).toBe(2)
+    expect(again.revision).toBe(1)
     expect(again.revocationReason).toBe('first')
     expect(store.grant(grant.grantId)?.revokedAt).toBe(NOW + 10)
     // Re-issuing the same revision is refused; a newer generation supersedes it.

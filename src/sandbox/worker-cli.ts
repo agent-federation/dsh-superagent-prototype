@@ -25,13 +25,11 @@ import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { brokerRequest } from './client.ts'
 import { MAX_BUNDLE_BYTES, MAX_BUNDLE_PREREQUISITES } from './bundle.ts'
-import { BINDING_PATH, CAPABILITY_PATH } from './layout.ts'
+import { CAPABILITY_PATH } from './layout.ts'
 import { PROTOCOL_VERSION, requestNonce, type BrokerRequestEnvelope, type BrokerResponse, type RequestScope } from './protocol.ts'
 
 export const DEFAULT_BROKER_SOCKET = '/run/dsh-broker/broker.sock'
 export const DEFAULT_CAPABILITY_PATH = CAPABILITY_PATH
-/** Where the container reads its binding file (overridable with `DSH_BROKER_BINDING`). */
-export const DEFAULT_BINDING_PATH = BINDING_PATH
 export const DEFAULT_MIRROR_PATH = '/run/dsh-git/origin.git'
 export const DEFAULT_REAL_GIT = '/usr/bin/git'
 export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024
@@ -84,7 +82,8 @@ interface ResolvedCli {
 const resolveOptions = (options: WorkerCliOptions): ResolvedCli => ({
   socketPath: options.socketPath ?? process.env.DSH_BROKER_SOCKET ?? DEFAULT_BROKER_SOCKET,
   capabilityPath: options.capabilityPath ?? process.env.DSH_BROKER_CAPABILITY ?? DEFAULT_CAPABILITY_PATH,
-  bindingPath: options.bindingPath ?? process.env.DSH_BROKER_BINDING ?? DEFAULT_BINDING_PATH,
+  // The binding is the credential file's second line, so it defaults to the capability file itself.
+  bindingPath: options.bindingPath ?? process.env.DSH_BROKER_BINDING ?? options.capabilityPath ?? process.env.DSH_BROKER_CAPABILITY ?? DEFAULT_CAPABILITY_PATH,
   mirrorPath: options.mirrorPath ?? process.env.DSH_BROKER_MIRROR ?? DEFAULT_MIRROR_PATH,
   realGit: options.realGit ?? process.env.DSH_REAL_GIT ?? DEFAULT_REAL_GIT,
   tempRoot: options.tempRoot ?? tmpdir(),
@@ -310,8 +309,10 @@ export function ghScopeOf(argv: readonly string[]): { repository?: string; head?
     }
     const value = argument === '--repo' || argument === '-R' ? argv[index + 1] : argument.startsWith('--repo=') ? argument.slice(7) : undefined
     if (value !== undefined) return { repository: value }
-    if (argument.startsWith('repos/')) {
-      const match = /^repos\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/.exec(argument)
+    // `gh api` accepts "/repos/..." too; declare the same repository the broker will derive.
+    const endpoint = argument.replace(/^\/+/, '')
+    if (endpoint.startsWith('repos/')) {
+      const match = /^repos\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/.exec(endpoint)
       if (match) return { repository: match[1]! }
     }
   }

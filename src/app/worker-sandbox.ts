@@ -18,7 +18,7 @@ import type { Variable } from './execution-environment.ts'
 import type { Store } from './store.ts'
 import { SandboxLedger, sandboxId, type SandboxGeneration } from './sandbox.ts'
 import { DockerSandbox, NodeRunner, within, type SandboxRunner, type SandboxSpec } from './sandbox-docker.ts'
-import { BINDING_PATH, CAPABILITY_PATH, BrokerLayout, safeSegment, type AssignmentLayout } from '../sandbox/layout.ts'
+import { CAPABILITY_PATH, BrokerLayout, safeSegment, type AssignmentLayout } from '../sandbox/layout.ts'
 import { DEFAULT_CAPABILITY_TTL_SECONDS, SandboxBroker, type AssignmentServices } from '../sandbox/broker.ts'
 import { SandboxCapacity, CAPACITY } from '../sandbox/capacity.ts'
 import { BrokerAudit, OperationRecords, sweepOperations } from '../sandbox/records.ts'
@@ -400,6 +400,9 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       this.report(`keeping broker data of ${assignmentId}: ${pending.length} operation record(s) still need it`)
       return
     }
+    // The Assignment is retired with its container: its grant cannot be used again, so the nonces
+    // recorded for its generations are dropped with the rest of its broker state.
+    this.replay.forgetAssignment(assignmentId)
     this.removeBrokerRoot(assignmentId)
   }
 

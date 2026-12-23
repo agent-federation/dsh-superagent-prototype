@@ -724,12 +724,12 @@ The wire protocol version is 2. Anything that spoke version 1 to the broker must
    host grant authority must issue the grant before the capability, and the capability's expiry is
    set to the grant's expiry.
 3. **The container's credential file.** The file written by `dsh-write-capability` now carries two
-   lines: the capability, then the non-secret binding JSON (read from the same file by default, or
-   from `DSH_BROKER_BINDING`), with fields `v`, `instanceId`, `ticketId`, `ticketGeneration`,
-   `assignmentId`, `assignmentGeneration`, `accountId`, `grantId`, `grantGeneration`, `fetchRefs`,
-   `ghRefHeads` and `destinations`. The Worker CLI reads the first line as its capability and the
-   second as its binding; an absent or malformed binding is a local refusal and nothing crosses the
-   socket.
+   lines: the capability, then the non-secret binding JSON, with fields `v`, `instanceId`, `ticketId`,
+   `ticketGeneration`, `assignmentId`, `assignmentGeneration`, `accountId`, `grantId`,
+   `grantGeneration`, `fetchRefs`, `ghRefHeads` and `destinations`. The CLI reads both lines from
+   that file by default and may be pointed at another one with `DSH_BROKER_BINDING`. The Worker CLI
+   reads the first line as its capability and the second as its binding; an absent or malformed
+   binding is a local refusal and nothing crosses the socket.
 4. **Operations no longer default to "everything the Assignment can do".** A `git fetch` without
    positional refs must declare the refs it reads (the binding's fetch refs); a `git push` must
    declare exactly the refs it writes, and its mirror refresh declares the same one. The declared
