@@ -144,7 +144,8 @@ it('records one attributable audit record per lifecycle change, naming the calle
   expect(issued.audit.newDigest).toMatch(/^[0-9a-f]{64}$/)
   // The record names no secret: neither the whole credential nor its 43-character secret appears in it.
   expect(JSON.stringify(issued.audit)).not.toContain(issued.credential)
-  expect(JSON.stringify(issued.audit)).not.toContain(issued.credential.split('-').at(-1)!)
+  // The secret is base64url: it may itself contain hyphens, so slice the known prefix rather than splitting.
+  expect(JSON.stringify(issued.audit)).not.toContain(issued.credential.slice('management-operator-'.length))
   const rotated = lifecycle.rotate(ISSUER, 'c1', { target: 'zaebee', credentialId: 'c2', scopes: [...READ_SCOPES] })
   expect(rotated.audit.map(record => record.target.id)).toEqual(['c1', 'c2'])
   expect(rotated.audit.map(record => record.action)).toEqual(['credential.rotate', 'credential.rotate'])
