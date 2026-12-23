@@ -151,11 +151,15 @@ export function useDraft<V, M = undefined>({ key, saved, revision, save, reload 
     event?.preventDefault()
     const { draft } = state
     if (state.phase !== 'editing' || !draft) return
+    // Interlock: a panel that may only read never sends a mutation, whatever control offered it. It is checked before the
+    // submit transition, so a gated save never leaves the draft in `saving`; the form keeps its edits and says why.
+    if (operatorRequired()) {
+      dispatch({ type: 'refused', notice: { kind: 'failed', error: t('operatorRequired') } })
+      return
+    }
     dispatch({ type: 'submit' })
     let result: { revision: number; restarting?: boolean }
     try {
-      // Interlock: a panel that may only read never sends a mutation, whatever control offered it.
-      if (operatorRequired()) return
       result = await save(draft.value, draft.revision, draft.base)
     } catch (failure) {
       // A save refused for want of an operator credential is not a failed save: the panel is gated and says why.
