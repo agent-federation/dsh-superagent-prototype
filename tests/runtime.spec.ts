@@ -1041,15 +1041,17 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   expect(runtime.store.settings()).toMatchObject({ paused: true, executor: { maxWorkers: 5 } })
   // The orchestrator pauses and resumes the same way, through the settings tool's pause block — on a person's explicit
   // request, which the tool cites by its Trigger, and with the approval reason that resuming a paused executor needs.
-  // The thread's already accepted request, which its Decision records as explicit; the evaluation of a newer message on the
-  // thread can run the guard's own wait, so this case cites the request that is settled.
-  const asked = trigger
+  // The thread's already accepted request, which its Decision records as explicit; a newer message on the thread would be
+  // evaluated in a later pass, which this test does not wait for.
+  const asked = runtime.store.tickets.list()[0]!.origin
+  const askedTrigger = runtime.store.triggers.get(asked.triggerId)!
+  expect(askedTrigger.human).toBe(true)
   // Pausing narrows what the instance does, so the explicit request alone admits it; resuming widens, so it needs the reason.
-  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: asked.id })
+  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: askedTrigger.id })
   expect(runtime.store.settings().paused).toBe(true)
-  await expect(runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: asked.id }))
+  await expect(runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: askedTrigger.id }))
     .rejects.toThrow(/widening change/)
-  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: asked.id,
+  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: askedTrigger.id,
     approval: 'zaebee asked to resume processing' })
   expect(runtime.store.settings().paused).toBe(false)
 })
