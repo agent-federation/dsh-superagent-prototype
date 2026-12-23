@@ -1041,13 +1041,11 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   expect(runtime.store.settings()).toMatchObject({ paused: true, executor: { maxWorkers: 5 } })
   // The orchestrator pauses and resumes the same way, through the settings tool's pause block — on a person's explicit
   // request, which the tool cites by its Trigger, and with the approval reason that resuming a paused executor needs.
-  // The person's own request, separate from the ticket accepted at the start of this test. DSH renders a Session's tools through
-  // the guard and the schema, which this harness registers without; the guard's own spec covers those paths, and this case
-  // covers the settings end to end. Pausing narrows what the instance does, so the request alone admits it.
-  const paused = feishu('9', '@bot 先暂停一下'), resumed = feishu('10', '@bot 恢复处理')
-  const askedTrigger = (await acceptedTicket(paused)).trigger
-  // Resuming needs its own request: the Trigger that asked to pause is not one that asks to resume.
-  const resumeTrigger = (await acceptedTicket(resumed)).trigger
+  // Pausing and then resuming cite the requests that asked for them: this test's own request pauses, a later one resumes. DSH
+  // renders a Session's tools through the guard and the schema, which this harness registers without; the guard's own spec
+  // covers those paths, and this case covers the settings end to end. Pausing narrows what the instance does.
+  const askedTrigger = trigger
+  const resumeTrigger = (await acceptedTicket(feishu('9', '@bot 恢复处理'))).trigger
   // Resuming widens, so it needs the reason as well as the request.
   await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: askedTrigger.id })
   expect(runtime.store.settings().paused).toBe(true)

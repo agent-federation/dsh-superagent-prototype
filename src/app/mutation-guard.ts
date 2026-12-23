@@ -124,7 +124,8 @@ export function needsApproval(block: string, value: unknown): boolean {
  * change paths and commands, and the rest it changes stays within the authority the Policy already granted.
  */
 export function toolNeedsApproval(block: string, value: unknown): boolean {
-  if (block === 'pause') return (value as { paused?: unknown } | null)?.paused !== false
+  // Pausing narrows what the instance does; resuming widens it again, so only resuming needs the reason.
+  if (block === 'pause') return (value as { paused?: unknown } | null)?.paused === false
   return needsApproval(block, value)
 }
 /** The reason a stored settings origin recorded, or `undefined` when the origin records none. */

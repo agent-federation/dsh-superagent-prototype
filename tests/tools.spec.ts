@@ -290,8 +290,12 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id, onl
   await expect(h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0 }))
     .rejects.toThrow(/trigger_id naming a person's explicit request/)
   expect(h.runtime.store.settings().paused).toBe(true)
-  // Resuming is a widening change: it needs the approval reason as well as the request, and records it.
+  // Resuming is a widening change, and it names its own request: the Trigger that asked to pause is not one that asks to
+  // resume, so citing it is refused before the save runs, as is resuming without the approval reason.
   await expect(resume({ block: 'pause', value: { paused: false }, revision: 0 })).rejects.toThrow(/widening change that needs approval/)
+  await expect(save({ block: 'pause', value: { paused: false }, revision: 0, approval: 'zaebee asked to resume processing' }))
+    .rejects.toThrow(/capability-expanding|widening|Trigger/)
+  expect(h.runtime.store.settings().paused).toBe(true)
   expect(await resume({ block: 'pause', value: { paused: false }, revision: 0, approval: 'zaebee asked to resume processing' })).toEqual({ paused: false })
   const record = h.runtime.audit.list({ after: 0, limit: 500 }).filter(item => item.result === 'applied').at(0)!
   expect(record).toMatchObject({ actor: `main-session:${trigger.id}`, target: { kind: 'settings', id: `pause via orchestrator_settings_save` },
