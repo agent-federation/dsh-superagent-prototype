@@ -109,7 +109,9 @@ function storedReview(store: ReturnType<typeof memoryStore>, overrides: { headSh
   })
   // The digest is taken over the record as a read of it yields it, exactly as a request digests what it stores.
   const sealed = { ...built, findingsDigest: reviewDigest(resultOf(built)) }
-  return writeReview(store, store.family, sealed)
+  const written = writeReview(store, store.family, sealed)
+  if (written.state === 'unreadable') throw new Error('fixture: an unreadable value already occupies this key')
+  return written.record
 }
 
 describe('the author cannot review its own pull request', () => {
@@ -218,7 +220,8 @@ describe('findings are structured and survive a re-read', () => {
     const store = memoryStore()
     const record = storedReview(store)
     const rewritten = writeReview(store, store.family, { ...record, summary: 'A different summary', createdAt: '2026-12-24T00:00:00.000Z' })
-    expect(rewritten.summary).toBe(record.summary)
+    expect(rewritten.state).toBe('existing')
+    expect(rewritten.state === 'existing' && rewritten.record.summary).toBe(record.summary)
     expect(store.values.size).toBe(1)
   })
 
@@ -284,7 +287,8 @@ describe('a re-review is bound to the head SHA and reports only the delta', () =
     expect(reviewView(read!).delta).toMatchObject({ fromHeadSha: HEAD, fromBaseSha: null, retargeted: null })
     // Writing the same comparison again returns the stored review and leaves the key untouched.
     const again = writeReview(store, store.family, { ...original, summary: 'a later run' })
-    expect(again.summary).toBe(original.summary)
+    expect(again.state).toBe('existing')
+    expect(again.state === 'existing' && again.record.summary).toBe(original.summary)
     expect(store.values.get(slot)).toBe(legacy)
   })
 
@@ -299,8 +303,33 @@ describe('a re-review is bound to the head SHA and reports only the delta', () =
     expect(readStored(store, store.family, original.key)).toMatchObject({ state: 'unreadable' })
     expect(readReviewRecord(store, store.family, original.key)).toBeUndefined()
     // A review this version cannot parse is still evidence: writing the same key does not overwrite it.
-    writeReview(store, store.family, original)
+    const conflicted = writeReview(store, store.family, original)
+    expect(conflicted.state).toBe('unreadable')
     expect(store.values.get(slot)).toEqual(later)
+  })
+
+  it('refuses a review rather than present a review the store did not keep', async () => {
+    // A real checkout, so the run reaches the write and the conflict is what decides the answer.
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'review-conflict-')))
+    try {
+      const repo = gitRepository(root)
+      commit(repo, 'src/app/x.ts', 'export const x = 1\n')
+      const head = commit(repo, 'src/app/x.ts', 'export const x = 2\n')
+      const base = execFileSync('git', ['-C', repo, 'rev-parse', head + '^'], { env: gitEnv() }).toString().trim()
+      const store = memoryStore()
+      const job = reviewJobOf({ repository: REPOSITORY, prNumber: 42, headSha: head, baseSha: base, baseSequence: 1, engine: ENGINE })
+      const key = store.family(reviewKeyText({ repository: REPOSITORY, prNumber: 42, baseSha: base, headSha: head, engineFingerprint: reviewEngineFingerprint(job.engine) }))
+      // A value this version cannot read already occupies the comparison's key.
+      store.set(key, { writtenBy: 'a later version' })
+      const service = new ReviewService(hostOf(store, { engine: () => ENGINE, checkout: () => ({ path: repo, headSha: head }), checkoutRoot: () => root,
+        commands: () => ({ at: () => ({ api: async (...args: unknown[]) => typeof args[0] === 'string'
+          ? (String(args[0]).includes('commits/') ? (String(args[0]).endsWith('/check-runs') ? { total_count: 0, check_runs: [] } : { state: 'pending' }) : '')
+          : { number: 42, title: 'T', body: '', user: { login: 'agent-bot' }, head: { sha: head }, base: { sha: base }, state: 'open' } }) }) as never }))
+      const outcome = await service.requesting({ repository: REPOSITORY, prNumber: 42, requester: { sessionId: 'orchestrator-1' } })
+      // The run's review is not stored, so it is refused as a conflict and never presented as the comparison's review.
+      expect(outcome).toMatchObject({ ok: false, refusal: { reason: 'record_conflict' } })
+      expect(store.values.get(key)).toEqual({ writtenBy: 'a later version' })
+    } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
   it('names both commits of the previous review, so a delta across a retarget is not ambiguous', () => {
@@ -320,8 +349,10 @@ describe('a re-review is bound to the head SHA and reports only the delta', () =
     const retargeted = 'e5f60718293a4b5c6d7e8f9012a3b4c5d6e7f809'
     const original = storedReview(store, { headSha: HEAD, baseSequence: 1 })
     // A retarget to another base at the same head is a comparison this host has never reviewed: its own record.
-    const moved = writeReview(store, store.family, ReviewRecordSchema.parse({ ...original, baseRef: retargeted, key: reviewKeyText({ repository: REPOSITORY,
+    const written = writeReview(store, store.family, ReviewRecordSchema.parse({ ...original, baseRef: retargeted, key: reviewKeyText({ repository: REPOSITORY,
       prNumber: 42, baseSha: retargeted, headSha: HEAD, engineFingerprint: original.engineFingerprint }), baseSequence: 2 }))
+    expect(written.state).toBe('written')
+    const moved = written.state === 'written' ? written.record : original
     expect(moved.key).not.toBe(original.key)
     expect(store.keys(KV.review.record)).toHaveLength(2)
     // The original is no longer current: its base is not the pull request's any more.

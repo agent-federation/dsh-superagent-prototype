@@ -165,7 +165,8 @@ export function checkSummary(headSha: string, runs: z.infer<typeof CheckRunsSche
 }
 
 /** The closed reason codes a review can be refused with, before any job or record exists. */
-export const REVIEW_REFUSALS = ['unknown_pr', 'unknown_head', 'pr_closed', 'head_moved', 'self_review', 'not_independent', 'ticket_mismatch', 'evidence_unavailable', 'stale'] as const
+export const REVIEW_REFUSALS = ['unknown_pr', 'unknown_head', 'pr_closed', 'head_moved', 'self_review', 'not_independent', 'ticket_mismatch', 'evidence_unavailable', 'stale',
+  'record_conflict'] as const
 /** A review refusal reason. */
 export type ReviewRefusalReason = (typeof REVIEW_REFUSALS)[number]
 /** A refused review request: the closed code, and the sentence the caller reads. */

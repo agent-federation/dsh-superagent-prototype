@@ -229,7 +229,12 @@ export class ReviewService {
       publishable: publishable(job, review, { headSha: snapshot.headSha, baseSequence: generation }),
       createdAt: now(),
     }
-    return this.presented(writeReview(this.host.store, this.host.records, record), { baseSha: snapshot.baseSha, headSha: snapshot.headSha })
+    const written = writeReview(this.host.store, this.host.records, record)
+    // The comparison's key holds a value this version cannot read: this run's review is not stored, so it is not presented
+    // as the review of that comparison. The stored value is left for a version that can read it.
+    if (written.state === 'unreadable')
+      throw new ReviewRefusal('record_conflict', `A stored review of ${snapshot.repository}#${snapshot.prNumber} this version cannot read already occupies this comparison; it was left untouched and this run's review is not stored`)
+    return this.presented(written.record, { baseSha: snapshot.baseSha, headSha: snapshot.headSha })
   }
   /** Checks the reviewed head out beside the request, hands the engine its changed files, and releases the checkout. */
   private async run(job: ReviewJob, source: string, paths: string[]): Promise<ReviewOutcome<ReviewResult>> {

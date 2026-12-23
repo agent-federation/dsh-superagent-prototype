@@ -187,18 +187,31 @@ export function reviewsOf(store: ReviewRecordStore, family: ReviewKeyFamily, rep
 }
 
 /**
- * Writes a review once. A record for the same key is not written again: the same head under the same engine is the same
- * review, and a stored review is never overwritten by a later run, so a re-read cannot change what it said.
+ * The outcome of writing one review, which always says what the store holds afterwards:
+ *
+ * - `written`: this review was stored and is now the record at its key;
+ * - `existing`: the key already held this review, which was returned and not written again;
+ * - `unreadable`: the key holds a value this version cannot read, which was left untouched. The review passed in was
+ *   `computed` but is NOT stored, and callers must not present it as the stored review of that comparison.
  */
-export function writeReview(store: ReviewRecordStore, family: ReviewKeyFamily, record: ReviewRecord): ReviewRecord {
+export type ReviewWriteOutcome =
+  | { state: 'written'; record: ReviewRecord }
+  | { state: 'existing'; record: ReviewRecord }
+  | { state: 'unreadable'; computed: ReviewRecord }
+
+/**
+ * Writes a review once and reports what the store holds: a record for the same key is not written again, and a value this
+ * version cannot read is never replaced, so a re-read cannot change what a review said.
+ */
+export function writeReview(store: ReviewRecordStore, family: ReviewKeyFamily, record: ReviewRecord): ReviewWriteOutcome {
   const checked = ReviewRecordSchema.parse(record)
   const key = reviewKeyText({ repository: checked.repository, prNumber: checked.prNumber, baseSha: checked.baseRef, headSha: checked.headSha, engineFingerprint: checked.engineFingerprint })
   const existing = storedReview(store, family, key)
-  // A record already at this key is the review: it is returned, or, when this version cannot read it, left untouched.
-  if (existing.state === 'record') return existing.record
-  if (existing.state === 'unreadable') return checked
+  // A record already at this key is the review; a value this version cannot read is evidence and is left in place.
+  if (existing.state === 'record') return { state: 'existing', record: existing.record }
+  if (existing.state === 'unreadable') return { state: 'unreadable', computed: checked }
   store.set(family(key), checked)
-  return checked
+  return { state: 'written', record: checked }
 }
 
 /** Builds the key of `job`, so a record and its job name the same line; the job's `baseRef` is its base commit. */

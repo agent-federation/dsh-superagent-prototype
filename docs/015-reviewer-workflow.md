@@ -113,10 +113,15 @@ the review of the pull request as it stands.
 
 ## Records across versions
 
-A stored review is read back only if this version's schema accepts it. The schema therefore only ever gains optional
-fields: a field a newer record carries and this version does not know is read as absent, and a field this version knows
-but an older record lacks reads as unknown rather than as a default that changes its meaning (`retargeted: null`).
+The guarantee is one-directional: **a newer reader reads older records; an older reader is not promised to read newer
+records.** `ReviewRecordSchema` is strict, so a record carrying a field this version does not know is refused rather than
+silently reinterpreted, and a field an older record lacks is read as unknown rather than as a default that changes its
+meaning (`retargeted: null`). A field added to the record in future must therefore be optional for old readers to keep
+working.
 
-A value at a review key that this version cannot parse is not treated as a missing review. It stays where it is —
-`writeReview` returns without writing — because it describes a review this version cannot read, and replacing it would
-destroy evidence. Such records are readable again once a version whose schema accepts them runs.
+A value at a review key that this version cannot parse is not treated as a missing review. It stays where it is and
+`writeReview` reports the conflict (`unreadable`) instead of writing, because replacing it would destroy a review this
+version cannot read. A request that would have produced a review for that comparison is refused with `record_conflict`
+rather than presenting a review that was never stored. Such records are readable again once a version whose schema accepts
+them runs.
+
