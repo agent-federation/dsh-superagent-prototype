@@ -7,7 +7,7 @@ A Trigger does not start work by itself. The Policy gate decides whether a messa
 ## The path of a message
 
 1. **Source intake.** The Source drops out-of-scope messages and its own bot's messages before the domain sees them ([Sources](sources.md)).
-2. **Gate.** `settingsPolicy.gate` checks the Source scope, the allowed list, the admission table, the bot list and the accept mode. It classifies the message as **explicit**, **inferred** or **not admitted** ([002 Authorization](../002-authorization.md)).
+2. **Gate.** The Policy gate (`settingsPolicy(settings, sources).gate`, whose interface is `Policy.gate`) checks the Source scope, the allowed list, the admission table, the bot list and the accept mode. It classifies the message as **explicit**, **inferred** or **not admitted** ([002 Authorization](../002-authorization.md)).
 3. **Route or Eval.** An explicit candidate is routed by the Main Session with `orchestrator_route` (accept, attach, stop or ignore). An inferred candidate needs an assessment: a positive assessment that matches at least one enabled rule accepts it, and otherwise the Decision is ignore or stop. The accept mode decides whether a positive inferred assessment is applied, recorded as "would accept", or not admitted at all.
 4. **Ticket and Mandate.** An accept creates a Ticket whose Mandate holds the Policy version, the scope, the strength, the matched rules, the sender and how the Source received the Trigger. The Mandate is immutable; wider scope means a new Ticket.
 5. **Revalidation.** A Policy change discards running Evals and notifies live Tickets. It does not revoke a live Mandate immediately; an ended Ticket is revalidated against the current Policy before it resumes.
