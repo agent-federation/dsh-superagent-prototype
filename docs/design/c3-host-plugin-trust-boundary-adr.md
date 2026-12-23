@@ -290,7 +290,7 @@ section 10, and can be accepted or rejected without the others.
 | **K-12.1** | **Provenance/taint split and dispatch refusal**: provenance is recorded but never treated as trust; taint propagates through every derived chunk; a content-blind trust decision over {provenance, taint, authorization} refuses dispatch whenever it cannot establish permission, with no warning-and-proceed path ([section 7.1.1](#711-d0-refusal-rule-normative)) | #93 |
 | **K-12.2** | **Reduced mode**: a named reduced mode with an enumerated capability set proven not to cross the prohibited boundary ([section 7.4](#74-reduced-mode)) | #93 |
 | **K-12.3** | **Late-attachment gate**: a chunk attached to a live Assignment is evaluated in quarantine and delivered atomically with an `allowed` decision, or never delivered, with a defined and audited Ticket/Assignment state ([section 7.1.2](#712-late-attachment-gate-normative)) | #93 |
-| **K-12.4** | **Main Session input boundary**: the host plane offers the Main Session and in-process tools only surfaces that the taint-aware gate has admitted, with its own acceptance evidence (adversarial prompt-injection tests against the Main Session, a cold-start and resume path that cannot bypass the gate, and per-tool input provenance); until it is verified, `D1` refuses external input ([section 7.1.1](#711-d0-refusal-rule-normative)) | #93, #97 |
+| **K-12.4** | **Main Session input boundary**: the host plane offers the Main Session and in-process tools only surfaces that the taint-aware gate has admitted, with its own acceptance evidence (adversarial prompt-injection tests against the Main Session, a cold-start and resume path that cannot bypass the gate, and per-tool input provenance). A deployment that verifies K-12.4 **is D2**; D1 refuses external input unconditionally and gains no exception from it ([section 7.1.1](#711-d0-refusal-rule-normative)) | #93, #97 |
 | **K-13** | **Host-owned append-only audit store** outside Worker/plugin write reach, for privileged actions and authorization decisions | #100 |
 | **K-14** | **Integrity checking** (hash chain or equivalent) that detects modification, truncation and reordering within the stated guarantee; export for independent verification by a party other than the host | #100 |
 | **K-15** | **Ticket-scoped filesystem visibility**: a Worker sees only its Assignment directory; main-session and control-plane paths are invisible to it | #93, #101 |
@@ -629,7 +629,7 @@ D0 stays a provenance-only gate.
 | Tier | Configuration | Workers run in | What is isolated | What is not | Status |
 | --- | --- | --- | --- | --- | --- |
 | **D0 default** | `sandbox.enabled: false`, one service UID | **M-same-uid** | Nothing at OS level | Everything: Workers, Main, plugin and tools share the account; Workers get `gh`/`lark-cli` shims | **Implemented**; permissible only under the refusal rule in §7.1.1 |
-| **D1 single-account + C-2** | `sandbox.enabled: true`, one service UID, rootless Docker | **M-sandboxed** | Worker plane from the host (mounts, network, host credentials, socket) — AC-36 fleet PASS | Main, plugin, in-process tools and the trusted core from each other; token, state, socket from the service UID — so **the Main Session input boundary (K-12.4) is absent and D1 refuses external input** (§7.1.1) | **Implemented** for the Worker plane (AC-36, §7.3); external input **refused** until the host plane is separated; host-plane residual accepted at the C-2 gate |
+| **D1 single-account + C-2** | `sandbox.enabled: true`, one service UID, rootless Docker | **M-sandboxed** | Worker plane from the host (mounts, network, host credentials, socket) — AC-36 fleet PASS | Main, plugin, in-process tools and the trusted core from each other; token, state, socket from the service UID — so **the Main Session input boundary (K-12.4) is absent and D1 refuses external input** (§7.1.1) | **Implemented** for the Worker plane (AC-36, §7.3); external input **refused always** in D1 — separating the host plane makes the deployment D2; host-plane residual accepted at the C-2 gate |
 | **D2 C-3 separated** | Trusted core, credential broker, container manager on separate accounts; plugin host without ambient secrets; per-Ticket grants | **M-sandboxed** | Everything in D1 plus the control plane, including the Main Session input boundary (K-12.4) with its acceptance evidence | Residual plugin-runtime and supply-chain risk inside each role; kernel and host admin | **Proposed** |
 
 D1 is the current maximum and it protects the Worker plane only. Neither D0 nor D1 may be described
@@ -651,8 +651,9 @@ untrusted input") with the enforceable rules below.
 > **Invariant D0-PT (provenance is not trust).** Who produced a chunk — the host, a Worker, or an
 > allowlisted sender — is **metadata**. It is never by itself a reason to dispatch. Dispatch
 > requires a separate **trust decision** made by a component that does not read the content, over a
-> surface whose **taint set is empty**. Derived content inherits the taint of what it was derived
-> from; relaying content through the host or a Worker **does not launder it**.
+> surface whose **checked taint value is empty** (per the profile rule below). Derived content
+> inherits the taint of what it was derived from; relaying content through the host or a Worker
+> **does not launder it**.
 >
 > **Invariant D0-LA (late attachment).** A chunk attached after dispatch is gated **before** any
 > Session can read it, by the same decision. There is no path on which content becomes visible
@@ -668,7 +669,7 @@ of the contract and must appear in the slice's documentation.
 | **Lineage** | The persisted, append-only list of chunk IDs a derived chunk was produced from (`derivedFrom`), or `[]` for a chunk the host read directly from a Source |
 | **Provenance** | `{sourceKind, sourceId, senderId, producer}`: where a chunk came from and which component wrote it. Recorded for every chunk and derived chunk; **never consulted as a trust decision** |
 | **Origin class** | The provenance-only label of a chunk: `external` (read from a Source by the host), `host-generated` (produced by host code, `derivedFrom: []`), `worker-generated` (produced by a Worker, `derivedFrom: []`) |
-| **Taint set** | `taint(c) = { n ∈ {external-nonterminal, policy-widening, unclassified} }`, the fixed point of the propagation rules below |
+| **Chunk taint** | `taint(c) = { n ∈ {external-nonterminal, policy-widening, unclassified} }`, the fixed point of the propagation rules below. Aggregated into `surfaceTaint` and `ticketTaint`, which the dispatch profile rule says which of to check |
 | **Terminal and non-terminal content** | A chunk is **terminal** when it can be *cited* but not *cited as authority*: an issue/PR/comment body, a chat message, a document body, an attachment, a review or CI payload, a Worker report or summary derived from any of those. It is **non-terminal** only when it carries host-issued authorization (a Mandate, a Decision, a Policy revision, an operator command) |
 | **Evaluated surface** | Every chunk and derived chunk that a Session of the Ticket can read, including everything already staged, every subscription/follow attached later, and every derived chunk whose lineage reaches any of them |
 | **Trusted-sender set** | An operator-configured list of `{sourceKind, senderId}` values. It is **provenance**, not trust: it decides *who may be answered promptly*, never *whether content may drive an M-same-uid execution* |
@@ -721,49 +722,67 @@ recomputed from scratch at dispatch, and no producer may clear it.
      declassification is itself an audited K-4/K-5 record.
    - **(b) Ticket taint is sticky and is not cleared by (a).** The Ticket keeps a monotone
      `ticketTaint = ⋃ taint(c)` over every chunk that has **ever** entered its evaluated surface,
-     plus the resolved markers of every declassified version. Rule 6(a) changes which chunks are
-     *eligible* to drive a dispatch; it does not subtract from `ticketTaint`. Removing chunks,
-     summarizing them, re-deriving or declassifying does not lower it.
+     including the markers of every declassified version and of every removed chunk. Rule 6(a)
+     lowers only `surfaceTaint`, the taint of what the Session would read now; it does not
+     subtract from `ticketTaint`, and a declassified external chunk remains external there.
+     Removing chunks, summarizing them, re-deriving or declassifying never lowers `ticketTaint`.
+     Which of the two values each profile checks is fixed in the dispatch profile rule below.
    - **(c) Ticket-level reset is a re-mint, not a subtraction.** The only way to obtain a Ticket
-     with a smaller `ticketTaint` is to **end the Ticket and create a new one** whose evaluated
+     with an empty `ticketTaint` is to **end the Ticket and create a new one** whose evaluated
      surface excludes the tainted lineage, with an operator-recorded decision naming the old
      Ticket, the new Ticket and the reason (K-4). There is no in-place reset. In `D0` and `D1`
-     (absent a verified host-plane boundary) the new Ticket is still refused any external
-     content, by rule 3 of the trust decision; in `D2` it is allowed.
-   - **(d) Test alignment.** Test (g) below covers (a): a declassified chunk version makes a
-     **host-generated** surface eligible. Test (h2) covers (b): declassifying the original does
-     **not** make a D0/D1 Ticket with external lineage dispatchable, and a Ticket-level reset
-     requires a new Ticket. Neither test contradicts the other, and neither rule lets a summary
-     launder the original.
+     the new Ticket is still refused any external content, because both profiles check
+     `ticketTaint`; in `D2` it is allowed.
+   - **(d) Test alignment.** Canonical tests 6, 9 and 10 below cover (a), (b) and (a)'s effect
+     on descendants. Declassifying a chunk version lowers `surfaceTaint` only; it can never make
+     a D0/D1 Ticket with external lineage dispatchable, because those profiles check
+     `ticketTaint`. No rule here lets a summary launder the original.
 
 **Trust decision (normative).** The gate calls a governed decision function with a **content-blind
-input**: the Ticket's provenance records, its taint set and its authorization records. The decision
-never receives chunk text, so a prompt-injected chunk cannot influence its own verdict.
+input**: the Ticket's provenance records, its taint values and its authorization records. The
+decision never receives chunk text, so a prompt-injected chunk cannot influence its own verdict.
 
-The **dispatch profile** is what the relevant boundaries actually establish, not what the tier is
-named: `dispatchProfile = D0` means no Worker boundary; `D1` means a C-2 Worker boundary with no
-host-plane boundary; `D2` means the C-2 Worker boundary **and** a verified host-plane boundary
-(K-1/K-2/K-3.b/K-5, each with its own acceptance evidence). A tier cannot dispatch under a profile
-its boundaries do not establish.
+**Two taint values, never collapsed.** The decision reads both, and they are not interchangeable:
 
-| Surface condition | `D0` | `D1` | `D2` |
+| Value | Definition | Scope |
+| --- | --- | --- |
+| `surfaceTaint` | `⋃ taint(c)` over the chunks **currently in the dispatch surface** — what the Session would read if dispatched now | Recomputed at each gate evaluation; shrinks only when a chunk version is declassified by rule 6(a) |
+| `ticketTaint` | The monotone union over every chunk that has **ever** entered the Ticket's evaluated surface, including declassified versions and removed chunks | Never shrinks; reset only by a re-mint (rule 6(c)) |
+
+Rule 6(a) can lower `surfaceTaint` by exactly the declassified version's markers. It never lowers
+`ticketTaint`, and a declassified chunk is still **externally sourced**: it stays in
+`ticketTaint` as `external-nonterminal`, so it cannot be laundered into a D0/D1 surface.
+
+**Dispatch profile.** The profile is what the relevant boundaries actually establish, not what the
+tier allows. `D0` means no Worker boundary; `D1` means the C-2 Worker boundary **without** the
+host-plane boundary; `D2` means the C-2 Worker boundary **and** the verified host-plane boundary
+K-12.4. A deployment whose boundaries satisfy K-12.4 is `D2` by definition: there is no `D1`
+variant with a host-plane boundary, and **no conditional exception moves D1 into D2**.
+
+**Governing rule.** The per-profile verdict is:
+
+> **D0 and D1 check `ticketTaint`; D2 checks `surfaceTaint` with `ticketTaint`
+> informational.** In other words, D0 and D1 refuse a Ticket as soon as anything external has
+> *ever* entered it, regardless of declassification or removal; only D2, behind the Main Session
+> input boundary, dispatches on what the Session can actually read now.
+
+| Condition (evaluated on the stated value) | `D0` | `D1` | `D2` |
 | --- | --- | --- | --- |
-| Taint set empty, every chunk has a provenance record | `allowed` | `allowed` | `allowed` |
-| Taint set has `external-nonterminal` (any externally sourced content, however trusted the sender) | `refused_external` | **`refused_host_plane_boundary`** unless a host-plane boundary for K-12.4 is in force and verified, in which case `allowed` | `allowed` |
-| Taint set has `policy-widening` (a derived chunk restates a Mandate, Decision, Policy or approval) | `refused_derived_authority` | `refused_derived_authority` (never a basis for any tier's authorization) | `allowed` only with the K-8.b approval record, never as the authorization itself |
-| Taint set has `unclassified` | `refused_unclassified` | `refused_unclassified` | `refused_unclassified` |
+| `ticketTaint` contains `external-nonterminal` (D0/D1); `surfaceTaint` contains it (D2) | `refused_external` | `refused_host_plane_boundary` | `allowed` |
+| `ticketTaint` contains `policy-widening` (D0/D1); `surfaceTaint` contains it (D2) | `refused_derived_authority` | `refused_derived_authority` | `allowed` only with the K-8.b approval record, never as the authorization itself |
+| The checked value contains `unclassified` | `refused_unclassified` | `refused_unclassified` | `refused_unclassified` |
 | An `external` chunk has no trust-decision record, an incomplete lineage, or two decisions disagree | `refused_unclassified` | `refused_unclassified` | `refused_unclassified` |
+| Both values are empty and every chunk has a provenance record | `allowed` | `allowed` | `allowed` |
 | Profile unknown or unresolvable | `refused_profile_unknown` | `refused_profile_unknown` | `refused_profile_unknown` |
 
-**Consequence, stated plainly:** under `D0` a Ticket is refused as soon as its evaluated surface
-includes any content read from a Source, and in practice D0 is a development and fully-trusted-
-operator tier. Under `D1` the same refusal applies **by default**: D1 confines the Worker, not the
-operator tier. Under `D1` the same refusal applies **by default**: D1 confines the Worker, not
-the Main Session, the plugin host or the in-process `orchestrator_*` tools, and K-11.1
-constrains brokered Worker authority only. D1 therefore refuses external input unless the
-host-plane input boundary of K-12.4 is actually in force and its acceptance evidence is
-recorded — which is the D2 boundary. The tier table in §7.1 says the same thing; the two must
-always agree, and a change to either is a change to both.
+**Governing consequences.** Under `D0` and `D1`, a Ticket is refused as soon as any content read
+from a Source enters its evaluated surface, and neither profile has a recovery path short of a
+re-mint (rule 6(c)) that itself starts clean. `D1` refuses because it confines the Worker but not
+the Main Session, the plugin host or the in-process `orchestrator_*` tools, and K-11.1 constrains
+brokered Worker authority only; verifying K-12.4 does not relax D1, it makes the deployment `D2`.
+Under `D2` the decision is over `surfaceTaint`, which is what the Main Session input boundary makes
+safe. The §7.1 tier table states the same rule; a change to either table is a change to both.
+
 **Enforcement points.** Both the initial gate and the late-attachment gate are host code on the path
 that creates, resumes or delivers into an Assignment — not a prompt, not the Main Session's own
 reasoning, and not the Worker.
@@ -773,33 +792,37 @@ reasoning, and not the Worker.
 | **Dispatch gate** | Before an Assignment is created or resumed, over the full evaluated surface | Applies the trust decision. A refusal creates no Worker Session, shell or tool call; the Ticket enters a terminal, non-running disposition with a Decision naming the refusing chunks and their taint reasons, and may be re-dispatched only after the surface or the profile actually changes |
 | **Attachment gate** | Before any late chunk (issue, comment, review, document, message, attachment, follow, subscription, or a derived chunk produced after dispatch) is delivered into a live Assignment | See [section 7.1.2](#712-late-attachment-gate-normative) |
 
-**What is testable, and by what.** Each row and rule above is one dispatch-gate outcome or one
-propagation rule, so each is one test — proposed for
+**Canonical test list.** Each rule and row above is one test, proposed for
 [#93](https://github.com/agent-federation/dsh-superagent-prototype/issues/93) and
-[#98](https://github.com/agent-federation/dsh-superagent-prototype/issues/98), not implemented:
-(a) a fully host-generated surface dispatches; (b) an external chunk from a **trusted sender** is
-still refused in D0; (c) a Worker report that quotes an external chunk refuses the Ticket
-(no laundering); (d) a host summary of that report also refuses; (e) a diagnostic snapshot echoing a
-tool result refuses; (f) a derived chunk `derivedFrom: []` from host code dispatches; (g) an
-operator declassification with a recorded principal, reason and hash makes that **chunk version**
-tool result refuses; (f) a derived chunk `derivedFrom: []` from host code dispatches; (g) an
-operator declassification with a recorded principal, reason and hash makes that **chunk
-version** eligible, one without them does not, and an edited version is tainted again; (h) an
-unclassified ancestor poisons a clean-derived descendant; (h1) **D1 refuses an external chunk
-while the host-plane boundary of K-12.4 is absent or unproven, and the tier table and the
-decision table agree for every row**; (h2) declassifying the original does not let a D0/D1
-Ticket with external lineage dispatch, removing a chunk does not clear `ticketTaint`, and a
-Ticket-level reset only happens through a new Ticket with a recorded decision; (h3) a new
-summary over a declassified original still lists the original in `derivedFrom` and stays
-tainted; (i) no configuration value makes a `refused_*` outcome dispatch and no warning-only
-mode exists; (j) no refusal path produces a Worker Session or a shell; (k) a decision function
-that is handed chunk text fails the suite (it must be content-blind).
+[#98](https://github.com/agent-federation/dsh-superagent-prototype/issues/98); none is
+implemented.
 
-**What the refusal rules do not do.** They do not make D0 or D1 safe for external input in a
-stronger sense. In D0 an M-same-uid Worker still holds the whole service-UID surface (B-1b, §7.2),
-and in D1 the host plane is untouched, so refusing external input bounds *whether* such a Worker may
-run, not what it can do once it runs. The only tier that both protects the host plane and accepts
-external input is D2.
+1. A fully host-generated surface dispatches in D0, D1 and D2.
+2. An external chunk from a **trusted sender** is still refused in D0 (`refused_external`) and in
+   D1 (`refused_host_plane_boundary`).
+3. A Worker report that quotes an external chunk refuses the Ticket (no laundering).
+4. A host summary of that report also refuses, and a diagnostic snapshot echoing a tool result
+   refuses.
+5. A derived chunk with `derivedFrom: []` from host code dispatches.
+6. Declassifying a chunk version with a recorded principal, reason and hash lowers `surfaceTaint`
+   for that version only; without a recorded principal, reason or hash it does not; an edited
+   version is tainted again.
+7. An unclassified ancestor poisons every derived descendant.
+8. `D1` refuses external content **unconditionally**: with K-12.4 absent, and with K-12.4 verified
+   (in which case the profile is `D2`, not `D1`, and the test asserts the profile switch rather
+   than a D1 exception). The tier table and the decision table agree for every row.
+9. Declassifying the original does not make a D0/D1 Ticket dispatchable, because both read
+   `ticketTaint`; removing a chunk does not lower `ticketTaint`; a re-mint is required.
+10. A new summary over a declassified original still lists the original in `derivedFrom` and
+    carries its markers.
+11. No configuration value makes a `refused_*` outcome dispatch and no warning-only mode exists.
+12. No refusal path produces a Worker Session or a shell.
+13. A decision function handed chunk text fails the suite (it must be content-blind).
+
+**What the refusal rules do not do.** They do not make D0 or D1 safe for external input. In D0 an
+M-same-uid Worker holds the whole service-UID surface (B-1b, §7.2), and in D1 the host plane is
+untouched, so refusing external input bounds *whether* such a Worker may run, not what it can do
+once it runs. Only D2 both protects the host plane and accepts external input.
 
 #### 7.1.2 Late-attachment gate (normative)
 
@@ -1007,7 +1030,7 @@ mechanism. Compound claims are split exactly as in
 | 8 | Workers cannot alter host-owned audit records | K-13 | Both | **Absent** for the main store; broker records are host-owned but not tamper-evident |
 | 9 | Each execution has an explicit, inspectable capability set | K-10 | Both | **Absent** (uniform worker surface) |
 | 10 | A revoked or superseded grant cannot authorize a new credential-bearing operation | K-11.4 | Both | **Absent** (no grant model, no dispatch ticket and no linearization point) |
-| 12 | External content cannot reach the Main Session without a boundary | K-12.4 | Host plane | **Absent** (the Main Session reads external text directly; D1 therefore refuses external input) |
+| 12 | External content cannot reach the Main Session without a boundary | K-12.4 | Host plane | **Absent** (the Main Session reads external text directly, so D1 refuses external input **always**; a verified K-12.4 makes the deployment D2) |
 | 11 | Derived content cannot launder the trust of what it quotes | K-12.1 | Both | **Absent** (no lineage is recorded, so nothing can be propagated) |
 
 ## 10. Mapping to acceptance criteria
@@ -1098,10 +1121,11 @@ review, and K-1, K-2, K-6, K-7.a and K-9 are targets rather than commitments (§
 5. **Where does the audit store live** if both the Worker host and the DSH host can write
    everything the operator's account writes? Append-only device, separate account with write-only
    access, or an operator-held key signing a hash chain?
-6. **What is the minimum tier to authorise production Tickets** with external input? As written,
-   only D2 can: D1 has no Main Session input boundary (K-12.4), so it refuses external input. The
-   open question is whether a verified K-12.4 boundary on D1 should count as sufficient, or whether
-   the full D2 separation is required before any external input drives a Worker.
+6. **What is the minimum tier to authorise production Tickets** with external input? Only D2
+   can, because D1 has no Main Session input boundary (K-12.4) and refuses external input
+   unconditionally; verifying K-12.4 makes a deployment D2 rather than relaxing D1. What remains
+   open is the **evidence bar** for calling K-12.4 verified, not whether D1 may ever accept
+   external content.
 7. **Sandbox-off default.** Do we turn `sandbox.enabled` default to fail-closed (start only when
    the sandbox can be provisioned) or keep D0 as an explicit opt-in? D0 never accepts external
    input either way. Either answer is subject to
@@ -1172,6 +1196,21 @@ resolved:
 | 5 | Medium — status taxonomy is not internally consistent | [Status granularity](#status-granularity) rule plus split sub-controls (K-3, K-7, K-8, K-11, K-12), split boundaries B-1a/B-1b and B-2/B-2b and B-6a/B-6b, split asset rows, and a §9 table with one control per row. Control IDs were also renamed from `C-n` to `K-n` after the split, because `C-1.a…C-3.c` would have collided with the established slice names C-2/C-3/C-3a |
 | 6 | Medium — same-UID claims are not qualified by execution mode | [Execution modes](#execution-modes) (M-sandboxed / M-same-uid), the new §7.2 mode × exposure matrix, and mode qualifications on §1, §2 (all nine assets), §3.1–§3.3, §4, §5, §7.1, §7.5 and §9 |
 
+### 14.2 Revision 3 — second review round
+
+**Revision 3** addresses the three items raised in the advisory review of PR #108
+([6472117772](https://github.com/agent-federation/dsh-superagent-prototype/pull/108#pullrequestreview-6472117772)).
+
+| # | Reviewer finding | Where it is resolved |
+| --- | --- | --- |
+| 1 | P1 — D0-FC treats provenance as trust and can launder tainted content | §7.1.1 rewritten around a new invariant **D0-PT**: provenance (source, sender, producer) is recorded metadata, never a dispatch reason; a separate **content-blind trust decision** over {provenance, taint, authorization} is the only input to the gate; six **taint propagation rules** make every derived chunk inherit the taint of its lineage and forbid any producer from clearing it; declassification needs positive evidence (host code that read nothing, or an operator action under K-4/K-5). The outcome table now refuses D0 for **any** externally sourced content, however trusted the sender, and for derived chunks that restate authority. Twelve test cases, including one that fails a decision function handed chunk text |
+| 2 | P1 — late-attached input can bypass the Assignment-time gate | New §7.1.2 with invariant **D0-LA**: quarantine-then-decide, decision atomic with delivery, refusal leaves the Ticket/Assignment state defined and audited, the running Assignment is never widened, and failure is refusal. §7.1.1's enforcement-point table names both gates and states that every chunk reaches a Session through exactly one of them |
+| 3 | P2 — broker authorization snapshot needs revocation freshness | New §6.2.2 with invariant **K11-FR**: a coordinator-owned authorization tuple with a monotonic revision, a transactional current-state mode and a watermark mode with fail-closed invalidation, seven freshness rules (no TTL-only caching, zero staleness for revocation and generation changes, clock independence, Policy/Mandate invalidation, audit carries the decision basis) and seven test cases. §6.2.1 no longer says the broker verifies against a snapshot; it references §6.2.2, and the audit step records the revision |
+
+Supporting edits: controls **K-12.3** (late-attachment gate) and **K-11.4** (authorization
+freshness) added; K-12.1 redefined as the provenance/taint split; scenarios **S-18** and **S-19**
+added and S-16 extended; sections 6.3, 8, 9, 10, 11 and 12 updated to match.
+
 ### 14.3 Revision 4 — third review round
 
 **Revision 4** addresses the three items in the follow-up audit of PR #108
@@ -1189,22 +1228,22 @@ Supporting edits: K-11.4 restated to cover the linearization point; rejected-alt
 What revision 4 deliberately did **not** change: the taint model itself, the late-attachment gate,
 the credential-custody rules and the C-2 evidence record, all of which this round accepted.
 
-### 14.2 Revision 3 — second review round
+### 14.4 Revision 5 — fourth review round
 
-**Revision 3** addresses the three items raised in the advisory review of PR #108
-([6472117772](https://github.com/agent-federation/dsh-superagent-prototype/pull/108#pullrequestreview-6472117772)).
+**Revision 5** addresses the two P1 items and the P2 item in the review of Revision 4
+([6472325914](https://github.com/agent-federation/dsh-superagent-prototype/pull/108#pullrequestreview-6472325914)).
 
 | # | Reviewer finding | Where it is resolved |
 | --- | --- | --- |
-| 1 | P1 — D0-FC treats provenance as trust and can launder tainted content | §7.1.1 rewritten around a new invariant **D0-PT**: provenance (source, sender, producer) is recorded metadata, never a dispatch reason; a separate **content-blind trust decision** over {provenance, taint, authorization} is the only input to the gate; six **taint propagation rules** make every derived chunk inherit the taint of its lineage and forbid any producer from clearing it; declassification needs positive evidence (host code that read nothing, or an operator action under K-4/K-5). The outcome table now refuses D0 for **any** externally sourced content, however trusted the sender, and for derived chunks that restate authority. Twelve test cases, including one that fails a decision function handed chunk text |
-| 2 | P1 — late-attached input can bypass the Assignment-time gate | New §7.1.2 with invariant **D0-LA**: quarantine-then-decide, decision atomic with delivery, refusal leaves the Ticket/Assignment state defined and audited, the running Assignment is never widened, and failure is refusal. §7.1.1's enforcement-point table names both gates and states that every chunk reaches a Session through exactly one of them |
-| 3 | P2 — broker authorization snapshot needs revocation freshness | New §6.2.2 with invariant **K11-FR**: a coordinator-owned authorization tuple with a monotonic revision, a transactional current-state mode and a watermark mode with fail-closed invalidation, seven freshness rules (no TTL-only caching, zero staleness for revocation and generation changes, clock independence, Policy/Mandate invalidation, audit carries the decision basis) and seven test cases. §6.2.1 no longer says the broker verifies against a snapshot; it references §6.2.2, and the audit step records the revision |
+| 1 | P1 — the D1 decision row contradicts the D1/D2 profile boundary | The conditional D1 exception is **removed**. §7.1.1 states that **D1 refuses external content unconditionally** and that verifying K-12.4 does not relax D1 — it makes the deployment D2; "no conditional exception moves D1 into D2". The decision table row, the governing consequences, the canonical test list (test 8 asserts the profile switch rather than a D1 exception), the §7.1 D1 tier row, the K-12.4 control text and open question 6 all say this one thing |
+| 2 | P1 — declassification and sticky Ticket taint lacked an unambiguous dispatch rule | §7.1.1 now defines **two named values**, `surfaceTaint` (what the Session would read now) and `ticketTaint` (monotone over everything that ever entered the surface), and a **governing rule**: D0 and D1 check `ticketTaint`; D2 checks `surfaceTaint` with `ticketTaint` informational. Declassified external-origin content therefore **never** enters a D0/D1 dispatch surface — declassification lowers `surfaceTaint` only and the chunk stays external in `ticketTaint`. Rules 4–6, the glossary, invariant D0-PT, the decision table, consequences, tests 1–13 and §9 row 12 were updated to use the named values |
+| 3 | P2 — duplicated and garbled normative text | The repeated "Consequence, stated plainly" fragment and the duplicated `(f)`/`(g)` test material are **removed**. The tests are now a single canonical numbered list of 13, each mapped to a rule or table row, with rules 4–6 referring to those numbers instead of re-describing them |
 
-Supporting edits: controls **K-12.3** (late-attachment gate) and **K-11.4** (authorization
-freshness) added; K-12.1 redefined as the provenance/taint split; scenarios **S-18** and **S-19**
-added and S-16 extended; sections 6.3, 8, 9, 10, 11 and 12 updated to match.
+What revision 5 deliberately did **not** change: the taint propagation rules themselves, the
+late-attachment gate, the dispatch-ticket linearization point and the credential-custody rules,
+which this round accepted.
 
-What revision 2 deliberately did **not** change: the architectural direction (K-1, K-2, K-6, K-9 and
+What the revisions together deliberately did **not** change: the architectural direction (K-1, K-2, K-6, K-9 and
 the four roles), the C-2 acceptance evidence itself, and the authority boundary — accepting this ADR
 ratifies the threat model and direction only, and authorizes no slice.
 
