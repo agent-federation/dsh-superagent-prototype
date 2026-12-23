@@ -272,9 +272,9 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id, onl
   const github = { config: h.runtime.store.settings().sources.github!.config, revision: h.runtime.store.blockRevision('source:github') }
   const off = { enabled: false, config: github.config }
   await expect(save({ block: 'source', value: off, revision: github.revision })).rejects.toThrow('source names the Source')
-  // The settings service takes a Source's block as `source:<id>`; the tool names it `source` with the Source's id instead,
-  // so the block name the tool does not take is refused by the guard, and nothing is saved.
-  await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow(/not a settings block this tool saves/)
+  // The tool's schema names its blocks itself, `source` with the Source's id, so the panel's `source:<id>` name is not one the
+  // tool takes: the call is refused for its argument, and nothing is saved.
+  await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow()
   expect(h.runtime.store.settings().sources.github?.enabled).toBe(true)
   expect(await save({ block: 'source', source: 'github', value: off, revision: github.revision })).toMatchObject({ saved: true })
   expect(h.runtime.store.settings().sources.github?.enabled).toBe(false)

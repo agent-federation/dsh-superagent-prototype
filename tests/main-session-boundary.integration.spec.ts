@@ -228,6 +228,7 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
       sessions: {},
       settings: { save: settingsSave },
       guard,
+      store: { triggers: { get: () => undefined, disposition: () => undefined } },
     } as unknown as MainToolsHost
     orchestratorNames = mainTools(toolsHost, { id: MASTER_ID } as unknown as Agent).map(tool => tool.name)
     expect(orchestratorNames).toHaveLength(14)
