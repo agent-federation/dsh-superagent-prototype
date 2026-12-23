@@ -195,14 +195,10 @@ int main(int argc, char **argv) {
                              (int)(slash - listen_path), listen_path);
   if (temp_length <= 0 || (size_t)temp_length >= sizeof(temp_path)) return fail("the listen socket path is too long");
   if (unlink(temp_path) != 0 && errno != ENOENT) return fail("cannot remove the stale temporary listen socket");
-  listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (listen_fd < 0) return fail("cannot create the listen socket");
-  strcpy(address.sun_path, temp_path);
-  if (bind(listen_fd, (struct sockaddr *)&address, sizeof(address)) != 0) return fail("cannot bind the listen socket");
-  if (chmod(temp_path, 0660) != 0) { unlink(temp_path); return fail("cannot set the listen socket mode"); }
-  if (listen(listen_fd, 16) != 0) { unlink(temp_path); return fail("cannot listen on the broker socket"); }
-  if (rename(temp_path, listen_path) != 0) { unlink(temp_path); return fail("cannot publish the listen socket"); }
 
+  /* Install the shutdown handlers before publishing the socket. If SIGTERM arrives in the
+   * window between rename() and this setup, the default disposition terminates the process
+   * without running the final unlink(), leaving the published socket behind. */
   struct sigaction action;
   memset(&action, 0, sizeof(action));
   action.sa_handler = on_signal;
@@ -210,6 +206,14 @@ int main(int argc, char **argv) {
   sigaction(SIGTERM, &action, NULL);
   sigaction(SIGINT, &action, NULL);
   signal(SIGPIPE, SIG_IGN);
+
+  listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (listen_fd < 0) return fail("cannot create the listen socket");
+  strcpy(address.sun_path, temp_path);
+  if (bind(listen_fd, (struct sockaddr *)&address, sizeof(address)) != 0) return fail("cannot bind the listen socket");
+  if (chmod(temp_path, 0660) != 0) { unlink(temp_path); return fail("cannot set the listen socket mode"); }
+  if (listen(listen_fd, 16) != 0) { unlink(temp_path); return fail("cannot listen on the broker socket"); }
+  if (rename(temp_path, listen_path) != 0) { unlink(temp_path); return fail("cannot publish the listen socket"); }
 
   while (!stopping) {
     int client_fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
