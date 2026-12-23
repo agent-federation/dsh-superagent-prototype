@@ -272,9 +272,9 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id, onl
   const github = { config: h.runtime.store.settings().sources.github!.config, revision: h.runtime.store.blockRevision('source:github') }
   const off = { enabled: false, config: github.config }
   await expect(save({ block: 'source', value: off, revision: github.revision })).rejects.toThrow('source names the Source')
-  // The tool's schema names its blocks itself: `source` with the Source's id, never the panel's `source:github`, so a block
-  // name it does not take is refused before the guard or the settings service sees it, as its schema says.
-  await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow()
+  // The settings service takes a Source's block as `source:<id>`; the tool names it `source` with the Source's id instead,
+  // so the block name the tool does not take is refused by the guard, and nothing is saved.
+  await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow(/not a settings block this tool saves/)
   expect(h.runtime.store.settings().sources.github?.enabled).toBe(true)
   expect(await save({ block: 'source', source: 'github', value: off, revision: github.revision })).toMatchObject({ saved: true })
   expect(h.runtime.store.settings().sources.github?.enabled).toBe(false)
@@ -310,8 +310,9 @@ it('previews a prompt configuration without saving it, and saves one only agains
   expect(text).toContain('## Ticket scope\nFinish what was asked.')
   expect(h.runtime.prompts.current().revision).toBe(0)
   await expect(save({ config })).rejects.toThrow('baseRevision')
-  // A save needs the person's explicit request, named by its Trigger; a preview needs none.
-  await expect(save({ config, baseRevision: 0 })).rejects.toThrow(/needs trigger_id naming a person's explicit request/)
+  // A save needs the person's explicit request, named by its Trigger; the schema refuses a save that names none.
+  await expect(save({ config, baseRevision: 0 })).rejects.toThrow()
+  expect(h.runtime.prompts.current().revision).toBe(0)
   expect(h.runtime.prompts.current().revision).toBe(0)
   expect(await save({ config, baseRevision: 0 })).toMatchObject({ revision: 1 })
 })

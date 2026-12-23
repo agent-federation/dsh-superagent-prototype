@@ -1041,11 +1041,10 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   expect(runtime.store.settings()).toMatchObject({ paused: true, executor: { maxWorkers: 5 } })
   // The orchestrator pauses and resumes the same way, through the settings tool's pause block — on a person's explicit
   // request, which the tool cites by its Trigger, and with the approval reason that resuming a paused executor needs.
-  // The person's own request, separate from the ticket accepted at the start of this test: its Trigger stays explicit.
-  // The evaluation of a new message can take a pass of its own, so the settings below wait for it.
+  // The person's own request, separate from the ticket accepted at the start of this test: it is accepted as its own ticket, so
+  // its Trigger stays an explicit request this instance's guard can name.
   const asked = feishu('9', '@bot 先暂停一下')
-  await receive(asked)
-  await runtime.idle()
+  await acceptedTicket(asked)
   // Pausing narrows what the instance does, so the explicit request alone admits it; resuming widens, so it needs the reason.
   await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: asked.id })
   expect(runtime.store.settings().paused).toBe(true)
