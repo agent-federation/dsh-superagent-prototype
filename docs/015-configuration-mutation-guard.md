@@ -41,7 +41,7 @@ operator-only. `tests/configuration-guard.spec.ts` holds the inventory, the rout
 | `PUT prompts` | prompt configuration | operator, `prompts:write` | none: prompts are instructions, not authority |
 | `orchestrator_prompts_save` | the same configuration, from the main Session | the main Session, on a person's explicit request | none |
 | `POST policy-sync/:id` | a Source's synchronized policy list | operator, `policy:write` | yes: a sync replaces the senders the Policy admits |
-| `orchestrator_policy_sync` | the same list, from the main Session | the main Session, on a person's explicit request | yes, for the same reason |
+| `orchestrator_sync` | the same list, from the main Session | the main Session, on a person's explicit request | yes, for the same reason |
 | `POST executor/pause` | runtime pause | operator, `executor:write` | none |
 | `POST setup/check` | setup re-check and restart | operator, `setup:write` | none |
 | `POST sources/:id/labels` | connector labels read from the Source | operator, `sources:write` | none |

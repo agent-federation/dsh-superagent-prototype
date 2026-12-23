@@ -488,7 +488,7 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     // guard (#28, C-3b.1): a call without the Trigger of a person's explicit request never reaches the settings they save.
     expect(catalogOf()).toContain('orchestrator_settings_save')
     expect(catalogOf()).toContain('orchestrator_prompts_save')
-    expect(catalogOf()).toContain('orchestrator_policy_sync')
+    expect(catalogOf()).toContain('orchestrator_sync')
     // A call whose Trigger is not a person's explicit request is refused before the settings service is reached. The tool
     // refuses it with its own reason; DSH renders a thrown refusal as the tool result, with or without its message.
     const policy = { rules: [] }

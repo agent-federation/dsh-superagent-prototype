@@ -45,9 +45,9 @@ it('enumerates exactly the operator-only management routes, each with its attrib
 })
 /** The guarded tools are exactly the inventory's tools, and they are the main Session's saves and nothing else. */
 it('guards exactly the main Session tools the inventory names', () => {
-  expect([...GUARDED_MAIN_TOOLS].sort()).toEqual(['orchestrator_policy_sync', 'orchestrator_prompts_save', 'orchestrator_settings_save']
+  expect([...GUARDED_MAIN_TOOLS].sort()).toEqual(['orchestrator_prompts_save', 'orchestrator_settings_save', 'orchestrator_sync']
     .filter(name => GUARDED_TOOLS.includes(name)).sort())
-  expect([...GUARDED_TOOLS].sort()).toEqual(['orchestrator_policy_sync', 'orchestrator_prompts_save', 'orchestrator_settings_save'])
+  expect([...GUARDED_TOOLS].sort()).toEqual(['orchestrator_prompts_save', 'orchestrator_settings_save', 'orchestrator_sync'])
 })
 /** What needs an approval reason: Policy, the accept mode, an enabled Source and, for the tool, the pause. */
 it('requires an approval reason for capability-expanding and security-weakening changes', () => {

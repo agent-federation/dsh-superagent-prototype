@@ -80,7 +80,7 @@ export const MUTATION_INVENTORY: readonly MutationPath[] = [
   { path: 'POST operator/credentials/:id/revoke', resource: 'credentials', scopes: ['credentials:write'], label: 'Revoke an operator credential', why: 'A revocation ends a credential on its next request' },
   { path: 'orchestrator_settings_save', resource: 'settings', block: '*', label: 'Save a settings block',
     why: 'The same block the panel saves, on an explicit human configuration request' },
-  { path: 'orchestrator_policy_sync', resource: 'policy', label: 'Synchronize a Source\'s policy', why: 'A synchronized list replaces the senders the Policy admits' },
+  { path: 'orchestrator_sync', resource: 'policy', label: 'Synchronize a Source\'s policy', why: 'A synchronized list replaces the senders the Policy admits' },
   { path: 'orchestrator_prompts_save', resource: 'prompts', label: 'Save a prompt configuration', why: 'Prompts tell the models what to do, which is why they need the prompts scope and an explicit request' },
 ]
 const BY_PATH = new Map(MUTATION_INVENTORY.map(entry => [entry.path, entry]))

@@ -512,12 +512,12 @@ it('answers a policy sync with the counts and what changed, not the whole list, 
   vi.mocked(Commands.prototype.lark).mockResolvedValue({ users: [{ member_id: 'ou_alice', name: 'Alice' }, { member_id: 'ou_bob', name: 'Bob' }], has_more: false })
   const { trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   // A sync replaces the senders the Policy admits, so it is a widening change: the request alone is not enough.
-  await expect(h.runTool(h.runtime.masterId, 'orchestrator_policy_sync', { source: 'feishu', trigger_id: trigger.id }))
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_sync', { source: 'feishu', trigger_id: trigger.id }))
     .rejects.toThrow(/widening change that needs approval/)
-  expect(await h.runTool(h.runtime.masterId, 'orchestrator_policy_sync', { source: 'feishu', trigger_id: trigger.id,
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_sync', { source: 'feishu', trigger_id: trigger.id,
     approval: 'zaebee asked to sync the Feishu chat' })).toEqual({ source: 'feishu', allowed: 2, added: ['Bob'], removed: [] })
   // Without the request it never runs either.
-  await expect(h.runTool(h.runtime.masterId, 'orchestrator_policy_sync', { source: 'feishu', approval: 'x' })).rejects.toThrow()
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_sync', { source: 'feishu', approval: 'x' })).rejects.toThrow()
 })
 
 it('shows an Executor Session no id it cannot read: no Decision, no other ticket, no Trigger its ticket did not reach', async () => {
