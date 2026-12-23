@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
@@ -7,9 +7,19 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const DOCS = join(ROOT, 'docs')
 const INDEX = join(DOCS, 'README.md')
 const FEATURES = join(DOCS, 'features')
+const DOCS_PREFIX = DOCS + sep
+const FEATURES_PREFIX = FEATURES + sep
 const README_TABLE = '| Capability | Status | What it does | Read |'
 const CATALOG_TABLE = '| Capability | Status | Page |'
-const STATUS = /^(Implemented( \([^)]*\))?|Partially implemented|Documented intent|Planned)$/
+const STATUSES = new Set([
+  'Implemented',
+  'Implemented (optional)',
+  'Implemented (advisory)',
+  'Implemented (S1, opt-in)',
+  'Partially implemented',
+  'Documented intent',
+  'Planned',
+])
 
 function markdownFiles(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
@@ -47,14 +57,26 @@ function capabilityStatuses(file: string, header: string): Map<string, string> {
   return new Map(tableRows(file, header).map((cells): [string, string] => [cells[0]!, cells[1]!]))
 }
 
+function invalidStatuses(statuses: string[]): string[] {
+  return statuses.filter(status => !STATUSES.has(status))
+}
+
 function reachableDocuments(): Set<string> {
   const seen = new Set<string>([INDEX])
   const queue = [INDEX]
   while (queue.length > 0) {
     const file = queue.pop()!
+    // Only the index and the capability pages are entry points. Other documents
+    // are leaves: a page linked only from a runbook or experiment is not indexed.
+    if (file !== INDEX && !file.startsWith(FEATURES_PREFIX)) continue
     for (const target of localLinks(file)) {
       const resolved = resolve(dirname(file), target)
-      if (resolved.endsWith('.md') && !seen.has(resolved) && existsSync(resolved)) {
+      if (
+        resolved.startsWith(DOCS_PREFIX) &&
+        resolved.endsWith('.md') &&
+        !seen.has(resolved) &&
+        existsSync(resolved)
+      ) {
         seen.add(resolved)
         queue.push(resolved)
       }
@@ -93,7 +115,11 @@ describe('documentation entry points', () => {
       ...capabilityStatuses(join(ROOT, 'README.md'), README_TABLE).values(),
       ...capabilityStatuses(join(FEATURES, 'README.md'), CATALOG_TABLE).values(),
     ]
-    expect(statuses.filter(status => !STATUS.test(status))).toEqual([])
+    expect(invalidStatuses(statuses)).toEqual([])
+  })
+
+  it('rejects an undeclared status qualifier', () => {
+    expect(invalidStatuses(['Implemented (bogus)'])).toEqual(['Implemented (bogus)'])
   })
 
   it('leaves no merge conflict markers in any document', () => {
