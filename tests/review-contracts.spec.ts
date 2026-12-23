@@ -419,8 +419,9 @@ describe('Guardian adapter boundary', () => {
     const refuse = (value: unknown): string[] => { try { parseGuardianResult(value); return [] } catch (error) { return error instanceof ReviewContractError ? error.errors.map(field => field.path) : ['unexpected'] } }
     expect(refuse(guardianResult({ findings: [guardianFinding({ severity: 'fatal' })] }))).toContain('findings.0.severity')
     expect(refuse(guardianResult({ findings: [guardianFinding({ verdict: 'maybe' })] }))).toContain('findings.0.verdict')
+    // The engine's result has no salvaged field, so an unknown key is refused there.
     expect(refuse(guardianResult({ salvaged: true, parse_failed: false }))).toContain('salvaged')
-    // The adapter's own salvaged mark is checked the same way.
+    // The adapter's own salvaged mark must agree with the engine's parse failure.
     expect(() => parseGuardianResult(guardianResult(), { salvaged: true })).toThrow(/salvaged/)
   })
 
