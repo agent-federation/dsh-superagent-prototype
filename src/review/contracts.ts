@@ -663,7 +663,7 @@ export function readGuardianResult(value: unknown): GuardianReport {
     errors: parsed.success ? [] : issuesOf(parsed.error), result }
 }
 
-const guardianFinding = (finding: GuardianFinding): Record<string, unknown> => ({
+const guardianFinding = (finding: GuardianFinding): ReviewFinding => ({
   file: finding.file,
   ...finding.line == null ? {} : { line: finding.line },
   severity: GUARDIAN_SEVERITY_MAP[finding.severity],
@@ -672,12 +672,13 @@ const guardianFinding = (finding: GuardianFinding): Record<string, unknown> => (
   problem: finding.problem ?? finding.title ?? 'Guardian reported no problem text',
   fix: finding.fix ?? 'Guardian reported no suggested fix',
   confidence: Math.max(0, Math.min(100, Math.round(finding.confidence ?? 0))),
-  anchor: finding.anchor,
-  verdict: finding.verdict == null ? undefined : GUARDIAN_VERDICT_MAP[finding.verdict],
-  impactScore: finding.impactScore ?? finding.impact_score,
-  evidenceKind: kindOf(finding.evidence_kind),
-  reproCommand: finding.repro_command,
-  evidenceRef: finding.evidence_ref,
+  ...finding.anchor == null ? {} : { anchor: finding.anchor },
+  ...finding.verdict == null ? {} : { verdict: GUARDIAN_VERDICT_MAP[finding.verdict] },
+  ...finding.impactScore ?? finding.impact_score == null ? {} : { impactScore: finding.impactScore ?? finding.impact_score },
+  ...{ evidenceKind: kindOf(finding.evidence_kind) },
+
+  ...finding.repro_command == null ? {} : { reproCommand: finding.repro_command },
+  ...finding.evidence_ref == null ? {} : { evidenceRef: finding.evidence_ref },
 })
 
 /** An evidence kind Guardian reported, when the contract knows it. */
