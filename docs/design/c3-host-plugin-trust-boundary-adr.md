@@ -208,7 +208,7 @@ proposed to stop it. The control IDs are referenced again in sections 6, 8 and 9
 | **C-15** | **Ticket-scoped filesystem visibility**: a Worker sees only its Assignment directory; main-session and control-plane paths are invisible to it | #93, #101 |
 | **C-16** | **Content classification before outbound delivery** (confidentiality boundary for chat and repository destinations) | future (documented in 012 §7) |
 
-Controls C-1 and C-9 conflict with the current build (section 8) and are therefore stated as
+Controls C-1, C-6 and C-9 conflict with the current build (§8) and are therefore stated as
 **targets, not commitments**.
 
 ## 6. C-3 architecture proposal
