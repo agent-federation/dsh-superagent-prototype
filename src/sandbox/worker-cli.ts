@@ -133,6 +133,12 @@ export function readWorkerCapability(capabilityPath: string): string {
 const capabilityOf = (cli: ResolvedCli, options: WorkerCliOptions): string =>
   options.readCapability ? options.readCapability() : readWorkerCapability(cli.capabilityPath)
 
+/** Writes a broker or Git result's output to the Worker's stdout and stderr, when it has any. */
+function emit(cli: ResolvedCli, result: { stdout?: string | null; stderr?: string | null }): void {
+  if (result.stdout) cli.writeStdout(result.stdout)
+  if (result.stderr) cli.writeStderr(result.stderr)
+}
+
 function reportBrokerFailure(cli: ResolvedCli, response: { error?: { code: string; message: string } }): number {
   cli.writeStderr(`dsh-broker: ${response.error?.code ?? 'broker_error'}: ${response.error?.message ?? 'the broker refused the operation'}\n`)
   return 1
@@ -151,8 +157,7 @@ export async function runWorkerGh(argv: string[], options: WorkerCliOptions = {}
     { v: 1, capability, op: 'gh', argv, ...stdin.length > 0 ? { stdinBytes: stdin.length } : {} },
     stdin.length > 0 ? stdin : undefined)
   if (!response.ok) return reportBrokerFailure(cli, response)
-  if (response.stdout) cli.writeStdout(response.stdout)
-  if (response.stderr) cli.writeStderr(response.stderr)
+  emit(cli, response)
   return response.exitCode ?? 0
 }
 
@@ -169,8 +174,7 @@ export async function runWorkerLark(argv: string[], options: WorkerCliOptions = 
     { v: 1, capability, op: 'lark', argv, ...stdin.length > 0 ? { stdinBytes: stdin.length } : {} },
     stdin.length > 0 ? stdin : undefined)
   if (!response.ok) return reportBrokerFailure(cli, response)
-  if (response.stdout) cli.writeStdout(response.stdout)
-  if (response.stderr) cli.writeStderr(response.stderr)
+  emit(cli, response)
   return response.exitCode ?? 0
 }
 
@@ -214,8 +218,7 @@ export async function runWorkerGit(argv: string[], options: WorkerCliOptions = {
   if (subcommand === 'fetch') return runWorkerGitFetch(cli, rest, options)
   if (subcommand === 'push') return runWorkerGitPush(cli, rest, options)
   const result = await cli.runGit(argv, cli.realGit)
-  if (result.stdout) cli.writeStdout(result.stdout)
-  if (result.stderr) cli.writeStderr(result.stderr)
+  emit(cli, result)
   return result.code
 }
 
@@ -228,8 +231,7 @@ async function runWorkerGitFetch(cli: ResolvedCli, rest: string[], options: Work
   const fetchArgs = ['fetch', '--no-tags', ...rest.filter(arg => arg.startsWith('-') && arg !== '--tags'), cli.mirrorPath,
     ...refspecs.length > 0 ? refspecs : ['+refs/heads/*:refs/remotes/origin/*']]
   const result = await cli.runGit(fetchArgs, cli.realGit)
-  if (result.stdout) cli.writeStdout(result.stdout)
-  if (result.stderr) cli.writeStderr(result.stderr)
+  emit(cli, result)
   return result.code
 }
 
@@ -303,8 +305,7 @@ async function runWorkerGitPush(cli: ResolvedCli, rest: string[], options: Worke
       }
       const response = await sendBundle(cli, bundle, { capability, refspecs: [{ src: ref, dst: ref }], ...lease ? { lease } : {} })
       if (response.ok) {
-        if (response.stdout) cli.writeStdout(response.stdout)
-        if (response.stderr) cli.writeStderr(response.stderr)
+        emit(cli, response)
         return response.exitCode ?? 0
       }
       // \`bundle_invalid\` means the broker could not build on the bundle's prerequisites, which includes a
