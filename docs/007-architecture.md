@@ -345,13 +345,14 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sandbox/layout.ts` | Host-only layout: per-Assignment data tree under `BROKER_FS` (mirror mounted at `/run/dsh-git`, never-mounted work/control/tmp/staging, operation and quarantine directories) and short Unix socket root under `/run/user/<uid>/dsh-broker` (socket directory mounted at `/run/dsh-broker`) so socket paths stay within the AF_UNIX limit |
 | `src/sandbox/bundle.ts` | Git bundle header parsing and ref validation: version/pack/object-count caps, prerequisite cap, tag-ref refusal, granted branch prefix and base-branch rules |
 | `src/sandbox/environment.ts` | From-scratch sanitized environments for host Git and host `gh`/`lark-cli` children, the deployment's host GitHub CLI configuration (`HostCredentials`, `hostGhConfigDir`: the agent CLI's `~/.config/gh-agent`, never `gh`'s default `~/.config/gh`), and the pinned Git config arguments |
-| `src/sandbox/protocol.ts` | Broker wire protocol (DSHB framing, streaming request reader, response frames), per-Assignment capability issuance/verification and the helper-header parser |
+| `src/sandbox/protocol.ts` | Broker wire protocol (DSHB framing, streaming request reader, response frames), the protocol version 2 request envelope (caller principal, Ticket/Assignment generations, grant binding, nonce, scope), per-Assignment capability issuance/verification and the helper-header parser |
 | `src/sandbox/gate.ts` | `ScopeRunner`: systemd user scope construction with explicit user-bus environment, gate handshake, cgroup/file-size/`RuntimeMaxSec` verification, `/proc` and cgroup-tree classification and the conjunctive scope-termination predicate |
 | `src/sandbox/capacity.ts` | `SandboxCapacity`: disk/memory reservation accounting, per-Assignment single-operation admission and the strict admission rule over live `/proc/meminfo` and `statfs(BROKER_FS)` values |
 | `src/sandbox/records.ts` | Durable operation records, JSON-lines audit log, quarantine by rename, startup sweep and crash recovery |
 | `src/sandbox/git.ts` | `SandboxGit`: gated host Git (the gate, `ScopeRunner` in production, always runs the child; `execution: 'direct'` is a test-only opt-out of scopes, never of the gate), per-Assignment mirror with staging/swap, alternates-based bundle import, explicit object counting, ancestry/lease checks and the atomic `--force-with-lease` push; remote commands that cannot read the deployment's GitHub credential are refused as `host_credential_unresolved` rather than a Git result. That refusal asks the configured helper once, outside the gated Git children: in a transient `systemd-run --user --scope` of its own when the deployment runs user scopes, else in its own session/process group. Either way it is bounded: a fixed timeout, bounded output, and its containing process group or scope killed and confirmed gone before anything is reported — `/proc` state counted only for members of that group (a reaped-pending zombie counts as terminated), `systemctl show` state for a scope — so a container that outlives its grace period is reported as unresolved and logged, never as an answer. A push whose bundle names prerequisites the mirror cannot supply first refreshes the mirror inside the push operation and verifies it holds them; a bundle whose shallow boundary or parent nobody holds is still refused |
 | `src/sandbox/commands.ts` | `SandboxClis`: `gh`/`lark-cli` argument allowlists and sanitized host execution with bounded output |
-| `src/sandbox/broker.ts` | `SandboxBroker`: helper authentication, capability/Assignment/peer-cgroup authorization, one-request-per-connection dispatch, allow/deny audit and revocation by generation |
+| `src/sandbox/broker.ts` | `SandboxBroker`: the ordered point-of-use validation of ADR section 6.2.1 (helper authentication, the derived caller principal against the claimed one, capability, current Ticket/Assignment generations, the grant with its identity, generation, revocation, expiry, principal, role, operation and scope, the replay cache and the scope derived from the payload), one-request-per-connection dispatch, and an allow/deny audit naming caller, binding and grant (see `docs/design/c3-host-plugin-trust-boundary-adr.md`) |
+| `src/sandbox/grant.ts` | K-11.1 Ticket/Assignment grant: the immutable grant record and its validation, scope evaluation of a payload, the host-owned replay cache, the host grant authority store that re-reads current Ticket state, and the grant policy to record mapping |
 | `src/sandbox/client.ts` | Worker-side broker client: one framed request over the Assignment's broker socket, one framed response |
 | `src/sandbox/worker.ts` | Contracts between the runtime and the container shell: `WORKER_ENV_ALLOWLIST`/`allowlistedWorkerEnvironment`, `ShellTarget`, `WorkerSandboxShellHost`, `WORKER_SUBAGENT_PRESET` and `sandboxGeneration` |
 | `src/sandbox/worker-shell.ts` | `ContainerBashExecutor` extending DSH's `ShellExecutor`: container `docker exec` execution with in-container PID tracking and kill, plus the host bash fallback when the sandbox is disabled |
@@ -490,12 +491,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/sandbox-layout.spec.ts` | BROKER_FS layout paths, mount separation and path-segment validation |
 | `tests/sandbox-bundle.spec.ts` | Git bundle header parsing (real bundles, thin prerequisites, tags), grant rules, object/ref/prerequisite caps and malformed inputs |
 | `tests/sandbox-environment.spec.ts` | Sanitized host Git and CLI environments; the host Git child reads the deployment's CLI config through `GH_CONFIG_DIR`, never its temp `HOME`; hostile parent variables do not reach real Git |
-| `tests/sandbox-protocol.spec.ts` | Capability tokens, request/response framing, streaming payloads, malformed frames and limits |
+| `tests/sandbox-protocol.spec.ts` | Capability tokens, request/response framing, streaming payloads, malformed frames and limits, and the protocol version 2 envelope with its refusals |
+| `tests/sandbox-grant.spec.ts` | K-11.1 grants: record validation, point-of-use binding refusals, scope evaluation and the host grant authority |
 | `tests/sandbox-gate.spec.ts` | systemd scope argv, limit verification, cgroup classification, termination predicate, gate handshake and a real gate under a real systemd user scope |
 | `tests/sandbox-capacity.spec.ts` | Admission formula, exact boundaries, reservation lifetimes and live `/proc/meminfo` values |
 | `tests/sandbox-records.spec.ts` | Atomic operation records, audit log, quarantine and startup-sweep recovery cases |
 | `tests/sandbox-git.spec.ts` | Real-Git pipeline: mirror fetch, thin-bundle import via alternates, push, lease, object-count refusal, grant refusals, mirror cap and refresh; host Git credentials under a broker temp `HOME`, including the `host_credential_unresolved` refusal, plus a shallow prepare clone pushing against an absent or empty mirror and the refusals for a shallow boundary or parent nobody holds |
-| `tests/sandbox-broker.spec.ts` | Peer identity, CLI allowlists and the broker over real Unix sockets with the real peer-identity helper |
+| `tests/sandbox-broker.spec.ts` | Peer identity, CLI allowlists, gh payload scope derivation, broker binding (own grant, cross-ticket reuse, revoked and expired grants, unknown callers, replay, out-of-scope payloads, the K-11.2 allowlist under a grant, the host-plane mode, audit rows) and the real peer-identity helper |
 | `tests/sandbox-config.spec.ts` | Sandbox configuration defaults, validation and `machineOf` integration |
 | `tests/worker-shell.spec.ts` | Container-backed shell executor: argv/env allowlist, stdin, local fallback, kill and timeout behavior |
 | `tests/worker-sandbox.spec.ts` | `WorkerSandboxes`: disabled mode, startup prerequisites, sandbox lifecycle and target resolution |
@@ -558,6 +560,187 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
 
 `tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
+
+### Broker request binding (K-11.1)
+
+**Status: implemented at the code level (C-3e.1, #119). Not an OS or UID boundary; not a
+per-Ticket credential (K-11.3).**
+
+This section describes the broker request protocol version 2 and the point-of-use authorization the
+U16-C broker performs for every broker-mediated operation (`gh`, `lark`, `git.fetch`, `git.push`). It
+implements the contract fixed in section 6.2.1 of the host/plugin trust-boundary ADR. It does not
+change the K-11.2 operation allowlist, the management API, the diagnostics of #62 or the reviewer
+workflow.
+
+#### What changed and why
+
+Before this change the broker authenticated a **connection**: the host peer-identity helper read the
+helper process's `SO_PEERCRED` and cgroup, the broker checked that the peer sat in the attested
+Assignment container, and the per-Assignment capability (`v`, `instanceId`, `ticketId`,
+`assignmentId`, `generation`, `containerId`, `nonce`, `expiresAt`) tied that connection to one
+Assignment generation. That answered *"is this the Assignment's container?"*. It did **not** answer
+*"may this caller perform this operation, in this repository, under which grant, right now?"* — the
+request header carried `op` and raw `argv`/`refs`, and the same capability authorized every
+allowlisted operation for the whole life of the Assignment.
+
+The broker now also answers that question on **every request**, against the operator's current
+authority rather than a snapshot from container start.
+
+#### Request envelope (protocol version 2)
+
+Framing is unchanged (`DSHB`, big-endian header length, JSON header, optional raw payload). The header
+now carries, in addition to `v`, `capability` and the operation fields:
+
+
+The capability gained an optional `grant` claim (`{grantId, grantGeneration}`) tying the transport
+credential to the authority it may name. A capability that names no grant, or names a different one
+than the request, is refused as a capability mismatch.
+
+A request that omits or malforms any envelope field is refused at parse time with
+`invalid_request`, before any authorization step runs. Version 1 requests are refused.
+
+`src/sandbox/protocol.ts` holds the framing and the envelope parser; the Worker CLI
+(`src/sandbox/worker-cli.ts`) builds the envelope for every `gh`, `lark`, `git fetch` and `git push`
+it sends.
+
+The envelope, the grant record and the refusal codes render as follows:
+
+| Envelope field | Content |
+| --- | --- |
+| &#96;peer&#96; | The claimed caller principal: `{kind, instanceId, accountId}` |
+| &#96;ticket&#96; | `{ticketId, ticketGeneration}` |
+| &#96;assignment&#96; | `{assignmentId, assignmentGeneration}` |
+| &#96;grant&#96; | `{grantId, grantGeneration, role}` |
+| &#96;nonce&#96; | A fresh per-request nonce (8 to 128 characters) |
+| &#96;scope&#96; | The operation scope the caller declares: `{repository?, refs?, head?, destination?}` |
+
+| Validation step | Refusal |
+| --- | --- |
+| Helper secret | connection closed without a response |
+| Derived peer identity | `peer_not_found`, `peer_not_in_container`, `peer_uid_mismatch`, `peer_identity_unreadable`, `peer_changed` |
+| Capability and its grant claim | `capability_malformed`, `capability_signature`, `capability_expired`, `capability_mismatch` |
+| Claimed versus derived principal | `principal_mismatch`, `principal_unknown` |
+| Current Ticket and Assignment generations | `binding_stale` |
+| Grant identity, revocation, expiry, principal | `grant_unknown`, `grant_revoked`, `grant_expired` |
+| Role, operation and derived scope | `grant_scope` |
+| Per-request nonce | `replay_detected` |
+| Dispatch and audit | none: the operation runs |
+
+#### The grant record
+
+A grant is an immutable record held by the host grant authority (`GrantAuthorityStore` in
+`src/sandbox/grant.ts`), never in the Worker container:
+
+
+The runtime (`WorkerSandboxes` in `src/app/worker-sandbox.ts`) issues one grant per Assignment from
+the same facts that bound the Assignment's Git pipeline, its `gh` repository pin and its `lark-cli`
+connector (`fetchRefsOf`/`pushRefsOf` of the Git grant, the deployment repository, the connector). A
+grant therefore narrows the deployment account's reach to the Ticket's portion of it; it never widens
+the K-11.2 allowlist.
+
+#### Validation at point of use
+
+For every request the broker performs these steps in order and refuses with a stable code. No step is
+skipped because an earlier one passed.
+
+
+The nonce is recorded only after every other check passed, so a refused request never consumes a nonce
+it was not entitled to. The replay cache is host-owned, lives in the `workerSandbox` runtime and is
+shared by every Assignment broker.
+
+**Derived scope, not the declared one.** The repository, refs, head and destination are derived from
+the payload itself (`ghRequestScope` in `src/sandbox/commands.ts`, the refspecs of a push, the ref run
+of a fetch) and checked against the grant. The `scope` the caller echoes must agree with that
+derivation; it is never the source of truth. A `gh` payload whose repository or `git/refs/heads/<head>`
+the grant does not name is refused as an out-of-scope request even if it would pass the allowlist.
+
+**Identity is transport, grant is authority.** A valid `SO_PEERCRED` peer with a valid capability and
+no matching grant is refused as an unknown grant: this is the confused-deputy case (S-16). A missing
+grant is never replaced by a default for the Assignment.
+
+The same validation, as a list:
+
+- **Step 1.** Helper secret; an unauthenticated helper connection is closed without a response.
+- **Step 2.** Derived peer identity: the peer uid and cgroup must name the attested container.
+- **Step 3.** The capability signature, expiry, instance, Ticket/Assignment/generation/container binding, and the grant claim it names.
+- **Step 4.** The claimed principal equals the derived one, and its kind is accepted.
+- **Step 5.** The requested Ticket and Assignment are the capability's and are currently active with the requested generations.
+- **Step 6.** The grant exists with that generation, is not revoked, not expired, and belongs to this principal, Ticket and Assignment.
+- **Step 7.** The role is in the grant audience, the operation is in the operation set, and the payload's derived scope is inside the grant's scopes.
+- **Step 8.** The request nonce was not seen for this Assignment generation.
+- **Step 9.** Dispatch, and one audit row naming the caller, the binding, the grant and the result.
+
+The grant record, as a list:
+
+- **Identity.** A `grantId` and `grantGeneration`; a newer generation of the same id supersedes older ones, so a Worker cannot wait out a revocation.
+- **Binding.** One Ticket id with its generation and one Assignment id with its generation; no grant spans Tickets.
+- **Principal.** The one principal the grant is issued to; a grant is not transferable.
+- **Audience.** The roles (`worker-tool`, `control-plane`) and the Ticket/Assignment generation ranges it covers.
+- **Scopes.** The repository, the fetch refs, the push refs, the heads `gh` may reach through their `git/refs/heads` endpoints, and the connector destinations.
+- **Revision.** Monotonic, bumped by every revocation.
+- **Times.** The issue time and a mandatory expiry, never later than the capability that carries it.
+- **Revocation.** When and why it was revoked, checked per request.
+- **Basis.** The Policy version the grant derives from.
+
+#### Host-plane caller
+
+The broker supports a `control-plane` mode for a caller in the DSH host plane asking for a Ticket's
+operations in process. In that mode the broker accepts only a `coordinator` principal, and only from
+the broker's own process (`helper.pid === process.pid`); any other process is refused as
+`principal_unknown`. No host-plane grant is issued by the runtime yet, so a host-plane request is
+refused as `principal_mismatch` until one is — an explicit absence, not an implicit allowance. The
+mode is opt-in per broker (`BrokerHost.mode`) and defaults to `worker`.
+
+#### Audit
+
+Every decision appends one `<BROKER_FS>/operations/audit.jsonl` row. Rows now also carry the
+principal, `ticketGeneration`, `assignmentGeneration`, `grantId`, `grantGeneration`, `role` and
+`grantRevision` alongside the existing `op`, `result`, `code`, Assignment and byte fields. No secret,
+token or capability value is ever written.
+
+#### What this is not
+
+- **Not an OS boundary.** K-1/K-2 remain absent: the checks are code in trusted host code.
+- **Not a per-Ticket credential.** The broker still acts with the deployment account (the O-C3
+  residual in the federation-boundary baseline document); K-11.3 (a per-Assignment installation token) is
+  required before the residual can be called closed. A grant filter over the deployment session still
+  lets a broker bug spend the whole session.
+- **Not authorization freshness (section 6.2.2) or a dispatch linearization point (K-11.4).** The
+  broker re-reads the Ticket state and the grant record on every request, so a revocation or
+  generation change takes effect on the next request; there is no coordinator-owned revision
+  watermark, no dispatch ticket and no fencing of an in-flight call yet.
+
+#### Migration from protocol version 1
+
+The wire protocol version is 2. Anything that spoke version 1 to the broker must change:
+
+1. **Every request** must carry `peer`, `ticket`, `assignment`, `grant`, `nonce` and `scope`; a
+   version 1 header is refused with `invalid_request` and no operation runs.
+2. **Capabilities must name a grant.** A capability without a grant claim authorizes nothing. The
+   host grant authority must issue the grant before the capability, and the capability's expiry is
+   set to the grant's expiry.
+3. **The container's credential file.** The file written by `dsh-write-capability` now carries two
+   lines: the capability, then the non-secret binding JSON (read from the same file by default, or
+   from `DSH_BROKER_BINDING`), with fields `v`, `instanceId`, `ticketId`, `ticketGeneration`,
+   `assignmentId`, `assignmentGeneration`, `accountId`, `grantId`, `grantGeneration`, `fetchRefs`,
+   `ghRefHeads` and `destinations`. The Worker CLI reads the first line as its capability and the
+   second as its binding; an absent or malformed binding is a local refusal and nothing crosses the
+   socket.
+4. **Operations no longer default to "everything the Assignment can do".** A `git fetch` without
+   positional refs must declare the refs it reads (the binding's fetch refs); a `git push` must
+   declare exactly the refs it writes, and its mirror refresh declares the same one. The declared
+   `lark` destination must be the connector the payload names.
+5. **The upgrade is not rolling within one Assignment.** The broker, the runtime and the container's
+   Worker CLI must come from the same release. An old container CLI against a new broker is refused
+   as an invalid request; a new container CLI against an old broker is refused by that broker's
+   version check. Roll the release, then recreate running Assignments (their sandboxes and grants)
+   with the normal reconciliation, which stops and re-creates containers whose image or configuration
+   digest changed.
+6. **No data migration.** Grants live in process memory; a restart invalidates all of them and every
+   Assignment sandbox is recreated with a new grant (the existing generation fence already does this).
+
+#### Code map
+
 
 ## Persistence
 

@@ -2,10 +2,30 @@ import { existsSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { BrokerRequestHeader, BrokerResponse } from '../src/sandbox/protocol.ts'
-import { parseLeaseFlag, publishedTips, pushBranchOf, readWorkerCapability, runRealGit, runWorkerGh, runWorkerGit, runWorkerLark, WorkerCliError, type GitResult } from '../src/sandbox/worker-cli.ts'
+import { PROTOCOL_VERSION, type BrokerRequestEnvelope, type BrokerRequestHeader, type BrokerResponse } from '../src/sandbox/protocol.ts'
+import { parseLeaseFlag, parseWorkerBinding, publishedTips, pushBranchOf, readWorkerCapability, runRealGit, runWorkerGh, runWorkerGit, runWorkerLark, WorkerCliError, type GitResult } from '../src/sandbox/worker-cli.ts'
 
 const BASE = 'a'.repeat(40)
+
+/** The non-secret binding file the container CLI reads next to its capability. */
+const BINDING = JSON.stringify({
+  v: 1, instanceId: 'instance-1', ticketId: 'ticket-1', ticketGeneration: 1,
+  assignmentId: 'assignment-1', assignmentGeneration: 1, accountId: 'agent',
+  grantId: 'g-1', grantGeneration: 1,
+  fetchRefs: ['refs/heads/main', 'refs/heads/agent/fix-it'],
+  ghRefHeads: ['refs/heads/agent/fix-it'],
+  destinations: ['im', 'api'],
+})
+/** The envelope every request must carry, with a fresh nonce each time. */
+const ENVELOPE: BrokerRequestEnvelope = {
+  v: PROTOCOL_VERSION, capability: 'cap',
+  peer: { kind: 'worker', instanceId: 'instance-1', accountId: 'agent' },
+  ticket: { ticketId: 'ticket-1', ticketGeneration: 1 },
+  assignment: { assignmentId: 'assignment-1', assignmentGeneration: 1 },
+  grant: { grantId: 'g-1', grantGeneration: 1, role: 'worker-tool' },
+  nonce: 'x'.repeat(36),
+  scope: {},
+}
 const tempDirs: string[] = []
 afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
@@ -51,6 +71,9 @@ describe('worker CLI helpers', () => {
     const path = join(dir, 'dsh-capability')
     writeFileSync(path, 'token-123\n')
     expect(readWorkerCapability(path)).toBe('token-123')
+    // In the delivered form the capability is the first line and the binding the second.
+    writeFileSync(path, 'token-123\n{"v":1}\n')
+    expect(readWorkerCapability(path)).toBe('token-123')
     writeFileSync(path, '')
     expect(() => readWorkerCapability(path)).toThrow(/empty or malformed/)
     expect(() => readWorkerCapability(join(dir, 'missing'))).toThrow(/Cannot read the Assignment capability/)
@@ -72,10 +95,10 @@ describe('worker gh and lark clients', () => {
     writeFileSync(body, 'correct body\n')
     const { requests, request } = recorder()
     const out = outputs()
-    const code = await runWorkerGh(['pr', 'create', '--title', 'x', '--body-file', body], { request, readCapability: () => 'cap',
+    const code = await runWorkerGh(['pr', 'create', '--title', 'x', '--body-file', body], { request, readCapability: () => 'cap', readBinding: () => BINDING,
       readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(0)
-    expect(requests[0]!.header).toEqual({ v: 1, capability: 'cap', op: 'gh', argv: ['pr', 'create', '--title', 'x', '--body-file', '-'],
+    expect(requests[0]!.header).toEqual({ ...ENVELOPE, nonce: expect.any(String), scope: {}, op: 'gh', argv: ['pr', 'create', '--title', 'x', '--body-file', '-'],
       stdinBytes: 13 })
     expect(Buffer.from(requests[0]!.payload!).toString()).toBe('correct body\n')
   })
@@ -86,7 +109,7 @@ describe('worker gh and lark clients', () => {
     writeFileSync(body, 'correct body\n')
     const { requests, request } = recorder()
     const out = outputs()
-    const code = await runWorkerGh(['pr', 'edit', '1', `--body-file=${body}`], { request, readCapability: () => 'cap',
+    const code = await runWorkerGh(['pr', 'edit', '1', `--body-file=${body}`], { request, readCapability: () => 'cap', readBinding: () => BINDING,
       readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(0)
     expect(requests[0]!.header).toMatchObject({ argv: ['pr', 'edit', '1', '--body-file=-'], stdinBytes: 13 })
@@ -97,7 +120,7 @@ describe('worker gh and lark clients', () => {
     const { requests, request } = recorder()
     const out = outputs()
     const code = await runWorkerGh(['pr', 'create', '--title', 'x', '--body-file', '/tmp/does-not-exist'], { request,
-      readCapability: () => 'cap', readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+      readCapability: () => 'cap', readBinding: () => BINDING, readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(1)
     expect(requests).toHaveLength(0)
     expect(out.stderr()).toMatch(/cannot read .* in the Worker/)
@@ -109,7 +132,7 @@ describe('worker gh and lark clients', () => {
     writeFileSync(body, 'file body\n')
     const { requests, request } = recorder()
     const out = outputs()
-    const code = await runWorkerGh(['pr', 'create', '--title', 'x', '--body-file', body], { request, readCapability: () => 'cap',
+    const code = await runWorkerGh(['pr', 'create', '--title', 'x', '--body-file', body], { request, readCapability: () => 'cap', readBinding: () => BINDING,
       readStdin: () => Buffer.from('stdin body\n'), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(1)
     expect(requests).toHaveLength(0)
@@ -120,7 +143,7 @@ describe('worker gh and lark clients', () => {
     const { requests, request } = recorder()
     const out = outputs()
     const code = await runWorkerGh(['pr', 'create', '--title', 'x', '--body-file', '-', '--notes-file', '-'], { request,
-      readCapability: () => 'cap', readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+      readCapability: () => 'cap', readBinding: () => BINDING, readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(1)
     expect(requests).toHaveLength(0)
     expect(out.stderr()).toMatch(/at most one file-valued gh argument/)
@@ -129,20 +152,20 @@ describe('worker gh and lark clients', () => {
   it('sends an allowlisted gh request with stdin and prints the host result', async () => {
     const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: 'gh-out\n', stderr: 'gh-err\n' })
     const out = outputs()
-    const code = await runWorkerGh(['pr', 'view', '1'], { request, readCapability: () => 'cap', readStdin: () => Buffer.from('body'),
+    const code = await runWorkerGh(['pr', 'view', '1'], { request, readCapability: () => 'cap', readBinding: () => BINDING, readStdin: () => Buffer.from('body'),
       writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(0)
     expect(out.stdout()).toBe('gh-out\n')
     expect(out.stderr()).toBe('gh-err\n')
     expect(requests).toHaveLength(1)
-    expect(requests[0]!.header).toEqual({ v: 1, capability: 'cap', op: 'gh', argv: ['pr', 'view', '1'], stdinBytes: 4 })
+    expect(requests[0]!.header).toEqual({ ...ENVELOPE, nonce: expect.any(String), scope: {}, op: 'gh', argv: ['pr', 'view', '1'], stdinBytes: 4 })
     expect(Buffer.from(requests[0]!.payload!).toString()).toBe('body')
   })
 
   it('reports a broker refusal and returns a non-zero exit code', async () => {
     const { request } = recorder({ ok: false, error: { code: 'gh_operation_refused', message: 'not allowed' } })
     const out = outputs()
-    const code = await runWorkerGh(['auth', 'token'], { request, readCapability: () => 'cap', readStdin: () => Buffer.alloc(0),
+    const code = await runWorkerGh(['auth', 'token'], { request, readCapability: () => 'cap', readBinding: () => BINDING, readStdin: () => Buffer.alloc(0),
       writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(1)
     expect(out.stdout()).toBe('')
@@ -152,7 +175,7 @@ describe('worker gh and lark clients', () => {
   it('sends a lark request and honors the host exit code', async () => {
     const { requests, request } = recorder({ ok: true, exitCode: 3, stdout: 'lark-out', stderr: '' })
     const out = outputs()
-    const code = await runWorkerLark(['im', '+messages-mget'], { request, readCapability: () => 'cap', readStdin: () => Buffer.alloc(0),
+    const code = await runWorkerLark(['im', '+messages-mget'], { request, readCapability: () => 'cap', readBinding: () => BINDING, readStdin: () => Buffer.alloc(0),
       writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(3)
     expect(requests[0]!.header).toMatchObject({ op: 'lark', argv: ['im', '+messages-mget'] })
@@ -162,7 +185,7 @@ describe('worker gh and lark clients', () => {
   it('refuses stdin above the configured bound', async () => {
     const { requests, request } = recorder()
     const out = outputs()
-    const code = await runWorkerGh(['pr', 'view', '1'], { request, readCapability: () => 'cap', readStdin: () => Buffer.alloc(11), maxStdinBytes: 10,
+    const code = await runWorkerGh(['pr', 'view', '1'], { request, readCapability: () => 'cap', readBinding: () => BINDING, readStdin: () => Buffer.alloc(11), maxStdinBytes: 10,
       writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(1)
     expect(requests).toHaveLength(0)
@@ -185,7 +208,7 @@ describe('worker git client', () => {
     const git = fakeGit(() => ({ code: 0, stdout: 'fetched\n', stderr: '' }))
     const out = outputs()
     const code = await runWorkerGit(['fetch', 'origin'], { request, mirrorPath: '/run/dsh-git/origin.git', runGit: git.run,
-      readCapability: () => 'cap', writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+      readCapability: () => 'cap', readBinding: () => BINDING, writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(0)
     expect(requests.map(item => item.header.op)).toEqual(['git.fetch'])
     expect(git.calls).toEqual([['fetch', '--no-tags', '/run/dsh-git/origin.git', '+refs/heads/*:refs/remotes/origin/*']])
@@ -193,7 +216,7 @@ describe('worker git client', () => {
     // Explicit refspecs are passed through.
     const second = outputs()
     await runWorkerGit(['fetch', 'origin', 'main'], { request, mirrorPath: '/run/dsh-git/origin.git', runGit: git.run,
-      readCapability: () => 'cap', writeStdout: second.writeStdout, writeStderr: second.writeStderr })
+      readCapability: () => 'cap', readBinding: () => BINDING, writeStdout: second.writeStdout, writeStderr: second.writeStderr })
     expect(git.calls.at(-1)).toEqual(['fetch', '--no-tags', '/run/dsh-git/origin.git', 'main'])
   })
 
@@ -213,7 +236,7 @@ describe('worker git client', () => {
     const out = outputs()
     const code = await runWorkerGit(['push', `--force-with-lease=agent/fix-it:${BASE}`, 'origin'], {
       request, mirrorPath: '/run/dsh-git/origin.git', realGit: '/usr/bin/git', tempRoot: dir, runGit: git.run,
-      readCapability: () => 'cap', writeStdout: out.writeStdout, writeStderr: out.writeStderr,
+      readCapability: () => 'cap', readBinding: () => BINDING, writeStdout: out.writeStdout, writeStderr: out.writeStderr,
     })
     expect(code).toBe(0)
     expect(out.stdout()).toBe('pushed\n')
@@ -224,7 +247,7 @@ describe('worker git client', () => {
     expect(bundleCall.slice(0, 3)).toEqual(['bundle', 'create', bundleCall[2]])
     expect(bundleCall[3]).toBe(`^${BASE}`)
     expect(bundleCall[4]).toBe('refs/heads/agent/fix-it')
-    expect(requests[1]!.header).toEqual({ v: 1, capability: 'cap', op: 'git.push',
+    expect(requests[1]!.header).toEqual({ ...ENVELOPE, nonce: expect.any(String), scope: { refs: ['refs/heads/agent/fix-it'] }, op: 'git.push',
       refspecs: [{ src: 'refs/heads/agent/fix-it', dst: 'refs/heads/agent/fix-it' }],
       lease: { ref: 'refs/heads/agent/fix-it', expected: BASE }, bundleBytes: 'BUNDLE-BYTES'.length })
     expect(Buffer.from(requests[1]!.payload!).toString()).toBe('BUNDLE-BYTES')
@@ -245,7 +268,7 @@ describe('worker git client', () => {
       return { code: 0, stdout: '', stderr: '' }
     })
     const out = outputs()
-    const code = await runWorkerGit(['push', 'origin'], { request, tempRoot: dir, runGit: git.run, readCapability: () => 'cap',
+    const code = await runWorkerGit(['push', 'origin'], { request, tempRoot: dir, runGit: git.run, readCapability: () => 'cap', readBinding: () => BINDING,
       writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(1)
     expect(out.stderr()).toMatch(/above the 67108864 byte limit/)
@@ -273,7 +296,7 @@ describe('worker git client', () => {
       return { code: 0, stdout: '', stderr: '' }
     })
     const refused = outputs()
-    const code = await runWorkerGit(['push', 'origin'], { request, tempRoot: dir, runGit: git.run, readCapability: () => 'cap',
+    const code = await runWorkerGit(['push', 'origin'], { request, tempRoot: dir, runGit: git.run, readCapability: () => 'cap', readBinding: () => BINDING,
       writeStdout: refused.writeStdout, writeStderr: refused.writeStderr })
     expect(code).toBe(1)
     expect(refused.stderr()).toContain('lease_mismatch')
@@ -298,7 +321,7 @@ describe('worker git client', () => {
     })
     const out = outputs()
     const code = await runWorkerGit(['push', 'origin'], { request, mirrorPath: '/run/dsh-git/origin.git', tempRoot: dir, runGit: git.run,
-      readCapability: () => 'cap', writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+      readCapability: () => 'cap', readBinding: () => BINDING, writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(0)
     expect(out.stdout()).toBe('pushed\\n')
     expect(out.stderr()).toContain('refused the push bundle (The bundle needs 0000000000000000000000000000000000000000); retrying after refreshing the mirror')
@@ -321,7 +344,7 @@ describe('worker git client', () => {
       return { code: 0, stdout: '', stderr: '' }
     })
     const out = outputs()
-    const code = await runWorkerGit(['push', 'origin'], { request, tempRoot: dir, runGit: git.run, readCapability: () => 'cap',
+    const code = await runWorkerGit(['push', 'origin'], { request, tempRoot: dir, runGit: git.run, readCapability: () => 'cap', readBinding: () => BINDING,
       writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(1)
     expect(out.stderr()).toContain('lease_mismatch')
@@ -333,7 +356,7 @@ describe('worker git client', () => {
     const { requests, request } = recorder({ ok: false, error: { code: 'mirror_fetch_failed', message: 'ls-remote failed' } })
     const git = fakeGit(argv => ({ code: 0, stdout: argv[0] === 'symbolic-ref' ? 'agent/fix-it\n' : '', stderr: '' }))
     const out = outputs()
-    const code = await runWorkerGit(['push', 'origin'], { request, tempRoot: dir, runGit: git.run, readCapability: () => 'cap',
+    const code = await runWorkerGit(['push', 'origin'], { request, tempRoot: dir, runGit: git.run, readCapability: () => 'cap', readBinding: () => BINDING,
       writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(1)
     expect(out.stderr()).toContain('mirror_fetch_failed')
@@ -350,5 +373,71 @@ describe('worker git client', () => {
       `${BACKUP} refs/original/refs/heads/main`, `${'d'.repeat(40)} refs/stash`, 'not-a-tip refs/heads/x',
     ].join('\n'))
     expect(tips).toEqual([MAIN])
+  })
+})
+
+describe('worker binding file', () => {
+  const VALID = {
+    v: 1, instanceId: 'instance-1', ticketId: 'ticket-1', ticketGeneration: 2,
+    assignmentId: 'assignment-1', assignmentGeneration: 2, accountId: 'agent',
+    grantId: 'g-1', grantGeneration: 1, fetchRefs: ['refs/heads/main'], ghRefHeads: ['refs/heads/agent/x'], destinations: ['im'],
+  }
+
+  it('parses a complete binding into the claim every request carries', () => {
+    expect(parseWorkerBinding(JSON.stringify(VALID))).toEqual({
+      peer: { kind: 'worker', instanceId: 'instance-1', accountId: 'agent' },
+      ticket: { ticketId: 'ticket-1', ticketGeneration: 2 },
+      assignment: { assignmentId: 'assignment-1', assignmentGeneration: 2 },
+      grant: { grantId: 'g-1', grantGeneration: 1, role: 'worker-tool' },
+      fetchRefs: ['refs/heads/main'], ghRefHeads: ['refs/heads/agent/x'], destinations: ['im'],
+    })
+  })
+
+  it('fails closed on a malformed or incomplete binding instead of sending a request it cannot bind', () => {
+    for (const value of [
+      'not json', '[]', JSON.stringify({ ...VALID, v: 2 }), JSON.stringify({ ...VALID, ticketId: '' }),
+      JSON.stringify({ ...VALID, grantGeneration: 0 }), JSON.stringify({ ...VALID, instanceId: undefined }),
+      JSON.stringify({ ...VALID, assignmentGeneration: 'two' }),
+    ]) expect(() => parseWorkerBinding(value), value.slice(0, 40)).toThrow(WorkerCliError)
+    // Unknown extra fields are ignored; unknown destinations are dropped rather than forwarded.
+    const parsed = parseWorkerBinding(JSON.stringify({ ...VALID, destinations: ['im', 'web'], fetchRefs: ['refs/heads/main', 'nope'] }))
+    expect(parsed.destinations).toEqual(['im'])
+    expect(parsed.fetchRefs).toEqual(['refs/heads/main'])
+  })
+
+  it('reads the capability and binding lines and refuses to build a request without them', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-binding-')); tempDirs.push(dir)
+    const { requests, request } = recorder()
+    const out = outputs()
+    // A missing credential file is a local refusal (the capability line comes first): nothing reaches the broker.
+    await expect(runWorkerGh(['pr', 'view', '1'], { request, bindingPath: join(dir, 'absent'), capabilityPath: join(dir, 'absent'),
+      readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr }))
+      .rejects.toMatchObject({ code: 'capability_unavailable' })
+    expect(requests).toHaveLength(0)
+    // The credential file's second line is the binding; together they produce a fully bound request.
+    const path = join(dir, 'credential')
+    writeFileSync(path, `cap\n${JSON.stringify(VALID)}\n`)
+    const code = await runWorkerGh(['pr', 'view', '1'], { request, bindingPath: path, capabilityPath: path,
+      readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(0)
+    // A credential file without a binding line is refused locally as well.
+    const bare = join(dir, 'bare')
+    writeFileSync(bare, 'cap\n')
+    await expect(runWorkerGh(['pr', 'view', '1'], { request, bindingPath: bare, capabilityPath: bare,
+      readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr }))
+      .rejects.toMatchObject({ code: 'binding_unavailable' })
+    expect(requests[0]!.header).toMatchObject({ v: PROTOCOL_VERSION, ticket: VALID.ticketId ? { ticketId: VALID.ticketId } : {},
+      grant: { grantId: 'g-1', grantGeneration: 1, role: 'worker-tool' }, peer: { kind: 'worker', accountId: 'agent' } })
+  })
+
+  it('sends a fresh nonce per request', async () => {
+    const { requests, request } = recorder()
+    const out = outputs()
+    for (let index = 0; index < 3; index++) {
+      await runWorkerGh(['pr', 'view', '1'], { request, readCapability: () => 'cap', readBinding: () => JSON.stringify(VALID),
+        readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    }
+    const nonces = requests.map(item => (item.header as { nonce: string }).nonce)
+    expect(new Set(nonces).size).toBe(3)
   })
 })

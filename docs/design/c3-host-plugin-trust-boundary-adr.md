@@ -313,7 +313,7 @@ section 10, and can be accepted or rejected without the others.
 | **K-8.b** | **Credential rotation and revocation**: documented and tested, without a full host restart | #99 |
 | **K-9** | **Plugin sandbox**: plugin parts, tool implementations and skills run under a restricted context (no ambient state, no network by default, explicit capability table) | #93 |
 | **K-10** | **Per-Ticket grants**: explicit, inspectable capability set per Ticket/Assignment with scope, expiry and revocation; enforcement outside the model | #101 |
-| **K-11.1** | **Per-Ticket GitHub authorization**: every broker-mediated operation is bound to an authenticated caller principal and to one Ticket/Assignment grant — grant id/generation, audience, scopes, repository and operation allowlists, expiry and revocation, checked at point of use ([section 6.2](#62-enforcement-points)) | #101 |
+| **K-11.1** | **Per-Ticket GitHub authorization**: every broker-mediated operation is bound to an authenticated caller principal and to one Ticket/Assignment grant — grant id/generation, audience, scopes, repository and operation allowlists, expiry and revocation, checked at point of use ([section 6.2](#62-enforcement-points)). **Partially implemented (C-3e.1, #119)** for the C-2 Worker broker, code level: protocol v2 plus the host grant authority, per-request re-read of the grant and Ticket state, and the §6.2.1 refusal codes ([docs/007](007-architecture.md#broker-request-binding-k-111)); **open**: K-11.3/K-11.4 and the credential broker of §6.1.1 | #101 |
 | **K-11.2** | **Broker operation allowlist**: the broker accepts only an enumerated subcommand and `gh api` shape and refuses repository-root and ref manipulation regardless of who asks | #101, #93 |
 | **K-11.3** | **Per-Ticket GitHub credential**: the GitHub credential itself is narrowed to the grant (for example a short-TTL installation token per Assignment) instead of the deployment account's org-wide session | #101 |
 | **K-11.4** | **Authorization freshness and dispatch linearization**: no credential-bearing operation is authorized by a stale decision; the external call starts only under a validated single-use dispatch ticket at a defined linearization point, so a concurrent revocation either precedes the start (and refuses it) or observes it as already started, and a crash between them is reported as outcome unknown rather than retried ([section 6.2.2](#622-authorization-freshness-and-the-dispatch-linearization-point-normative)) | #101, #99 |
@@ -334,7 +334,8 @@ and 7 record C-2 evidence, not C-3 controls.
 
 ## 6. C-3 architecture proposal
 
-> **Every control in this section is Proposed.** None of it is implemented. The two OS-account
+> **Every control in this section is Proposed.** None of it is implemented, except where a control row
+> names its implementation (K-11.1's C-2 Worker half, C-3e.1). The two OS-account
 > options in K-2 and the process decomposition in K-1 are open questions (section 11). The
 > **credential-custody model in
 > [section 6.1.1](#611-who-performs-credential-bearing-operations) is decided**, not open: this
@@ -446,9 +447,15 @@ operator path for the panel. A code-level check is still not an OS boundary (§6
 
 **Applies to:** every broker-mediated operation — the C-2 Worker broker (`gh`, `lark`, `git.fetch`,
 `git.push`) and the credential-broker operations of section 6.1.1 — in every mode. **Status:
-Proposed (K-11.1, K-10, K-7.b). Nothing in this subsection is implemented today.**
+the C-2 Worker broker implements the caller/grant half of K-11.1 at the code level (C-3e.1, #119;
+[docs/007](../../docs/007-architecture.md#broker-request-binding-k-111)): protocol version 2 carries the caller
+principal, the Ticket/Assignment generations, the grant binding, a per-request nonce and the scope,
+and the broker checks them against the host grant authority on every request with the refusal codes
+below. What is still open: the credential-broker operations of section 6.1.1 do not exist yet, and the
+freshness protocol of section 6.2.2 (K-11.4) is not implemented, so a grant is re-read per request but
+there is no dispatch linearization point.**
 
-Today the C-2 broker authenticates a *connection*: the host peer-identity helper reads the helper
+Before C-3e.1 the C-2 broker authenticated only a *connection*: the host peer-identity helper reads the helper
 process's `SO_PEERCRED` and `/proc/<pid>/cgroup`, the broker verifies that the peer is inside the
 attested Assignment container, and the capability token
 (`{v, instanceId, ticketId, assignmentId, generation, containerId, nonce, expiresAt}`,
@@ -456,8 +463,8 @@ attested Assignment container, and the capability token
 generation ([`src/sandbox/broker.ts`](../../src/sandbox/broker.ts)). That answers *"is this the
 Assignment's container?"*. It does **not** answer *"may this caller perform this operation, in this
 repository, under which grant, right now?"* — the request header carries `op` and raw
-`argv`/`refs`, and the same capability authorizes every allowlisted operation for the whole
-Assignment. **K-11.1 closes that gap.**
+`argv`/`refs`, and the same capability authorized every allowlisted operation for the whole
+Assignment. **K-11.1 closes that gap** (C-3e.1, #119).
 
 **Normative request envelope.** Every broker request must carry the following fields, and the broker
 must refuse (`invalid_request`) a request that omits or malforms any of them. Fields marked *

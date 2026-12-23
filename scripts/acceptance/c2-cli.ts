@@ -26,11 +26,12 @@ import { SandboxBroker, verifyPeerIdentity, type AssignmentServices } from '../.
 import { BrokerAudit, OperationRecords, sweepOperations, type OperationRecordsHooks } from '../../src/sandbox/records.ts'
 import { SandboxCapacity, ResourceBudgetError, decideAdmission } from '../../src/sandbox/capacity.ts'
 import { SandboxConfigSchema, resolveSandboxConfig } from '../../src/sandbox/config.ts'
-import { SandboxGit, directoryBytes, type GitGate, type SandboxGitContext, type SandboxGitGrant } from '../../src/sandbox/git.ts'
+import { SandboxGit, directoryBytes, fetchRefsOf, pushRefsOf, type GitGate, type SandboxGitContext, type SandboxGitGrant } from '../../src/sandbox/git.ts'
 import { ScopeRunner, spawnGateChild, buildScopeCommand, parseFileSizeLimits, verifyScopeLimits, DEFAULT_SCOPE_LIMITS,
   confirmScopeTerminated, readProcessState, type GateSpawner, type ScopeLimits, type TerminationVerdict } from '../../src/sandbox/gate.ts'
 import { brokerRequest } from '../../src/sandbox/client.ts'
-import type { BrokerRequestHeader, BrokerResponse } from '../../src/sandbox/protocol.ts'
+import { PROTOCOL_VERSION, requestNonce, type BrokerRequestHeader, type BrokerResponse } from '../../src/sandbox/protocol.ts'
+import { GrantAuthorityStore, GrantReplayCache, grantRecordFor } from '../../src/sandbox/grant.ts'
 
 const MiB = 1024 * 1024
 const GiB = 1024 * MiB
@@ -163,6 +164,14 @@ const readFakeProc = (path: string): string => {
   error.code = 'ENOENT'
   throw error
 }
+
+/** The Ticket a broker harness acts for: one live Ticket whose first Assignment is the one it binds. */
+const acceptanceTicket = (ticketId: string) => ({
+  id: ticketId, title: 'acceptance', decisionId: 'd', channels: [], inputs: [], undelivered: [], createdAt: 'x', updatedAt: 'x',
+  origin: { triggerId: 'tr', triggerIds: ['tr'] },
+  mandate: { strength: 'explicit', policyVersion: 'v1', basis: {}, actor: { source: 'github', id: 'x' }, scope: '' },
+  assignments: [{ id: 'placeheld', state: 'running' as const, createdAt: 'x' }],
+})
 
 type RequestInput =
   | { op: 'git.fetch'; refs?: string[] }
@@ -322,25 +331,49 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
     report: (message: string) => console.error(`[c2] ${message}`),
   })
   const services: AssignmentServices = {
-    assignmentId, ticketId, generation: 1, containerId: CONTAINER_ID, expectedHostUid: uid,
+    assignmentId, ticketId, generation: 1, ticketGeneration: 1, containerId: CONTAINER_ID, expectedHostUid: uid,
+    accountId: 'agent',
     git: gitPipeline,
     runGh: async (_argv, stdin) => ({ code: 0, stdout: `gh-ok${stdin ? `:${stdin}` : ''}`, stderr: '' }),
     runLark: async () => ({ code: 0, stdout: 'lark-ok', stderr: '' }),
   }
+  // K-11.1: every request names the caller principal, the Ticket/Assignment generations, the grant and a
+  // fresh nonce, and the broker checks them at the point of use against this host grant authority.
+  const grants = new GrantAuthorityStore({ tickets: { get: (id: string) => (id === ticketId
+    ? { ...acceptanceTicket(ticketId), assignments: [{ id: assignmentId, state: 'running' as const, createdAt: 'x' }] }
+    : undefined) as never } })
+  const brokerGrant = grants.issue(grantRecordFor({
+    ticketId, ticketGeneration: 1, assignmentId, assignmentGeneration: 1,
+    repository: 'owner/name', fetchRefs: fetchRefsOf(gitPipeline.gitGrant()), pushRefs: pushRefsOf(gitPipeline.gitGrant()),
+    ghRefHeads: pushRefsOf(gitPipeline.gitGrant()), principal: { kind: 'worker', instanceId, accountId: 'agent' }, ttlSeconds: 3600,
+  }, Date.now(), { instanceId }))
   const broker = new SandboxBroker({
     layout, instanceId, secret: randomBytes(32), helperPath,
     host: {
       assignment: id => id === assignmentId ? services : undefined,
       audit,
+      grants,
+      replay: new GrantReplayCache(),
       report: (message: string) => console.error(`[c2] ${message}`),
       readFile: readFakeProc,
     },
   })
   await broker.start()
-  const capability = broker.issueCapability({ ticketId, assignmentId, generation: 1, containerId: CONTAINER_ID })
-  const request = (input: RequestInput, payload?: Uint8Array): Promise<BrokerResponse> =>
-    brokerRequest({ socketPath: layout.socketPath, timeoutMs: 180_000 },
-      { v: 1, capability, ...input } as BrokerRequestHeader, payload)
+  const capability = broker.issueCapability({ ticketId, assignmentId, generation: 1, containerId: CONTAINER_ID,
+    grant: { grantId: brokerGrant.grantId, grantGeneration: brokerGrant.grantGeneration } })
+  const envelope = () => ({ v: PROTOCOL_VERSION, capability,
+    peer: { kind: 'worker', instanceId, accountId: 'agent' },
+    ticket: { ticketId, ticketGeneration: 1 }, assignment: { assignmentId, assignmentGeneration: 1 },
+    grant: { grantId: brokerGrant.grantId, grantGeneration: brokerGrant.grantGeneration, role: 'worker-tool' },
+    nonce: requestNonce() })
+  const request = (input: RequestInput, payload?: Uint8Array): Promise<BrokerResponse> => {
+    // The declared scope is what the payload touches, exactly as the container CLI derives it.
+    const scope = input.op === 'git.fetch' ? { refs: input.refs ?? fetchRefsOf(gitPipeline.gitGrant()) }
+      : input.op === 'git.push' ? { refs: input.refspecs.map(refspec => refspec.dst) }
+      : input.op === 'lark' ? { destination: input.argv[0] } : {}
+    return brokerRequest({ socketPath: layout.socketPath, timeoutMs: 180_000 },
+      { ...envelope(), ...input, scope } as unknown as BrokerRequestHeader, payload)
+  }
   const auditRows = (): Record<string, unknown>[] => {
     const path = join(brokerFs, 'operations', 'audit.jsonl')
     if (!existsSync(path)) return []
@@ -890,15 +923,24 @@ async function ac36(): Promise<Record<string, unknown>> {
   const secret = randomBytes(32)
   const audit = new BrokerAudit(join(brokerFs, 'operations'))
   const services = {
-    assignmentId: layout.assignmentId, ticketId: 'ticket-ac36', generation: 1,
-    containerId: 'a'.repeat(64), expectedHostUid: uid,
+    assignmentId: layout.assignmentId, ticketId: 'ticket-ac36', generation: 1, ticketGeneration: 1,
+    containerId: 'a'.repeat(64), accountId: 'agent', expectedHostUid: uid,
     git: {} as never,
     runGh: async () => ({ code: 0, stdout: 'AC36-OK', stderr: '' }),
     runLark: async () => ({ code: 0, stdout: 'AC36-LARK', stderr: '' }),
   }
+  // K-11.1: the capability names a grant the host authority holds for this Assignment generation.
+  const ac36Grants = new GrantAuthorityStore({ tickets: { get: (id: string) => (id === 'ticket-ac36'
+    ? { ...acceptanceTicket('ticket-ac36'), assignments: [{ id: layout.assignmentId, state: 'running' as const, createdAt: 'x' }] }
+    : undefined) as never } })
+  const ac36Grant = ac36Grants.issue(grantRecordFor({
+    ticketId: 'ticket-ac36', ticketGeneration: 1, assignmentId: layout.assignmentId, assignmentGeneration: 1,
+    repository: 'owner/name', fetchRefs: ['refs/heads/main'], pushRefs: ['refs/heads/agent/ac36'], ghRefHeads: ['refs/heads/agent/ac36'],
+    principal: { kind: 'worker', instanceId: `ac36-${process.pid}`, accountId: 'agent' }, ttlSeconds: 3600,
+  }, Date.now(), { instanceId: `ac36-${process.pid}` }))
   const broker = new SandboxBroker({
     layout, instanceId: `ac36-${process.pid}`, secret, helperPath,
-    host: { assignment: id => id === layout.assignmentId ? services : undefined, audit },
+    host: { assignment: id => id === layout.assignmentId ? services : undefined, audit, grants: ac36Grants, replay: new GrantReplayCache() },
   })
   const names: string[] = []
   let firstId: string | undefined
@@ -918,15 +960,25 @@ async function ac36(): Promise<Record<string, unknown>> {
     if (first.error) return { outcome: 'error', error: first.error }
     firstId = first.id
     services.containerId = firstId
-    const capability = broker.issueCapability({ ticketId: 'ticket-ac36', assignmentId: layout.assignmentId, generation: 1, containerId: firstId })
-    const delivered = await docker(['exec', '-i', firstId, '/usr/local/bin/dsh-write-capability'], capability)
+    const capability = broker.issueCapability({ ticketId: 'ticket-ac36', assignmentId: layout.assignmentId, generation: 1, containerId: firstId,
+      grant: { grantId: ac36Grant.grantId, grantGeneration: ac36Grant.grantGeneration } })
+    // The credential file carries the capability line and, after it, the non-secret binding the container CLI
+    // reads (Ticket/Assignment generations, grant identity, scope); the image's writer stores both verbatim.
+    const binding = JSON.stringify({ v: 1, instanceId: `ac36-${process.pid}`, ticketId: 'ticket-ac36', ticketGeneration: 1,
+      assignmentId: layout.assignmentId, assignmentGeneration: 1, accountId: 'agent',
+      grantId: ac36Grant.grantId, grantGeneration: ac36Grant.grantGeneration,
+      fetchRefs: ac36Grant.scopes.fetchRefs, ghRefHeads: ac36Grant.scopes.ghRefHeads, destinations: [] })
+    const delivered = await docker(['exec', '-i', firstId, '/usr/local/bin/dsh-write-capability'], `${capability}\n${binding}\n`)
     if (delivered.status !== 0) return { outcome: 'error', error: `capability delivery failed: ${delivered.stderr.trim()}` }
     const inside = await docker(['exec', firstId, 'gh', '--version'])
     const insideWhich = await docker(['exec', firstId, 'sh', '-lc', 'command -v gh; head -2 /usr/local/bin/gh'])
     const hostPidText = (await docker(['inspect', firstId, '--format', '{{.State.Pid}}'])).stdout.trim()
     const hostPid = /^\d+$/.test(hostPidText) ? Number(hostPidText) : process.pid
     const host = await brokerRequest({ socketPath: layout.socketPath, timeoutMs: 10_000 },
-      { v: 1, capability, op: 'gh', argv: ['--version'] } as BrokerRequestHeader)
+      { v: PROTOCOL_VERSION, capability, peer: { kind: 'worker', instanceId: `ac36-${process.pid}`, accountId: 'agent' },
+        ticket: { ticketId: 'ticket-ac36', ticketGeneration: 1 }, assignment: { assignmentId: layout.assignmentId, assignmentGeneration: 1 },
+        grant: { grantId: ac36Grant.grantId, grantGeneration: ac36Grant.grantGeneration, role: 'worker-tool' },
+        nonce: requestNonce(), scope: {}, op: 'gh', argv: ['--version'] } as BrokerRequestHeader)
     const second = await runContainer(`dsh-c2-ac36-b-${process.pid}-${randomBytes(3).toString('hex')}`)
     let secondRefused = false
     let secondDeliveryStatus: number | null = null
@@ -934,7 +986,7 @@ async function ac36(): Promise<Record<string, unknown>> {
     let secondInsideStderr = ''
     if (!second.error) {
       secondId = second.id
-      const secondDelivered = await docker(['exec', '-i', secondId, '/usr/local/bin/dsh-write-capability'], capability)
+      const secondDelivered = await docker(['exec', '-i', secondId, '/usr/local/bin/dsh-write-capability'], `${capability}\n${binding}\n`)
       secondDeliveryStatus = secondDelivered.status
       if (secondDelivered.status === 0) {
         const secondInside = await docker(['exec', secondId, 'gh', '--version'])

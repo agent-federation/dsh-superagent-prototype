@@ -412,6 +412,12 @@ export class SandboxGit {
   private get layout(): AssignmentLayout { return this.ctx.layout }
   private get grant(): SandboxGitGrant { return this.ctx.grant }
 
+  /** The Git grant this pipeline enforces (the broker's grant policy is derived from the same facts). */
+  gitGrant(): SandboxGitGrant { return this.grant }
+
+  /** The refs a fetch without explicit refs reads: exactly the grant's fetch scope. */
+  fetchRefs(): string[] { return fetchRefsOf(this.grant) }
+
   /** Creates the layout directories (never the mirror itself, which only a fetch creates). */
   ensureLayout(): void {
     for (const path of [this.layout.socketDirectory, this.layout.gitDirectory, this.layout.work, this.layout.tmp,

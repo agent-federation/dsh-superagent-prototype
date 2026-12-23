@@ -25,11 +25,13 @@ import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { brokerRequest } from './client.ts'
 import { MAX_BUNDLE_BYTES, MAX_BUNDLE_PREREQUISITES } from './bundle.ts'
-import { CAPABILITY_PATH } from './layout.ts'
-import type { BrokerResponse } from './protocol.ts'
+import { BINDING_PATH, CAPABILITY_PATH } from './layout.ts'
+import { PROTOCOL_VERSION, requestNonce, type BrokerRequestEnvelope, type BrokerResponse, type RequestScope } from './protocol.ts'
 
 export const DEFAULT_BROKER_SOCKET = '/run/dsh-broker/broker.sock'
 export const DEFAULT_CAPABILITY_PATH = CAPABILITY_PATH
+/** Where the container reads its binding file (overridable with `DSH_BROKER_BINDING`). */
+export const DEFAULT_BINDING_PATH = BINDING_PATH
 export const DEFAULT_MIRROR_PATH = '/run/dsh-git/origin.git'
 export const DEFAULT_REAL_GIT = '/usr/bin/git'
 export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024
@@ -47,6 +49,7 @@ export interface GitResult { code: number; stdout: string; stderr: string }
 export interface WorkerCliOptions {
   socketPath?: string
   capabilityPath?: string
+  bindingPath?: string
   mirrorPath?: string
   realGit?: string
   tempRoot?: string
@@ -55,6 +58,7 @@ export interface WorkerCliOptions {
   request?: typeof brokerRequest
   runGit?: (argv: string[], binary: string) => Promise<GitResult>
   readCapability?: () => string
+  readBinding?: () => string
   readStdin?: () => Buffer
   writeStdout?: (text: string) => void
   writeStderr?: (text: string) => void
@@ -64,6 +68,7 @@ export interface WorkerCliOptions {
 interface ResolvedCli {
   socketPath: string
   capabilityPath: string
+  bindingPath: string
   mirrorPath: string
   realGit: string
   tempRoot: string
@@ -79,6 +84,7 @@ interface ResolvedCli {
 const resolveOptions = (options: WorkerCliOptions): ResolvedCli => ({
   socketPath: options.socketPath ?? process.env.DSH_BROKER_SOCKET ?? DEFAULT_BROKER_SOCKET,
   capabilityPath: options.capabilityPath ?? process.env.DSH_BROKER_CAPABILITY ?? DEFAULT_CAPABILITY_PATH,
+  bindingPath: options.bindingPath ?? process.env.DSH_BROKER_BINDING ?? DEFAULT_BINDING_PATH,
   mirrorPath: options.mirrorPath ?? process.env.DSH_BROKER_MIRROR ?? DEFAULT_MIRROR_PATH,
   realGit: options.realGit ?? process.env.DSH_REAL_GIT ?? DEFAULT_REAL_GIT,
   tempRoot: options.tempRoot ?? tmpdir(),
@@ -118,11 +124,21 @@ export function runRealGit(argv: string[], binary = DEFAULT_REAL_GIT, maxBytes =
   })
 }
 
-/** Reads the per-Assignment capability from its tmpfs file. */
+/**
+ * The credential file's two lines: the capability, then the non-secret binding the broker compares the
+ * request with. A file with only a capability line still yields that capability; the CLI then refuses
+ * to build a request because it has no binding to send, rather than sending one the broker cannot check.
+ */
+export function credentialLines(text: string): { capability: string; binding: string | undefined } {
+  const [first = '', ...rest] = text.split('\n').map(line => line.trim()).filter(line => line.length > 0)
+  return { capability: first, binding: rest.length > 0 ? rest.join('') : undefined }
+}
+
+/** Reads the per-Assignment capability (the first line of its credential file in the container tmpfs). */
 export function readWorkerCapability(capabilityPath: string): string {
   let token: string
   try {
-    token = readFileSync(capabilityPath, 'utf8').trim()
+    token = credentialLines(readFileSync(capabilityPath, 'utf8')).capability
   } catch (error) {
     throw new WorkerCliError('capability_unavailable', `Cannot read the Assignment capability at ${capabilityPath}: ${String(error)}`)
   }
@@ -130,8 +146,40 @@ export function readWorkerCapability(capabilityPath: string): string {
   return token
 }
 
-const capabilityOf = (cli: ResolvedCli, options: WorkerCliOptions): string =>
-  options.readCapability ? options.readCapability() : readWorkerCapability(cli.capabilityPath)
+/** Reads the binding from the second line of the credential file next to the capability. */
+export function readWorkerBindingFile(credentialPath: string): WorkerBinding {
+  let text: string
+  try {
+    text = readFileSync(credentialPath, 'utf8')
+  } catch (error) {
+    throw new WorkerCliError('binding_unavailable', `Cannot read the Assignment binding at ${credentialPath}: ${String(error)}`)
+  }
+  const binding = credentialLines(text).binding
+  if (binding === undefined) throw new WorkerCliError('binding_unavailable', 'The credential file carries no Assignment binding')
+  return parseWorkerBinding(binding)
+}
+
+/** The capability and binding every request carries. */
+interface WorkerCredential { capability: string; binding: WorkerBinding }
+
+const credentialOf = (cli: ResolvedCli, options: WorkerCliOptions): WorkerCredential => ({
+  capability: options.readCapability ? options.readCapability() : readWorkerCapability(cli.capabilityPath),
+  binding: options.readBinding ? parseWorkerBinding(options.readBinding()) : readWorkerBindingFile(cli.bindingPath),
+})
+
+/** Builds the v2 request envelope: the claim the broker compares with its derived authority. */
+function envelopeOf(credential: WorkerCredential, scope: RequestScope): BrokerRequestEnvelope {
+  return {
+    v: PROTOCOL_VERSION,
+    capability: credential.capability,
+    peer: credential.binding.peer,
+    ticket: credential.binding.ticket,
+    assignment: credential.binding.assignment,
+    grant: credential.binding.grant,
+    nonce: requestNonce(),
+    scope,
+  }
+}
 
 /** Writes a broker or Git result's output to the Worker's stdout and stderr, when it has any. */
 function emit(cli: ResolvedCli, result: { stdout?: string | null; stderr?: string | null }): void {
@@ -160,7 +208,7 @@ export async function runWorkerLark(argv: string[], options: WorkerCliOptions = 
  */
 async function runWorkerCli(op: 'gh' | 'lark', argv: string[], options: WorkerCliOptions): Promise<number> {
   const cli = resolveOptions(options)
-  const capability = capabilityOf(cli, options)
+  const credential = credentialOf(cli, options)
   const stdin = cli.readStdin()
   let requestArgv = argv
   let payload = stdin
@@ -179,12 +227,97 @@ async function runWorkerCli(op: 'gh' | 'lark', argv: string[], options: WorkerCl
     return 1
   }
   const response = await cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs },
-    { v: 1, capability, op, argv: requestArgv, ...payload.length > 0 ? { stdinBytes: payload.length } : {} },
+    { ...envelopeOf(credential, scopeFor(op, requestArgv, credential.binding)), op, argv: requestArgv, ...payload.length > 0 ? { stdinBytes: payload.length } : {} },
     payload.length > 0 ? payload : undefined)
   if (!response.ok) return reportBrokerFailure(cli, response)
   emit(cli, response)
   return response.exitCode ?? 0
 }
+
+/**
+ * The K-11.1 binding the container's broker calls carry (ADR §6.2.1): the caller principal, the
+ * Ticket/Assignment identity and generations, the grant this container was started with, and the
+ * scope its credential file licenses. The broker checks all of it against the operator's current
+ * authority on every request; carrying it is not itself evidence of anything.
+ */
+export interface WorkerBinding {
+  peer: { kind: 'worker'; instanceId: string; accountId: string }
+  ticket: { ticketId: string; ticketGeneration: number }
+  assignment: { assignmentId: string; assignmentGeneration: number }
+  grant: { grantId: string; grantGeneration: number; role: 'worker-tool' }
+  /** The refs the Assignment's mirror may carry; a fetch request echoes the refs it reads. */
+  fetchRefs: string[]
+  /** The heads the grant lets `gh` reach (`git/refs/heads/<head>` endpoints). */
+  ghRefHeads: string[]
+  /** The connector destinations the grant lets `lark-cli` reach. */
+  destinations: ('im' | 'api')[]
+}
+
+/** Shape of the non-secret binding file (mode 0400) delivered next to the capability. */
+export interface WorkerBindingFile {
+  v: 1
+  ticketId: string
+  ticketGeneration: number
+  assignmentId: string
+  assignmentGeneration: number
+  accountId: string
+  instanceId: string
+  grantId: string
+  grantGeneration: number
+  fetchRefs?: string[]
+  ghRefHeads?: string[]
+  destinations?: string[]
+}
+
+const BINDING_ID = /^[A-Za-z0-9_.:@-]{1,128}$/
+
+/**
+ * Parses the binding file. Anything malformed or incomplete fails closed: the CLI then refuses to
+ * build a request instead of sending one whose binding the broker would have to guess.
+ */
+export function parseWorkerBinding(text: string): WorkerBinding {
+  let value: unknown
+  try { value = JSON.parse(text) } catch { throw new WorkerCliError('binding_unavailable', 'The Assignment binding is not valid JSON') }
+  const record = (typeof value === 'object' && value !== null ? value : {}) as Partial<WorkerBindingFile>
+  const id = (candidate: unknown): candidate is string => typeof candidate === 'string' && BINDING_ID.test(candidate)
+  const generation = (candidate: unknown): candidate is number => typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 1
+  if (record.v !== 1 || !id(record.ticketId) || !generation(record.ticketGeneration) || !id(record.assignmentId)
+    || !generation(record.assignmentGeneration) || !id(record.accountId) || !id(record.instanceId) || !id(record.grantId) || !generation(record.grantGeneration))
+    throw new WorkerCliError('binding_unavailable', 'The Assignment binding is incomplete')
+  const refs = (candidate: unknown): string[] => Array.isArray(candidate)
+    ? candidate.filter((ref): ref is string => typeof ref === 'string' && ref.startsWith('refs/')).slice(0, 64)
+    : []
+  return {
+    peer: { kind: 'worker', instanceId: record.instanceId!, accountId: record.accountId },
+    ticket: { ticketId: record.ticketId, ticketGeneration: record.ticketGeneration },
+    assignment: { assignmentId: record.assignmentId, assignmentGeneration: record.assignmentGeneration },
+    grant: { grantId: record.grantId, grantGeneration: record.grantGeneration, role: 'worker-tool' },
+    fetchRefs: refs(record.fetchRefs),
+    ghRefHeads: refs(record.ghRefHeads),
+    destinations: Array.isArray(record.destinations)
+      ? record.destinations.filter((destination): destination is 'im' | 'api' => destination === 'im' || destination === 'api')
+      : [],
+  }
+}
+
+/** The scope a `gh` argv declares for the grant: the repository it names and the head it pushes to. */
+export function ghScopeOf(argv: readonly string[]): { repository?: string; head?: string } {
+  for (let index = 0; index < argv.length; index++) {
+    const argument = argv[index]!
+    if (argument.includes('github.com/')) {
+      const match = /github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/.exec(argument)
+      if (match) return { repository: match[1]! }
+    }
+    const value = argument === '--repo' || argument === '-R' ? argv[index + 1] : argument.startsWith('--repo=') ? argument.slice(7) : undefined
+    if (value !== undefined) return { repository: value }
+    if (argument.startsWith('repos/')) {
+      const match = /^repos\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/.exec(argument)
+      if (match) return { repository: match[1]! }
+    }
+  }
+  return {}
+}
+
 
 /** Arguments `gh` resolves against the Worker's filesystem; the broker resolves paths on the host instead. */
 const GH_FILE_ARGUMENTS = ['--body-file', '--notes-file', '--input'] as const
@@ -272,9 +405,19 @@ export async function runWorkerGit(argv: string[], options: WorkerCliOptions = {
   return result.code
 }
 
+/** The declared scope of one request: the repository, refs, head and destination the payload touches. */
+export function scopeFor(op: 'gh' | 'lark' | 'git.fetch', argv: readonly string[], binding: WorkerBinding): RequestScope {
+  if (op === 'lark') return { destination: argv[0] }
+  if (op === 'git.fetch') return { refs: [...binding.fetchRefs] }
+  return ghScopeOf(argv)
+}
+
+
 async function runWorkerGitFetch(cli: ResolvedCli, rest: string[], options: WorkerCliOptions): Promise<number> {
-  const capability = capabilityOf(cli, options)
-  const response = await cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs }, { v: 1, capability, op: 'git.fetch' })
+  const credential = credentialOf(cli, options)
+  const refs = credential.binding.fetchRefs
+  const response = await cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs },
+    { ...envelopeOf(credential, { refs }), op: 'git.fetch', refs: [...refs] })
   if (!response.ok) return reportBrokerFailure(cli, response)
   const positionals = rest.filter(arg => !arg.startsWith('-'))
   const refspecs = positionals.slice(1)
@@ -339,13 +482,18 @@ async function runWorkerGitPush(cli: ResolvedCli, rest: string[], options: Worke
     cli.writeStderr(`dsh-broker: the lease ref ${lease.ref} differs from the pushed branch ${ref}\n`)
     return 1
   }
-  const capability = capabilityOf(cli, options)
+  const credential = credentialOf(cli, options)
+  const pushed = [ref]
   const temp = mkdtempSync(join(cli.tempRoot, 'dsh-push-'))
   try {
     // A bundle can be thin only against commits the broker already holds, which are the mirror's tips.
     // A restarted broker may still have an empty or absent mirror, so the mirror is refreshed before every
     // attempt, including the retry after a refusal; the request is served from the broker's own data.
-    const refresh = () => cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs }, { v: 1, capability, op: 'git.fetch' })
+    // Every refresh declares one scope: the refs this push writes. A push names exactly those and nothing
+    // else, so the same grant must cover what refreshed the mirror and what the mirror then accepts.
+    const refresh = () => cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs },
+      { ...envelopeOf(credential, { refs: credential.binding.fetchRefs.filter(ref => pushed.includes(ref)) }), op: 'git.fetch',
+        refs: credential.binding.fetchRefs.filter(ref => pushed.includes(ref)) })
     const first = await refresh()
     if (!first.ok) return reportBrokerFailure(cli, first)
     for (let attempt = 1; attempt <= PUSH_ATTEMPTS; attempt++) {
@@ -354,7 +502,7 @@ async function runWorkerGitPush(cli: ResolvedCli, rest: string[], options: Worke
         cli.writeStderr(`dsh-broker: ${bundle.problem}\n`)
         return 1
       }
-      const response = await sendBundle(cli, bundle, { capability, refspecs: [{ src: ref, dst: ref }], ...lease ? { lease } : {} })
+      const response = await sendBundle(cli, bundle, credential, { refspecs: [{ src: ref, dst: ref }], ...lease ? { lease } : {} })
       if (response.ok) {
         emit(cli, response)
         return response.exitCode ?? 0
@@ -377,14 +525,15 @@ async function runWorkerGitPush(cli: ResolvedCli, rest: string[], options: Worke
 }
 
 /** Sends one built bundle to the broker, refusing it here when it exceeds the broker's byte limit. */
-async function sendBundle(cli: ResolvedCli, bundle: PushBundle,
-  request: { capability: string; refspecs: { src: string; dst: string }[]; lease?: { ref: string; expected: string } }): Promise<BrokerResponse> {
+async function sendBundle(cli: ResolvedCli, bundle: PushBundle, credential: WorkerCredential,
+  request: { refspecs: { src: string; dst: string }[]; lease?: { ref: string; expected: string } }): Promise<BrokerResponse> {
   const stats = statSync(bundle.path)
   if (stats.size > MAX_BUNDLE_BYTES)
     return { ok: false, error: { code: 'bundle_too_large', message: `The push bundle is ${stats.size} bytes, above the ${MAX_BUNDLE_BYTES} byte limit` } }
   const bytes = readFileSync(bundle.path)
   return cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs },
-    { v: 1, capability: request.capability, op: 'git.push', refspecs: request.refspecs, ...request.lease ? { lease: request.lease } : {}, bundleBytes: bytes.length }, bytes)
+    { ...envelopeOf(credential, { refs: request.refspecs.map(refspec => refspec.dst) }), op: 'git.push',
+      refspecs: request.refspecs, ...request.lease ? { lease: request.lease } : {}, bundleBytes: bytes.length }, bytes)
 }
 
 /**

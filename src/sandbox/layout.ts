@@ -32,6 +32,12 @@ export const MIRROR_NAME = 'origin.git'
 export const CONTAINER_TMP_DIRECTORY = '/tmp' // NOSONAR(S5443): container-private tmpfs, never a host directory
 /** Where the per-Assignment capability is delivered inside the container's existing `/tmp` tmpfs. */
 export const CAPABILITY_PATH = `${CONTAINER_TMP_DIRECTORY}/dsh-capability`
+/**
+ * Where the non-secret Assignment binding (Ticket/Assignment generations, grant identity, scope) is
+ * delivered inside the container's `/tmp` tmpfs. It names authority, it does not grant it: the
+ * broker compares it with the host grant authority and its current Ticket state on every request.
+ */
+export const BINDING_PATH = `${CONTAINER_TMP_DIRECTORY}/dsh-binding`
 /** Host directory names directly under `BROKER_FS`. */
 export const OPERATIONS_DIRECTORY = 'operations'
 export const QUARANTINE_DIRECTORY = 'quarantine'

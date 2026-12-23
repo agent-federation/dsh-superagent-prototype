@@ -239,6 +239,49 @@ export function validateGhArgv(argv: readonly string[], repository: string): voi
   refused(`gh ${group ?? ''} is not allowed`)
 }
 
+/** The repository and head a `gh` payload addresses, for the K-11.1 grant scope check. */
+export interface GhRequestScope { repository?: string; head?: string }
+
+/**
+ * Derives the repository and the ref head a `gh` argv addresses, from the payload itself.
+ *
+ * The K-11.2 allowlist already pins every endpoint to the deployment repository; this derivation
+ * is what the grant is evaluated against. It returns what the payload itself names — the repository
+ * of an `api repos/<owner>/<name>/...` endpoint or of an explicit `--repo`/`-R` flag (a malformed one
+ * is refused as unscopable), and the head of an allowed `git/refs/heads/<head>` endpoint — so the
+ * grant check sees the real target rather than the repository the caller declares.
+ */
+export function ghRequestScope(argv: readonly string[]): { ok: true; scope: GhRequestScope } | { ok: false; message: string } {
+  if (argv.length === 0) return { ok: false, message: 'gh needs at least one argument' }
+  const repository = repositoryFlagOf(argv)
+  if (repository === 'invalid') return { ok: false, message: 'gh names a repository that is not owner/name' }
+  const [group] = argv
+  if (group === 'api') {
+    const endpoint = ghApiPositionals(argv.slice(1))[0] ?? ''
+    if (/^repos\/([^/%\\]+)\/([^/%\\]+)(?:\/|$)/.test(endpoint)) {
+      const [, owner, name] = /^repos\/([^/%\\]+)\/([^/%\\]+)(?:\/|$)/.exec(endpoint)!
+      const path = endpoint.split('?')[0] ?? ''
+      const head = /^repos\/[^/%\\]+\/[^/%\\]+\/git\/refs\/heads\/(.+)$/.exec(path)
+      return { ok: true, scope: { repository: `${owner}/${name}`, ...head ? { head: head[1]!.startsWith('refs/heads/') ? head[1]! : `refs/heads/${head[1]}` } : {} } }
+    }
+    return { ok: true, scope: {} }
+  }
+  return { ok: true, scope: repository === undefined ? {} : { repository } }
+}
+
+/** The repository a `gh` argv names explicitly, `undefined` when it names none, `'invalid'` when it is malformed. */
+function repositoryFlagOf(argv: readonly string[]): string | undefined | 'invalid' {
+  for (let index = 0; index < argv.length; index++) {
+    const argument = argv[index]!
+    const value = argument === '--repo' || argument === '-R' ? argv[index + 1]
+      : argument.startsWith('--repo=') ? argument.slice('--repo='.length)
+      : undefined
+    if (value === undefined) continue
+    return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value) ? value : 'invalid'
+  }
+  return undefined
+}
+
 /** Validates a `lark-cli` argv. Feishu is unverified for the current deployment (O-C4). */
 export function validateLarkArgv(argv: readonly string[]): void {
   assertArgvShape(argv)
