@@ -294,6 +294,19 @@ describe('read-only surfaces', () => {
       expect(inspectPack(registry, 'worker/../../etc', REAL_FACTS)).toMatchObject({ ok: false, failures: [{ code: 'unreadable' }] })
     } finally { rmSync(registry, { recursive: true, force: true }) }
   })
+  it('reads no path outside the registry, whatever an entry or a directory name says', () => {
+    const registry = registryOf()
+    try {
+      // A pack directory whose name is a traversal segment is skipped by the walk, never joined into a path.
+      mkdirSync(join(registry, 'packs', 'worker', '..1.0.0', '1.0.0'), { recursive: true })
+      const listing = listPacks(registry, REAL_FACTS)
+      expect(listing.packs.every(pack => pack.ok)).toBe(true)
+      expect(listing.notes.every(note => !note.reason.includes('..'))).toBe(true)
+      // An entry naming a traversal, an absolute path or a parent is refused before any directory is joined.
+      for (const entry of ['worker/../../etc/passwd', '/etc/passwd', 'worker/review-lens/..', 'worker/./1.0.0', '../worker/review-lens/1.0.0'])
+        expect(inspectPack(registry, entry, REAL_FACTS)).toMatchObject({ ok: false, failures: [{ code: 'unreadable' }] })
+    } finally { rmSync(registry, { recursive: true, force: true }) }
+  })
   it('reports a registry it cannot read instead of throwing', () => {
     const missing = join(mkdtempSync(join(tmpdir(), 'prompt-packs-missing-')), 'not-there')
     expect(listPacks(missing, REAL_FACTS)).toMatchObject({ packs: [], notes: [{ reason: 'registry directory is not readable' }] })

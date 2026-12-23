@@ -13,16 +13,17 @@
  * calls them through a short `node` script against a registry checkout; `scripts/prompt-packs.ts` is that entry point.
  */
 import { readdirSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { readBaselineFacts } from './baseline.ts'
 import type { PromptBaselineFacts } from './baseline.ts'
-import { PACK_FILE, PACK_FAILURES, PACK_LIMITS, PACK_ROLES, PackInvalid, isRegistryName, readBounded } from './contract.ts'
+import { PACK_FILE, PACK_FAILURES, PACK_LIMITS, PACK_ROLES, PackInvalid, isRegistryName, readBounded, registryDirectory } from './contract.ts'
 import type { PackFailure, PackRole } from './contract.ts'
 import { UNREADABLE_BASELINE, validatePack } from './validate.ts'
 import type { PackValidation, ValidatedPack } from './validate.ts'
 
-/** Where a registry keeps a pack: its role, name and version directory, and the two files the contract names. */
-export const packDirectory = (registry: string, role: PackRole, name: string, version: string): string => join(registry, 'packs', role, name, version)
+/** Where a registry keeps a pack: its role, name and version directory, refused when a segment could leave the registry. */
+export const packDirectory = (registry: string, role: PackRole, name: string, version: string): string | undefined =>
+  registryDirectory(registry, role, name, version)
 
 /** One registry entry `list` reports: a valid pack's identity, or why the entry is not one. */
 export type PackSummary = { readonly entry: string; readonly ok: true; readonly pack: ValidatedPack }
@@ -87,11 +88,14 @@ export function listPacks(registry: string, given?: PromptBaselineFacts): PackLi
   const factsOf = facts(given)
   const packs: PackSummary[] = []
   const notes: PackNote[] = []
-  if (!isDirectory(registry)) return { registry, packs, notes: [{ reason: 'registry directory is not readable' }] }
-  for (const role of PACK_ROLES) for (const name of subdirectories(join(registry, 'packs', role))) {
-    for (const version of subdirectories(join(registry, 'packs', role, name))) {
+  const root = registryOf(registry)
+  if (root === undefined) return { registry, packs, notes: [{ reason: 'registry directory is not readable' }] }
+  for (const role of PACK_ROLES) for (const name of subdirectories(join(root, 'packs', role))) {
+    for (const version of subdirectories(join(root, 'packs', role, name))) {
       const entry = `${role}/${name}/${version}`
-      const result = readDirectory(packDirectory(registry, role, name, version), factsOf)
+      const directory = packDirectory(root, role, name, version)
+      if (directory === undefined) { notes.push({ entry, reason: 'the directory name is not a registry name' }); continue }
+      const result = readDirectory(directory, factsOf)
       if (!result) { notes.push({ entry, reason: 'no manifest.json' }); continue }
       packs.push(result.ok ? { entry, ok: true, pack: result.pack } : { entry, ok: false, failures: result.failures })
     }
@@ -107,7 +111,7 @@ const notAnEntry = (entry: string): { ok: false; failures: readonly PackFailure[
 function locate(registry: string, entry: string): string | undefined {
   const [role, name, version, ...rest] = entry.split('/')
   if (rest.length > 0 || !role || !name || !version || !(PACK_ROLES as readonly string[]).includes(role)) return undefined
-  return isRegistryName(name) && isRegistryName(version) ? packDirectory(registry, role as PackRole, name, version) : undefined
+  return packDirectory(registry, role as PackRole, name, version)
 }
 
 /** The identity and parts of one pack, by its registry entry `role/name/version`. */
@@ -166,9 +170,10 @@ export function verifyPack(registry: string, entry: string, given?: PromptBaseli
 const check = (name: string, ok: boolean, failures: readonly PackFailure[]): PackCheck => ({
   check: name, ok, ...(ok ? {} : { detail: failures.map(failure => failure.code).join(', ') }) })
 
-/** True when `path` is a readable directory. */
-function isDirectory(path: string): boolean {
-  try { return statSync(path).isDirectory() } catch { return false }
+/** The registry's own path, built once from the caller's directory, and whether it is a readable directory there. */
+function registryOf(registry: string): string | undefined {
+  const path = resolve(registry)
+  try { return statSync(path).isDirectory() ? path : undefined } catch { return undefined }
 }
 
 export { PACK_FAILURES, PACK_ROLES, PackInvalid }
