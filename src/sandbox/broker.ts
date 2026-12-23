@@ -394,9 +394,10 @@ export class SandboxBroker {
     if (!claims.grant || claims.grant.grantId !== header.grant.grantId || claims.grant.grantGeneration !== header.grant.grantGeneration)
       throw new CapabilityError('capability_mismatch', 'The capability was not issued for this grant')
     if ((this.options.host.mode ?? 'worker') === 'control-plane') {
-      // The host plane talks to the broker from inside the broker's own process; a Worker
-      // container can never present this principal because it has no helper-authenticated path that
-      // reaches this mode (the container socket is a separate broker instance).
+      // The host-plane broker is reached in process: its helper reports the calling peer, and a caller
+      // inside the broker process reports the broker's pid. The helper's pid is the container-side pid
+      // of a Worker peer, so this mode is a host-plane invariant only: a container socket is always a
+      // different process (and in production a different broker instance in Worker mode).
       if (helper.pid !== process.pid) return { ok: false, code: 'principal_unknown', message: 'The host plane caller is not the broker process' }
       return { ok: true, assignment, principal: { kind: 'coordinator', instanceId: this.options.instanceId, accountId: assignment.accountId } }
     }

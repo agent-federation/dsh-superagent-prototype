@@ -686,10 +686,14 @@ The grant record, as a list:
 
 The broker supports a `control-plane` mode for a caller in the DSH host plane asking for a Ticket's
 operations in process. In that mode the broker accepts only a `coordinator` principal, and only from
-the broker's own process (`helper.pid === process.pid`); any other process is refused as
-`principal_unknown`. No host-plane grant is issued by the runtime yet, so a host-plane request is
-refused as `principal_mismatch` until one is — an explicit absence, not an implicit allowance. The
-mode is opt-in per broker (`BrokerHost.mode`) and defaults to `worker`.
+the broker's own process (the helper reports the peer pid, which is the broker's own pid for an
+in-process caller); any other peer is refused as `principal_unknown`. The pid is a host-plane
+invariant, not a container attestation: a container peer always reports a different pid, and in
+production a container socket is a separate broker instance in Worker mode.
+
+No host-plane grant is issued by the runtime yet, so a host-plane request is refused as
+`principal_mismatch` until one is — an explicit absence, not an implicit allowance. The mode is opt-in
+per broker (`BrokerHost.mode`) and defaults to `worker`.
 
 #### Audit
 
