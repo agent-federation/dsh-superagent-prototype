@@ -80,3 +80,20 @@ it('inherits the host when unset and fails unavailable routes before recording a
   await expect(initializeRoleModel(ctx, agent, { provider: 'unknown', model: 'x' })).rejects.toThrow('unknown provider')
   expect(agent.session.snapshotEvents().some(event => event.type === 'model/selection')).toBe(false)
 })
+it('seeds a new worker Session with the route its Ticket stored, and leaves one that already ran on its own model', async () => {
+  // These are the two calls `Sessions.ensure` makes for a Ticket, with the route `sessionRoute` resolves: a fresh Session takes it,
+  // and a Session that already has a request header is not touched, which is what keeps a retry or a restart from re-routing.
+  const stored = { provider: 'zai', model: 'glm-5.3-flash' }
+  const fresh = await fixture()
+  await initializeRoleModel(fresh.ctx, fresh.agent, stored)
+  await fresh.ctx.systemPrompt.assemble()
+  expect(await fresh.request()).toEqual(stored)
+  expect(fresh.agent.session.snapshotEvents().find(event => event.type === 'model/selection')?.data).toEqual(stored)
+  const existing = await fixture()
+  const kept = { provider: 'main', model: 'worker' }
+  existing.record(kept)
+  await initializeRoleModel(existing.ctx, existing.agent, stored)
+  expect(existing.resolve).not.toHaveBeenCalled()
+  await existing.ctx.systemPrompt.assemble()
+  expect(await existing.request()).toEqual(kept)
+})

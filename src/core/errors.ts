@@ -39,7 +39,7 @@ export const USER_ERRORS = {
   panelOnlyRouting: ['refused', 'Task routing (which model each task class runs on) can only be changed in the management panel'],
   panelOnlyAccounts: ['refused', 'Source fields that setup reads, such as account CLIs, can only be changed in the management panel'],
   setupComplete: ['refused', 'Setup is complete'],
-  modelUnavailable: ['refused', 'The {block} model is not available: {error}'],
+  modelUnavailable: ['refused', 'The model set at {block} is not available: {error}'],
   promptTooLong: ['refused', 'Prompt configuration exceeds {limit} characters'],
   promptPlaceholders: ['refused', 'The “{part}” template must keep {placeholders}, which the system fills in'],
   promptPartEmpty: ['refused', 'The “{part}” part cannot be empty; reset it to follow its built-in text'],

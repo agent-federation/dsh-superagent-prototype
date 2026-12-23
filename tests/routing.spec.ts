@@ -118,12 +118,29 @@ describe('a model cannot choose the class', () => {
     expect(taskOf(outcome.kind === 'accept' ? outcome.direction : undefined)).toBe('coding')
   })
 
-  it('gives every accepted class the same route the host derived, whatever else the accept carries', () => {
+  it('resolves only the class the direction implies, and leaves a reserved class on the role model', () => {
     const configured = settings({ enabled: true, tasks: { coding: fast, research: strong, review: strong } })
     // Only the direction differs here, and only the direction decides the class.
     const coding = ticketRoute(configured, { implementation_requested: true })
     const other = ticketRoute(configured, { implementation_requested: false })
-    expect(coding.route).toEqual(fast)
-    expect(other.route).toBeNull()
+    expect(coding).toEqual({ task: 'coding', route: fast })
+    // `other` is reserved: routing may configure it, but the Policy never accepts work that would reach it.
+    expect(other).toEqual({ task: 'other', route: null })
+    expect(routeForTask(configured, 'other')).toBeNull()
+  })
+
+  it('never creates a Ticket for a direction that does not ask for implementation, so other cannot be reached', () => {
+    const base = SettingsSchema.parse({})
+    const rules = base.policy.rules.filter(rule => rule.enabled).map((rule, index) =>
+      ({ rule_id: rule.id, reason: 'The request asks for the change', matched: index === 0 }))
+    const assessment = {
+      decision: 'accept' as const, rule_assessments: rules, title: 'Answer a question', scope: 'Answer it', reason: 'Asked',
+      intent_evidence: 'Answer me', acknowledgement: 'On it',
+      direction: { implementation_requested: false, target_basis: 'specified' as const, requires_design_decision: false, evidence: 'Asked for an answer' },
+    }
+    // A complete-looking accept is still no accept without implementation intent, so no Ticket and no task class of its own.
+    expect(assessmentOutcome(assessment, base, 'explicit')).toMatchObject({ kind: 'ignore', reason: { code: 'directionUnsettled' } })
+    // An explicit routing decision sets the direction itself, so it always lands on coding.
+    expect(taskOf({ implementation_requested: true })).toBe('coding')
   })
 })

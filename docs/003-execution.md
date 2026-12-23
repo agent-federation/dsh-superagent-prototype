@@ -30,11 +30,11 @@ The main Session uses `dsh-superagent-router`: no shell, filesystem, job, agent-
 
 ### Task routing
 
-A Ticket carries a task class, derived by the host when it accepts the request and never by a model: `coding` when the settled direction established that implementation was requested, which every request a person made explicitly does, and `other` for everything else. `research` and `review` are reserved rows with no host selector yet. Routing changes which model runs the work and grants nothing, so it leaves the Policy version and every Mandate untouched.
+A Ticket carries a task class, derived by the host when it accepts the request and never by a model: `coding` when the settled direction established that implementation was requested, and `other` otherwise. The Policy accepts a Ticket only for implementation work — an assessment accepts only when the direction established it, and an explicit routing decision sets it — so in practice every accepted Ticket is `coding`, and `other`, `research` and `review` are reserved rows that no host selector fills yet. Routing changes which model runs the work and grants nothing, so it leaves the Policy version and every Mandate untouched.
 
 With `executor.routing.enabled` on, the route of the Ticket's class is resolved once, at acceptance, and stored on the Ticket beside its worktree name and directory; the Ticket's Executor Session is created from it. A class without a route, and every Ticket while routing is off, uses `executor.model`. The stored route is what the Session was created with, so a later settings change never re-routes a Ticket: a retry, a resumed Ticket and a restart all reuse the route or the Session it created.
 
-A route is resolved through the live provider when settings are saved, so an unavailable model is refused there rather than at launch. If a stored route nevertheless fails when the Session is created, the launch fails and the Ticket reports `failed`; the host does not fall back to `executor.model`, because a quiet substitution would run the work on a model the operator did not choose.
+Every configured route, and the worker model, is resolved through the live provider on every save of the executor settings, whether or not that save changed it, so a route the provider has since dropped is refused there rather than at launch; the refusal names the setting, such as `executor.routing.tasks.coding`. If a stored route nevertheless fails when the Session is created, the launch fails and the Ticket reports `failed`; the host does not fall back to `executor.model`, because a quiet substitution would run the work on a model the operator did not choose.
 
 ### What bounds a Worker's in-process tools
 

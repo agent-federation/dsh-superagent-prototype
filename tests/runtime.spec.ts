@@ -291,7 +291,7 @@ it('relays an explicit member mention as a candidate and creates the ticket, ack
   expect(await route({ kind: 'accept', trigger_id: trigger.id, title: 'again', worktree_name: worktreeName, acknowledgement: 'x' })).toMatchObject({ ticket: { ticket_id: ticket.id } })
 })
 
-it('creates a new worker Session from its Ticket\'s task class, and keeps an existing Session\'s model', async () => {
+it('stores the route a Ticket is accepted with, and never re-routes a Ticket that already stored one', async () => {
   // Routing off, the default: the Ticket records its class and no route, so its worker keeps executor.model.
   const off = runtime.store.settings().executor
   const { ticket } = await acceptedTicket(feishu('r1', '@bot 修一下回归'))

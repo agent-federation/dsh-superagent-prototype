@@ -72,10 +72,10 @@ export const RoleModelSchema = z.object({ provider: z.string().trim().min(1), mo
 export type RoleModel = z.infer<typeof RoleModelSchema>
 
 /**
- * The route each task class gets when task routing is enabled. `coding` is the class the host derives from
- * `direction.implementation_requested`; `research` and `review` are reserved rows that no host selector fills yet, so they stay
- * null and are validated and saved like any other row until a later host-derived selector is designed. A null row, or any row
- * while `enabled` is false, leaves the class on `executor.model`.
+ * The route each task class gets when task routing is enabled. `coding` is the only class the host derives today, from
+ * `direction.implementation_requested`; `other`, `research` and `review` are reserved rows that no host selector fills yet, so
+ * they stay null and are validated and saved like any other row until a later host-derived selector is designed. A null row, or
+ * any row while `enabled` is false, leaves the class on `executor.model`.
  */
 export const TaskRoutesSchema = z.object({
   coding: RoleModelSchema.nullable().default(null),
