@@ -113,7 +113,7 @@ describe('Worker capability checks', () => {
 
   it('allows the Worker\'s own Ticket-scoped tools', () => {
     for (const tool of ['orchestrator_ack', 'orchestrator_report', 'orchestrator_thread_unrelated',
-      'orchestrator_thread_follow', 'orchestrator_trigger_handback'])
+      'orchestrator_thread_follow', 'orchestrator_trigger_handback', 'orchestrator_review_resolve'])
       expect(capabilityRefusal(tool, {}, check())).toBeUndefined()
   })
 

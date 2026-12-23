@@ -379,6 +379,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
 | `src/app/tools/main.ts` | The main Session's tools |
 | `src/app/tools/executor.ts` | An Executor Session's tools |
+| `src/app/tools/review-threads.ts` | Host-side resolution of one automated review thread by its root review-comment id, with human-thread refusal and idempotence |
 | `src/app/http.ts` | The `/orchestrator/api` routes: same-origin and loopback checks, then the principal gate (service or named operator, classified from the credential) and the scope each route declares (`accessTable`, also exported as `managementRouteAccess` for the per-route tests) before dispatch, one generic 401 for every refused credential, one attributable audit record per mutation with the concrete target and its before/after digests, the operator credential lifecycle routes (issue, list, rotate and revoke by credential id, never by secret), request limits, one status per kind of failure, the streamed JSON Lines decision log export, the per-rule aggregate export with capability-denial counters, the Peer-authenticated `/orchestrator/capability` bootstrap route, and optional host-mounted diagnostics binding plus `managementRouteKeys` for route-table tests |
 | `src/app/diagnostics/types.ts` | Closed S1 diagnostics schema: five query IDs, closed finding/truncation codes, fixed budgets/mode fields, result contract and closed parameter/health-code lists |
 | `src/app/diagnostics/params.ts` | Strict parameter schemas for the five closed diagnostics queries; rejects unknown, malformed, oversized and out-of-window parameters |
@@ -533,6 +534,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
+| `tests/review-threads.spec.ts` | Automated review-thread resolution: root-comment lookup, human-thread refusal, idempotence and mutation confirmation |
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
 | `tests/preflight.spec.ts` | Engine range comparison, the startup rejection outside the declared DSH and Node ranges, DSH version lookup, and the prototype commit |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh`, including `state-dir`/`profile-port` resolution and reading/sending the management token with retries while it is missing |
@@ -631,7 +633,7 @@ Existing main Sessions on `standard` also need explicit timeouts for foreground 
 
 ### Executor tools
 
-Each Executor has six application tools:
+Each Executor has seven application tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -641,6 +643,7 @@ Each Executor has six application tools:
 | `orchestrator_thread_unrelated` | Drop an unrelated attached Thread, hand back its owned follow-ups and tell the main Session why |
 | `orchestrator_thread_follow` | Subscribe to a related Thread for context and tell the main Session |
 | `orchestrator_trigger_handback` | Hand back a message once, with a reason carried by its candidate |
+| `orchestrator_review_resolve` | Resolve one automated review thread on the ticket's PR after a verified fix or factual decline; human findings stay open |
 
 A hand-back returns `queued: false` if another Ticket still owns the message, or this Ticket never owned it. For example, a bot message went to Eval independently.
 
