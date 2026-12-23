@@ -647,10 +647,13 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
   })
 
   it('refuses wrong, expired, foreign and tampered capabilities before any operation', async () => {
-    const h = await harness({ expireInMs: -1000 })
+    const h = await harness()
     try {
-      const expired = await h.request({ op: 'gh', argv: ['pr', 'view', '1'], scope: { repository: 'owner/name' } })
-      expect(expired).toMatchObject({ ok: false, error: { code: 'capability_expired' } })
+      // A credential that has already expired is refused before the helper starts any operation.
+      const expired = h.broker.issueCapability({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1, containerId: h.containerId,
+        expiresAt: Date.now() - 1000, grant: { grantId: h.grant.grantId, grantGeneration: h.grant.grantGeneration } })
+      expect(await h.request({ capability: expired, op: 'gh', argv: ['pr', 'view', '1'], scope: { repository: 'owner/name' } }))
+        .toMatchObject({ ok: false, error: { code: 'capability_expired' } })
       expect(h.calls.gh).toHaveLength(0)
     } finally { await h.broker.stop() }
     const h2 = await harness()
@@ -659,10 +662,12 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
         containerId: CONTAINER, nonce: 'n', expiresAt: Date.now() + 60_000, grant: { grantId: h2.grant.grantId, grantGeneration: 1 } }, SECRET)
       const mismatched = await h2.request({ capability: foreign, op: 'gh', argv: ['pr', 'view', '1'], scope: { repository: 'owner/name' } })
       expect(mismatched).toMatchObject({ ok: false, error: { code: 'capability_mismatch' } })
+      // The one credential the container was delivered still works, and a tampered one never does.
+      expect(await h2.request({ op: 'gh', argv: ['pr', 'view', '1'], scope: { repository: 'owner/name' } })).toMatchObject({ ok: true })
       const tampered = `${foreign.split('.')[0]}.${'A'.repeat(43)}`
       const bad = await h2.request({ capability: tampered, op: 'gh', argv: ['pr', 'view', '1'], scope: { repository: 'owner/name' } })
       expect(bad).toMatchObject({ ok: false })
-      expect(h2.calls.gh).toHaveLength(0)
+      expect(h2.calls.gh).toHaveLength(1)
     } finally { await h2.broker.stop() }
   })
 
