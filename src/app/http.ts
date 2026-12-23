@@ -11,7 +11,8 @@ import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type JsonLines, type RouteParams } from './api.ts'
 import { CredentialError, READ_SCOPES, bearerToken, validCredential, type CredentialStatus, type ManagementPrincipals,
   type ManagementScope, type ManagementToken, type MutationScope, type Principal } from './token.ts'
-import type { AuditActor, IssueRequest, ManagementAudit, OperatorLifecycle } from './audit.ts'
+import { PartialEffect, UndurableAuditError, type AuditActor, type IssueRequest, type ManagementAudit, type OperatorLifecycle }
+  from './audit.ts'
 import { attributed, mutationSnapshot, type Attribution, type AttributionHost, type MutationTarget } from './attribution.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
@@ -124,6 +125,9 @@ export function sameOrigin(req: Pick<IncomingMessage, 'headers'>, port: number):
 }
 /** Maps errors to HTTP status codes and structured payloads that the panel localizes in the interface language. */
 function failure(error: unknown): [number, Record<string, unknown>] {
+  // A mutation that committed and then failed to deliver its follow-up answers 200 with the change and the delivery error: the
+  // state changed, and a caller that retried would undo nothing while reporting a failure that did not happen.
+  if (error instanceof PartialEffect) return [200, { ...error.outcome as Record<string, unknown>, deliveryError: error.message, applied: true }]
   if (error instanceof z.ZodError) {
     const issues = error.issues.map(issue => ({ path: issue.path.join('.'), message: issue.message }))
     return [400, { error: `Invalid settings: ${issues.map(issue => issue.path).join(', ')}`, issues }]
@@ -136,6 +140,9 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   if (error instanceof CredentialError) {
     return [error.kind === 'conflict' ? 409 : error.kind === 'forbidden' ? 403 : 400, { error: error.message }]
   }
+  // A lifecycle change that cannot be recorded durably was refused rather than applied: the instance cannot honour the
+  // attributable-audit contract, so the caller is told that, and the change did not happen.
+  if (error instanceof UndurableAuditError) return [500, { error: error.message }]
   return [500, { error: error instanceof Error ? error.message : String(error) }]
 }
 
@@ -271,15 +278,22 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 /**
- * Record one management mutation — applied or refused — naming the operator and the credential it presented, the scope it
- * needed, the concrete target and the digests of that target's state before and after. A mutation refused for want of
- * authority records the target its path names without digests: nothing was read, and the attempt is still attributable.
+ * Record one management mutation — applied, applied with a failed follow-up step, or refused — naming the operator and the
+ * credential it presented, the scope it needed, the concrete target and the digests of that target's state before and after. A
+ * mutation refused for want of authority records the target its path names without digests: nothing was read, and the
+ * attempt is still attributable.
  */
 function mutationRecord(runtime: HttpHost, actor: AuditActor, access: Access, target: MutationTarget, digests: Pick<Attribution, 'previousDigest' | 'newDigest'> | undefined,
-  result: 'applied' | 'refused', error?: string): void {
+  result: 'applied' | 'appliedWithErrors' | 'refused', error?: string): void {
   runtime.audit?.record(actor, { action: 'mutation', actor: actor.operatorId, scope: access.scope ?? 'inspection:read', target,
-      ...digests ?? {}, result, ...error !== undefined ? { error: error.slice(0, 200) } : {} })
+    ...digests ?? {}, result, ...error !== undefined ? { error: error.slice(0, 200) } : {} })
 }
+/**
+ * The routes whose lifecycle owns their audit records: issue, rotate and revoke already record an intent, an outcome and, on
+ * failure, a refusal with the credential's own digests. The generic mutation recorder skips them on success so one lifecycle
+ * action never produces a second, less informative record; a refusal that happened before the lifecycle ran is still recorded.
+ */
+const LIFE_CYCLED = new Set(['POST operator/credentials', 'POST operator/credentials/:id/rotate', 'POST operator/credentials/:id/revoke'])
 /** Who an attributable record names: the admitted operator (or the instance, or code), the credential and its scopes. */
 function actorOf(principal: Principal): AuditActor {
   return { operatorId: principal.operatorId ?? 'service', credentialId: principal.credentialId ?? 'service', scopes: principal.scopes }
@@ -371,8 +385,14 @@ function routes(runtime: HttpHost, panelOrigin: () => string): Routes {
       return detail
     },
     'POST threads/:key/unsubscribe': async ({ params }) => {
+      // The unsubscribe commits first; a failed delivery of the context update after it leaves the mutation applied, and the
+      // audit records it as applied with that error rather than as a mutation that never happened.
       const removed = runtime.engine.unsubscribe(params.key)
-      return { removed, thread: params.key, context_delivery: await runtime.sessions.delivery(`subscription:${params.key}`) }
+      try {
+        return { removed, thread: params.key, context_delivery: await runtime.sessions.delivery(`subscription:${params.key}`) }
+      } catch (error) {
+        throw new PartialEffect({ removed, thread: params.key }, error)
+      }
     },
     'POST triggers/:id/requeue': ({ params }) => {
       const queued = runtime.engine.reevaluate(params.id)
@@ -544,7 +564,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         const result = await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes),
           principal, actor })
         // A mutation that changed state leaves an attributable record naming the object, the operator and the credential.
-        if (mutation) {
+        if (mutation && !LIFE_CYCLED.has(route.key)) {
           const after = snapshot(runtime, route.key, route.params)
           mutationRecord(runtime, actor, declared, after.target, before === undefined ? undefined : attributed(before, after), 'applied')
         }
@@ -566,10 +586,13 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         json(res, 200, result)
       } catch (error) {
         if (streaming) { if (!res.destroyed && !res.writableEnded) res.end(); return }
-        // A mutation that did not happen is recorded too, so an attempt is attributable as well as its effect.
-        if (mutation) {
+        // A mutation that did not happen is recorded too, so an attempt is attributable as well as its effect; a lifecycle
+        // route refuses through its own records, and one whose state changed but whose follow-up delivery failed is applied.
+        if (mutation && !LIFE_CYCLED.has(route.key)) {
           const after = snapshot(runtime, route.key, route.params)
-          mutationRecord(runtime, actor, declared, after.target, before === undefined ? undefined : attributed(before, after), 'refused', errorMessage(error))
+          const digests = before === undefined ? undefined : attributed(before, after)
+          const partial = error instanceof PartialEffect
+          mutationRecord(runtime, actor, declared, after.target, digests, partial ? 'appliedWithErrors' : 'refused', errorMessage(error))
         }
         json(res, ...failure(error))
       }

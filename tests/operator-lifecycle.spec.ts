@@ -132,12 +132,14 @@ it('records one attributable audit record per lifecycle change, naming the calle
   const { principals, audit, lifecycle } = setup()
   // A different operator rotates another operator's credential: the record names the caller, the target and both digests.
   const issued = issue(lifecycle, 'c1', [...READ_SCOPES], undefined, 'owner-b')
-  // The change is recorded before it happens and completed after it: two records, the first one naming the intent, and the
-  // second the credential's digest, which exists only once the secret does.
+  // The change is recorded before it happens and its outcome after it: two records, the first an intent that claims nothing,
+  // the second the applied change with the credential's digest, which exists only once the secret does.
   expect(audit.list().map(record => record.seq)).toEqual([2, 1])
   expect(issued.audit).toMatchObject({ seq: 2, action: 'credential.issue', actor: 'zaebee', scope: 'credentials:write',
     target: { kind: 'credential', id: 'c1' }, result: 'applied', via: { credentialId: 'issuer-1' } })
-  expect(audit.list()[1]).toMatchObject({ action: 'credential.issue', result: 'applied', target: { kind: 'credential', id: 'c1' } })
+  // The earlier record is the intent: it claims no outcome, so a change that never happened cannot read as an applied one.
+  expect(audit.list()[1]).toMatchObject({ action: 'credential.issue', result: 'intent', target: { kind: 'credential', id: 'c1' } })
+  expect(audit.list()[1]).not.toHaveProperty('newDigest')
   expect(issued.audit.newDigest).toMatch(/^[0-9a-f]{64}$/)
   // The record names no secret: neither the whole credential nor its 43-character secret appears in it.
   expect(JSON.stringify(issued.audit)).not.toContain(issued.credential)
@@ -159,8 +161,8 @@ it('records one attributable audit record per lifecycle change, naming the calle
   const refusal = audit.list({ limit: 1 })[0]!
   expect(refusal).toMatchObject({ action: 'credential.revoke.refused', actor: 'zaebee', result: 'refused', target: { id: 'c2' } })
   expect(refusal.error).toBe('Credential c2 is not active')
-  // Every change appends its intent and its completion, and the refusal appends once: the trail numbers all nine.
-  expect(audit.list().map(record => record.seq)).toEqual([9, 8, 7, 6, 5, 4, 3, 2, 1])
+  // Every change appends its intent and its applied outcome, and the refusal appends once: the trail numbers all eight.
+  expect(audit.list().map(record => record.seq)).toEqual([8, 7, 6, 5, 4, 3, 2, 1])
 })
 it('appends one JSON Lines record per action in the state directory, private and without secrets', () => {
   const directory = temporary()
@@ -171,7 +173,8 @@ it('appends one JSON Lines record per action in the state directory, private and
   const lines = readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
   // Each change is two lines: the intent recorded before it, and the completion recorded after it.
   expect(lines.map(line => line.action)).toEqual(['credential.issue', 'credential.issue', 'credential.revoke', 'credential.revoke'])
-  expect(lines.map(line => line.result)).toEqual(['applied', 'applied', 'applied', 'applied'])
+  // Each line is either an intent or an applied outcome: the trail never presents an intent as a completed change.
+  expect(lines.map(line => line.result)).toEqual(['intent', 'applied', 'intent', 'applied'])
   expect(lines[0]).toMatchObject({ seq: 1, actor: 'zaebee', target: { kind: 'credential', id: 'c1' } })
   expect((statSync(path).mode & 0o777).toString(8)).toBe('600')
   // The trail names the caller by credential id and digest, and contains neither its secret nor the new credential's.
@@ -214,8 +217,9 @@ it('refuses a credential change it cannot record durably, and issues or revokes 
   expect(() => lifecycle.issue(administrator, { target: 'operator-a', credentialId: 'c1', scopes: [...READ_SCOPES] }))
     .toThrow(AUDIT_UNAVAILABLE)
   expect(principals.list()).toEqual([])
-  // The record naming the intent is kept in memory, and the refusal follows it: both report the unwritable trail.
-  expect(audit.list().map(record => record.result)).toEqual(['refused', 'applied'])
+  // The intent could not be synchronized, so it is marked in memory as not durably recorded, and the refusal follows it.
+  expect(audit.list().map(record => record.result)).toEqual(['refused', 'intent'])
+  expect(audit.list()[1]!.error).toBe(UNDURABLE)
   // A revocation is the same: the credential is not withdrawn when its record cannot be appended.
   const open = setup()
   const issued = open.lifecycle.issue(administrator, { target: 'operator-a', credentialId: 'c1', scopes: [...READ_SCOPES] })
@@ -228,4 +232,44 @@ it('refuses a credential change it cannot record durably, and issues or revokes 
   expect(() => failingLifecycle.revoke(administrator, 'c1')).toThrow(UndurableAuditError)
   expect(failing.list()[0]).toMatchObject({ action: 'credential.revoke.refused', result: 'refused', error: UNDURABLE })
   expect(open.principals.operator(issued.credential)).toBeDefined()
+})
+
+/**
+ * The durability contract is the append and the synchronization, not the write alone: a trail whose fsync fails must leave the
+ * lifecycle change refused, so a record the kernel accepted but the device never received is never trusted.
+ */
+it('refuses the change when the trail cannot be synchronized, and keeps the record marked as not durable', () => {
+  const directory = temporary()
+  const { principals, audit, lifecycle } = setup(directory)
+  const administrator = { operatorId: 'zaebee', credentialId: 'issuer-1', scopes: READ_SCOPES }
+  // The trail's first record synchronizes; a sync failure afterwards must not be mistaken for a durable append.
+  expect(lifecycle.issue(administrator, { target: 'a', credentialId: 'c1', scopes: [...READ_SCOPES] }).status.state).toBe('active')
+  // A trail whose synchronization fails: the record is in the file, but the device never confirmed it.
+  const failing = new ManagementAudit(directory, id => principals.digestOf(id), () => Date.now(), () => { throw new Error('EIO: device error') })
+  const blocked = new OperatorLifecycle(principals, failing, principals.digests)
+  expect(() => blocked.revoke(administrator, 'c1')).toThrow(AUDIT_UNAVAILABLE)
+  expect(failing.problem).toMatch(/EIO/)
+  // The credential still works, and the intent that could not be synchronized says so in the trail.
+  expect(principals.status('c1')?.state).toBe('active')
+  // The intent the failed synchronization could not confirm is marked in memory, and no applied record follows it.
+  expect(failing.list().map(record => record.result)).toEqual(['refused', 'intent'])
+  expect(failing.list()[1]).toMatchObject({ error: UNDURABLE })
+})
+
+/**
+ * An intent is not an outcome: a duplicate issuance or a revocation of a missing credential records a refusal and no applied
+ * record, so the trail never claims a change that did not happen.
+ */
+it('records a refusal, and never an applied outcome, for a lifecycle change that cannot happen', () => {
+  const { audit, lifecycle } = setup()
+  const administrator = { operatorId: 'zaebee', credentialId: 'issuer-1', scopes: READ_SCOPES }
+  lifecycle.issue(administrator, { target: 'a', credentialId: 'c1', scopes: [...READ_SCOPES] })
+  expect(() => lifecycle.issue(administrator, { target: 'a', credentialId: 'c1', scopes: [...READ_SCOPES] })).toThrow(/already exists/)
+  expect(() => lifecycle.revoke(administrator, 'missing')).toThrow(/not active/)
+  expect(() => lifecycle.rotate(administrator, 'missing', { target: 'a', credentialId: 'c2', scopes: [...READ_SCOPES] })).toThrow(/not active/)
+  const records = audit.list()
+  // One issuance (intent, applied) and three refusals: no intent and no applied record for a change that did not happen.
+  expect(records.map(record => record.result)).toEqual(['refused', 'refused', 'refused', 'applied', 'intent'])
+  expect(records.filter(record => record.result === 'intent')).toHaveLength(1)
+  expect(records[0]).toMatchObject({ action: 'credential.rotate.refused', target: { kind: 'credential', id: 'missing' } })
 })

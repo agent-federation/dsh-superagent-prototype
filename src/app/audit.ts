@@ -5,10 +5,20 @@
  * code-level record written by the same process it describes, and it does not make the action it names atomic with it: it is
  * not the host-owned append-only store of K-13.
  */
-import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync, writeSync } from 'node:fs'
+import { closeSync, constants, existsSync, fchmodSync, fdatasyncSync, fsyncSync, lstatSync, mkdirSync, openSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { CredentialError, DEFAULT_OPERATOR_TTL_MS, MAX_OPERATOR_TTL_MS, type CredentialDigests, type CredentialRotation, type CredentialStatus,
   type ManagementPrincipals, type ManagementScope } from './token.ts'
+
+/**
+ * A mutation whose state change committed but whose post-commit step (delivering a notice or a context update) failed. It is
+ * applied, not refused: the record says so and carries the error, so the trail never claims a change did not happen when it did.
+ */
+export class PartialEffect extends Error {
+  constructor(readonly outcome: unknown, readonly cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause))
+  }
+}
 
 /** Path of the append-only JSON Lines audit trail, relative to the state directory, so the record survives the instance. */
 export const MANAGEMENT_AUDIT_FILE = 'management-audit.jsonl'
@@ -16,6 +26,17 @@ export const MANAGEMENT_AUDIT_FILE = 'management-audit.jsonl'
 export const AUDIT_MEMORY_LIMIT = 1000
 const LINE_LIMIT = 64 * 1024
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
+/**
+ * Hand the trail to stable storage and return only once the device accepted it: `fdatasync` for the file's data, and `fsync`
+ * of the directory for a trail this instance created, so an entry that existed only in the page cache survives a crash too.
+ */
+function filesync(fd: number, directory: string, created = false): void {
+  fdatasyncSync(fd)
+  if (!created) return
+  const dir = openSync(directory, constants.O_RDONLY)
+  try { fsyncSync(dir) } finally { closeSync(dir) }
+}
+
 /** The plain-words reason a lifecycle change is refused when its audit record could not be durably appended. */
 export const AUDIT_UNAVAILABLE = 'The management audit cannot record this change, so it was refused'
 /** The marker `AuditRecord.error` carries when an action could not be recorded durably, so a caller can tell it apart. */
@@ -48,10 +69,10 @@ export interface AuditRecord {
   readonly scope: ManagementScope | 'credentials:write'
   /** The kind of thing acted on (`credential`, `route`) and its name. */
   readonly target: { readonly kind: string; readonly id: string }
-  /** The target's digest before and after the action; the previous one is absent for an issue, the new one when nothing changed. */
+  /** The target's digest before and after the action; an issue has no earlier one, an intent and a revocation no later one. */
   readonly previousDigest?: string
   readonly newDigest?: string
-  readonly result: 'applied' | 'refused'
+  readonly result: 'intent' | 'applied' | 'refused' | 'appliedWithErrors'
   /** Why a refused action was refused, or what a rotation did: a bounded summary that names no credential. */
   readonly error?: string
 }
@@ -77,32 +98,46 @@ export class ManagementAudit {
   private readonly records: AuditRecord[] = []
   private sequence = 0
   private fd: number | undefined
+  /** Whether the open trail was created by this instance, so its directory entry is synchronized on its first durable append. */
+  private created = false
   private unwritable?: string
 
-  /** @param stateDir the instance state directory the JSON Lines trail is appended to, or `undefined` for memory only. */
+  /**
+   * @param stateDir the instance state directory the JSON Lines trail is appended to, or `undefined` for memory only
+   * @param synchronize the call that hands the trail to storage; a test supplies one that fails, to hold the boundary
+   */
   constructor(private readonly stateDir: string | undefined, private readonly credentialDigest: (credentialId: string) => string,
-    private readonly now: () => number = () => Date.now()) {}
+    private readonly now: () => number = () => Date.now(), private readonly synchronize: (fd: number, directory: string, created: boolean) => void = filesync) {}
 
   /** Record one action by `actor`, through the credential it presented, numbering it and appending it to the trail. */
   record(actor: AuditActor, entry: AuditEntry): AuditRecord {
+    const record = this.numbered(actor, entry)
+    this.append(record, false)
+    return record
+  }
+
+  /** Number and keep one record in memory; its append is the caller's step, so a durable one can synchronize it. */
+  private numbered(actor: AuditActor, entry: AuditEntry): AuditRecord {
     // Only a person gets its name digest: the instance and a deployment acting in code are not people to trace.
     const actorDigest = entry.actor === 'deployment' || entry.actor === 'service' ? {} : { actorDigest: this.credentialDigest(entry.actor) }
     const record: AuditRecord = { seq: ++this.sequence, at: new Date(this.now()).toISOString(), ...entry, ...actorDigest,
       via: { credentialId: actor.credentialId, credential: this.credentialDigest(actor.credentialId) } }
     this.records.push(record)
     if (this.records.length > AUDIT_MEMORY_LIMIT) this.records.shift()
-    this.append(record)
     return record
   }
 
   /**
-   * Record a security-sensitive change, or fail: the record is kept in memory and returns only once it is durably appended to
-   * the trail. A change that could not be recorded is refused before it happens, so a credential never comes into existence,
-   * or stops existing, without a durable record of who did it (the policy `docs/010-management-api.md` states).
-   * @throws Error when the trail could not be written; the action the caller was about to take must not be taken.
+   * Record a security-sensitive change, or fail: the record is kept in memory, appended, and synchronized to storage, and
+   * returns only once all three succeeded. A change that could not be recorded durably is refused before it happens, so a
+   * credential never comes into existence, or stops existing, without a record that outlives a crash.
+   * @throws UndurableAuditError when the trail could not be written or synchronized; the caller must not act on it.
    */
   recordDurably(actor: AuditActor, entry: AuditEntry): AuditRecord {
-    const record = this.record(actor, entry)
+    // Unlike `record`, the append here synchronizes the trail: the record returns only from stable storage, and a failed
+    // write or sync throws instead of leaving the caller to act on a record that is only in the page cache.
+    const record = this.numbered(actor, entry)
+    this.append(record, true)
     if (this.stateDir === undefined || this.unwritable === undefined) return record
     // The in-memory record says so plainly, so a reader of `GET audit` never mistakes it for a durable one.
     this.records.splice(this.records.findIndex(item => item.seq === record.seq), 1, { ...record, error: UNDURABLE })
@@ -128,20 +163,33 @@ export class ManagementAudit {
     this.fd = undefined
   }
 
-  /** Append one line, opening and checking the file lazily; a trail that cannot be written is reported and never blocks the action. */
-  private append(record: AuditRecord): void {
+  /**
+   * Append one line, opening and checking the file lazily. A routine appends the line and reports a failure without failing
+   * the action; a durable append then synchronizes the file to storage, so the record has left the page cache.
+   */
+  private append(record: AuditRecord, durable: boolean): void {
     if (this.stateDir === undefined) return
-    const directory = this.stateDir
     const line = `${JSON.stringify(record)}\n`
     // A record over the line limit drops its reason rather than its identity, actor, target and result.
     const written = Buffer.byteLength(line) > LINE_LIMIT ? `${JSON.stringify({ ...record, error: 'truncated' })}\n` : line
     try {
-      const fd = this.fd ?? this.open(directory)
+      const fd = this.fd ?? this.open(this.stateDir)
       writeSync(fd, written)
+      // Every byte of the line is in the file, but possibly only in the page cache: a durable append waits for the device.
+      if (durable) this.sync(fd)
       this.unwritable = undefined
     } catch (error) {
       this.unwritable = `Cannot append the management audit trail: ${reason(error)}`
     }
+  }
+
+  /**
+   * Hand the trail to stable storage through the injected `synchronize`, which returns only once the device accepted the
+   * append; the directory entry of a trail this instance created is included on that first synchronization.
+   */
+  private sync(fd: number): void {
+    this.synchronize(fd, this.stateDir!, this.created)
+    this.created = false
   }
 
   /**
@@ -151,7 +199,10 @@ export class ManagementAudit {
   private open(directory: string): number {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
     if ((lstatSync(directory).mode & 0o077) !== 0) throw new Error('the state directory is not private')
-    const fd = openSync(join(directory, MANAGEMENT_AUDIT_FILE), constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)
+    const path = join(directory, MANAGEMENT_AUDIT_FILE)
+    // A file that does not exist yet is created here; its directory entry is synchronized on the first durable append.
+    this.created = !existsSync(path)
+    const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)
     try {
       fchmodSync(fd, 0o600)
     } catch (error) {
@@ -181,26 +232,38 @@ export class OperatorLifecycle {
   constructor(private readonly principals: ManagementPrincipals, private readonly audit: ManagementAudit,
     private readonly digests: CredentialDigests, private readonly now: () => number = () => Date.now()) {}
 
-  /** Issue a credential for `request.target` within `actor`'s own scopes; a refused request is audited and rethrown. */
+  /**
+   * Issue a credential for `request.target` within `actor`'s own scopes; a refused request is audited and rethrown. The trail
+   * says what was intended before the credential exists and what became of it after, so an intent is never read as a change.
+   */
   issue(actor: AuditActor, request: IssueRequest): { credential: string; status: CredentialStatus; audit: AuditRecord } {
     const at = this.now()
     const expiresAt = request.expiresAt ?? at + DEFAULT_OPERATOR_TTL_MS
+    let intent: AuditRecord
     try {
       this.delegation(actor, request)
       this.future(expiresAt, at)
-      // The record is appended before the credential exists: one that cannot be recorded is never issued.
-      this.audit.recordDurably(actor, { action: 'credential.issue', actor: actor.operatorId, scope: 'credentials:write',
-        target: { kind: 'credential', id: request.credentialId }, result: 'applied' })
+      if (this.principals.status(request.credentialId) !== undefined) {
+        throw new CredentialError('conflict', `Credential ${request.credentialId} already exists`)
+      }
+      // The intent is on storage before the credential exists: one whose intent cannot be recorded is never issued.
+      intent = this.audit.recordDurably(actor, { action: 'credential.issue', actor: actor.operatorId, scope: 'credentials:write',
+        target: { kind: 'credential', id: request.credentialId }, result: 'intent' })
+    } catch (error) {
+      this.refused(actor, 'credential.issue.refused', 'credential', request.credentialId, error)
+      throw error
+    }
+    try {
       const issued = this.principals.issue({ actor: actor.operatorId, operatorId: request.target,
         credentialId: request.credentialId, scopes: request.scopes }, expiresAt)
-      // The secret's digest needs the secret, so it is the one field an issuance completes after the durable append.
+      // The applied record completes the intent with the digest of the secret the principal minted.
       const audit = this.audit.record(actor, { action: 'credential.issue', actor: actor.operatorId, scope: 'credentials:write',
         target: { kind: 'credential', id: request.credentialId }, newDigest: this.digests.digest(issued.credential),
-        result: 'applied', error: 'issued' })
+        result: 'applied', error: `issued after intent ${intent.seq}` })
       return { ...issued, audit }
     } catch (error) {
-      // A refusal that cannot be recorded still refuses the request; it is reported as the durable-audit failure it is.
-      this.refused(actor, 'credential.issue.refused', 'credential', request.credentialId, error)
+      this.audit.record(actor, { action: 'credential.issue', actor: actor.operatorId, scope: 'credentials:write',
+        target: { kind: 'credential', id: request.credentialId }, result: 'refused', error: `intent ${intent.seq} did not apply: ${reason(error)}` })
       throw error
     }
   }
@@ -213,25 +276,36 @@ export class OperatorLifecycle {
     const at = this.now()
     const expiresAt = request.expiresAt ?? at + DEFAULT_OPERATOR_TTL_MS
     const previousDigest = this.principals.digestOf(previousId)
+    let intent: AuditRecord
     try {
       this.delegation(actor, request)
       this.future(expiresAt, at)
       if (this.principals.status(previousId) === undefined) throw new CredentialError('invalid', `Credential ${previousId} is not active`)
-      // The record of the rotation is appended before the secret changes; the digests are completed once the new secret exists.
-      this.audit.recordDurably(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
-        target: { kind: 'credential', id: previousId }, previousDigest, result: 'applied' })
+      if (this.principals.status(request.credentialId) !== undefined) {
+        throw new CredentialError('conflict', `Credential ${request.credentialId} already exists`)
+      }
+      // The intent names the credential being replaced and is on storage before the secret changes.
+      intent = this.audit.recordDurably(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
+        target: { kind: 'credential', id: previousId }, previousDigest, result: 'intent' })
+    } catch (error) {
+      this.refused(actor, 'credential.rotate.refused', 'credential', previousId, error)
+      throw error
+    }
+    try {
       const rotated = this.principals.rotate(previousId, { actor: actor.operatorId, operatorId: request.target,
         credentialId: request.credentialId, scopes: request.scopes }, expiresAt)
       const retiredId = rotated.previousCredentialId
       const newDigest = this.digests.digest(rotated.credential)
-      // Two records: the retired credential ending, and the replacement starting under the id it supersedes.
+      // Two applied records complete the intent: the retired credential ending, and the replacement it was superseded by.
       const retired = this.audit.record(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
-        target: { kind: 'credential', id: retiredId }, previousDigest, newDigest, result: 'applied', error: `superseded by ${request.credentialId}` })
+        target: { kind: 'credential', id: retiredId }, previousDigest, newDigest, result: 'applied',
+        error: `superseded by ${request.credentialId} after intent ${intent.seq}` })
       const issued = this.audit.record(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
         target: { kind: 'credential', id: request.credentialId }, previousDigest, newDigest, result: 'applied', error: `supersedes ${retiredId}` })
       return { ...rotated, audit: [retired, issued] }
     } catch (error) {
-      this.refused(actor, 'credential.rotate.refused', 'credential', request.credentialId, error)
+      this.audit.record(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
+        target: { kind: 'credential', id: previousId }, previousDigest, result: 'refused', error: `intent ${intent.seq} did not apply: ${reason(error)}` })
       throw error
     }
   }
@@ -242,22 +316,34 @@ export class OperatorLifecycle {
    */
   revoke(actor: AuditActor, credentialId: string): { status: CredentialStatus; audit: AuditRecord } {
     const previousDigest = this.principals.digestOf(credentialId)
+    let intent: AuditRecord
     try {
-      // Revocation is recorded after the credential stops working, and fails the request if the record cannot be appended: a
-      // revocation that leaves no durable trace would disappear on restart with the next instance's memory.
-      // The refusal to revoke without a durable record is checked first, so a trail that cannot be written leaves the
-      // credential working rather than ending it unrecorded.
-      this.audit.recordDurably(actor, { action: 'credential.revoke', actor: actor.operatorId, scope: 'credentials:write',
-        target: { kind: 'credential', id: credentialId }, previousDigest, newDigest: REVOKED, result: 'applied' })
-      const status = this.principals.revoke(credentialId, actor)
-      // The completed record names the id the credential was issued under, which a refusal by an unknown id never observed.
-      const audit = this.audit.record(actor, { action: 'credential.revoke', actor: actor.operatorId, scope: 'credentials:write',
-        target: { kind: 'credential', id: status.credentialId }, previousDigest, newDigest: REVOKED, result: 'applied', error: 'revoked' })
-      return { status, audit }
+      // The credential must be active before anything is claimed about it: an unknown or ended credential gets a refusal and
+      // no intent, so the trail never says a revocation was attempted on a credential that was not there.
+      if (!this.active(credentialId)) throw new CredentialError('invalid', `Credential ${credentialId} is not active`)
+      // The intent is on storage before the credential stops working: one whose intent cannot be recorded keeps working.
+      intent = this.audit.recordDurably(actor, { action: 'credential.revoke', actor: actor.operatorId, scope: 'credentials:write',
+        target: { kind: 'credential', id: credentialId }, previousDigest, result: 'intent' })
     } catch (error) {
       this.refused(actor, 'credential.revoke.refused', 'credential', credentialId, error)
       throw error
     }
+    try {
+      const status = this.principals.revoke(credentialId, actor)
+      const audit = this.audit.record(actor, { action: 'credential.revoke', actor: actor.operatorId, scope: 'credentials:write',
+        target: { kind: 'credential', id: status.credentialId }, previousDigest, newDigest: REVOKED, result: 'applied',
+        error: `revoked after intent ${intent.seq}` })
+      return { status, audit }
+    } catch (error) {
+      this.audit.record(actor, { action: 'credential.revoke', actor: actor.operatorId, scope: 'credentials:write',
+        target: { kind: 'credential', id: credentialId }, previousDigest, result: 'refused', error: `intent ${intent.seq} did not apply: ${reason(error)}` })
+      throw error
+    }
+  }
+
+  /** Whether a credential is held and still active, which a revocation requires before its intent is recorded. */
+  private active(credentialId: string): boolean {
+    return this.principals.status(credentialId)?.state === 'active'
   }
 
   /** Every credential this instance holds or retired, newest first, without secrets. */

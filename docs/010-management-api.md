@@ -223,7 +223,7 @@ Every lifecycle call and every operator mutation produces records with the same 
 | `scope` | The lifecycle scope, or the route's `*:write` scope for a mutation |
 | `target` | The concrete object: `{ kind: "credential" \| "ticket" \| "decision" \| "thread" \| "settings" \| … , id }`, or, for a mutation refused for want of authority, `{ kind: "route", id: "POST tickets/t9/stop" }` |
 | `previousDigest`, `newDigest` | Hex SHA-256 of the target's state before and after, or a stated marker (below) |
-| `result` | `applied`, or `refused` with a bounded `error` that names no credential |
+| `result` | `intent` (a lifecycle change about to be made), `applied`, `appliedWithErrors` (the state changed and a follow-up delivery failed), or `refused` with a bounded `error` that names no credential |
 
 **Mutation attribution (K-4).** A mutation's record names the object its path acted on — two tickets
 stopped by the same route are two targets with two pairs of digests — and the digests are SHA-256 of a
@@ -241,19 +241,36 @@ stated, never an omitted digest:
 - `absent` — the object did not exist before the mutation that created it.
 - `revoked` — as the `newDigest` of a revocation, which leaves no object for a later reader.
 
+The issue, rotate and revoke routes are audited by the lifecycle alone: the generic mutation
+recorder skips them, so one lifecycle action never produces a second, less concrete record beside
+the lifecycle's own intent and outcome records.
+
 Every other operator-only route is projected, and `registerHttp` projects each one when it mounts, so
 a new mutation that ships without deciding what its record digests fails startup. The lifecycle
 records a credential's digests as the keyed digests the lifecycle issued it under, so those digests
 can be checked against `GET operator/credentials` and the trail.
 
-**Durability policy.** Credential changes are security-sensitive, so each one is recorded **durably
-before it is trusted**: the intent is appended to the trail, and if that append fails the change is
-refused (`UndurableAuditError`, answered `500`) instead of happening unrecorded — no credential
-comes into existence, is rotated or is revoked without a record that outlives the instance, and the
-completion record follows it. Ordinary management mutations stay best effort: their record is kept in
-memory and appended, and a trail that cannot be written is reported by `ManagementAudit.problem`
-without failing a settings save or a ticket stop. A reader of `GET audit` finds the in-memory record
-of such a failure marked `error: "not-durably-recorded"`.
+**Intent and outcome.** A lifecycle change is recorded as two events, never one. A durable
+`result: "intent"` record is written before the store is touched, and a separate `applied` record
+(or, when the change did not happen, a `refused` one) follows it. An intent therefore never reads as a
+completed action: a duplicate credential id, an unknown or already-ended credential, or a failed
+principal call leaves a refusal and no applied record. A management mutation whose state change
+committed and whose follow-up delivery then failed is recorded `appliedWithErrors` with the error,
+not `refused`: the trail never claims a change did not happen when it did, and the answer carries
+the committed effect with a `deliveryError`.
+
+**Durability boundary.** The contract is the **append plus the synchronization**, not the write alone:
+a lifecycle record is written and then `fdatasync`-ed, and a trail this instance created also
+`fsync`-es its directory entry on that first durable append. The record returns — and the change
+in that direction proceeds — only once the call returned, so the record survives a process crash and
+has been handed to the storage device. A failed write **or a failed sync** refuses the change
+(`UndurableAuditError`, answered `500`) and marks the in-memory record
+`error: "not-durably-recorded"`; no credential comes into existence, is rotated or is revoked on a
+record that is only in the page cache. What this boundary does not cover, and does not claim: a
+storage device that acknowledges the sync and loses it, a filesystem that ignores sync hints, and the
+tamper evidence of a host-owned store — those are K-13 and remain out of scope. Ordinary management
+mutations stay best effort: their record is kept in memory and appended, and a trail that cannot be
+written is reported by `ManagementAudit.problem` without failing a settings save or a ticket stop.
 
 Digests are keyed SHA-256 for credentials and actors — the key is generated per instance and never
 written, so a record identifies a credential without containing it and cannot be replayed — and plain
@@ -263,8 +280,8 @@ memory for `GET audit` (the newest 1000) and appended as JSON Lines to
 
 What the audit does **not** claim: it is written by the same process and Unix account it describes,
 it is not the host-owned append-only store of K-13, and a record does not make the action atomic with
-it (a crash between two records of one change can leave the change applied and its completion record
-missing from the file, though both are in memory).
+it (a crash between a change and its `applied` record can leave the change applied with that record
+missing, which the preceding `intent` record names).
 
 ### What this slice does not do
 

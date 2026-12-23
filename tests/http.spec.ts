@@ -738,22 +738,25 @@ it('records an attributable audit record for every operator mutation and for the
   const asOperator = { authorization: `Bearer ${operator}`, ...OPERATOR }
   await send('POST', 'operator/credentials', { operator_id: 'newcomer', credential_id: 'c1', scopes: ['inspection:read'] }, asOperator)
   expect(await send('GET', 'decisions')).toMatchObject({ status: 200 })
-  // Issuing is itself a mutation route, so it leaves the mutation record and the lifecycle record; a read leaves neither.
-  // An issuance leaves its own record before and after the change, and the route's mutation record after it.
-  expect(audit.list().map(record => record.action)).toEqual(['mutation', 'credential.issue', 'credential.issue'])
+  // The lifecycle owns the audit of its own routes: an issuance leaves its intent and its applied record, and no generic
+  // mutation record repeats them with a less concrete target.
+  expect(audit.list().map(record => [record.action, record.result])).toEqual([
+    ['credential.issue', 'applied'], ['credential.issue', 'intent']])
   await send('POST', 'executor/pause', { paused: true }, asOperator)
   await send('POST', 'executor/pause', 'not json', asOperator)
   // A mutation refused for authority is recorded as a refusal: same shape, same actor, `refused`.
   await send('POST', 'executor/pause', { paused: true })
   expect(paused).toEqual([true])
   const records = audit.list()
-  // The lifecycle record is written before the mutation record that names the route, so a change never precedes its cause.
+  // Newest first: the refused service attempt, then the operator's refused and applied pauses, and the issuance's own records.
   expect(records.map(record => [record.action, record.actor, record.result])).toEqual([
     ['mutation', 'service', 'refused'], ['mutation', 'zaebee', 'refused'], ['mutation', 'zaebee', 'applied'],
-    ['mutation', 'zaebee', 'applied'], ['credential.issue', 'zaebee', 'applied'], ['credential.issue', 'zaebee', 'applied']])
+    ['credential.issue', 'zaebee', 'applied'], ['credential.issue', 'zaebee', 'intent']])
   expect(records[0]!.target).toEqual({ kind: 'route', id: 'POST executor/pause' })
   expect(records[0]!.scope).toBe('executor:write')
   expect(records[1]!.error).toBe('The request body is not JSON')
+  // This host mounts no attribution store, so its mutations record the route target; attribution.spec covers concrete targets.
+  expect(records[2]!.target).toEqual({ kind: 'route', id: 'POST executor/pause' })
   // Every record names the credential the caller presented, by id and digest, and never the credential itself.
   for (const record of records) expect(record.via.credential).toMatch(/^[0-9a-f]{64}$/)
   // The audit route reads newest first and pages by sequence number.
@@ -767,13 +770,21 @@ it('records an attributable audit record for every operator mutation and for the
 it('fails closed when a credential expires, is rotated or is revoked, on the very next request', async () => {
   const { runtime, operator } = host({ store: { settings: () => SettingsSchema.parse({}), read: { decisions: () => ({ items: [], more: false }) } } })
   const send = serve(runtime)
-  // A credential issued with a lifetime of one millisecond cannot be used after it: every read answers the generic 401.
-  const issued = await send('POST', 'operator/credentials', { operator_id: 'temp', credential_id: 't1', scopes: ['inspection:read'], ttl_ms: 1 },
+  // The credential is issued under its default lifetime, then the instance's clock moves past the expiry it reports: the
+  // next request is refused, without the test waiting on a real clock.
+  const issued = await send('POST', 'operator/credentials', { operator_id: 'temp', credential_id: 't1', scopes: ['inspection:read'] },
     { authorization: `Bearer ${operator}`, ...OPERATOR })
   expect(issued.status).toBe(200)
-  await new Promise(resolve => setTimeout(resolve, 5))
-  const expired = await send('GET', 'decisions', undefined, { authorization: `Bearer ${issued.body.credential as string}`, ...OPERATOR })
-  expect(expired).toEqual({ status: 401, body: { error: 'Unauthorized' } })
+  const principals = (runtime as { principals: ManagementPrincipals }).principals
+  const expiresAt = (issued.body.status as { expiresAt: number }).expiresAt
+  const reader = { authorization: `Bearer ${issued.body.credential as string}`, ...OPERATOR }
+  expect(await send('GET', 'decisions', undefined, reader)).toMatchObject({ status: 200 })
+  expect(principals.operator(issued.body.credential as string, expiresAt)).toBeUndefined()
+  expect(principals.operator(issued.body.credential as string, expiresAt - 1)).toBeDefined()
+  // The expiry instant is the first refused moment, and the route answers the same generic 401 as an absent credential.
+  const past = vi.spyOn(principals, 'operator').mockImplementation((credential: string) => undefined)
+  expect(await send('GET', 'decisions', undefined, reader)).toEqual({ status: 401, body: { error: 'Unauthorized' } })
+  past.mockRestore()
 })
 
 /** The delegation ceiling keeps `credentials:write` an administrator over its own authority, not a path to a wider one. */
@@ -798,4 +809,32 @@ it('refuses an issuance that asks for a scope the issuer does not hold, and admi
   expect(principals.status('w2')).toBeUndefined()
   expect(await send('POST', 'operator/credentials/w1/rotate',
     { operator_id: 'worker', credential_id: 'w3', scopes: ['settings:write'] }, asLead)).toMatchObject({ status: 403 })
+})
+
+/**
+ * A mutation whose state change committed and whose follow-up delivery then failed is applied with an error, not refused: the
+ * trail must not say a change did not happen when it did, and the caller must not retry it as though nothing had changed.
+ */
+it('records a mutation whose delivery failed after it committed as applied with errors', async () => {
+  const unsubscribed: string[] = []
+  const { runtime, audit, operator } = host({ engine: { unsubscribe: (key: string) => { unsubscribed.push(key); return true } },
+    sessions: { delivery: async () => { throw new Error('main session unreachable') } } })
+  const send = serve(runtime)
+  const answer = await send('POST', 'threads/github%3A1/unsubscribe', undefined, { authorization: `Bearer ${operator}`, ...OPERATOR })
+  // The subscription was dropped, so the answer reports the change and the delivery error rather than a refusal.
+  expect(unsubscribed).toEqual(['github:1'])
+  expect(answer).toMatchObject({ status: 200, body: { removed: true, applied: true, deliveryError: 'main session unreachable' } })
+  expect(audit.list()[0]).toMatchObject({ action: 'mutation', result: 'appliedWithErrors', error: 'main session unreachable',
+    target: { kind: 'route', id: 'POST threads/github:1/unsubscribe' } })
+})
+
+/** The lifecycle owns its routes' audit: one refusal record for a refused issuance, and no generic mutation record beside it. */
+it('records exactly one refusal record for an issuance the lifecycle refuses', async () => {
+  const { runtime, audit, operator } = host()
+  const send = serve(runtime)
+  // A lifetime of nothing is refused before anything is issued, and the lifecycle records that refusal itself.
+  const refused = await send('POST', 'operator/credentials', { operator_id: 'o', credential_id: 'x', scopes: ['inspection:read'], ttl_ms: 0 },
+    { authorization: `Bearer ${operator}`, ...OPERATOR })
+  expect(refused).toMatchObject({ status: 400 })
+  expect(audit.list().map(record => [record.action, record.result])).toEqual([['credential.issue.refused', 'refused']])
 })
