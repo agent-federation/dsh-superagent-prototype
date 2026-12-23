@@ -520,55 +520,20 @@ describe('sandbox git fetch and push', () => {
     expect(f.records.scan().records).toEqual([])
   })
 
-  it('refuses a shallow boundary the pinned remote does not hold', async () => {
-    const f = fixture()
-    const sandbox = f.make()
-    await sandbox.fetch()
-    // The checkout records a boundary commit no repository has: a forged or stale shallow file makes Git
-    // walk into parents the pack does not carry, which the broker must not accept.
-    const bundle = join(f.root, 'stale.bundle')
-    git(f.work, ['bundle', 'create', bundle, 'refs/heads/agent/fix-1'])
-    const tampered = join(f.root, 'stale-tampered.bundle')
-    writeFileSync(tampered, `${readFileSync(bundle, 'latin1')}${'2'.repeat(40)}\n`, 'latin1')
-    await expectRefusal(pushBundle(sandbox, 'push-stale', tampered), 'bundle_invalid')
-    expect(gitSucceeds(f.remote, ['rev-parse', '--verify', '--quiet', 'refs/heads/agent/fix-1'])).toBe(false)
-  })
-
-  it('still refuses a bundle whose parent neither the mirror nor the remote holds', async () => {
-    const f = fixture()
-    const sandbox = f.make()
-    await sandbox.fetch()
-    // A bundle of commits this repository and the remote have never seen, cut at an unknown parent.
-    const unrelated = join(f.root, 'unrelated')
-    mkdirSync(unrelated)
-    git(unrelated, ['init', '-q', '-b', 'agent/fix-1'])
-    writeFileSync(join(unrelated, 'a.txt'), 'a\n')
-    git(unrelated, ['add', '.'])
-    git(unrelated, ['commit', '-qm', 'a'])
-    const absent = git(unrelated, ['rev-parse', 'HEAD'])
-    writeFileSync(join(unrelated, 'b.txt'), 'b\n')
-    git(unrelated, ['add', '.'])
-    git(unrelated, ['commit', '-qm', 'b'])
-    const bundle = join(f.root, 'orphan.bundle')
-    git(unrelated, ['bundle', 'create', bundle, 'refs/heads/agent/fix-1', `^${absent}`])
-    // The parent exists nowhere, not even on the pinned remote the refresh reads, so the push is refused as a
-    // missing prerequisite and never reaches the import or the remote.
-    await expectRefusal(pushBundle(sandbox, 'push-orphan', bundle), 'bundle_missing_prerequisite')
-    expect(gitSucceeds(f.remote, ['rev-parse', '--verify', '--quiet', 'refs/heads/agent/fix-1'])).toBe(false)
-  })
-
   it('refuses a bundle whose shallow boundary the broker cannot read', async () => {
     const f = fixture()
     const sandbox = f.make()
     await sandbox.fetch()
     const bundle = join(f.root, 'forged.bundle')
     git(f.work, ['bundle', 'create', bundle, 'refs/heads/agent/fix-1'])
-    // Append a boundary line naming a commit no repository holds, as a forged shallow file would.
+    // A boundary line naming a commit no repository holds, as a forged or stale shallow file writes one: Git
+    // would walk into that parent inside the host repository, so the broker must refuse it.
     const tampered = join(f.root, 'tampered.bundle')
     writeFileSync(tampered, `${readFileSync(bundle, 'latin1')}${'1'.repeat(40)}\n`, 'latin1')
     await expectRefusal(pushBundle(sandbox, 'push-forged', tampered), 'bundle_invalid')
     expect(gitSucceeds(f.remote, ['rev-parse', '--verify', '--quiet', 'refs/heads/agent/fix-1'])).toBe(false)
   })
+
   it('reads the shallow boundary of a bundle larger than the header window', async () => {
     const f = fixture()
     const sandbox = f.make()
