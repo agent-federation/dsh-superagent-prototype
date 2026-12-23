@@ -82,4 +82,10 @@ describe('documentation', () => {
     expect(files('tests').filter(path => /\.spec\.tsx?$/.test(path) && !tests.includes(path))).toEqual([])
     expect(tests.filter(path => !existsSync(join(ROOT, path)))).toEqual([])
   })
+  it('lists every module and test once', () => {
+    const modules = listed('Modules')
+    const tests = listed('Tests')
+    expect(new Set(modules).size).toBe(modules.length)
+    expect(new Set(tests).size).toBe(tests.length)
+  })
 })

@@ -558,6 +558,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/diagnostics-mode-b.spec.ts` | Mode B helper on Linux: user/mount/network/IPC/PID namespace bootstrap with PID 1 alone in the cgroup, seccomp process-control denial, separate wall vs 1 CPU-second limits, memory/pids cgroup events, bounded parent line memory with oversized-value truncation, reaping/cgroup cleanup, isolation/attestation, read-only WAL snapshot with concurrent writer and fail-closed missing/unreadable WAL/SHM |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
+| `tests/docs-index.spec.ts` | Every document is reachable from `docs/README.md` (directly or through a capability page), every link in the entry points resolves, the README capability table and the feature catalog agree, and the status vocabulary is closed |
 
 `tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
 
