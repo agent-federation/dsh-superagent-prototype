@@ -36,6 +36,7 @@ This table is the current capability overview. `Implemented` means the behavior 
 | Management API | Implemented | Loopback API with service and operator principals, per-route scopes, an operator credential lifecycle, a mutation guard and an attributable audit record. | [Management API](docs/features/management-api.md) |
 | Decision export | Implemented | A JSON Lines decision and disposition export plus a per-rule aggregate; it is not a tamper-evident evidence store. | [Decision export](docs/features/decision-export.md) |
 | Diagnostics | Implemented (S1, opt-in) | A closed read-only query surface for maintenance, with fixed budgets, privacy rules and a cutover procedure. | [Diagnostics](docs/features/diagnostics.md) |
+| Prompt packs | Implemented | Validates a role prompt pack read-only: the role allow-list, RFC 8785 content and config digests, the baseline, and a proof that `runtime/admission` reaches only the orchestrator prompt. Nothing is installed. | [Prompt packs](docs/features/prompt-packs.md) |
 | Federation participant | Planned | No UIA identity, Gateway delegation evaluation, PAP verification or registry client is wired in. | [Federation participant](docs/features/federation.md) |
 
 ### How it fits the federation
