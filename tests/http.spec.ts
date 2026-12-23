@@ -713,8 +713,11 @@ it('records two concurrent settings saves each under its own request\'s principa
   const digest = (reason: string) => approvalDigest(reason)
   expect(byActor.get('alice')!.authorization).toMatchObject({ principal: 'operator', approval: digest('alice disabled github') })
   expect(byActor.get('bob')!.authorization).toMatchObject({ principal: 'operator', approval: digest('bob enabled github') })
-  expect(byActor.get('alice')!.target).toEqual({ kind: 'source', id: 'source:github (approval:alice disabled github)' })
-  expect(byActor.get('bob')!.target).toEqual({ kind: 'source', id: 'source:github (approval:bob enabled github)' })
+  // The target names the block, never the reason: the trail keeps only the reason's digest, and a reader of `GET audit` — the
+  // service principal included — must not learn what was said.
+  expect(byActor.get('alice')!.target).toEqual({ kind: 'source', id: 'source:github' })
+  expect(byActor.get('bob')!.target).toEqual({ kind: 'source', id: 'source:github' })
+  for (const reason of ['alice disabled github', 'bob enabled github']) expect(JSON.stringify(records)).not.toContain(reason)
   // The service principal's own view is unchanged: one record per change, never one shared between the two.
   expect(records.filter(entry => entry.authorization?.approval === digest('alice disabled github'))).toHaveLength(1)
 })
@@ -739,6 +742,9 @@ it('answers a policy sync that cites no approval with 400, and records an approv
   const records = audit.list({ after: 0, limit: 100 }).filter(entry => entry.result === 'applied' && entry.action === 'mutation')
   expect(records).toHaveLength(1)
   expect(records[0]!.authorization).toMatchObject({ principal: 'operator', approval: approvalDigest('zaebee asked to sync') })
+  // The record's target is the block, and the reason's text never reaches the trail, which a service principal can read.
+  expect(records[0]!.target).toEqual({ kind: 'settings', id: 'policy' })
+  expect(JSON.stringify(records)).not.toContain('zaebee asked to sync')
 })
 
 it('lets the read-only service credential preview a prompt while only an operator may save one', async () => {

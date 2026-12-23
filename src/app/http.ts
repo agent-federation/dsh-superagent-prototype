@@ -15,7 +15,7 @@ import { PartialEffect, UndurableAuditError, type AuditActor, type IssueRequest,
   from './audit.ts'
 import { NOT_APPLICABLE, attributed, mutationSnapshot, type Attribution, type AttributionHost, type MutationTarget, type Snapshot }
   from './attribution.ts'
-import { ConfigurationRefusal, INVENTORY_ROUTES, approvalDigest, approvalOrigin, blockScopes, recordedApproval, executorLimitsChanged, mutationPath, needsApproval,
+import { ConfigurationRefusal, INVENTORY_ROUTES, approvalDigest, approvalOrigin, blockScopes, executorLimitsChanged, mutationPath, needsApproval,
   type GuardEntry } from './mutation-guard.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
@@ -105,9 +105,11 @@ interface SaveRecordHandoff { block: SettingsSave; origin: SettingsOrigin; diges
 interface RecordBox { handoff?: SaveRecordHandoff }
 /** The resource a handed-over save's record names: a Source's block is connector configuration, the rest is settings. */
 const recordKind = (block: SettingsSave): string => block.startsWith('source:') ? 'source' : block === 'pause' ? 'runtime' : 'settings'
-/** The target a handed-over save's record names: the block itself, and a sync the revision it saved under its own origin. */
-const recordTarget = (block: SettingsSave, origin: SettingsOrigin): string =>
-  recordedApproval(origin) === undefined ? block : `${block} (${origin})`
+/**
+ * The target a handed-over save's record names: the block it saved, and nothing else. The trail keeps the approval reason's
+ * digest in `authorization.approval` and never its text, which the settings revision's origin holds for the panel.
+ */
+const recordTarget = (block: SettingsSave): string => block
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
@@ -740,7 +742,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         // A settings save handed its record over: it is written once, here, under the principal, scope and approval admitted.
         if (record.handoff) {
           const { block, digests } = record.handoff
-          if (!durableMutation(runtime, actor, recordedScope, { kind: recordKind(block), id: recordTarget(block, record.handoff.origin) },
+          if (!durableMutation(runtime, actor, recordedScope, { kind: recordKind(block), id: recordTarget(block) },
             digests, 'applied', undefined, authorization)) {
             json(res, 200, { ...result as Record<string, unknown>, audit: 'degraded' })
             return
@@ -778,7 +780,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         if (record.handoff) {
           // The save ran and its record is this guard's to write: a route that then failed is still a change to answer for.
           const { block, digests } = record.handoff
-          mutationRecord(runtime, actor, recordedScope, { kind: recordKind(block), id: recordTarget(block, record.handoff.origin) },
+          mutationRecord(runtime, actor, recordedScope, { kind: recordKind(block), id: recordTarget(block) },
             digests, 'appliedWithErrors', errorMessage(error), authorization)
         } else if (mutation && (!LIFE_CYCLED.has(route.key) || beforeLifecycle)) {
           const after = snapshot(runtime, route.key, route.params)

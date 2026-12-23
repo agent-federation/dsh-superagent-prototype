@@ -193,8 +193,10 @@ it('requires the approval reason for a widening save and records the actor, targ
     expect(applied.status, JSON.stringify(applied.body)).toBe(200)
     // The save stores the reason in its origin, so the history shows what was approved beside the change.
     expect(api.saves.at(-1)![3]).toBe(approvalOrigin('zaebee approved the wider rule'))
-    // The record of the applied save: the last record that says it applied, the one before it being the refused attempt.
+    // The record of the applied save: the last record that says it applied, the one before it being the refused attempt. The
+    // trail keeps the reason's digest and never its text, which the settings origin above holds for the panel.
     const record = api.audit.list().find(item => item.result === 'applied')!
+    expect(JSON.stringify(record)).not.toContain('zaebee approved the wider rule')
     expect(record).toMatchObject({ action: 'mutation', actor: 'zaebee', result: 'applied', target: { kind: 'settings', id: 'policy' },
       authorization: { principal: 'operator', approval: expect.stringMatching(/^[0-9a-f]{64}$/) } })
     // Every digest is of a canonical settings projection: key order follows insertion, so only a save's own canonical
