@@ -17,13 +17,6 @@ import { createHash, randomBytes } from 'node:crypto'
 import { liveTicket, type Ticket } from '../core/index.ts'
 
 /**
- * Protocol version of the broker request envelope. Version 2 carries the authenticated
- * caller principal, the Ticket/Assignment generations, the grant binding, the request
- * nonce, the audience and the operation scope; version 1 requests are refused.
- */
-export const GRANT_PROTOCOL_VERSION = 2 as const
-
-/**
  * The caller principal kinds. `worker` is an Assignment container; `coordinator` is the DSH
  * host plane asking for a Ticket's operations in process (it has no container peer identity
  * and is authenticated by being the broker's own host, not by `SO_PEERCRED`).
@@ -433,15 +426,12 @@ export interface AssignmentGrantPolicy {
   basis?: GrantBasis
 }
 
-/** How long a re-signed capability must outlive the grant it carries, so the grant is the expiry that decides. */
-export const CAPABILITY_HEADROOM_SECONDS = 60
-
 /**
  * Builds the grant record of one Assignment. Its expiry is the capability's remaining lifetime,
  * so an operation never runs after the connection that carried it would itself have expired;
  * the grant can only be stricter than the capability, never longer-lived.
  */
-export function grantRecordFor(policy: AssignmentGrantPolicy, at: number, options: { instanceId: string; grantGeneration?: number; grantId?: string; capabilityExpiresAt?: number } ): GrantRecord {
+export function grantRecordFor(policy: AssignmentGrantPolicy, at: number, options: { instanceId: string; grantGeneration?: number; grantId?: string; capabilityExpiresAt?: number }): GrantRecord {
   const expiresAt = options.capabilityExpiresAt !== undefined
     ? Math.min(at + policy.ttlSeconds * 1000, options.capabilityExpiresAt)
     : at + policy.ttlSeconds * 1000
