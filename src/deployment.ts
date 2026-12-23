@@ -1,6 +1,6 @@
 /** Plugin configuration and startup verification for repository access and agent CLI identities. */
 import { LIMITS } from './limits.ts'
-import { accessSync, constants, statSync } from 'node:fs'
+import { accessSync, constants, lstatSync, readFileSync, statSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import type { Volatile } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
@@ -10,12 +10,20 @@ import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra
 import { SetupError } from './setup.ts'
 import { resolveSandboxConfig, SandboxConfigSchema, validateSandboxConfig, type SandboxConfig } from './sandbox/config.ts'
 import type { TelegramBot } from './sources/telegram-config.ts'
+import { BOOTSTRAP_CREDENTIAL_PREFIX, validSecret } from './app/token.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
 const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
+  bootstrap: s.object({
+    // Empty disables the bootstrap; a name is validated where the grant is read, so an incomplete setting fails there.
+    operator: s.string().default('')
+      .description('Operator name of the deployment-provisioned bootstrap credential; empty disables the bootstrap.'),
+    scopes: s.array(s.string()).default([]).description('Scopes the bootstrap credential holds, which it cannot hand on beyond.'),
+    credentialFile: s.string().default('').description('Absolute path of the file holding the bootstrap credential\'s secret (43 base64url characters), read at startup with the service token\'s private-file discipline.'),
+  }).description('Deployment-provisioned bootstrap operator credential (C-3a.2). It admits one named operator that issues its own short-lived credentials; it is never a browser or panel credential.'),
   promptMaxChars: s.number().min(LIMITS.promptMaxChars.min).max(LIMITS.promptMaxChars.max).step(1).default(100000)
     .description('Largest saved prompt configuration, in characters.').volatile(),
   admissionContextMaxPages: s.number().min(LIMITS.admissionContextMaxPages.min).max(LIMITS.admissionContextMaxPages.max).step(1).default(10)
@@ -49,7 +57,42 @@ export interface Machine {
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
   sandbox: SandboxConfig
+  /** The deployment-provisioned bootstrap credential: a named operator with explicit scopes whose secret comes from a file. */
+  bootstrap: BootstrapGrant
 }
+/** What the deployment provisions at startup so a fresh instance has one operator that can issue credentials for itself. */
+export interface BootstrapGrant {
+  readonly operator: string
+  readonly scopes: readonly string[]
+  /** The bootstrap credential as presented, or empty when the deployment provisions none. */
+  readonly credential: string
+}
+
+/**
+ * Read the deployment-provisioned bootstrap credential. The secret comes from a file the deployment owns and reads like the
+ * service token: a regular file of the same user, `0600`, never a symlink and never logged. An incomplete or unreadable
+ * bootstrap setting fails startup with the reason, because an instance that silently runs without its operator cannot be
+ * administered.
+ * @throws Error when the setting is incomplete, the file is unreadable, insecure or holds something other than the secret.
+ */
+export function bootstrapGrant(setting: { operator: string; scopes: readonly string[]; credentialFile: string }): BootstrapGrant {
+  const { operator, scopes, credentialFile } = setting
+  if (operator === '' && credentialFile === '' && scopes.length === 0) return { operator: '', scopes: [], credential: '' }
+  if (operator === '') throw new Error('dsh-superagent bootstrap is incomplete: bootstrap.operator is required with bootstrap.credentialFile')
+  if (credentialFile === '') throw new Error('dsh-superagent bootstrap is incomplete: bootstrap.credentialFile is required with bootstrap.operator')
+  if (scopes.length === 0) throw new Error('dsh-superagent bootstrap needs at least one scope in bootstrap.scopes')
+  let stats
+  try { stats = lstatSync(credentialFile) }
+  catch (error) { throw new Error(`dsh-superagent cannot read the bootstrap credential at ${credentialFile}: ${reason(error)}`) }
+  if (!stats.isFile()) throw new Error(`The bootstrap credential at ${credentialFile} is not a regular file`)
+  if (stats.isSymbolicLink() || (stats.mode & 0o077) !== 0) throw new Error(`The bootstrap credential at ${credentialFile} must be a regular file only its owner can read (0600)`)
+  if (typeof process.getuid === 'function' && stats.uid !== process.getuid()) throw new Error(`The bootstrap credential at ${credentialFile} is not owned by this user`)
+  const secret = readFileSync(credentialFile, 'utf8').trim()
+  // The canonical form the authenticating classifier requires, so a file this accepts is one that can actually present.
+  if (!validSecret(secret)) throw new Error(`The bootstrap credential at ${credentialFile} is malformed: expected 43 canonical base64url characters`)
+  return { operator, scopes: [...scopes], credential: `${BOOTSTRAP_CREDENTIAL_PREFIX}${secret}` }
+}
+
 const MOVED: Record<string, string> = {
   repository: 'on the GitHub Source', branchPrefix: 'in the prepare command of the Execution settings', github: 'on the GitHub Source',
   feishu: 'on the Feishu Source', author: 'prompt text', repositoryPath: 'in the prepare command of the Execution settings',
@@ -64,7 +107,8 @@ export function machineOf(config: DeploymentConfig): Machine {
   const sandbox = resolveSandboxConfig(SandboxConfigSchema.parse(config.sandbox ?? {}), stateDir)
   const problems = validateSandboxConfig(sandbox)
   if (problems.length) throw new Error(`dsh-superagent sandbox configuration is invalid: ${problems.join('; ')}`)
-  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, sandbox }
+  const bootstrap = bootstrapGrant(config.bootstrap ?? { operator: '', scopes: [], credentialFile: '' })
+  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, sandbox, bootstrap }
 }
 
 export const GithubAccountsSchema = z.object({

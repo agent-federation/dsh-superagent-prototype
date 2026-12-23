@@ -33,8 +33,10 @@ import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
+import { settingsView } from './views/settings.ts'
 import { disabledDiagnosticsBinding } from './diagnostics/handler.ts'
-import { ManagementPrincipals, ManagementToken } from './token.ts'
+import { ManagementPrincipals, ManagementToken, type ManagementScope } from './token.ts'
+import { ManagementAudit, OperatorLifecycle } from './audit.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
@@ -82,6 +84,10 @@ export class Runtime extends Service implements SourceHost {
   readonly managementToken: ManagementToken
   /** Operator credentials this instance holds; in memory only, so nothing next to the service token is written. */
   readonly principals: ManagementPrincipals
+  /** The attributable audit of management actions: in memory, mirrored as JSON Lines in the state directory. */
+  readonly audit: ManagementAudit
+  /** Issue, rotate and revoke operator credentials at run time, each recorded in `audit`. */
+  readonly lifecycle: OperatorLifecycle
   /** Running DSH, prototype commit, database schema and Node versions shown read-only on Deployment. */
   readonly versions: RuntimeVersions
   private readonly board = new HealthBoard()
@@ -104,6 +110,22 @@ export class Runtime extends Service implements SourceHost {
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
     this.managementToken = new ManagementToken(machine.stateDir)
     this.principals = new ManagementPrincipals()
+    // The audit names credentials by digest, so a record identifies a credential without containing it.
+    this.audit = new ManagementAudit(machine.stateDir, id => this.principals.digestOf(id))
+    this.lifecycle = new OperatorLifecycle(this.principals, this.audit, this.principals.digests)
+    // The deployment-provisioned bootstrap credential is adopted before any route mounts, so a fresh instance has one
+    // operator that can issue its own short-lived credentials; without the setting no operator exists and the lifecycle is
+    // closed. The secret never leaves the process: the record names the operator and its scopes, never the credential.
+    if (machine.bootstrap.credential !== '') {
+      const { operator, scopes, credential } = machine.bootstrap
+      this.principals.adopt({ operatorId: operator, scopes: scopes as ManagementScope[], credential })
+      // The record names the credential by its digest like every other lifecycle record, so an adoption is distinguishable
+      // from an applied record that names nothing; the secret itself never enters the trail.
+      this.audit.durable({ operatorId: operator, credentialId: `bootstrap-${operator}`, scopes: scopes as ManagementScope[] },
+        { action: 'credential.issue', actor: 'deployment', scope: 'credentials:write', target: { kind: 'credential', id: `bootstrap-${operator}` },
+          newDigest: this.principals.digests.digest(credential), result: 'applied',
+          error: 'adopted the deployment-provisioned bootstrap credential' })
+    }
     const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
     const release = lockSync(machine.stateDir, { stale: 30_000, onCompromised: compromised })
     this.releaseLock = async () => { release() }
@@ -241,11 +263,20 @@ export class Runtime extends Service implements SourceHost {
     this.effects.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
+  /** The setup facts the settings view and the sources view report, read when a route or an audit projection needs them. */
+  private setupState() {
+    const { setup } = this
+    return { deployment: setup.configured() ? setup.deployment : undefined, problem: setup.problem, feishuProblem: setup.feishuProblem }
+  }
   private httpHost(): HttpHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
-      managementToken: this.managementToken, principals: this.principals, versions: this.versions, diagnostics: disabledDiagnosticsBinding(),
+      managementToken: this.managementToken, principals: this.principals, lifecycle: this.lifecycle, audit: this.audit,
+      // A mutation's audit record digests its concrete target, projected from this store before and after the route.
+      attribution: { store, settings: () => settingsView({ store, sources, health, setup: runtime.setupState(),
+        stateDir: machine.stateDir, panelUrl: '' }), promptRevision: () => prompts.current().revision, setupProblem: () => setup.problem },
+      versions: this.versions, diagnostics: disabledDiagnosticsBinding(),
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
@@ -264,6 +295,8 @@ export class Runtime extends Service implements SourceHost {
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       await this.executor.shutdown()
       await this.sandboxes.stopAll().catch(() => undefined)
+      this.principals.dispose()
+      this.audit.dispose()
       this.executor.dispose()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()

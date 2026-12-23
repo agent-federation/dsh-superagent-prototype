@@ -19,6 +19,7 @@ import type { Trigger } from '../../src/core/index.ts'
 import { KV } from '../../src/kv.ts'
 import { MUTATION_SCOPES } from '../../src/app/token.ts'
 import { testMachine } from './deployment.ts'
+import type { Machine } from '../../src/deployment.ts'
 
 export const MEMBER = 'ou_alice'
 export const CHAT = 'oc_team'
@@ -221,7 +222,7 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
  * @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored.
  * @param before - runs with the provided host context just before the Runtime starts, for spies or seeded Sessions.
  */
-export async function startRuntime(seed?: (store: Store) => void, before?: (ctx: Context) => void) {
+export async function startRuntime(seed?: (store: Store) => void, before?: (ctx: Context) => void, machine?: Partial<Machine>) {
   const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
   const repository = { default_branch: 'master', permissions: { push: true } }
@@ -348,7 +349,7 @@ export async function startRuntime(seed?: (store: Store) => void, before?: (ctx:
   seed?.(seeded)
   seeded.close()
   before?.(ctx)
-  const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())
+  const runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), vi.fn())
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
   const settings = runtime.store.settings()
@@ -385,13 +386,16 @@ export async function startRuntime(seed?: (store: Store) => void, before?: (ctx:
    * mutation route refuses, so mutating calls present this scoped operator principal instead.
    */
   const operator = runtime.principals.issueOperator({ operatorId: 'operator-fixture', scopes: MUTATION_SCOPES })
-  async function api(method: string, path: string, json?: unknown) {
+  /** Call one management route; `credential` replaces the fixture's own operator credential, e.g. with a bootstrap one. */
+  async function api(method: string, path: string, json?: unknown, credential?: string) {
     let status = 0, text = ''
     const chunks = json === undefined ? [] : [Buffer.from(JSON.stringify(json))]
+    const service = `Bearer management-token-${readFileSync(join(directory, 'management-token'), 'utf8')}`
     const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1',
-      authorization: method === 'GET' ? `Bearer management-token-${readFileSync(join(directory, 'management-token'), 'utf8')}`
-        : `Bearer ${operator}`,
-      ...method === 'GET' ? {} : { 'x-orchestrator-principal': 'operator' } }, async *[Symbol.asyncIterator]() { yield* chunks } }
+      authorization: credential !== undefined ? `Bearer ${credential}`
+        : method === 'GET' ? service : `Bearer ${operator}`,
+      ...credential !== undefined ? { 'x-orchestrator-principal': 'operator' } : method === 'GET' ? {} : { 'x-orchestrator-principal': 'operator' } },
+      async *[Symbol.asyncIterator]() { yield* chunks } }
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }

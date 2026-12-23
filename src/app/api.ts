@@ -2,6 +2,8 @@
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
+import type { AuditRecord } from './audit.ts'
+import type { CredentialStatus } from './token.ts'
 import type { HistoryView } from './settings-history.ts'
 import type { OverviewView } from './views/overview.ts'
 import type { SettingsView } from './views/settings.ts'
@@ -48,6 +50,13 @@ export interface Api {
   'GET prompts': { query?: { revision?: number; offset?: number }; response: PromptsView }
   'PUT prompts': { body: { config: PromptConfig; baseRevision: number }; response: { revision: number; context_delivery: Delivery } }
   'POST prompts/preview': { body: PromptConfig; response: ReturnType<Prompts['preview']> }
+  'GET audit': { query?: { after?: number; limit?: number }; response: { records: AuditRecord[]; next: number | null } }
+  'GET operator/credentials': { response: { credentials: CredentialStatus[] } }
+  'POST operator/credentials': { body: { operator_id: string; credential_id: string; scopes: string[]; ttl_ms?: number }
+    response: { credential: string; status: CredentialStatus; audit: number } }
+  'POST operator/credentials/:id/rotate': { body: { operator_id: string; credential_id: string; scopes: string[]; ttl_ms?: number }
+    response: { credential: string; previous: CredentialStatus; status: CredentialStatus; audit: number[] } }
+  'POST operator/credentials/:id/revoke': { response: { status: CredentialStatus; audit: number } }
 }
 type Path<K> = K extends `${string} ${infer P}` ? P : never
 type Params<P> = P extends `${string}:${infer Name}/${infer Rest}` ? Record<Name, string> & Params<Rest>

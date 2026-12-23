@@ -414,10 +414,19 @@ regression-only "unauthenticated requests are rejected".
 `src/app/http.ts` and `src/app/token.ts`: the service credential (`management-token-<secret>`)
 holds `inspection:read` and `diagnostics:read` only, every mutation route declares an
 operator-only `*:write` scope, and an operator principal is `management-operator-<secret>` issued
-in process memory with explicit scopes and an optional expiry. This is K-3.c's **authorization**
-half only. Issuance and revocation endpoints, persistent credential custody outside the service
-UID, a default short TTL, K-4 attribution and K-5 approvals are still absent, and a code-level
-check is not an OS boundary (§6.2.3). See `docs/010-management-api.md`.
+in process memory with explicit scopes and a bounded TTL. C-3a.2 (#117) adds the code-level
+lifecycle on top of that split: an operator credential is issued with an explicit scope set and a
+bounded TTL (one hour by default, 24 hours at most), rotated and revoked at run time without a
+restart, refused on its next request once it expires, is rotated or is revoked, and every lifecycle
+change and operator mutation leaves an attributable record (actor, scope, the concrete target,
+previous/new state digest, result) in an audit trail the instance keeps in memory and appends to
+`<stateDir>/management-audit.jsonl`. Rotation and revocation address a credential by its id, never by
+its secret, an issuer may grant only scopes it holds, and a credential change whose record cannot be
+appended is refused rather than applied. What remains open is K-3.c's custody half and K-3.b
+(credentials are held in process memory, and the audit is written by the same process and Unix
+account it describes rather than by the host-owned store of K-13), K-5 approvals, and the trusted
+operator path for the panel. A code-level check is still not an OS boundary (§6.2.3). See
+`docs/010-management-api.md`.
 
 ### 6.2 Enforcement points
 
