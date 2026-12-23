@@ -650,21 +650,24 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
       scope: { repository: 'owner/name', head } })).toEqual({ ok: true, exitCode: 0, stdout: 'gh-ok', stderr: '' })
     expect(scopes).toEqual([{ head }])
     // The fetch runs with exactly the explicit refs the request declared (and the grant allows).
-      expect(h.calls.fetch).toEqual([['refs/heads/main', 'refs/heads/agent/fix-1']])
-      // Two framed requests in one write: the broker must refuse the request (one per connection).
-      const net = await import('node:net')
-      const { encodeBrokerRequest } = await import('../src/sandbox/protocol.ts')
-      const first = encodeBrokerRequest({ ...envelopeOf(h), op: 'git.fetch', scope: { refs: ['refs/heads/main', 'refs/heads/agent/fix-1'] } })
-      const second = encodeBrokerRequest({ ...envelopeOf(h), op: 'git.fetch', scope: { refs: ['refs/heads/main', 'refs/heads/agent/fix-1'] } })
-      const responseText = await new Promise<string>((resolve, reject) => {
-        const socket = net.connect(h.socketPath)
-        let data = Buffer.alloc(0)
-        socket.on('connect', () => socket.write(Buffer.concat([first, second])))
-        socket.on('data', chunk => { data = Buffer.concat([data, chunk]) })
-        socket.on('close', () => resolve(data.toString('utf8')))
-        socket.on('error', reject)
-      })
-      expect(responseText).toContain('invalid_request')
+    expect(h.calls.fetch).toEqual([['refs/heads/main', 'refs/heads/agent/fix-1']])
+    // Two framed requests in one write: the broker must refuse the request (one per connection).
+    const net = await import('node:net')
+    const { encodeBrokerRequest } = await import('../src/sandbox/protocol.ts')
+    // One envelope, sent twice: the second request reuses the capability nonce, so whether the second frame
+    // is refused as trailing bytes or as a replay, it is refused either way.
+    const envelope = { ...envelopeOf(h), op: 'git.fetch' as const, scope: { refs: ['refs/heads/main', 'refs/heads/agent/fix-1'] } }
+    const first = encodeBrokerRequest(envelope)
+    const second = encodeBrokerRequest(envelope)
+    const responseText = await new Promise<string>((resolve, reject) => {
+      const socket = net.connect(h.socketPath)
+      let data = Buffer.alloc(0)
+      socket.on('connect', () => socket.write(Buffer.concat([first, second])))
+      socket.on('data', chunk => { data = Buffer.concat([data, chunk]) })
+      socket.on('close', () => resolve(data.toString('utf8')))
+      socket.on('error', reject)
+    })
+    expect(responseText).toMatch(/invalid_request|replay_detected/)
     } finally { await h.broker.stop() }
   })
 
