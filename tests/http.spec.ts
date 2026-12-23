@@ -612,8 +612,10 @@ it('reads with a service credential but refuses every service mutation, whatever
 })
 
 it('admits an expiry only while it is in the future and stops admitting a revoked operator credential', () => {
-  const principals = new ManagementPrincipals()
-  const now = Date.now()
+  // One clock for the whole test: issuing on the real clock while evaluating on a captured one makes the lifetime
+  // depend on how long the test takes, and a loaded CI runner then reads a credential as already expired.
+  let now = Date.now()
+  const principals = new ManagementPrincipals(() => now)
   const credential = principals.issueOperator({ operatorId: 'zaebee', scopes: ['inspection:read', 'tickets:write'], expiresAt: now + 60_000 })
   expect(credential).toMatch(/^management-operator-[A-Za-z0-9_-]{43}$/)
   expect(principals.operator(credential, now)).toEqual({ operatorId: 'zaebee', credentialId: expect.stringMatching(/^issued-/),
