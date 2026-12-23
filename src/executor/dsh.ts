@@ -13,6 +13,7 @@ import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
+import { sessionRoute, ticketRoute } from '../app/routing.ts'
 import type { Sessions } from '../app/sessions.ts'
 import type { SandboxGeneration } from '../app/sandbox.ts'
 import { sandboxGeneration } from '../sandbox/worker.ts'
@@ -111,7 +112,10 @@ export function mandateInstructions(mandate: Pick<Mandate, 'strength'>): string 
     + 'internal to one module within the accepted rule scope. If it requires public-interface or behavior changes, new interaction, product '
     + 'decisions or clarification, stop and report dropped; do not expand scope.' : ''
 }
-/** Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, and assignment text. */
+/**
+ * Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, assignment text, the task class the
+ * host derives from the accept's direction, and, when task routing is enabled, the route its worker Session is created from.
+ */
 export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, settings: Settings,
   stateDir: string): Execution {
   const name = ticketWorktreeName(outcome.name ?? '', ticket.id)
@@ -125,7 +129,10 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const assignment = ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
     : note.trim()
-  return { name, directory: join(executionRoot(settings, stateDir), name), assignment }
+  // The task class is derived here, by the host, from the direction the accept already carries, and the route is resolved once so
+  // that every worker Session of this Ticket is created the same way: a later settings change never re-routes a live Ticket.
+  const { task, route } = ticketRoute(settings, outcome.direction)
+  return { name, directory: join(executionRoot(settings, stateDir), name), assignment, task, ...route ? { route } : {} }
 }
 /** Character limits for inline assignment and trigger text in worker messages; longer text is read via its resource. */
 const ASSIGNMENT_CHARS = 1500, TRIGGER_CHARS = 600
@@ -330,7 +337,8 @@ export class DshExecutor implements Executor {
         try {
           // Recreate the worker session if it was externally deleted.
           if (!this.host.context.agents.get(sessionId as SessionId)) {
-            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
+            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker',
+              sessionRoute(this.host.store.settings(), ticket.execution))
           }
           if (input) await this.deliverInput(ticket, assignment, input)
         } catch (error) {
@@ -467,7 +475,9 @@ export class DshExecutor implements Executor {
     await this.host.sandbox?.ensure(sandboxGeneration(ticket, assignment.id))
     if (!current()) return
     const sessionId = workerSessionId(ticket.id)
-    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
+    // The Ticket's stored route applies here, when its worker Session is created: a retry or a restart reuses an existing Session and
+    // therefore keeps the model it has, so a settings change never re-routes live work.
+    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker', sessionRoute(this.host.store.settings(), ticket.execution))
     if (!current()) return
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)

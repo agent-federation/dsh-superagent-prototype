@@ -99,3 +99,27 @@ it('records nothing for a pause that changes nothing, refuses a sync while setup
   vi.mocked(Setup.prototype.configured).mockRestore()
   expect(() => settings.block('source:x')).toThrow(new UserError('unknownBlock', { block: 'source:x' }))
 })
+
+it('checks every configured task route on save, and lets only the panel change task routing', async () => {
+  h = await startRuntime()
+  const { settings, store } = h.runtime
+  const llm = (h.ctx as unknown as { llm: { resolveCallConfig: ReturnType<typeof vi.fn> } }).llm
+  const worker = store.settings().executor
+  const coding = { provider: 'zai', model: 'glm-5.3-flash' }
+  const none = { enabled: false, tasks: { coding: null, research: null, review: null, other: null } }
+  const routes = (tasks: Record<string, unknown>) => ({ ...none, enabled: true, tasks: { ...none.tasks, ...tasks } })
+  // A route the provider cannot resolve refuses the save, naming the block, and nothing is stored.
+  llm.resolveCallConfig.mockRejectedValueOnce(new Error('unknown provider nowhere'))
+  await expect(settings.save('executor', { ...worker, routing: routes({ coding }) }, store.blockRevision('executor'), 'panel'))
+    .rejects.toThrow(new UserError('modelUnavailable', { block: 'executor', error: 'unknown provider nowhere' }))
+  expect(store.settings().executor.routing).toEqual(none)
+  // The panel saves it once the provider resolves the route.
+  await settings.save('executor', { ...worker, routing: routes({ coding }) }, store.blockRevision('executor'), 'panel')
+  expect(store.settings().executor.routing).toEqual(routes({ coding }))
+  // A tool-origin save may change the worker model, but not a task route.
+  const enabled = store.settings().executor
+  await expect(settings.save('executor', { ...enabled, model, routing: routes({ coding, other: coding }) }, store.blockRevision('executor'), 'tool'))
+    .rejects.toThrow(new UserError('panelOnlyRouting'))
+  await settings.save('executor', { ...enabled, model }, store.blockRevision('executor'), 'tool')
+  expect(store.settings().executor).toMatchObject({ model, routing: routes({ coding }) })
+})

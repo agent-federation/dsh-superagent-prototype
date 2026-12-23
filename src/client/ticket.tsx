@@ -199,6 +199,9 @@ export function TicketPage({ id }: { id: string }) {
       <Details icon="hash" title={t('identifiers')}>
         <KeyValues rows={[[t('ticketId'), <span className="dt-mono">{data.id}</span>], [t('executionDirectory'), <span
           className="dt-mono">{data.directory ?? t('empty')}</span>],
+          ...data.task ? [[t('ticketTask'), <span className="dt-mono">{data.task}</span>] as [string, ReactNode]] : [],
+          ...data.route ? [[t('ticketRoute'), <span className="dt-mono">{data.route.provider} / {data.route.model}{data.route
+            .reasoningEffort ? ` · ${data.route.reasoningEffort}` : ''}</span>] as [string, ReactNode]] : [],
           ...legacy && data.mandate.scope ? [[t('legacyAssignment'), <span
             className="dt-mono dt-clamp">{data.mandate.scope}</span>] as [string, ReactNode]] : []]} />
       </Details>

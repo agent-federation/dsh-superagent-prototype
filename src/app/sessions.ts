@@ -9,6 +9,7 @@ import { realpathSync } from 'node:fs'
 import { dirname, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
+import type { RoleModel } from '../policy.ts'
 import { MAX_SUBAGENT_DEPTH, REVIEWER_TOOLS, WORKER_FILE_TOOLS, capabilityDenial, capabilityRoots, reviewerCapabilityDenial } from './capabilities.ts'
 import { CapabilityDenials } from './capability-denials.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
@@ -182,8 +183,12 @@ export class Sessions {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
   }
-  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
-  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
+  /**
+   * Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets
+   * `danger-full-access` permissions, and renames it to `title`. `model` seeds a new worker Session with its Ticket's route; without
+   * one it takes `executor.model`. A Session that already exists keeps the model it was created with.
+   */
+  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', model?: RoleModel | null): Promise<Agent> {
     const ctx = this.ctx
     let created = false
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
@@ -197,7 +202,8 @@ export class Sessions {
     }
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
-    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
+    // A worker Session is created from its Ticket's stored route; the role model stays the default for a Ticket accepted with routing off.
+    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : model ?? settings.executor.model)
     // Set the permission baseline before decoration: decoration reasserts the main Session's policy and must see the
     // baseline (a fresh Session's initial `never`) rather than racing this block into a second preset selection.
     if (role === 'worker' || created) ctx.permissionPresets.set(result.agent.session, 'danger-full-access')

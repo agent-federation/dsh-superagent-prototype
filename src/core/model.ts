@@ -334,7 +334,23 @@ export interface Ticket {
  * Thread closed; the ticket then ends unless its work has not finished (see `Tickets.unfinished`).
  */
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
-export interface Execution { name: string; directory: string; assignment: string }
+/**
+ * The kinds of work a Ticket's task class distinguishes for routing. The class is derived by the host from the authorization facts
+ * it already holds and never from a model's choice: it selects a model only, and grants nothing.
+ */
+export const TASK_KINDS = ['coding', 'research', 'review', 'other'] as const
+export type TaskKind = typeof TASK_KINDS[number]
+/**
+ * A provider and model, and optionally a reasoning effort. The core keeps the shape so an Execution can record the route it was
+ * created with; `src/policy.ts` validates it and `src/app/routing.ts` resolves it.
+ */
+export interface ExecutionRoute { provider: string; model: string; reasoningEffort?: string }
+/**
+ * What a Ticket's Executor was created with: its short name, directory and assignment text, the task class the host derived for
+ * it when it was accepted, and, when task routing was enabled at that moment, the route its worker Session was created from.
+ * A Ticket without `route` keeps `executor.model`, so Tickets accepted before routing existed need no migration.
+ */
+export interface Execution { name: string; directory: string; assignment: string; task?: TaskKind; route?: ExecutionRoute }
 
 /** Whether a ticket is open: it has not ended. */
 export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended
