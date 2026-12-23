@@ -75,6 +75,16 @@ const mutate = (method: string, path: string, body?: unknown) => {
   return http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     .then(() => ({ status, body: JSON.parse(text) as Record<string, unknown> }))
 }
+/** Preview a candidate prompt config as the service principal: a read, sent with a body. */
+async function previewPrompt(config: unknown): Promise<{ status: number; body: unknown }> {
+  let status = 0, text = ''
+  const chunks = [Buffer.from(JSON.stringify(config))]
+  const req = { method: 'POST', url: '/orchestrator/api/prompts/preview', headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1',
+    authorization: `Bearer management-token-${readFileSync(join(directory, 'management-token'), 'utf8')}`, 'content-type': 'application/json' },
+  async *[Symbol.asyncIterator]() { yield* chunks } }
+  await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+  return { status, body: JSON.parse(text) }
+}
 let agents: Map<string, { id: string; status: string; inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }; cancel: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }>
 const runTool = async (sessionId: string, name: string, args: unknown) => {
   const tool = tools.get(sessionId)?.get(name)
@@ -1356,7 +1366,8 @@ it('refuses a settings save with an unknown model or a Source kind that is not i
   expect(await mutate('PUT', 'settings/source:slack', { value: { enabled: true, config: {} }, revision: 0 }))
     .toMatchObject({ status: 400, body: { code: 'sourceNotInstalled', values: { source: 'slack' } } })
   const huge = { ...runtime.prompts.current().config, delivery: 'x'.repeat(runtime.machine.promptMaxChars.get()) }
-  expect(await mutate('POST', 'prompts/preview', huge)).toMatchObject({ status: 400, body: { code: 'promptTooLong' } })
+  // Preview composes a candidate prompt and persists nothing, so it is a read the service credential may use.
+  expect(await previewPrompt(huge)).toMatchObject({ status: 400, body: { code: 'promptTooLong' } })
   expect(await mutate('PUT', 'prompts', { config: huge, baseRevision: runtime.prompts.current().revision })).toMatchObject({ status: 400, body: { code: 'promptTooLong' } })
   // An override of a part this version does not have is refused, not missing.
   expect(await mutate('PUT', 'prompts', { config: { ...runtime.prompts.current().config, overrides: { 'runtime/nothing': { text: 'x' } } },
