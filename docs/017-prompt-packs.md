@@ -1,0 +1,103 @@
+# 017 Role prompt-pack validation (Slice A)
+
+This document describes the read-only prompt-pack validator added for #148. It implements **Slice A only** of the #147
+contract (Slice A contract v2.2): parse and validate an artifact, compute its canonical identities, check its baseline, and
+report through `list`, `inspect` and `verify`. It installs nothing, pins nothing and changes no prompt.
+
+**Status:** `Implemented` for the read-only validator; `Planned` for everything Slice B and C own. [004 Prompts](004-prompts.md)
+describes the prompt model this artifact carries.
+
+Implementation does not authorize deployment, enablement or a federation claim, and it does not reopen the owner decisions
+recorded in #147 (OD-1 to OD-10). Slice B — preview/apply, compare-and-swap, commit revalidation, revision provenance, audit,
+rollback and remove — remains NO-GO until separately reviewed.
+
+## What a pack is
+
+A pack is a manifest and one canonical `PromptConfig` payload, in a registry checkout as:
+
+```text
+packs/<role>/<name>/<version>/manifest.json
+packs/<role>/<name>/<version>/payload.json
+```
+
+The manifest names `schema` (`dsh-prompt-pack/v1`), `kind` (`prompt-pack`), `role`, `name`, `version`, `prompt_schema`,
+`baseline` (`plugin_version` and one built-in-text hash per part it overrides) and `content_digest`; `signature` is reserved and
+v1 does not verify it. The payload is the `PromptConfig` the role's parts are read from; its team sections may be omitted, which
+takes their empty value.
+
+## The role allow-list
+
+`role` selects the whole list of parts a pack may carry, and every other part is refused by name, never applied:
+
+| Role | Parts |
+| --- | --- |
+| `worker` | `runtime/worker`, `runtime/work`, `runtime/handoff/worker` |
+| `orchestrator` | `runtime/orchestrator`, `runtime/dispatch`, `runtime/admission`, `runtime/handoff/orchestrator` |
+
+Shared parts, the team sections (`communication`, `scope`, `delivery`), the generated `runtime/environment` and `runtime/policy*`,
+every `skill/*` override and inline `skills` text stay outside a role pack. `reviewer` is not a role here: there is no reviewer
+prompt path yet.
+
+`runtime/admission` is accepted only for the orchestrator, and the allow-list is not the proof the contract asks for. The
+validator runs the real `promptParts()` under a probe configuration and asserts that the part is composed for the orchestrator
+and never for the worker (`src/packs/admission.ts`, `tests/prompt-pack-admission.spec.ts`).
+
+## Canonical bytes and identities
+
+RFC 8785 JCS over the parsed value, UTF-8, no BOM, no trailing newline; object keys sorted by UTF-16 code units; arrays in payload
+order; numbers as ECMAScript writes them. `\0` is one byte `0x00`:
+
+```text
+content_digest = SHA-256("dsh-prompt-pack:v1"   || 0x00 || JCS(manifest without content_digest and signature) || 0x00 || JCS(payload))
+config_digest  = SHA-256("dsh-prompt-config:v1" || 0x00 || JCS(published PromptConfig payload))
+```
+
+`result_digest` over a resulting full `PromptConfig` is Slice B's, where a result exists; nothing here computes or claims it.
+The validator does not reuse the insertion-order `stateDigest` helper. `tests/prompt-packs.spec.ts` pins the canonicalization
+and identity vectors as fixed expected values, so a change to the bytes fails a test instead of silently restamping packs.
+
+## Baseline before content
+
+A pack pins the plugin version and the built-in texts it was authored against. The version comes from this plugin's
+`package.json` and each part hash from the text `builtInParts()` holds — the same texts `promptParts()` composes. A mismatch is
+`incompatible_baseline` and is never repaired by restamping `base` or rebasing an override; another `prompt_schema` is
+`incompatible_schema`.
+
+A baseline this installation cannot read is reported as **unchecked**, never as a pass: `verify` then answers `ok: false` with
+the note naming what it could not establish, and an artifact's own `unchecked` list carries the same honesty.
+
+## Failure codes
+
+Every refusal is closed and names one defect:
+
+| Code | Refused |
+| --- | --- |
+| `unreadable`, `oversized` | A missing file; a manifest over 64 KiB or a payload over 256 KiB, refused before parsing |
+| `malformed_json` | JSON that does not parse, or nests deeper than 32 |
+| `invalid_manifest`, `invalid_payload`, `unsupported_schema` | A shape the contract does not have, a field it does not name, or a role that is not `worker` or `orchestrator` |
+| `cross_role_part`, `shared_part`, `generated_part`, `skill_part`, `inline_skills`, `team_section`, `unknown_part` | A part or content the role does not own |
+| `content_mismatch` | A manifest, payload or digest that does not hash to the stated `content_digest` |
+| `incompatible_baseline`, `incompatible_schema` | A baseline or `prompt_schema` this installation does not hold |
+
+The checks run in contract order — bytes, manifest, digest, `prompt_schema`, baseline, then parts — so a tampered artifact
+reports one tamper, not a list of unrelated parts.
+
+## Read-only surfaces
+
+`list`, `inspect` and `verify` live in `src/packs/index.ts` and are reached through `scripts/prompt-packs.ts`:
+
+```bash
+node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts list --registry <dir>
+node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts inspect <role/name/version> --registry <dir>
+node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts verify <role/name/version> --registry <dir>
+```
+
+There is no management route, no main-Session tool and no write: `src/packs` imports no store, settings, versions, route, tool or
+audit module and calls no filesystem write; a test holds that boundary. A surface reads a registry directory and reports; it
+opens no path outside it, holds no lock and leaves no state behind.
+
+## What is not here
+
+Slice B owns preview and apply, the operator-only mutation path, `baseRevision` compare-and-swap and commit revalidation,
+`result_digest`, revision provenance, audit, rollback and remove. Slice C owns OCI/ORAS, TUF/Sigstore, signatures, attestations
+and key rotation. None of them is authorized by this slice.

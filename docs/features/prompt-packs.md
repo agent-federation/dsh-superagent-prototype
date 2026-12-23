@@ -1,0 +1,45 @@
+# Prompt packs (read-only validation)
+
+A prompt pack is a reviewed artifact that carries a role's prompt parts — a manifest and a `PromptConfig` payload. This
+capability is the **read-only** half: it validates a pack, computes its canonical identities and checks its baseline. It does not
+install, apply, roll back or remove a pack, and it writes no prompt revision, pin or audit record.
+
+**Status:** `Implemented` for read-only validation; installation is `Planned` (Slice B of #147, not authorized). The canonical
+status is the [README capability table](../../README.md#what-it-does-today).
+
+## What it does
+
+- Parses and strict-checks the manifest and payload, refusing a field or shape the contract does not name.
+- Enforces the role allow-list: a `worker` pack may carry `runtime/worker`, `runtime/work` and `runtime/handoff/worker`; an
+  `orchestrator` pack may carry `runtime/orchestrator`, `runtime/dispatch`, `runtime/admission` and
+  `runtime/handoff/orchestrator`. Anything else — cross-role, shared, generated, `skill/*`, inline skills, team sections — is
+  refused with a stable code.
+- Computes `content_digest` and `config_digest` over RFC 8785 canonical bytes with `0x00` domain separation.
+- Checks the pack's `prompt_schema` and baseline against this installation, refusing a mismatch rather than restamping it.
+- Proves through the real `promptParts()` that `runtime/admission` is composed only for the orchestrator.
+
+## How to use it
+
+A registry checkout holds `packs/<role>/<name>/<version>/{manifest.json,payload.json}`. From the repository root:
+
+```bash
+node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts list --registry <dir>
+node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts inspect worker/my-pack/1.2.0 --registry <dir>
+node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts verify worker/my-pack/1.2.0 --registry <dir>
+```
+
+Each prints JSON. `verify` exits 0 only when nothing failed and nothing was left unchecked.
+
+## Limits
+
+- `verify` bounds reading but never applies: there is still at most one active pack per role only as a Slice B rule.
+- v1 is unsigned. A reserved `signature` field is carried and **not verified**, and the answer says so.
+- A baseline this installation cannot read — there is no built-in text for a pinned part — is reported as unchecked, never as a
+  pass; an installation built from `lib/` without `src/` can still check the plugin version but not a part hash.
+- There is no management route, main-Session tool or prompt revision here. Installation, provenance, audit and rollback belong to
+  Slice B, and OCI/TUF/signature work to Slice C.
+
+## Where the rules live
+
+[017 Prompt packs](../017-prompt-packs.md) is the design record: the artifact contract, the canonical byte formulas, the failure
+codes and what each slice owns. [004 Prompts](../004-prompts.md) describes the prompt model the payload carries.

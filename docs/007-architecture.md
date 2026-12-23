@@ -365,6 +365,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/settings.ts` | Settings |
 | `src/app/settings-history.ts` | `policyHistory`: each saved settings revision with what it changed from the one before |
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
+| `src/packs/jcs.ts` | RFC 8785 canonical JSON: keys by UTF-16 code unit, ECMAScript numbers, no BOM or trailing newline; a lone surrogate or a cycle is refused |
+| `src/packs/digest.ts` | The domain-separated identities of a pack, `content_digest` over the manifest without its own digest and signature plus the payload, and `config_digest` over the payload, each joined with one `0x00` byte |
+| `src/packs/contract.ts` | The artifact contract as values: the pack schema and kind, the role allow-list, the parts no role owns, the bounds, and the closed failure codes |
+| `src/packs/validate.ts` | `validatePack`: bytes, manifest, digest, `prompt_schema`, baseline and role allow-list in that order, refusing rather than repairing and never restamping a baseline |
+| `src/packs/baseline.ts` | This installation's baseline facts: its plugin version and the built-in part hashes `builtInParts()` holds, for the check a pack's baseline passes or fails |
+| `src/packs/admission.ts` | The `runtime/admission` composition check: the real `promptParts()` under a probe configuration, proving the part reaches only the orchestrator prompt |
+| `src/packs/index.ts` | The read-only surfaces `list`, `inspect` and `verify` over a registry directory; no route, tool, lock or write (docs/017) |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions, including the positive `probe` existence result used by the optional diagnostics host Session probe |
@@ -534,6 +541,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/migration.spec.ts` | The schema 11 migration: every stored record in its current shape, and the refusal of older schemas |
 | `tests/store.spec.ts` | Repositories and their working sets, in SQLite as in memory, the kv area, with every key of `KV` spelled only in `src/kv.ts` and the migration, settings history and queries |
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
+| `tests/prompt-packs.spec.ts` | The Slice A matrix of the prompt-pack contract: fixed RFC 8785 and identity vectors, the role allow-list refusals, tampering, baseline and schema compatibility, malformed and oversized artifacts, and read-only surfaces that leave a registry unchanged |
+| `tests/prompt-packs-cli.spec.ts` | The operator entry point `scripts/prompt-packs.ts`, run as a child process: list, inspect and verify, and the exit codes of a wrong invocation and a missing registry |
+| `tests/prompt-pack-admission.spec.ts` | `runtime/admission` composed by the real `promptParts()` for the orchestrator and never for the worker |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
 | `tests/review-threads.spec.ts` | Automated review-thread resolution: root-comment lookup, human-thread refusal, idempotence and mutation confirmation |
@@ -558,7 +568,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/diagnostics-mode-b.spec.ts` | Mode B helper on Linux: user/mount/network/IPC/PID namespace bootstrap with PID 1 alone in the cgroup, seccomp process-control denial, separate wall vs 1 CPU-second limits, memory/pids cgroup events, bounded parent line memory with oversized-value truncation, reaping/cgroup cleanup, isolation/attestation, read-only WAL snapshot with concurrent writer and fail-closed missing/unreadable WAL/SHM |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
-| `tests/docs-index.spec.ts` | Every document is reachable from `docs/README.md` (directly or through a capability page), every link in the entry points resolves, the README capability table and the feature catalog agree, and the status vocabulary is closed |
+| `tests/docs-index.spec.ts` | The documentation entry-point guard: every document reachable from the index or a capability page, every link resolving, the README and capability tables agreeing |
 
 `tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
 

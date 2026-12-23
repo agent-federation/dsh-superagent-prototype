@@ -33,6 +33,7 @@ The [capability pages](features/README.md) are task-oriented: what a feature doe
 | Management API | [features/management-api.md](features/management-api.md) |
 | Decision export | [features/decision-export.md](features/decision-export.md) |
 | Diagnostics | [features/diagnostics.md](features/diagnostics.md) |
+| Prompt packs | [features/prompt-packs.md](features/prompt-packs.md) |
 | Federation participant | [features/federation.md](features/federation.md) |
 
 ## Numbered design records
@@ -58,6 +59,7 @@ The numbers are stable IDs, not a sequence. A later number can describe an older
 | 014 | [S1 read-only diagnostics](014-s1-readonly-diagnostics.md) | Design record | The closed diagnostics query surface, budgets, privacy rules, harness and cutover. |
 | 015 | [Configuration mutation guard](015-configuration-mutation-guard.md) | Design record | Every configuration and policy mutation path, the operator checks, the approval reason and the attributable record. |
 | 016 | [Reviewer workflow](016-reviewer-workflow.md) | Design record | Independent review of the agent's pull requests: head pinning, refusals, the delta on re-review, and why the result is advisory. |
+| 017 | [Prompt packs](017-prompt-packs.md) | Design record | Slice A of the role prompt-pack contract: the artifact, the role allow-list, RFC 8785 canonical identities, the baseline check and the read-only surfaces. |
 
 ## Design records, evidence and runbooks
 
@@ -68,7 +70,7 @@ These files do not need a number, but they are part of the record and are linked
 | [C-2 acceptance harness](acceptance/issue-35-c2-acceptance-harness.md) | Acceptance | The isolated acceptance rows, their evidence format and the manifest. |
 | [C-3 host/plugin trust boundary ADR](design/c3-host-plugin-trust-boundary-adr.md) | ADR | The trust boundary between the host and the plugin, and the decisions that follow from it. |
 | [Worker runtime ADR](design/worker-runtime-adr.md) | ADR | Why the worker runtime is shaped as it is, and what it does not isolate. |
-| [Host-mediated approval RFC](design/agent-config-mutation-approval.md) | RFC | The draft design for binding a widening configuration mutation to a fresh, one-time human approval; design-only. |
+| [Agent configuration approval RFC](design/agent-config-mutation-approval.md) | RFC | A draft, unimplemented design for host-mediated approval of agent configuration mutations (#28). |
 | [Managed sandbox pilot](experiments/2026-12-23-managed-sandbox-pilot.md) | Experiment | The managed sandbox pilot: what was tested, what worked and what did not. |
 | [microVM B2a](experiments/2026-12-23-microvm-b2a.md) | Experiment | The microVM B2a vsock experiment and its result. |
 | [C-2 demo instance](runbooks/c2-demo-instance.md) | Runbook | Bringing up the C-2 demo instance and checking it. |
