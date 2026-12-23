@@ -422,6 +422,8 @@ describe('Guardian adapter boundary', () => {
     // The engine's result is read loosely, so a field this contract does not name is ignored, not refused.
     expect(readGuardianResult(guardianResult({ skeptic_note: 'kept by the engine' })).errors).toEqual([])
     expect(refuse(guardianResult({ findings: [{ file: 'a/b.ts', severity: 'major', line: 'three' }] }))).toContain('findings.0.line')
+    // A line the contract cannot carry is refused at the boundary, not admitted and repaired.
+    for (const line of [0, -3, 1.5]) expect(refuse(guardianResult({ findings: [guardianFinding({ line })] })), String(line)).toContain('findings.0.line')
     // The adapter's salvaged mark must agree with the engine's parse failure.
     expect(() => parseGuardianResult(guardianResult(), { salvaged: true })).toThrow(/salvaged/)
   })

@@ -600,7 +600,8 @@ export const GUARDIAN_VERDICTS = ['confirmed', 'refuted', 'uncertain'] as const
  */
 export const GuardianFindingSchema = z.looseObject({
   file: z.string(),
-  line: z.number().int().nullish(),
+  // A line the contract can carry: null for a file-level finding, never zero or negative.
+  line: z.number().int().min(1, 'line must be a one-based source line, or null for a file-level finding').nullish(),
   severity: z.enum(GUARDIAN_SEVERITIES),
   category: z.string().optional(),
   title: z.string().optional(),
