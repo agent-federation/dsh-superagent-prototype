@@ -20,12 +20,12 @@
  * have to supply a commit its mirror might not hold.
  */
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { brokerRequest } from './client.ts'
-import { MAX_BUNDLE_BYTES, MAX_BUNDLE_PREREQUISITES } from './bundle.ts'
+import { MAX_BUNDLE_BYTES, MAX_BUNDLE_HEADER_BYTES, MAX_BUNDLE_PREREQUISITES, parseBundleHeader } from './bundle.ts'
 import { CAPABILITY_PATH } from './layout.ts'
 import { PROTOCOL_VERSION, requestNonce, type BrokerRequestEnvelope, type BrokerResponse, type RequestScope } from './protocol.ts'
 
@@ -549,24 +549,22 @@ async function sendBundle(cli: ResolvedCli, bundle: PushBundle, credential: Work
       refspecs: request.refspecs, ...request.lease ? { lease: request.lease } : {}, bundleBytes: bytes.length }, bytes)
 }
 
-/** One `git bundle list-heads` line: the OID a bundle names and the ref or prerequisite line it came from. */
-const LIST_HEADS_LINE = /^([0-9a-f]{40}) (.+)$/
-
 /**
- * The commits a bundle names as prerequisites, or `undefined` when it cannot be listed. `git bundle create`
- * writes each prerequisite in the header and again in the trailing shallow-boundary list, so this returns
- * a commit once even when both spellings name it.
+ * The commits a bundle names as prerequisites, or `undefined` when its header cannot be read. `git bundle
+ * list-heads` prints only the refs, so the header itself is parsed: it leads the file, and a header larger than
+ * the bounded read is one Git would refuse here anyway.
  */
-async function bundlePrerequisites(cli: ResolvedCli, path: string): Promise<string[] | undefined> {
-  const listed = await cli.runGit(['bundle', 'list-heads', path], cli.realGit)
-  if (listed.code !== 0) return undefined
-  const prerequisites: string[] = []
-  for (const line of listed.stdout.split('\n')) {
-    const [, oid, name] = LIST_HEADS_LINE.exec(line) ?? []
-    if (oid === undefined || name === undefined || name.startsWith('refs/')) continue
-    if (!prerequisites.includes(oid)) prerequisites.push(oid)
+function bundlePrerequisites(path: string): string[] | undefined {
+  const fd = openSync(path, 'r')
+  try {
+    const buffer = Buffer.alloc(MAX_BUNDLE_HEADER_BYTES)
+    const read = readSync(fd, buffer, 0, buffer.length, 0)
+    return parseBundleHeader(buffer.subarray(0, read)).prerequisites
+  } catch {
+    return undefined
+  } finally {
+    closeSync(fd)
   }
-  return prerequisites
 }
 
 const nothingToPush = (ref: string): { problem: string } => ({ problem: `nothing to push: the broker already holds everything ${ref} adds` })
@@ -609,7 +607,7 @@ export async function bundleForPush(cli: ResolvedCli, temp: string, ref: string,
   // Excluding the mirror's tips only keeps a bundle small. One that still names a prerequisite grew past
   // `bundle.create.maxPrerequisites` (512 unless configured), and the broker refuses it however many of those
   // commits its mirror holds; the complete bundle is what such a push can send instead.
-  if (((await bundlePrerequisites(cli, path))?.length ?? 0) > 0) {
+  if ((bundlePrerequisites(path)?.length ?? 0) > 0) {
     const complete = await completeBundle(cli, path, ref)
     if ('path' in complete) cli.writeStderr(`dsh-broker: ${ref} adds history beyond ${MAX_BUNDLE_PREREQUISITES} mirror tips; sending a complete bundle\n`)
     return complete

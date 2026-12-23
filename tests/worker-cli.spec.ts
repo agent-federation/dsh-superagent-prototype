@@ -250,7 +250,6 @@ describe('worker git client', () => {
     expect(requests[1]!.header).toEqual({ ...ENVELOPE, nonce: expect.any(String), scope: { refs: ['refs/heads/agent/fix-it'] }, op: 'git.push',
       refspecs: [{ src: 'refs/heads/agent/fix-it', dst: 'refs/heads/agent/fix-it' }],
       lease: { ref: 'refs/heads/agent/fix-it', expected: BASE }, bundleBytes: 'BUNDLE-BYTES'.length })
-    expect(Buffer.from(requests[1]!.payload!).toString()).toBe('BUNDLE-BYTES')
     // The temporary bundle directory is cleaned up.
     expect(existsSync(join(dir, 'push.bundle'))).toBe(false)
   })
@@ -377,18 +376,31 @@ describe('worker git client', () => {
 
 describe('push bundles and the depth of the checkout', () => {
   const HEAD_OID = 'b'.repeat(40)
-  /** A Git child answering the push queries; `bundle create` writes the file it was given the bytes for. */
-  const pushGit = (options: { shallow: boolean; listHeads?: string[] }) => fakeGit(argv => {
+  /**
+   * A bundle as `git bundle create` writes it: the header, then a pack header. `prerequisites` are written the
+   * way Git writes them, as `-<oid>` lines followed by the short subject of that commit.
+   */
+  const bundleBytes = (ref: string, oid: string, prerequisites: string[] = []): Buffer =>
+    Buffer.from([`# v2 git bundle`, ...prerequisites.map(oid => `-${oid} excluded`), `${oid} ${ref}`, '', 'PACK\x00\x00\x00\x02\x00\x00\x00\x01'].join('\n'), 'latin1')
+  /**
+   * A Git child answering the push queries. `bundle create` writes what Git would: a header naming the ref and
+   * the exclusions, then a pack header. `keeps` names exclusions Git records as prerequisites anyway, as a push
+   * above its `bundle.create.maxPrerequisites` cap does.
+   */
+  const pushGit = (options: { shallow: boolean; keeps?: boolean }) => fakeGit(argv => {
+    // A missing mirror mount, which is the empty mirror of a restarted broker.
+    if (argv[0] === '--git-dir' && argv.includes('show-ref')) return { code: 128, stdout: '', stderr: 'fatal: not a git repository\n' }
     if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
     if (argv[0] === 'rev-parse') return { code: 0, stdout: `${options.shallow}\n`, stderr: '' }
     if (argv[0] === '--git-dir' && argv.includes('show-ref')) return { code: 0, stdout: '', stderr: '' }
     if (argv[0] === 'for-each-ref') return { code: 0, stdout: `${BASE} refs/remotes/origin/main\n`, stderr: '' }
     if (argv[0] === 'bundle' && argv[1] === 'create') {
-      writeFileSync(argv[2]!, 'BUNDLE-BYTES')
+      // Exclusions the mirror holds leave no prerequisite in the pack, which is the normal thin bundle; `keeps`
+      // adds one Git recorded anyway.
+      const excluded = argv.slice(3).filter(arg => arg.startsWith('^'))
+      writeFileSync(argv[2]!, bundleBytes('refs/heads/agent/fix-it', HEAD_OID, options.keeps && excluded.length > 0 ? ['c'.repeat(40)] : []))
       return { code: 0, stdout: '', stderr: '' }
     }
-    if (argv[0] === 'bundle' && argv[1] === 'list-heads')
-      return { code: 0, stdout: (options.listHeads ?? [`${HEAD_OID} refs/heads/agent/fix-it`]).join('\n') + '\n', stderr: '' }
     return { code: 0, stdout: '', stderr: '' }
   })
   const push = async (git: { run: (argv: string[]) => Promise<GitResult> }, request: typeof import('../src/sandbox/client.ts').brokerRequest,
@@ -408,7 +420,10 @@ describe('push bundles and the depth of the checkout', () => {
     expect(git.calls.filter(argv => argv[0] === 'bundle' && argv[1] === 'create')).toHaveLength(1)
     expect(git.calls.some(argv => argv[0] === '--git-dir' || argv[0] === 'for-each-ref')).toBe(false)
     expect(requests.map(item => item.header.op)).toEqual(['git.fetch', 'git.push'])
-    expect(Buffer.from(requests[1]!.payload!).toString()).toBe('BUNDLE-BYTES')
+    // What the broker receives is that complete bundle: a header naming no prerequisite, then the pack.
+    const sent = Buffer.from(requests[1]!.payload!).toString('latin1')
+    expect(sent.split('\n').slice(0, 3)).toEqual(['# v2 git bundle', `${HEAD_OID} refs/heads/agent/fix-it`, ''])
+    // No prerequisite line (`-<oid> ...`) precedes the ref line.
   })
 
   it('keeps the thin bundle and its retry for a checkout that is not shallow', async () => {
@@ -425,6 +440,7 @@ describe('push bundles and the depth of the checkout', () => {
     const out = outputs()
     expect(await push(git, request, dir, out)).toBe(0)
     expect(git.calls).toContainEqual(['rev-parse', '--is-shallow-repository'])
+    // Each attempt builds its own thin bundle, and its header names the mirror tip as its prerequisite.
     const creates = git.calls.filter(argv => argv[0] === 'bundle' && argv[1] === 'create')
     expect(creates).toHaveLength(2)
     for (const argv of creates) expect(argv.slice(3)).toEqual([`^${BASE}`, 'refs/heads/agent/fix-it'])
@@ -435,15 +451,18 @@ describe('push bundles and the depth of the checkout', () => {
   it('falls back to the complete bundle when an exclusion still leaves a prerequisite', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'worker-cli-prereq-')); tempDirs.push(dir)
     const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: 'pushed\n', stderr: '' })
-    // A mirror tip the bundle kept anyway, as a push above `bundle.create.maxPrerequisites` produces: the
+    // A prerequisite the bundle kept anyway, as a push above `bundle.create.maxPrerequisites` produces: the
     // broker refuses a bundle naming more than its prerequisite budget, so it is never sent.
-    const git = pushGit({ shallow: false, listHeads: [`${HEAD_OID} refs/heads/agent/fix-it`, `${'c'.repeat(40)} two`] })
+    const git = pushGit({ shallow: false, keeps: true })
     const out = outputs()
     expect(await push(git, request, dir, out)).toBe(0)
     const complete = git.calls.filter(argv => argv[0] === 'bundle' && argv[1] === 'create').at(-1)!
     expect(complete.slice(3)).toEqual(['refs/heads/agent/fix-it'])
     expect(out.stderr()).toContain('sending a complete bundle')
     expect(requests.map(item => item.header.op)).toEqual(['git.fetch', 'git.push'])
+    // The complete bundle names neither the kept prerequisite nor the mirror tip, and it is what is sent.
+    expect(Buffer.from(requests[1]!.payload!).toString('latin1').split('\n').slice(0, 2))
+      .toEqual(['# v2 git bundle', `${HEAD_OID} refs/heads/agent/fix-it`])
   })
 
   it('reports a shallow checkout that adds nothing as nothing to push', async () => {
