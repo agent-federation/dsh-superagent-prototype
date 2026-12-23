@@ -137,6 +137,12 @@ export const ReviewGraphSchema = z.strictObject({
   path: graphPath('path').optional().describe('Graph artifact location, relative to the review runtime'),
   sourceRoot: graphPath('sourceRoot').optional().describe('Source tree to build the graph from, relative to the review runtime'),
 }).superRefine((graph, ctx) => {
+  // A refinement on an object hides that object's own issues (such as an unrecognized key), so carry them over.
+  // After them the refined value is not a graph to check further.
+  if (!graph.ok) {
+    for (const issue of graph.issues) ctx.addIssue(issue)
+    return
+  }
   if (graph.mode === 'artifact') {
     if (graph.path === undefined) ctx.addIssue({ code: 'custom', path: ['path'], message: 'graph.mode=artifact requires path' })
     if (graph.sourceRoot !== undefined) ctx.addIssue({ code: 'custom', path: ['sourceRoot'], message: 'graph.mode=artifact must not take sourceRoot' })
@@ -406,7 +412,7 @@ function normalizeReviewResult(input: z.infer<typeof ReviewResultInputSchema>): 
   const completion = usage ? (usage.completionTokens ?? usage.completion_tokens)! : undefined
   const result: ReviewResult = {
     findings: input.findings.map(normalizedFinding),
-    parseFailed: input.parseFailed ?? input.parse_failed ?? input.status === 'parse_failed',
+    parseFailed: input.parseFailed ?? input.parse_failed ?? (input.status === 'parse_failed' ? true : false),
     status: oneOf(REVIEW_OUTCOMES, input.status) as ReviewStatus,
     skepticStatus: oneOf(SKEPTIC_STATUSES, input.skepticStatus ?? input.skeptic_status ?? 'off') as SkepticStatus,
     checkedAspects: sorted(input.checkedAspects ?? input.checked_aspects),
