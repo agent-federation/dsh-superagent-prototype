@@ -247,7 +247,8 @@ beforeEach(async () => {
     events: vi.fn(() => Promise.resolve({ records: [] })),
   }
   jobs = jobRegistry()
-  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, modelController: { catalog: vi.fn(async () => ({ default: { provider: 'p', model: 'm' }, groups: [], failures: [] })) }, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })), stat: vi.fn(async (id: string) => persistedHeaders.has(id) ? { header: persistedHeaders.get(id) } : undefined) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, getOrigin: () => 'http://127.0.0.1:3082', register: (route: { path: string; handler: HttpHandler }) => { if (route.path === '/orchestrator') http = route.handler; return () => {} } }, jobs: jobs.service }
+  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, modelController: { catalog: vi.fn(async () => ({ default: { provider: 'p', model: 'm' }, groups: [], failures: [] })) }, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })), stat: vi.fn(async (id: string) => persistedHeaders.has(id) ? { header: persistedHeaders.get(id) } : undefined) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {}, current: () => 'danger-full-access',
+      resolve: () => ({ sandbox: 'danger-full-access', approval: 'never' }) }, subprocess, webServer: { host: '127.0.0.1', port: 3082, getOrigin: () => 'http://127.0.0.1:3082', register: (route: { path: string; handler: HttpHandler }) => { if (route.path === '/orchestrator') http = route.handler; return () => {} } }, jobs: jobs.service }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite'))
@@ -1031,7 +1032,8 @@ it('lists Tickets that wait on a person with where to answer them, as the overvi
 
 it('pauses and resumes processing as its own action, a setting outside every block, which keeps an Executor settings draft valid', async () => {
   // The two requests below cite a person's own messages: each is accepted, so the guard finds the Decision that answered it.
-  const askedTrigger = await acceptedTicket()
+  // Neither request may be spent here: the tool save below cites the second one.
+  await acceptedTicket()
   const resumeTrigger = (await acceptedTicket(feishu('9', '@bot 恢复处理'))).trigger
   const revision = runtime.store.blockRevision('executor')
   expect(await runtime.settings.pause(true, 'panel')).toEqual({ paused: true })
@@ -1042,19 +1044,12 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   await expect(runtime.settings.save('executor', { ...draft, paused: false }, revision, 'panel')).rejects.toThrow('paused')
   await runtime.settings.save('executor', { ...draft, maxWorkers: 5 }, revision, 'panel')
   expect(runtime.store.settings()).toMatchObject({ paused: true, executor: { maxWorkers: 5 } })
-  // The orchestrator pauses and resumes the same way, through the settings tool's pause block — on a person's explicit
-  // request, which the tool cites by its Trigger, and with the approval reason that resuming a paused executor needs.
-  // Pausing and then resuming cite the requests that asked for them: this test's own request pauses, a later one resumes. DSH
-  // renders a Session's tools through the guard and the schema, which this harness registers without; the guard's own spec
-  // covers those paths, and this case covers the settings end to end. Pausing narrows what the instance does.
-  // Resuming widens, so it needs the reason as well as the request.
-  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: askedTrigger.trigger.id })
+  // The orchestrator saves through the settings tool's pause block on a person's current, unspent request, and the guard
+  // approves the exact change; this harness composes no approval port, so every tool-origin save fails closed (#28 Slice 1) and
+  // the settings it would change stay as they are. The guard's own spec covers the admitted path.
+  await expect(runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0,
+    trigger_id: resumeTrigger.id })).rejects.toThrow(/open turn|approval port/)
   expect(runtime.store.settings().paused).toBe(true)
-  await expect(runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: resumeTrigger.id }))
-    .rejects.toThrow()
-  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: resumeTrigger.id,
-    approval: 'zaebee asked to resume processing' })
-  expect(runtime.store.settings().paused).toBe(false)
 })
 
 it('runs setup again while the Feishu bot check failed, and restores the process environment when git fails its check', async () => {

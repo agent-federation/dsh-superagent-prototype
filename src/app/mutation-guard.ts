@@ -18,6 +18,9 @@ import { threadKey, type Trigger } from '../core/index.ts'
 import type { Settings } from '../policy.ts'
 import type { ManagementScope } from './token.ts'
 import type { AuditActor } from './audit.ts'
+import { changeDigest, type AdmittedChange, type ChangeDescriptor } from './change.ts'
+import type { ClaimResult, ConsumptionLedger } from './consumption.ts'
+import type { RequestStandingHost } from './requests.ts'
 
 /** What kind of configuration a path changes; a record names it beside the concrete target. */
 export type MutationResource = 'settings' | 'prompts' | 'connector' | 'runtime' | 'policy' | 'setup' | 'credentials'
@@ -185,7 +188,7 @@ export function settingsChanges(block: string, before: unknown, after: unknown):
   walk('', before, after)
   return changes
 }
-/** How one changed field bears on authority, by its name; a field the classification does not know is \`changed\`. */
+/** How one changed field bears on authority, by its name; a field the classification does not know is `changed`. */
 function changeKind(path: string, before: unknown, after: unknown): SettingChange['kind'] {
   const leaf = path.split('.').at(-1) ?? path
   const bigger = typeof before === 'number' && typeof after === 'number' && after > before
@@ -201,13 +204,48 @@ const MODES: Readonly<Record<string, number>> = { off: 0, observe: 1, auto: 2 }
 
 /** One guarded tool call: the Session it runs in, by id, and the tool it names. */
 export interface ToolCall { readonly agent: { readonly id: string }; readonly tool: string }
-/** Why a guarded call was refused. The code is what tests and documentation name; the message says it plainly. */
-export type ConfigurationRefusalCode = 'unknown-path' | 'main-session-only' | 'explicit-request' | 'approval-required'
-/** What an unapproved widening change would do, as a field so a caller knows the reason is what is missing. */
-export type ConfigurationRefusalKind = ConfigurationRefusalCode | 'approval-unknown'
+/**
+ * Why a guarded call was refused, as the message and the record name it:
+ * - `unknown-path`: the tool is not a configured mutation, or its call names a block it does not save;
+ * - `main-session-only`: the call runs outside the main Session;
+ * - `explicit-request`: the cited Trigger is not a person's explicit request;
+ * - `stale-request`: the cited Trigger was not delivered to this Session, or not in its open turn;
+ * - `request-consumed`: the Trigger already spent its one configuration change;
+ * - `approval-in-flight`: another change is still being approved under the same Trigger;
+ * - `approval-unavailable`: no approval port is composed on the host, so no change can be approved;
+ * - `approval-denied`: the port answered with a refusal or a cancellation;
+ * - `approval-stale`: the block revision or the change digest moved after the approval was asked for;
+ * - `invalid-change`: the value is not one the save would accept, so it is no change to approve or claim.
+ */
+export type ConfigurationRefusalKind = 'unknown-path' | 'main-session-only' | 'explicit-request' | 'stale-request' | 'request-consumed'
+  | 'approval-in-flight' | 'approval-unavailable' | 'approval-denied' | 'approval-stale' | 'invalid-change'
+/** The refusal codes that name an approval, which the record keeps as its `approvalOutcome`. */
+export const APPROVAL_REFUSALS: readonly ConfigurationRefusalKind[] = ['approval-unavailable', 'approval-denied']
 /** A guarded call the host refused before its path ran, carrying the check that refused it. */
 export class ConfigurationRefusal extends Error {
   constructor(readonly code: ConfigurationRefusalKind, readonly tool: string, message: string) { super(message) }
+}
+/**
+ * One approval decision as the guard keeps it: the outcome the port gave, or its absence. `absent` says no port is composed on
+ * this host — the shipped state of this slice — and `refused` records the approval that answered instead of allowing.
+ */
+export type ApprovalOutcome = 'allowed' | 'refused' | 'absent'
+/** What a port says about the change: `allowed` alone lets a save run; every other answer refuses it. */
+export type ApprovalAnswer = 'allowed' | 'refused' | 'absent'
+/** What the guard asks a port: the exact change, and the request and tool it was described for. */
+export interface ApprovalRequest {
+  readonly trigger: Trigger
+  readonly tool: string
+  readonly change: AdmittedChange
+}
+/**
+ * The host-side approval port: what would ask a human to approve one exact change. It is **absent by default** and the guard
+ * fails closed without one, so a tool-origin save cannot approve itself; the composition that asks a human, answers for it and
+ * never for the model, is the next slice's (design §3, §13).
+ */
+export interface ApprovalPort {
+  /** Ask a human to approve `change` for `trigger`, and answer `allowed` only for that exact change. */
+  request(request: ApprovalRequest): Promise<ApprovalAnswer>
 }
 /** What authorizes a guarded call, as its record keeps it: the Session, the Trigger it cites and the approval it recorded. */
 export interface GuardAuthorization {
@@ -221,6 +259,13 @@ export interface GuardAuthorization {
   readonly sender?: string
   /** The digest of the approval reason an approved change recorded, never the reason itself. */
   readonly approval?: string
+  /**
+   * How the change was approved: `allowed` for a change a human approved, `absent` for one no approval port could ask
+   * about, `refused` for one an approval answered instead. A management route records none: it is the operator's own call.
+   */
+  readonly approvalOutcome?: ApprovalOutcome
+  /** The digest of the canonical change the call claimed: the exact change an approval covers and a request spends. */
+  readonly changeDigest?: string
 }
 /** Who a guarded tool call acted for: the main Session, on the explicit request it cites. */
 export interface GuardActor { readonly operatorId: string; readonly credentialId: string; readonly scopes: readonly ManagementScope[] }
@@ -239,8 +284,9 @@ export interface GuardEntry {
   readonly result: 'applied' | 'refused'
   readonly error?: string
 }
-/** What the guard reads: this instance's identity, store and trail. */
+/** What the guard reads: this instance's identity, store, ledger, approval port and trail. */
 export interface GuardHost {
+  /** The Trigger of a call and the Decision a person's explicit request reached it by. */
   readonly store: {
     triggers: { get(id: string): Trigger | undefined; disposition(id: string): { decisionId?: string } | undefined }
     decisions: { get(id: string): { kind: string; strength?: string; triggerIds?: readonly string[] } | undefined }
@@ -249,6 +295,15 @@ export interface GuardHost {
   readonly masterId: string
   /** The attributable audit; absent, the guard refuses exactly as it would and records nothing. */
   readonly audit?: Pick<AuditSink, 'record' | 'durable'>
+  /** Which Triggers were delivered to this Session and which the open turn took; a save cites one of them (design §5). */
+  readonly requests: Pick<RequestStandingHost, 'deliveredMessage' | 'openTurnInput'>
+  /** The durable consumption ledger: one claim per Trigger, and its pending or confirmed outcome (design §5). */
+  readonly consumption: Pick<ConsumptionLedger, 'claim' | 'confirm' | 'clear' | 'entry'>
+  /**
+   * The approval port, read per call. Absent when no port is composed, which is this slice's shipped state: the guard then
+   * refuses every tool-origin save with `approval-unavailable` before anything is written.
+   */
+  approval?(): ApprovalPort | undefined
   /** The settings as they stand, read before a call so its record digests what the change started from. */
   current(): Settings
 }
@@ -271,52 +326,93 @@ export const sessionActor = (trigger: Trigger): GuardActor => ({ operatorId: `ma
 /**
  * The guard a guarded main-Session tool call passes before its path runs. It is host code on the tool's own execution path,
  * so a prompt that tells a model to save a block, or quoted content that asks for one, reaches the save only through these
- * checks and is refused when they fail:
+ * checks and is refused when they fail (`docs/design/agent-config-mutation-approval.md` §5–§7):
  *
  * 1. **The call runs in the main Session.** A Worker Session, a Worker's subagent, a reviewer Session or any other caller is
  *    refused by the Session's identity rather than by a tool list, so no registration mistake hands a Worker a save path.
- * 2. **A save cites an explicit request.** The call names the Trigger of an explicit request from a person, and that Trigger
- *    must hold: a Decision reached it at `explicit` strength, and its sender is a person rather than a bot. Issue text,
- *    thread content, document text and Worker reports are not Triggers, so quoted content cannot satisfy this check.
- * 3. **A widening change cites its approval.** A change that expands capability or weakens a control — Policy, the accept
- *    mode, an enabled Source's configuration — needs a reason, which the tool records in the request's thread and this guard
- *    digests into its record. A narrowing change, and every other block, needs the explicit request alone.
+ * 2. **A save cites an explicit request that is current and unspent.** The call names the Trigger of an explicit request from a
+ *    person; the ledger shows that card was delivered to this Session, the open turn took it, and the Trigger holds no
+ *    consumption entry. Issue text, thread content, document text and Worker reports are not Triggers.
+ * 3. **The change is claimed once.** The Trigger is claimed for the canonical change digest in one atomic compare-and-set, so
+ *    of two concurrent attempts — even two different changes under one Trigger — exactly one proceeds.
+ * 4. **A human approves that exact change.** The host's approval port is asked for the descriptor's digest; no port composed
+ *    refuses the save (`approval-unavailable`), and any answer but `allowed` refuses it. The port never answers for the model.
+ * 5. **The change is revalidated at commit.** A block revision or digest that moved after the approval refuses the save
+ *    (`approval-stale`), and the claim is released only for a known pre-commit refusal. An ambiguous failure leaves the Trigger
+ *    `pending`, and spent.
+ *
+ * Refusing the save is the whole of a failed admission; the tools record it, so one attempt makes one record with the Trigger,
+ * the change digest and the approval outcome, and no reason text.
  */
 export class ConfigurationGuard {
+  /** The Triggers whose approval is being asked for in this process, so two asks on one Trigger cannot run at once. */
+  private readonly asking = new Set<string>()
   constructor(private readonly host: GuardHost) {}
   /**
-   * Admit a guarded call, or refuse it before its path runs; a refusal is recorded first, so the attempt stays attributable.
-   * @returns the explicit Trigger the call cites, the actor its record names, and how it was authorized
-   * @throws ConfigurationRefusal when the path runs outside the main Session, the Trigger is not an explicit request, or
-   * the change needs an approval it did not give
+   * Admit a guarded call, or refuse it before its path runs.
+   * @param request - the Trigger the call cites and a callback that describes the change, which may throw for a value the save
+   * would refuse: such a call is refused before an approval is asked for or a request claimed
+   * @returns the explicit Trigger the call cites, the change it claimed, and the actor and authorization its record names
+   * @throws ConfigurationRefusal when the path runs outside the main Session, the Trigger is not a current explicit request,
+   * cannot be reached because another approval for it is in flight, or no approval allows the exact change
    */
-  admit(call: ToolCall, request: { readonly block: string; readonly value: unknown; readonly triggerId?: string | undefined
-    readonly approval?: string | undefined }): { trigger: Trigger; actor: GuardActor; authorization: GuardAuthorization } {
+  async admit(call: ToolCall, request: { readonly triggerId?: string | undefined; readonly change: () => ChangeDescriptor })
+    : Promise<Admission> {
     const path = mutationPath(call.tool)
     if (!path) throw new ConfigurationRefusal('unknown-path', call.tool, `${call.tool} is not a configured mutation`)
-    try {
-      if (call.agent.id !== this.host.masterId) throw new ConfigurationRefusal('main-session-only', call.tool,
-        `${call.tool} saves configuration and runs only in the main Session`)
-      const trigger = this.explicitRequest(call.tool, request.triggerId)
-      const approval = request.approval?.trim() === '' ? undefined : request.approval?.trim()
-      // The settings tool names its blocks by the tool's own names; the prompts tool saves one path and names no block.
-      if (call.tool === 'orchestrator_settings_save' && !isToolBlock(request.block)) throw new ConfigurationRefusal('unknown-path', call.tool,
-        `${request.block} is not a settings block this tool saves`)
-      const block = isToolBlock(request.block) ? TOOL_BLOCKS[request.block] : ''
-      const current = this.host.current()
-      if (toolNeedsApproval(block, request.value, block === 'executor' ? current.executor : undefined) && approval === undefined) throw new ConfigurationRefusal('approval-required', call.tool,
-        `${request.block} is a widening change: cite the approval reason`)
-      const sender = `${trigger.actor.source}:${trigger.actor.id}`
-      return { trigger, actor: sessionActor(trigger), authorization: { principal: 'main-session',
-        scope: 'main-session', trigger: trigger.id, thread: threadKey(trigger.threads[0]!), sender,
-        ...approval === undefined ? {} : { approval: approvalDigest(approval) } } }
-    } catch (error) {
-      this.write('record', { action: 'mutation', actor: 'main-session', resource: path.resource, path: call.tool, credential: 'main-session',
-        scope: 'settings:write', authorization: { principal: 'main-session', scope: 'refused before its path ran' },
-        target: guardTargetOf(path, request.block), result: 'refused', error: errorMessage(error) },
-      { operatorId: 'main-session', credentialId: 'main-session', scopes: [] })
-      throw error
+    if (call.agent.id !== this.host.masterId) throw new ConfigurationRefusal('main-session-only', call.tool,
+      `${call.tool} saves configuration and runs only in the main Session`)
+    let descriptor: ChangeDescriptor
+    try { descriptor = request.change() }
+    catch (error) {
+      throw new ConfigurationRefusal('invalid-change', call.tool,
+        `${call.tool} would not save this value: ${error instanceof Error ? error.message : String(error)}`)
     }
+    const trigger = this.explicitRequest(call.tool, request.triggerId)
+    const change: AdmittedChange = { descriptor, digest: changeDigest(descriptor) }
+    this.currentRequest(call.tool, trigger.id)
+    const spent = this.host.consumption.entry(trigger.id)
+    if (spent) throw new ConfigurationRefusal(spent.state === 'pending' && spent.changeDigest !== change.digest
+      ? 'approval-in-flight' : 'request-consumed', call.tool, spent.state === 'confirmed'
+      ? `${trigger.id} already spent its configuration change; one request authorizes one change`
+      : `${trigger.id} is ${spent.changeDigest === change.digest ? 'already' : 'also'} claimed for a configuration change; `
+        + 'its approval is in flight, or it awaits an operator\'s recovery and must not be retried')
+    if (this.asking.has(trigger.id)) throw new ConfigurationRefusal('approval-in-flight', call.tool,
+      `${trigger.id} has an approval in flight; ask again after the person answers it`)
+    this.asking.add(trigger.id)
+    try {
+      await this.approve(call.tool, trigger, change)
+      const claim = this.host.consumption.claim(trigger.id, { changeDigest: change.digest, path: call.tool, target: descriptor.block })
+      if (!claim.ok) throw new ConfigurationRefusal(claim.code, call.tool, claim.code === 'approval-in-flight'
+        ? `${trigger.id} is being claimed for another configuration change; this one was refused`
+        : `${trigger.id} already spent its configuration change`)
+      const sender = `${trigger.actor.source}:${trigger.actor.id}`
+      return { trigger, change, claim, actor: sessionActor(trigger), authorization: { principal: 'main-session', scope: 'main-session',
+        trigger: trigger.id, thread: threadKey(trigger.threads[0]!), sender, approvalOutcome: 'allowed', changeDigest: change.digest } }
+    } finally { this.asking.delete(trigger.id) }
+  }
+  /**
+   * Recheck an admitted change immediately before its save runs: the revision it edits and its digest must be the ones the
+   * approval covered. A change that moved is refused, and its claim released, because nothing was written and the person may be
+   * asked again for the change as the block now stands.
+   * @throws ConfigurationRefusal `approval-stale` when the revision or digest moved after the approval
+   */
+  revalidate(admitted: Admission, tool: string, current: ChangeDescriptor): Admission {
+    if (current.baseRevision === admitted.change.descriptor.baseRevision && changeDigest(current) === admitted.change.digest) return admitted
+    this.host.consumption.clear(admitted.trigger.id, admitted.change.digest)
+    throw new ConfigurationRefusal('approval-stale', tool,
+      `the revision or the value of ${admitted.change.descriptor.block} moved after the approval; nothing was saved`)
+  }
+  /** Mark the change an admitted call wrote confirmed, which leaves the Trigger spent durably. */
+  confirm(admitted: Admission): boolean {
+    return this.host.consumption.confirm(admitted.trigger.id, admitted.change.digest)
+  }
+  /**
+   * Release an admitted change that a known pre-commit refusal stopped before it wrote anything, so its explicit request may be
+   * used again with a fresh approval. An ambiguous failure must not call this: its claim stays `pending`, and spent.
+   */
+  release(admitted: Admission): boolean {
+    return this.host.consumption.clear(admitted.trigger.id, admitted.change.digest)
   }
   /**
    * Record an applied guarded change durably, before the caller learns it applied, and answer whether the trail holds it;
@@ -327,11 +423,60 @@ export class ConfigurationGuard {
       scope: 'settings:write', authorization, target: guardTargetOf(path, block),
       previousDigest: configurationDigest(before), newDigest: configurationDigest(after), result: 'applied' }, actor)
   }
+  /**
+   * Record a refused call best effort: the refusal stands with or without its record. The record names the Trigger the call cited
+   * once it got that far, the change digest once a change was described, and the approval outcome once an approval was asked for,
+   * so an attempt that could have changed configuration stays attributable.
+   */
+  refuse(call: ToolCall, error: unknown, context: RefusalContext = {}): void {
+    const path = mutationPath(call.tool)
+    const approvalOutcome = context.approvalOutcome
+      ?? (error instanceof ConfigurationRefusal && APPROVAL_REFUSALS.includes(error.code) ? 'absent' : undefined)
+    const authorization: GuardAuthorization = { principal: 'main-session', scope: 'refused before its path ran',
+      ...approvalOutcome === undefined ? {} : { approvalOutcome },
+      ...context.change === undefined ? {} : { changeDigest: context.change.digest },
+      ...context.trigger === undefined ? {} : { trigger: context.trigger.id,
+        thread: context.trigger.threads[0] === undefined ? undefined : threadKey(context.trigger.threads[0]),
+        sender: `${context.trigger.actor.source}:${context.trigger.actor.id}` } }
+    const target = path === undefined ? { kind: 'settings', id: context.change?.descriptor.block ?? call.tool }
+      : guardTargetOf(path, context.change?.descriptor.block ?? '')
+    this.write('record', { action: 'mutation', actor: 'main-session', resource: path?.resource ?? 'settings', path: call.tool,
+      credential: 'main-session', scope: 'settings:write', authorization, target, result: 'refused', error: errorMessage(error) },
+    { operatorId: 'main-session', credentialId: 'main-session', scopes: [] })
+  }
   /** Best effort, and never fails the call it describes: a refusal stands whether or not its record could be written. */
   private write(kind: 'record' | 'durable', entry: GuardEntry, actor: GuardActor): boolean {
     if (!this.host.audit) return false
     try { kind === 'durable' ? this.host.audit.durable(actor, entry) : this.host.audit.record(actor, entry); return true }
     catch { return false }
+  }
+  /**
+   * Ask the host's approval port for the exact change, and answer only `allowed`. No port composed, an answer that is not a known
+   * outcome, and a port that throws all fail closed; the model has no way to answer for itself.
+   */
+  private async approve(tool: string, trigger: Trigger, change: AdmittedChange): Promise<void> {
+    const port = this.host.approval?.()
+    if (!port) throw new ConfigurationRefusal('approval-unavailable', tool,
+      `${tool} cannot be approved on this host: it composes no approval port, so nothing was saved`)
+    let outcome: unknown
+    try { outcome = await port.request({ trigger, tool, change }) }
+    catch { throw new ConfigurationRefusal('approval-unavailable', tool, `${tool} asked for approval and the ask failed; nothing was saved`) }
+    if (outcome === 'allowed') return
+    if (outcome === 'refused' || outcome === 'absent') throw new ConfigurationRefusal('approval-denied', tool,
+      `${tool} was not approved for this exact change; nothing was saved, and a new approval is needed to try again`)
+    throw new ConfigurationRefusal('approval-unavailable', tool, `${tool} asked for approval and got no answer it takes; nothing was saved`)
+  }
+  /**
+   * Whether the cited Trigger is this Session's current request: the delivery ledger shows its card reached this Session, and
+   * the open turn took that message. A Trigger from an earlier turn is `stale-request`, as is one this Session never received.
+   */
+  private currentRequest(tool: string, triggerId: string): void {
+    const message = this.host.requests.deliveredMessage(triggerId)
+    if (message === undefined) throw new ConfigurationRefusal('stale-request', tool,
+      `${triggerId} was not delivered to this Session as a request, so it is not its current request`)
+    const open = new Set(this.host.requests.openTurnInput())
+    if (!open.has(message)) throw new ConfigurationRefusal('stale-request', tool,
+      `${triggerId} is not part of the open turn: only the turn that received a request may spend it`)
   }
   /**
    * The Trigger a save cites: one the gate admitted as an explicit request from a person, reached by a Decision of that
@@ -351,5 +496,20 @@ export class ConfigurationGuard {
       `${triggerId} did not reach an explicit request from a listed sender`)
     return trigger
   }
+}
+/** An admitted call: the request it cites, the change it claimed, and the actor and authorization its record keeps. */
+export interface Admission {
+  readonly trigger: Trigger
+  readonly change: AdmittedChange
+  /** The claim the admission made, `pending` until the save's outcome marks it. */
+  readonly claim: Extract<ClaimResult, { ok: true }>
+  readonly actor: GuardActor
+  readonly authorization: GuardAuthorization
+}
+/** What a refusal record can say about the attempt, when the caller got that far. */
+export interface RefusalContext {
+  readonly trigger?: Trigger
+  readonly change?: AdmittedChange
+  readonly approvalOutcome?: ApprovalOutcome
 }
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 200)

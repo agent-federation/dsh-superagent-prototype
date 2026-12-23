@@ -37,11 +37,11 @@ operator-only. `tests/configuration-guard.spec.ts` holds the inventory, the rout
 | Path | Kind | Authority | Approval reason |
 | --- | --- | --- | --- |
 | `PUT settings/:block` | settings block (Policy, eval, executor, `source:<id>`) | operator, `settings:write`, and `sources:write` for a Source's block | Policy, eval, an enabled Source, and the executor block when `directory`, `prepare` or `blockedCommands` changes |
-| `orchestrator_settings_save` | the same block, from the main Session | the main Session, on a person's explicit request | Policy, eval, an enabled Source, resuming the executor, and executor limits that change |
+| `orchestrator_settings_save` | the same block, from the main Session | the main Session, on a person's current, unspent explicit request | every change: one exact change, approved once (Slice 1 ships no approval port, so every such save is refused until Slice 2) |
 | `PUT prompts` | prompt configuration | operator, `prompts:write` | none: prompts are instructions, not authority |
-| `orchestrator_prompts_save` | the same configuration, from the main Session | the main Session, on a person's explicit request | none |
+| `orchestrator_prompts_save` | the same configuration, from the main Session | the main Session, on a person's current, unspent explicit request | every change, as above |
 | `POST policy-sync/:id` | a Source's synchronized policy list | operator, `policy:write` | yes: a sync replaces the senders the Policy admits |
-| `orchestrator_sync` | the same list, from the main Session | the main Session, on a person's explicit request | yes, for the same reason |
+| `orchestrator_sync` | the same list, from the main Session | the main Session, on a person's current, unspent explicit request | every change, as above |
 | `POST executor/pause` | runtime pause | operator, `executor:write` | none |
 | `POST setup/check` | setup re-check and restart | operator, `setup:write` | none |
 | `POST sources/:id/labels` | connector labels read from the Source | operator, `sources:write` | none |
@@ -66,7 +66,7 @@ for the other, answered `403` with `code: "scopesRequired"` and the scopes the p
 operator holding none of them is told it needs an operator credential at all. A client learns the
 scopes it holds from `GET state`.
 
-### The approval reason
+### The approval reason (management routes)
 
 A **capability-expanding or security-weakening** change needs a reason, given in the request's
 `approval` field (at most 500 characters):
@@ -90,9 +90,11 @@ history; it is descriptive and never decides whether a reason is needed.
 
 ## The main Session's tools
 
-The main Session saves configuration with `orchestrator_settings_save` and
-`orchestrator_prompts_save`. Both now pass `ConfigurationGuard` before their path runs, and both
-take `trigger_id`, the Trigger of the **person's explicit request**:
+The main Session saves configuration with `orchestrator_settings_save`,
+`orchestrator_prompts_save` and `orchestrator_sync`. All three pass `ConfigurationGuard` before
+their path runs, and all three take `trigger_id`, the Trigger of the **person's explicit request**.
+A tool save carries **no approval reason**: the reason is the panel operator's, and the tool path
+records an approval outcome and a change digest instead (`docs/design/agent-config-mutation-approval.md`).
 
 1. **The call runs in the main Session.** The guard refuses any other Session — a Worker, a Worker's
    subagent, a reviewer Session, an instance whose main Session is elsewhere — by the Session's
@@ -103,11 +105,37 @@ take `trigger_id`, the Trigger of the **person's explicit request**:
    mention. Issue text, thread content, document text and Worker reports are not Triggers, so quoted
    content injected into an issue or a thread cannot save a setting; a re-evaluated or inferred
    Trigger, and a Trigger whose batch Decision belongs to another message, do not qualify either.
-3. **A widening change cites its approval.** The settings tool needs `approval` for Policy, eval, a
-   Source's configuration, and pausing or resuming the executor; pausing narrows and resuming widens,
-   and disabling a Source narrows. The prompts tool never needs one.
+3. **The request is current.** The delivered-request ledger shows that the card's message reached the
+   main Session (`src/app/requests.ts`), and the open turn took that message
+   (`src/app/turn-input.ts`). A Trigger from an earlier turn, or one this Session never received, is
+   refused `stale-request`: only the turn that received a request may spend it.
+4. **The request is spent once.** The host describes the change canonically (`src/app/change.ts`): the
+   configuration kind, the concrete block, the Source where there is one, the block revision and the
+   value parsed by exactly the schema the save uses. An invalid value is refused `invalid-change`
+   before any claim. The Trigger is then claimed for `(triggerId, changeDigest)` in one atomic
+   compare-and-set (`src/app/consumption.ts`), so of two concurrent attempts — even two different
+   changes — exactly one proceeds; the other is refused `approval-in-flight` or `request-consumed`.
+5. **A human approves that exact change.** The host asks its approval port for the descriptor's digest.
+   The port is **absent by default** and every tool-origin save is then refused `approval-unavailable`
+   before anything is written; an answer other than `allowed` is refused `approval-denied`. Slice 1
+   composes no port, so this deployment's tool-origin saves fail closed.
+6. **The change is revalidated at commit.** Immediately before the save, the block revision and the
+   digest must be the ones the approval covered, or the save is refused `approval-stale` and nothing is
+   written. A known pre-commit refusal (a conflict, a refused value or check) releases the claim, so
+   the same request may be made again with a fresh approval; an ambiguous failure leaves the entry
+   `pending`, and the request stays spent until an operator resolves it.
 
-A refused call never runs its path, and is recorded with the path the call named and the reason.
+A refused call never runs its path, and is recorded with the path the call named, the Trigger, the
+change digest and the approval outcome — never a reason text.
+
+### The main Session's approval policy
+
+The main Session runs under `danger-full-access` with the `ask` approval policy
+(`ROUTER_PERMISSION_PRESET`), which the bundle's `dsh-superagent-permission-preset` row restates
+over DSH's own preset table. `Sessions.ensure` selects it only when no `approval/policy` is on
+record and the Session's sandbox already matches, and it never touches an explicit `never`: a
+person's lockdown survives `ensure()` and every reload. Worker and reviewer Sessions keep
+`danger-full-access`.
 
 ## What a record holds
 
@@ -123,7 +151,9 @@ audit (`GET audit`, `<stateDir>/management-audit.jsonl`):
 | `authorization.principal` | `operator` for a management route, `main-session` for a tool call, `deployment` for provisioning |
 | `authorization.scope` | the scopes the path required, or `main-session` for a tool call |
 | `authorization.trigger`, `.thread`, `.sender` | the explicit request a tool call cited, its thread and the person |
-| `authorization.approval` | the digest of the approval reason, when one was cited |
+| `authorization.approval` | the digest of the approval reason, when one was cited (management routes) |
+| `authorization.approvalOutcome` | a tool save's approval: `allowed`, `refused`, or `absent` when no approval port was composed; never a reason |
+| `authorization.changeDigest` | the SHA-256 of the canonical change descriptor a tool save claimed or was refused for, so an attempt is attributable to one exact change |
 
 A Lifecycle record (issue, rotate, revoke) keeps its own intent and outcome records and is not
 duplicated by the generic mutation record. One change makes one record: a settings, pause or policy-sync
@@ -144,5 +174,8 @@ fields.
   in-process check on the main Session's own saves, not a boundary against a Worker's shell.
 - **Confidentiality of the approval text.** The reason is stored in the settings history; the audit
   keeps only its digest.
+- **Tool-origin approval (Slice 1).** No approval port is composed, so every tool-origin settings,
+  prompts and sync save is refused. Slice 2 wires the DSH approval seam, the GUI answerer and the
+  operator gate (`docs/design/agent-config-mutation-approval.md` §13).
 - **The panel operator flow.** The panel remains read-only (service credential only) until #132; no
   operator credential reaches the browser.

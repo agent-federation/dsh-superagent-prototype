@@ -11,6 +11,8 @@ import type { CiCache } from './sources/github-read.ts'
 import type { CapabilityDeniedAggregate, CapabilityDeniedCounter } from './app/capability-denials.ts'
 import type { ReviewRecord } from './review/records.ts'
 import type { ReviewHeadLedger } from './review/heads.ts'
+import type { DeliveredRequest } from './app/requests.ts'
+import type { ConsumptionEntry } from './app/consumption.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
@@ -36,6 +38,16 @@ export const KV = {
   prompts: { revision: record<number>('prompt-revision'), version: family<PromptVersion, [revision: number]>('prompt-version:'),
     /** The built-in text of a prompt part an override was edited from, by its `base`, which shows what an upgrade changed. */
     builtIn: family<string, [base: string]>('prompt-built-in:') },
+  /**
+   * Delivered requests: one entry per candidate-card delivery to the main Session, by the Trigger it delivered, so a save can
+   * show that the Trigger it cites is a request this Session received (`docs/design/agent-config-mutation-approval.md` §5).
+   */
+  requests: { delivered: family<DeliveredRequest, [triggerId: string]>('request-delivered:') },
+  /**
+   * Consumption: one entry per Trigger that spent a configuration-mutation request, keyed by Trigger id and holding the
+   * change digest claimed under it. `pending` holds the Trigger until an operator resolves it; `confirmed` is durable.
+   */
+  consumption: { entry: family<ConsumptionEntry, [triggerId: string]>('config-consumption:') },
   /** Runtime: the main Session's ID. */
   runtime: { masterId: record<string>('master-id') },
   /** Sandbox: one durable lifecycle record per Worker execution container, keyed by its generation-derived id. */

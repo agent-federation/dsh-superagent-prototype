@@ -130,7 +130,11 @@ export interface IssueRequest {
 export type AuditEntry = Omit<AuditRecord, 'seq' | 'at' | 'via'>
 /** How a mutation was authorized, as the trail keeps it: the principal, what it acted on, and the approval's digest. */
 export interface MutationAuthorization { readonly principal: 'main-session' | 'operator' | 'deployment'; readonly scope: string
-  readonly trigger?: string; readonly thread?: string; readonly sender?: string; readonly approval?: string }
+  readonly trigger?: string; readonly thread?: string; readonly sender?: string; readonly approval?: string
+  /** A tool save's approval: `allowed`, `refused`, or `absent` when no approval port was composed; never a reason. */
+  readonly approvalOutcome?: 'allowed' | 'refused' | 'absent'
+  /** The digest of the canonical change a tool save claimed or was refused for. */
+  readonly changeDigest?: string }
 
 /**
  * Owns the management audit trail of one instance. The host supplies the digest of a credential id and the digest of the

@@ -25,6 +25,8 @@ import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
+import { ConsumptionLedger } from './consumption.ts'
+import { RequestLedger } from './requests.ts'
 import { KV } from '../kv.ts'
 import { SCHEMA_VERSION, Store } from './store.ts'
 import { runtimeVersions, type RuntimeVersions } from '../preflight.ts'
@@ -120,8 +122,15 @@ export class Runtime extends Service implements SourceHost {
   private stopping?: Promise<void>
   private readonly sourceDeps: SourceContextDeps
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
-  /** The guard every configuration save passes: this instance's main Session, an explicit request, and an approval reason. */
+  /**
+   * The guard every configuration save passes: this instance's main Session, a current explicit request, its one claim and the
+   * approval of the exact change. This slice composes no approval port, so every tool-origin save is refused (design §13).
+   */
   private readonly configurationGuard: ConfigurationGuard
+  /** Which Triggers reached the main Session as requests, by the card that delivered them (design §5). */
+  private readonly requests: RequestLedger
+  /** The durable claim each Trigger's one configuration change made, pending until its outcome (design §5). */
+  private readonly consumption: ConsumptionLedger
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
@@ -188,9 +197,15 @@ export class Runtime extends Service implements SourceHost {
         sourceHost: this, setup, requestPass: () => { this.passes.request() }, audit: this.audit })
       this.sandboxes = new WorkerSandboxes(ctx, { machine, store, environment: ticket => this.ticketEnvironment(ticket),
         deployment: () => setup.deployment })
-      // The configuration guard is built before the main Session exists, and reads that Session's id when a tool call runs.
+      // The guard reads the delivery and consumption ledgers it shares with the main Session's turns and with every save.
+      this.requests = new RequestLedger(store)
+      this.consumption = new ConsumptionLedger({ store })
+      // The configuration guard is built before the main Session exists, and reads that Session's id when a tool call runs. It
+      // composes no approval port: this slice leaves every tool-origin save fail-closed until a human answerer exists.
       this.configurationGuard = new ConfigurationGuard({ store, get masterId() { return runtime.masterId }, audit: this.audit,
-        current: () => store.settings() })
+        requests: { deliveredMessage: triggerId => this.requests.messageOf(triggerId),
+          openTurnInput: () => this.sessions.openTurnInput(masterId) },
+        consumption: this.consumption, current: () => store.settings() })
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime, closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
@@ -217,7 +232,8 @@ export class Runtime extends Service implements SourceHost {
         sandbox: this.sandboxes, repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
-        deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+        deliver: (id, text, delivered) => sessions.prompt(masterId, id, text, 'steer', undefined, delivered),
+        delivered: (triggerId, delivery) => this.requests.record(triggerId, delivery), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)

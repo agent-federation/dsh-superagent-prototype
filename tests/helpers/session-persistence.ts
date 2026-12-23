@@ -202,7 +202,10 @@ export async function openSessionsWriter(ctx: Context, options: SessionWriterOpt
   }
   ctx.reflect.provide('sessionController', controller)
   ctx.reflect.provide('workspaceRegistry', { create: async (cwd: string) => ({ id: cwd }) })
-  ctx.reflect.provide('permissionPresets', { set: () => {} })
+  // The bundle's preset table: the main Session's `ask` policy is what the Session is created with, and a person's `never` sticks.
+  ctx.reflect.provide('permissionPresets', { set: () => {}, current: () => 'dsh-superagent-main',
+    resolve: (name: string) => name === 'dsh-superagent-main' ? { sandbox: 'danger-full-access', approval: 'ask' }
+      : { sandbox: 'danger-full-access', approval: 'never' } })
   ctx.reflect.provide('agents', { get: (id: string) => agents.get(id)?.agent })
   const sessions = new Sessions(host)
   return {
