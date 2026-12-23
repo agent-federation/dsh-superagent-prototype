@@ -1041,12 +1041,14 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   expect(runtime.store.settings()).toMatchObject({ paused: true, executor: { maxWorkers: 5 } })
   // The orchestrator pauses and resumes the same way, through the settings tool's pause block — on a person's explicit
   // request, which the tool cites by its Trigger, and with the approval reason that resuming a paused executor needs.
-  const { trigger } = await acceptedTicket()
-  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: trigger.id })
+  const asked = feishu('1', '@bot 修一下回归')
+  await receive(asked)
+  // Pausing narrows what the instance does, so the explicit request alone admits it; resuming widens, so it needs the reason.
+  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: asked.id })
   expect(runtime.store.settings().paused).toBe(true)
-  await expect(runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: trigger.id }))
-    .rejects.toThrow(/capability-expanding or security-weakening/)
-  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: trigger.id,
+  await expect(runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: asked.id }))
+    .rejects.toThrow(/widening change/)
+  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: asked.id,
     approval: 'zaebee asked to resume processing' })
   expect(runtime.store.settings().paused).toBe(false)
 })
@@ -1411,10 +1413,10 @@ it('refuses a settings save with an unknown model or a Source kind that is not i
   const huge = { ...runtime.prompts.current().config, delivery: 'x'.repeat(runtime.machine.promptMaxChars.get()) }
   // Preview composes a candidate prompt and persists nothing, so it is a read the service credential may use.
   expect(await previewPrompt(huge)).toMatchObject({ status: 400, body: { code: 'promptTooLong' } })
-  expect(await mutate('PUT', 'prompts', { config: huge, baseRevision: runtime.prompts.current().revision })).toMatchObject({ status: 400, body: { code: 'promptTooLong' } })
+  expect(await mutate('PUT', 'prompts', { config: huge, baseRevision: runtime.prompts.current().revision, approval: 'zaebee asked' })).toMatchObject({ status: 400, body: { code: 'promptTooLong' } })
   // An override of a part this version does not have is refused, not missing.
   expect(await mutate('PUT', 'prompts', { config: { ...runtime.prompts.current().config, overrides: { 'runtime/nothing': { text: 'x' } } },
-    baseRevision: runtime.prompts.current().revision })).toMatchObject({ status: 400, body: { code: 'unknownPromptPart' } })
+    baseRevision: runtime.prompts.current().revision, approval: 'zaebee asked' })).toMatchObject({ status: 400, body: { code: 'unknownPromptPart' } })
   // An unknown revision is a 404 for a read through the service credential.
   expect(await api('GET', 'prompts?revision=99')).toMatchObject({ status: 404, body: { code: 'unknownPromptRevision' } })
 })
@@ -1480,6 +1482,7 @@ it('applies a changed prompt size limit to the next save and request without a r
   const put = (config: unknown) => mutate('PUT', 'prompts', { config, baseRevision: next.prompts.current().revision })
   const config = next.prompts.current().config
   const size = JSON.stringify(config).length
+  // A prompt configuration carries no approval field: prompts say what the models are told, never what the instance allows.
   expect(await put({ ...config, delivery: 'x'.repeat(size) })).toMatchObject({ status: 200 })
   // The loader commits a lower limit in place; the next save reads it.
   limit.set(size + 1000)

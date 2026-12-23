@@ -75,8 +75,9 @@ it('lists in prompts the built-in parts whose text changed since the team overro
 })
 
 it('saves with the prompt save tool an override without its base, refuses a part no version has, and drops a removed one read back', async () => {
+  const { trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const save = (overrides: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_prompts_save',
-    { config: { ...defaultPrompts(), overrides }, baseRevision: h.runtime.prompts.current().revision })
+    { config: { ...defaultPrompts(), overrides }, baseRevision: h.runtime.prompts.current().revision, trigger_id: trigger.id })
   await expect(save({ constructor: { text: 'x' } })).rejects.toThrow(new UserError('unknownPromptPart', { part: 'constructor' }))
   await save({ 'runtime/dispatch': { text: '## dispatch\nOurs.' } })
   const dispatch = { text: '## dispatch\nOurs.', base: builtInBase(builtInParts()['runtime/dispatch'].text) }
@@ -86,7 +87,7 @@ it('saves with the prompt save tool an override without its base, refuses a part
     'runtime/retired': { text: 'Old.', base: 'b' } } }
   h.runtime.store.set(KV.prompts.version(revision + 1), { revision: revision + 1, previousRevision: revision, savedAt: '', source: 'panel', config: read })
   h.runtime.store.set(KV.prompts.revision, revision + 1)
-  await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config: read, baseRevision: revision + 1 })
+  await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config: read, baseRevision: revision + 1, trigger_id: trigger.id })
   expect(h.runtime.prompts.current().config.overrides).toEqual({ 'runtime/dispatch': dispatch })
   // The tool describes the overrides once, in its schema.
   const tool = h.tools.get(h.runtime.masterId)!.get('orchestrator_prompts_save') as unknown as { description: string }
