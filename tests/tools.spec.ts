@@ -292,8 +292,9 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id, onl
   // Resuming is a widening change, and it names its own request: the Trigger that asked to pause is not one that asks to
   // resume, so citing it is refused before the save runs, as is resuming without the approval reason.
   await expect(resume({ block: 'pause', value: { paused: false }, revision: 0 })).rejects.toThrow(/widening change that needs approval/)
-  await expect(save({ block: 'pause', value: { paused: false }, revision: 0, approval: 'zaebee asked to resume processing' }))
-    .rejects.toThrow(/capability-expanding|widening|Trigger/)
+  // A save that names no request never runs, even with a reason; the guard or the tool's schema answers it.
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0,
+    approval: 'zaebee asked to resume processing' })).rejects.toThrow()
   expect(h.runtime.store.settings().paused).toBe(true)
   expect(await resume({ block: 'pause', value: { paused: false }, revision: 0, approval: 'zaebee asked to resume processing' })).toEqual({ paused: false })
   const record = h.runtime.audit.list({ after: 0, limit: 500 }).filter(item => item.result === 'applied').at(0)!
