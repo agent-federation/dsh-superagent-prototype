@@ -323,7 +323,13 @@ export class Sessions {
    * on a DSH whose registry has no `presetForSession`, else as it was created; `standard`, the safer caps, when unreadable.
    */
   private routed(agent: Agent): boolean {
-    return this.presetOf(agent) === ROUTER_PRESET
+    try {
+      const presets = this.ctx.get('agentPresets') as { presetForSession?: (session: Agent['session']) => string | null } | undefined
+      const projections = this.ctx.get('sessionProjections') as { stateOf?: (session: Agent['session'], key: string) => unknown } | undefined
+      const selected = typeof presets?.presetForSession === 'function' ? presets.presetForSession(agent.session)
+        : projections?.stateOf?.(agent.session, 'agentPreset')
+      return (selected ?? agent.session.header.agentPreset) === ROUTER_PRESET
+    } catch { return false }
   }
   /** The preset DSH selected for `agent`, or its creation header when the registry has no projection. */
   private presetOf(agent: Agent): string | undefined {
