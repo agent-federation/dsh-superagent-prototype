@@ -374,6 +374,96 @@ describe('worker git client', () => {
     ].join('\n'))
     expect(tips).toEqual([MAIN])
   })
+
+describe('push bundles and the depth of the checkout', () => {
+  const HEAD_OID = 'b'.repeat(40)
+  /** A Git child answering the push queries; `bundle create` writes the file it was given the bytes for. */
+  const pushGit = (options: { shallow: boolean; listHeads?: string[] }) => fakeGit(argv => {
+    if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
+    if (argv[0] === 'rev-parse') return { code: 0, stdout: `${options.shallow}\n`, stderr: '' }
+    if (argv[0] === '--git-dir' && argv.includes('show-ref')) return { code: 0, stdout: '', stderr: '' }
+    if (argv[0] === 'for-each-ref') return { code: 0, stdout: `${BASE} refs/remotes/origin/main\n`, stderr: '' }
+    if (argv[0] === 'bundle' && argv[1] === 'create') {
+      writeFileSync(argv[2]!, 'BUNDLE-BYTES')
+      return { code: 0, stdout: '', stderr: '' }
+    }
+    if (argv[0] === 'bundle' && argv[1] === 'list-heads')
+      return { code: 0, stdout: (options.listHeads ?? [`${HEAD_OID} refs/heads/agent/fix-it`]).join('\n') + '\n', stderr: '' }
+    return { code: 0, stdout: '', stderr: '' }
+  })
+  const push = async (git: { run: (argv: string[]) => Promise<GitResult> }, request: typeof import('../src/sandbox/client.ts').brokerRequest,
+    dir: string, out: ReturnType<typeof outputs>) =>
+    runWorkerGit(['push', 'origin'], { request, mirrorPath: '/run/dsh-git/origin.git', tempRoot: dir, runGit: git.run,
+      readCapability: () => 'cap', readBinding: () => BINDING, writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+
+  it('sends a complete bundle, with no prerequisite to supply, from a shallow checkout', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-shallow-')); tempDirs.push(dir)
+    const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: 'pushed\n', stderr: '' })
+    const git = pushGit({ shallow: true })
+    const out = outputs()
+    expect(await push(git, request, dir, out)).toBe(0)
+    expect(out.stdout()).toBe('pushed\n')
+    // One bundle, naming only the branch: a boundary commit would be a prerequisite the mirror may not hold.
+    expect(git.calls).toContainEqual(['bundle', 'create', expect.any(String), 'refs/heads/agent/fix-it'])
+    expect(git.calls.filter(argv => argv[0] === 'bundle' && argv[1] === 'create')).toHaveLength(1)
+    expect(git.calls.some(argv => argv[0] === '--git-dir' || argv[0] === 'for-each-ref')).toBe(false)
+    expect(requests.map(item => item.header.op)).toEqual(['git.fetch', 'git.push'])
+    expect(Buffer.from(requests[1]!.payload!).toString()).toBe('BUNDLE-BYTES')
+  })
+
+  it('keeps the thin bundle and its retry for a checkout that is not shallow', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-deep-')); tempDirs.push(dir)
+    const requests: { header: BrokerRequestHeader }[] = []
+    const request: typeof import('../src/sandbox/client.ts').brokerRequest = async (_options, header) => {
+      requests.push({ header })
+      if (header.op === 'git.fetch') return { ok: true, exitCode: 0, stdout: '', stderr: '' }
+      return requests.filter(item => item.header.op === 'git.push').length === 1
+        ? { ok: false, error: { code: 'bundle_invalid', message: 'the mirror changed' } }
+        : { ok: true, exitCode: 0, stdout: 'pushed\n', stderr: '' }
+    }
+    const git = pushGit({ shallow: false })
+    const out = outputs()
+    expect(await push(git, request, dir, out)).toBe(0)
+    expect(git.calls).toContainEqual(['rev-parse', '--is-shallow-repository'])
+    const creates = git.calls.filter(argv => argv[0] === 'bundle' && argv[1] === 'create')
+    expect(creates).toHaveLength(2)
+    for (const argv of creates) expect(argv.slice(3)).toEqual([`^${BASE}`, 'refs/heads/agent/fix-it'])
+    expect(requests.map(item => item.header.op)).toEqual(['git.fetch', 'git.push', 'git.fetch', 'git.push'])
+    expect(out.stderr()).toContain('retrying after refreshing the mirror')
+  })
+
+  it('falls back to the complete bundle when an exclusion still leaves a prerequisite', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-prereq-')); tempDirs.push(dir)
+    const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: 'pushed\n', stderr: '' })
+    // A mirror tip the bundle kept anyway, as a push above `bundle.create.maxPrerequisites` produces: the
+    // broker refuses a bundle naming more than its prerequisite budget, so it is never sent.
+    const git = pushGit({ shallow: false, listHeads: [`${HEAD_OID} refs/heads/agent/fix-it`, `${'c'.repeat(40)} two`] })
+    const out = outputs()
+    expect(await push(git, request, dir, out)).toBe(0)
+    const complete = git.calls.filter(argv => argv[0] === 'bundle' && argv[1] === 'create').at(-1)!
+    expect(complete.slice(3)).toEqual(['refs/heads/agent/fix-it'])
+    expect(out.stderr()).toContain('sending a complete bundle')
+    expect(requests.map(item => item.header.op)).toEqual(['git.fetch', 'git.push'])
+  })
+
+  it('reports a shallow checkout that adds nothing as nothing to push', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-shallow-empty-')); tempDirs.push(dir)
+    const { requests, request } = recorder()
+    const git = fakeGit(argv => {
+      if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
+      if (argv[0] === 'rev-parse') return { code: 0, stdout: 'true\n', stderr: '' }
+      if (argv[0] === 'bundle' && argv[1] === 'create')
+        return { code: 128, stdout: '', stderr: 'Refusing to create empty bundle.\n' }
+      return { code: 0, stdout: '', stderr: '' }
+    })
+    const out = outputs()
+    expect(await push(git, request, dir, out)).toBe(1)
+    expect(out.stderr()).toContain('nothing to push')
+    // A bundle this attempt could not build is retried under the same terms as a `bundle_invalid` refusal.
+    expect(requests.map(item => item.header.op)).toEqual(['git.fetch', 'git.fetch'])
+  })
+})
+
 })
 
 describe('worker binding file', () => {
