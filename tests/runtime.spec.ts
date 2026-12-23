@@ -11,6 +11,7 @@ import { Runtime } from '../src/app/runtime.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
+import { sessionRoute } from '../src/app/routing.ts'
 import { masterPrompt } from '../src/app/context.ts'
 import { reference, testMachine } from './fixtures/deployment.ts'
 import type { Machine } from '../src/deployment.ts'
@@ -288,6 +289,26 @@ it('relays an explicit member mention as a candidate and creates the ticket, ack
     thread: `feishu:${CHAT}:om_1`, text: trigger.text }) })
   expect(first.trigger).not.toHaveProperty('read')
   expect(await route({ kind: 'accept', trigger_id: trigger.id, title: 'again', worktree_name: worktreeName, acknowledgement: 'x' })).toMatchObject({ ticket: { ticket_id: ticket.id } })
+})
+
+it('stores the route a Ticket is accepted with, and never re-routes a Ticket that already stored one', async () => {
+  // Routing off, the default: the Ticket records its class and no route, so its worker keeps executor.model.
+  const off = runtime.store.settings().executor
+  const { ticket } = await acceptedTicket(feishu('r1', '@bot 修一下回归'))
+  expect(ticket.execution).toMatchObject({ task: 'coding' })
+  expect(ticket.execution).not.toHaveProperty('route')
+  const coding = { provider: 'zai', model: 'glm-5.3-flash' }
+  await runtime.settings.save('executor', { ...off, routing: { enabled: true, tasks: { coding, research: null, review: null, other: null } } },
+    runtime.store.blockRevision('executor'), 'panel')
+  // A later mention on a Thread of its own is accepted with the route its class resolves to now.
+  const routed = await acceptedTicket(feishu('r2', '@bot 再修一个回归', { root_id: 'om_r2' }))
+  expect(routed.ticket.execution).toMatchObject({ task: 'coding', route: coding })
+  // The Ticket accepted while routing was off stored no route: a later Session of it stays on executor.model.
+  expect(sessionRoute(runtime.store.settings(), ticket.execution)).toEqual(off.model)
+  // The route is resolved once: turning routing off never re-routes a Ticket that already stored it.
+  await runtime.settings.save('executor', { ...runtime.store.settings().executor, routing: { enabled: false,
+    tasks: { coding: null, research: null, review: null, other: null } } }, runtime.store.blockRevision('executor'), 'panel')
+  expect(sessionRoute(runtime.store.settings(), runtime.store.tickets.get(routed.ticket.id)!.execution)).toEqual(coding)
 })
 
 it('fans a person\'s later thread message out to the live worker as context and tells the orchestrator, without an Eval', async () => {

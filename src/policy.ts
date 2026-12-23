@@ -56,8 +56,9 @@ export function assessmentOutcome(assessment: Assessment, settings: Pick<Setting
     const proposal = { title, scope, worktree_name: name }
     return { kind: 'ignore', audit: { ...audit, would_accept: true, proposal }, reason: { code: 'observed', values: { text: assessment.reason } } }
   }
+  // The settled direction travels with the accept: the host derives the ticket's task class from it, never from the model.
   return { kind: 'accept', title, scope, reason: assessment.reason, ...(assessment.acknowledgement ? { acknowledgement: assessment.acknowledgement } : {}),
-    rules: matches.map(match => match.rule_id), audit, ...(name ? { name } : {}) }
+    rules: matches.map(match => match.rule_id), audit, ...(name ? { name } : {}), direction: { implementation_requested: assessment.direction!.implementation_requested } }
 }
 const DEFAULT_RULES = [
   { id: 'copy', name: 'Copy fixes', enabled: true, instruction: 'Explicit requests to correct a typo, wording, punctuation or existing translation. Preserve product promises and business meaning.' },
@@ -69,6 +70,28 @@ export const RuleSchema = z.object({ id: RuleIdSchema, name: z.string().trim().m
 export type Rule = z.infer<typeof RuleSchema>
 export const RoleModelSchema = z.object({ provider: z.string().trim().min(1), model: z.string().trim().min(1), reasoningEffort: z.string().trim().min(1).optional() }).strict()
 export type RoleModel = z.infer<typeof RoleModelSchema>
+
+/**
+ * The route each task class gets when task routing is enabled. `coding` is the only class the host derives today, from
+ * `direction.implementation_requested`; `other`, `research` and `review` are reserved rows that no host selector fills yet, so
+ * they stay null and are validated and saved like any other row until a later host-derived selector is designed. A null row, or
+ * any row while `enabled` is false, leaves the class on `executor.model`.
+ */
+export const TaskRoutesSchema = z.object({
+  coding: RoleModelSchema.nullable().default(null),
+  research: RoleModelSchema.nullable().default(null),
+  review: RoleModelSchema.nullable().default(null),
+  other: RoleModelSchema.nullable().default(null),
+}).strict()
+/**
+ * Task-aware model routing: whether a new worker Session is created from its Ticket's task class, and the route per class.
+ * `enabled` is false by default, which keeps every Session on `executor.model`. Only the management panel may change it.
+ */
+export const RoutingConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  tasks: TaskRoutesSchema.default(() => TaskRoutesSchema.parse({})),
+}).strict()
+export type RoutingConfig = z.infer<typeof RoutingConfigSchema>
 
 export const AllowedSchema = z.object({ id: z.string().trim().min(1).max(200), name: z.string().trim().max(100).optional() }).strict()
 const Weak = z.enum(['inferred', 'ignore'])
@@ -87,9 +110,13 @@ export const EvalConfigSchema = z.object({
 }).strict()
 const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
-/** Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command, and blocked commands. */
+/**
+ * Executor settings: worker model, task routing for the worker Sessions of new Tickets, concurrency, ticket directory root (empty
+ * defaults to `<stateDir>/work`), `prepare` command, and blocked commands.
+ */
 export const ExecutorConfigSchema = z.object({
   model: RoleModelSchema.nullable().default(null),
+  routing: RoutingConfigSchema.default(() => RoutingConfigSchema.parse({})),
   maxWorkers: z.number().int().min(LIMITS.maxWorkers.min).max(LIMITS.maxWorkers.max).default(3),
   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
   prepare: z.string().max(LIMITS.prepareCommand).default(''),

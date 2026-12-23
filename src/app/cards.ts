@@ -65,6 +65,9 @@ export function ticketDetails(ticket: Ticket, threads: TicketThread[], batch: re
   const { preview: _preview, ...card } = ticketCard(ticket)
   return { ...card, trigger_id: ticket.origin.triggerId, ...batch.length ? { batch: batch.map(batchLine) } : {},
     ...worker ? {} : { decision_id: ticket.decisionId }, threads, directory: ticket.execution?.directory,
+    // The class the host derived when it accepted the Ticket, and the route its worker Session was created from: read-only, so an
+    // operator can tell which model a Ticket actually ran on without re-deriving it from settings that may have changed.
+    ...ticket.execution?.task ? { task: ticket.execution.task } : {}, ...ticket.execution?.route ? { route: ticket.execution.route } : {},
     scope: ticket.mandate.scope, requested_by: ticket.mandate.actor.id,
     assignments: newestPage(ticket.assignments, 0, ASSIGNMENTS, item => assignmentLine(ticket, item), `ticket/${ticket.id}/assignments`),
     inputs: newestPage(ticket.inputs, 0, INPUTS, input => inputLine(ticket, input, worker), `ticket/${ticket.id}/inputs`),

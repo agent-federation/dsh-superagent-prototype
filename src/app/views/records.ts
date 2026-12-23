@@ -129,7 +129,12 @@ export function ticketSummary(ticket: Ticket, regret?: Regret) {
     // Every started Assignment of a Ticket runs in its one shared worker Session.
     deliveryError: attribute(ticket.delivery?.error), sessionId: ticket.assignments.some(item => item.startedAt)
       ? workerSessionId(ticket.id) : '',
-    directory: attribute(ticket.execution?.directory), summary: latestReport(ticket)?.summary ?? '', createdAt: ticket.createdAt,
+    directory: attribute(ticket.execution?.directory),
+    // The class the host derived when it accepted the Ticket, and the route its worker Session was created from, so the panel can
+    // show which model a Ticket ran on without re-deriving it from settings that may since have changed.
+    ...ticket.execution?.task ? { task: ticket.execution.task } : {},
+    ...ticket.execution?.route ? { route: { ...ticket.execution.route } } : {},
+    summary: latestReport(ticket)?.summary ?? '', createdAt: ticket.createdAt,
     updatedAt: ticket.updatedAt }
 }
 export type TicketSummaryView = ReturnType<typeof ticketSummary>

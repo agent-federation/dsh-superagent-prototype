@@ -28,6 +28,14 @@ Executor Sessions run commands without approval as the operator's OS user. Their
 
 The main Session uses `dsh-superagent-router`: no shell, filesystem, job, agent-instructions or filesystem skill discovery tools. It runs the application `orchestrator_*` tools and can load only runtime-registered `dsh-superagent-*` skills, so it has no local shell or file inspection. Sessions retain the preset selected at creation. Worker subagents use DeepSeek Harness's `standard` preset.
 
+### Task routing
+
+A Ticket carries a task class, derived by the host when it accepts the request and never by a model: `coding` when the settled direction established that implementation was requested, and `other` otherwise. The Policy accepts a Ticket only for implementation work — an assessment accepts only when the direction established it, and an explicit routing decision sets it — so in practice every accepted Ticket is `coding`, and `other`, `research` and `review` are reserved rows that no host selector fills yet. Routing changes which model runs the work and grants nothing, so it leaves the Policy version and every Mandate untouched.
+
+With `executor.routing.enabled` on, the route of the Ticket's class is resolved once, at acceptance, and stored on the Ticket beside its worktree name and directory; the Ticket's Executor Session is created from it. A class without a route, and every Ticket while routing is off, uses `executor.model`. The stored route is what the Session was created with, so a later settings change never re-routes a Ticket: a retry, a resumed Ticket and a restart all reuse the route or the Session it created.
+
+Every configured route, and the worker model, is resolved through the live provider on every save of the executor settings, whether or not that save changed it, so a route the provider has since dropped is refused there rather than at launch; the refusal names the setting, such as `executor.routing.tasks.coding`. If a stored route nevertheless fails when the Session is created, the launch fails and the Ticket reports `failed`; the host does not fall back to `executor.model`, because a quiet substitution would run the work on a model the operator did not choose.
+
 ### What bounds a Worker's in-process tools
 
 The Worker preset mounts no filesystem tools, and `WORK_TOOLS` excludes `read`, `write`, `edit`, `read_image`, `glob` and `grep` for the Worker and every subagent (O3). A host-enforced capability guard still runs before every in-process tool: `orchestrator_read` may read only this Ticket and the resources an Executor has, the Worker's own Ticket-scoped `orchestrator_*` tools stay available, inter-agent tools and the web tools are refused (egress is default-deny; a later grant can add them), and a subagent beyond the depth limit is refused. The guard refuses the six file tools by name even if a local registration would shadow the inherited allowlist.

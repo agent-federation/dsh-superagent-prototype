@@ -33,6 +33,8 @@ export class SettingsConflict extends Error {}
 const now = (): string => new Date().toISOString()
 /** Executor settings that control shell execution paths, prepare commands, and command shims. */
 const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.blockedCommands])
+/** Task routing chooses which model a Ticket's work runs on, so it changes spend: like the environment, only a person may set it. */
+const routing = ({ executor }: SettingsValue) => JSON.stringify(executor.routing)
 
 /** Schema parser, settings merger, and non-panel origin guard for one settings block kind. */
 interface Block {
@@ -52,8 +54,12 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
   executor: {
     parse: value => ExecutorConfigSchema.parse(value),
     merge: (settings, value) => ({ ...settings, executor: value as SettingsValue['executor'] }),
-    // Only the management panel may modify shell execution paths or commands.
-    guard: (current, candidate, origin) => { if (origin !== 'panel' && environment(current) !== environment(candidate)) throw new UserError('panelOnlyEnvironment') },
+    // Only the management panel may modify shell execution paths or commands, or task routing.
+    guard: (current, candidate, origin) => {
+      if (origin === 'panel') return
+      if (environment(current) !== environment(candidate)) throw new UserError('panelOnlyEnvironment')
+      if (routing(current) !== routing(candidate)) throw new UserError('panelOnlyRouting')
+    },
   },
   source: {
     parse: (value, sources, id) => sources.validate(id, z.object({ enabled: z.boolean(), config: z.unknown() }).parse(value)),
@@ -203,9 +209,24 @@ export class Settings {
     const candidate = rules.merge(current, parsed, id)
     const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
     const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null
-    if (model && JSON.stringify(model) !== JSON.stringify(previous)) {
-      try { await resolveRoleModel(this.host.context, model) }
-      catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
+    /**
+     * Resolve a route through the live provider, or refuse the save naming the model that is not available. `field` names the
+     * setting it came from, as `executor.model` or `executor.routing.tasks.coding`, so a refused route says which one.
+     */
+    const check = async (route: NonNullable<typeof model>, field: string) => {
+      try { await resolveRoleModel(this.host.context, route) }
+      catch (error) { throw new UserError('modelUnavailable', { block: field, error: error instanceof Error ? error.message : String(error) }) }
+    }
+    if (model && JSON.stringify(model) !== JSON.stringify(previous)) await check(model, block)
+    if (block === 'executor') {
+      // Every configured task route is checked on every save, not only the ones this save changed: saving an unrelated executor
+      // setting must not carry a route the provider has since dropped back into service, because the next accepted Ticket of that
+      // class would store it and fail at launch. A null row is not a route and is not checked.
+      const after = candidate.executor.routing.tasks
+      for (const task of Object.keys(after) as (keyof typeof after)[]) {
+        const route = after[task]
+        if (route) await check(route, `executor.routing.tasks.${task}`)
+      }
     }
     rules.guard?.(current, candidate, origin)
     if (setupChanged(current, candidate)) await this.host.setup.checkAccounts(block, candidate)

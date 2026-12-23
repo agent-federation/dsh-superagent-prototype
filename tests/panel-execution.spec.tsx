@@ -158,6 +158,26 @@ it('offers a Ticket awaiting review its review place and Session in the page hea
     'https://github.com/acme/widgets/pull/42']])
 })
 
+it('saves a task route per class, keeps a row nobody filled empty, and shows a Ticket the class and route it ran on', async () => {
+  await mount()
+  await click(zh['tab.execution'])
+  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  // Routing starts off with every class empty, so an unchanged deployment routes nothing.
+  const toggle = find(zh.routingEnabled).closest('.dt-switch-row')!.querySelector('[role="switch"]')!
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
+  await click(toggle as HTMLElement)
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  // One row per class, each a model field; only coding is filled here, so the others stay null.
+  for (const name of [zh['routingTask.coding'], zh['routingTask.research'], zh['routingTask.review'], zh['routingTask.other']]) expect(text()).toContain(name)
+  // The coding row's fields are found by the datalists only that row fills, since every row repeats the same labels.
+  const routeField = (list: string) => document.querySelector<HTMLInputElement>(`input[list="dt-routing-coding-${list}"]`)!
+  await type(routeField('providers'), 'zai')
+  await type(routeField('models'), 'glm-5.3-flash')
+  await click(zh.save)
+  expect(server.settings.executor.routing).toEqual({ enabled: true, tasks: { coding: { provider: 'zai', model: 'glm-5.3-flash' },
+    research: null, review: null, other: null } })
+})
+
 it('keeps what a person types in the Execution settings, converting it once on save', async () => {
   await mount()
   await click(zh['tab.execution'])

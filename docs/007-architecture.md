@@ -221,7 +221,7 @@ Its `context`, `read` and `decide` methods serve `orchestrator_eval`, `orchestra
 
 `Settings` (`src/app/settings.ts`) reads and writes revisioned settings blocks. `current` and `view` read them; `save(block, value, revision, origin)` validates a save; `pause(paused, origin)` changes the separate `paused` setting.
 
-Every save declares its origin: `panel`, `tool` or `sync`. Only `panel` can change the execution environment or fields listed in `SETUP_FIELDS` (`src/deployment.ts`).
+Every save declares its origin: `panel`, `tool` or `sync`. Only `panel` can change the execution environment, `executor.routing` (task routing decides which model runs, so it changes spend) or fields listed in `SETUP_FIELDS` (`src/deployment.ts`). Every configured task route is resolved through the live provider on save, the same check `eval.model` and `executor.model` get.
 
 A Policy-version change calculates `policyEffects`, records which Tickets were notified, and calls `Engine.policyChanged`. `syncable` and `sync(id)` refresh a Source's Policy part. `refreshLabels(id)` refreshes display names.
 
@@ -362,6 +362,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/guarded-fs.ts` | The containment core of the guarded Worker filesystem: an anchored directory fd, a component-by-component `O_NOFOLLOW` walk, fd-relative reads/writes/edits, bounded resources and the DSH-shaped version token |
 | `src/app/capabilities.ts` | The Worker capability checks: the paths its in-process file tools may touch, the resources it may read, the inter-agent tools it may not use, its subagent depth, and the tool guard that applies them to the Worker and every descendant |
 | `src/app/capability-denials.ts` | Bounded per-Ticket Worker capability-denial counters: tool name and fixed refusal class counts, overflow past the per-Ticket tool bound, the compact aggregate record that keeps `GET state` polling to one key, and the summary the aggregate export reads |
+| `src/app/routing.ts` | Task routing: the task class the host derives from a settled direction (`coding` when implementation was requested, else `other`), the route a class resolves to, the route a Ticket stores at acceptance, and the route its Executor Session is created from. The class is never taken from a model |
 | `src/app/settings.ts` | Settings |
 | `src/app/settings-history.ts` | `policyHistory`: each saved settings revision with what it changed from the one before |
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
@@ -539,6 +540,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/operator-attribution.spec.ts` | Attribution of every operator mutation: the route table agrees with `ATTRIBUTED`, each mutation records its concrete target and the digests of that object around it, two objects of one route stay distinguishable, the undigested routes are stated, and a mutation refused for want of authority records its target without digests |
 | `tests/operator-lifecycle.spec.ts` | The code-level operator credential lifecycle: identity, scopes, the default and maximum TTL, expiry and revocation failing closed, rotation retiring the old secret, the service credential never admitted as an operator, one attributable audit record per lifecycle change and refusal with the caller as actor and both digests, the JSON Lines trail across a restart, and an unwritable trail reported without failing the action |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
+| `tests/routing.spec.ts` | The task class the host derives, the route a class and a Ticket resolve to, the routing defaults that keep old settings and Tickets working, and the guarantee that no model input sets a class |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to, regret facts and the per-rule aggregate |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
 | `tests/migration.spec.ts` | The schema 11 migration: every stored record in its current shape, and the refusal of older schemas |
