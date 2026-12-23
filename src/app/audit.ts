@@ -143,9 +143,10 @@ export class ManagementAudit {
 
 /**
  * The operator credential lifecycle as the management API offers it: issue, list, rotate and revoke credentials at run time,
- * each taking effect on the next request, and each recorded in the management audit before the credential changes. The
- * service credential never reaches this class, so the instance cannot issue, rotate or revoke anything. A refusal is recorded
- * too, so a failed attempt is attributable like a successful one.
+ * each taking effect on the next request, and each recorded in the management audit around the change it made (`issue` and
+ * `rotate` after the credential exists, `revoke` after it is withdrawn). The service credential never reaches this class, so
+ * the instance cannot issue, rotate or revoke anything. A refusal is recorded too, so a failed attempt is attributable like a
+ * successful one.
  */
 export class OperatorLifecycle {
   constructor(private readonly principals: ManagementPrincipals, private readonly audit: ManagementAudit,
@@ -156,8 +157,9 @@ export class OperatorLifecycle {
     const at = this.now()
     const expiresAt = request.expiresAt ?? at + DEFAULT_OPERATOR_TTL_MS
     try {
-      if (expiresAt - at <= 0) throw new CredentialError('invalid', 'An operator credential must expire in the future')
-      const issued = this.principals.issue({ ...request, actor: 'deployment', operatorId: request.target }, expiresAt)
+      this.future(expiresAt, at)
+      const issued = this.principals.issue({ actor: actor.operatorId, operatorId: request.target,
+        credentialId: request.credentialId, scopes: request.scopes }, expiresAt)
       const audit = this.audit.record(actor, { action: 'credential.issue', actor: actor.operatorId, scope: 'credentials:write',
         target: { kind: 'credential', id: request.credentialId }, newDigest: this.digests.digest(issued.credential), result: 'applied' })
       return { ...issued, audit }
@@ -173,8 +175,9 @@ export class OperatorLifecycle {
     const expiresAt = request.expiresAt ?? at + DEFAULT_OPERATOR_TTL_MS
     const previousDigest = this.principals.digestOf(credential)
     try {
-      if (expiresAt - at <= 0) throw new CredentialError('invalid', 'An operator credential must expire in the future')
-      const rotated = this.principals.rotate(credential, { ...request, actor: 'deployment', operatorId: request.target }, expiresAt)
+      this.future(expiresAt, at)
+      const rotated = this.principals.rotate(credential, { actor: actor.operatorId, operatorId: request.target,
+        credentialId: request.credentialId, scopes: request.scopes }, expiresAt)
       const previousId = rotated.previousCredentialId
       const newDigest = this.digests.digest(rotated.credential)
       // Two records: the retired credential ending, and the replacement starting under the id it supersedes.
@@ -206,6 +209,11 @@ export class OperatorLifecycle {
   /** Every credential this instance holds or retired, newest first, without secrets. */
   list(): CredentialStatus[] {
     return this.principals.list()
+  }
+
+  /** Refuse a lifetime that has already run out here, before the principal is asked to issue an already-expired credential. */
+  private future(expiresAt: number, at: number): void {
+    if (expiresAt - at <= 0) throw new CredentialError('invalid', 'An operator credential must expire in the future')
   }
 
   /** Record a refused lifecycle call: the target's current digest and the bounded reason, with no credential in it. */
