@@ -58,9 +58,14 @@ export interface AssessorHost {
   paused(): boolean
   /** Thread context reader for `trigger`'s Source, or `undefined` when the Source has none. */
   threadContext(trigger: Trigger): TriggerContext | undefined
-  /** Delivers a candidate card to the main Session once per request ID, resolving after the Session receives it. */
-  deliver(requestId: string, text: string): Promise<void>
+  /**
+   * Hands a candidate card to the main Session under `requestId`, once per request id and resolving after the Session receives
+   * it; `delivered` runs once the Session accepted the message, before it can be claimed into a turn.
+   */
+  deliver(requestId: string, text: string, delivered?: (messageId: string) => void): Promise<void>
   candidateCard(candidate: Candidate): Promise<Record<string, unknown>>
+  /** Records that `triggerId` arrived at the main Session as `delivery`, in the delivered-request ledger. */
+  delivered(triggerId: string, delivery: { messageId: string; evalId: string; at: string }): void
 }
 
 /** Schema for bounded context or repository read requests during an active evaluation (`orchestrator_eval_read`). */
@@ -96,7 +101,10 @@ export class MasterAssessor implements Assessor {
     host.effects.handle('assessment', async ({ triggerId }, evalId) => {
       const candidate = this.host.engine.candidate(triggerId)
       if (candidate?.evalId !== evalId) return
-      await this.host.deliver(`candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...await this.host.candidateCard(candidate) }))
+      await this.host.deliver(`candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...await this.host.candidateCard(candidate) }),
+        // The delivered-request ledger records every Trigger the card carries as it is handed over, so a save can show that the
+        // request it cites reached the main Session. It is written before the message can be claimed into a turn.
+        id => { for (const trigger of candidate.triggers) this.host.delivered(trigger.id, { messageId: id, evalId, at: new Date().toISOString() }) })
       this.host.engine.candidateDelivered(evalId)
     }, { limit: () => host.paused() ? 0 : 4 })
   }

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { REVIEWER_PRESET, ROUTER_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
+import { REVIEWER_PRESET, ROUTER_PERMISSION_PRESET, ROUTER_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
 import { WORKER_SUBAGENT_PRESET } from '../src/sandbox/worker.ts'
 
 interface Row { id?: string; name: string; disabled?: unknown; config?: Record<string, unknown> & { plugins?: Row[] } | Row[] }
@@ -16,7 +16,13 @@ async function patched(): Promise<Row[]> {
   const yaml = await import(createRequire(include).resolve('js-yaml')) as { load(text: string, options: { schema: unknown }): unknown }
   const patches = yaml.load(readFileSync(join(import.meta.dirname, '..', 'cordis.patch.yml'), 'utf8'), { schema: entryListSchema }) as unknown[]
   const warnings: string[] = []
-  const rows = applyEntryPatches([], patches, message => { warnings.push(message) })
+  // The base harness already has the stock `permission` row; the bundle patch restates it. Applying the patch to an empty
+  // list would report a missing row and would not test the patch the deployment actually composes.
+  const base = [{ id: 'permission', name: '@deepseek-ai/dsh-permission-presets',
+    config: { presets: { 'read-only': { sandbox: 'read-only', approval: 'ask' },
+      'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+      'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' } } } }]
+  const rows = applyEntryPatches(base, patches, message => { warnings.push(message) })
   expect(warnings).toEqual([])
   return rows
 }
@@ -29,9 +35,12 @@ const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.confi
 
 it('defines the worker preset Executor Sessions run under, with the container-backed shell that moves long commands to the background', async () => {
   const rows = await patched()
-  expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-telegram',
+  expect(rows.map(row => row.id)).toEqual(['permission', 'dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-telegram',
     'dsh-superagent-worker-preset', 'dsh-superagent-worker-subagent-preset', 'dsh-superagent-reviewer-preset', 'dsh-superagent-router-preset'])
   expect(rows.find(row => row.id === 'dsh-superagent-telegram')).toMatchObject({ disabled: true, name: 'dsh-superagent/telegram-watch' })
+  const permission = rows.find(row => row.id === 'permission')!.config as { presets: Record<string, { sandbox: string; approval: string }> }
+  expect(permission.presets[ROUTER_PERMISSION_PRESET]).toEqual({ sandbox: 'danger-full-access', approval: 'ask' })
+  expect(permission.presets['danger-full-access']).toEqual({ sandbox: 'danger-full-access', approval: 'never' })
   const preset = presetOf(rows, WORKER_PRESET)
   expect(preset.id).toBe(WORKER_PRESET)
   const plugins = flat(preset.plugins)

@@ -133,7 +133,8 @@ async function start() {
   const services = { agents, llm: { resolveCallConfig: async (value: unknown) => value },
     workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) },
     sessionController: { create, resolveAgent, selectModel: async () => {}, rename: async () => {}, events: () => Promise.resolve({ records: [] }) },
-    sessionPersistence: { flush: async () => {}, open: async () => history }, permissionPresets: { set: () => {} }, subprocess,
+    sessionPersistence: { flush: async () => {}, open: async () => history }, permissionPresets: { set: () => {}, current: () => 'danger-full-access',
+      resolve: () => ({ sandbox: 'danger-full-access', approval: 'never' }) }, subprocess,
     webServer: { host: '127.0.0.1', port: 3082, getOrigin: () => 'http://127.0.0.1:3082', register: () => () => {} } }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   const seed = new Store(join(directory, 'orchestrator.sqlite'))

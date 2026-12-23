@@ -40,9 +40,10 @@ import * as toolSkill from '@deepseek-ai/dsh-tool-skill'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import ToolsService from '@deepseek-ai/dsh-tools'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { ROUTER_PRESET, Sessions, type SessionsHost } from '../src/app/sessions.ts'
+import { ROUTER_PERMISSION_PRESET, ROUTER_PRESET, Sessions, type SessionsHost } from '../src/app/sessions.ts'
 import { mainTools, type MainToolsHost } from '../src/app/tools/main.ts'
 import { ConfigurationGuard } from '../src/app/mutation-guard.ts'
+import { ConsumptionLedger } from '../src/app/consumption.ts'
 import { sessionsHost } from './helpers/session-persistence.ts'
 
 const MASTER_ID = 'orchestrator-b1'
@@ -111,6 +112,10 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
   /** The configuration guard this spec drives, over the instance it builds. */
   let guard: ConfigurationGuard
   let hostPrompts: SessionsHost['prompts']
+  /** The main Session manager the instance builds, which `ensure()` creates and reloads Sessions through. */
+  let sessions: Sessions
+  /** What `Sessions.ensure()` finds when it resolves the main Session: this instance's agent, already created above. */
+  const resolveMain = async (id: string) => id === MASTER_ID && agents.has(id) ? { agent: agents.get(id)! } : { error: { code: 'session/not-found' } }
   const agents = new Map<string, Agent>()
   const restrictCalls: RestrictCall[] = []
   const guardCalls: GuardCall[] = []
@@ -226,6 +231,9 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     // The settings the guard compares against are the ones this instance holds, read when the call runs.
     guard = new ConfigurationGuard({ masterId: MASTER_ID, current: () => store.settings(),
       store: { triggers: { get: () => undefined, disposition: () => undefined }, decisions: { get: () => undefined } },
+      requests: { deliveredMessage: () => undefined, openTurnInput: () => [] },
+      // The ledgers answer no delivered request, so a save here is refused before any claim is made.
+      consumption: new ConsumptionLedger({ store: { get: () => undefined, set: () => {}, delete: () => {}, atomic: run => run() } }),
       audit: { record: (_actor: unknown, entry: unknown) => { guardRefusals.push(entry) }, durable: () => {} } as never })
     const toolsHost = {
       resources: {},
@@ -243,7 +251,7 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     // Main Session's own tools are the real 15 orchestrator definitions; their host is not exercised
     // here except for the allowed-mutation check below.
     Object.assign(host.host, { tools: (agent: Agent) => mainTools(toolsHost, agent) })
-    const sessions = new Sessions(host.host)
+    sessions = new Sessions(host.host)
     sessions.install()
 
     main = {
@@ -479,6 +487,64 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     expect(hostCalls.slice(beforeHost)).toEqual([])
   })
 
+  it('D: the main Session asks for approval on creation, and a person\'s `never` survives every reload (#28 Slice 1)', async () => {
+    // DSH's permission presets, as the composed profile provides them: the main Session's preset asks within the sandbox it had,
+    // and selecting a preset writes the knobs onto the Session's own log.
+    const presets = { preset: 'danger-full-access', selected: [] as string[] }
+    const table: Record<string, { sandbox: string; approval: 'ask' | 'never' }> = {
+      [ROUTER_PERMISSION_PRESET]: { sandbox: 'danger-full-access', approval: 'ask' },
+      'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
+    }
+    const events: { type: string; data?: { policy?: string } }[] = []
+    ;(main.session as unknown as { snapshotEvents: () => readonly unknown[] }).snapshotEvents = () => events
+    ;(main.session as unknown as { append: (type: string, data: unknown) => void }).append = (type, data) => {
+      events.push({ type, data: data as { policy?: string } })
+    }
+    const policyEvent = (): string | undefined => events.filter(event => event.type === 'approval/policy').at(-1)?.data?.policy
+    const set = vi.fn((session: { id: string }, name: string) => {
+      presets.selected.push(name)
+      presets.preset = name
+      if (session.id === MASTER_ID) (main.session as unknown as { append: (type: string, data: unknown) => void }).append('approval/policy',
+        { policy: table[name]!.approval })
+    })
+    root.reflect.provide('permissionPresets', { current: () => presets.preset,
+      resolve: (name: string) => table[name] ?? { sandbox: 'danger-full-access', approval: 'never' as const }, set })
+    // A Session controller that creates the main Session once, then reloads it on later calls.
+    root.reflect.provide('workspaceRegistry', { create: async (cwd: string) => ({ id: cwd }) })
+    let created = false
+    const controller = {
+      resolveAgent: async (_id: string) => created ? { agent: main } : { error: { code: 'session/not-found' } },
+      create: async () => { created = true }, rename: async () => {},
+    }
+    root.reflect.provide('sessionController', controller)
+    // Fresh creation gets the baseline sandbox and then the main preset's `ask` policy.
+    await sessions.ensure(MASTER_ID, stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    expect(presets.selected).toEqual(['danger-full-access', ROUTER_PERMISSION_PRESET])
+    expect(policyEvent()).toBe('ask')
+    // Later reloads already have a Session: reset to the state before the first existing-session selection.
+    created = true
+    controller.resolveAgent = resolveMain
+    presets.preset = 'danger-full-access'
+    presets.selected.length = 0
+    events.length = 0
+    set.mockClear()
+    await sessions.ensure(MASTER_ID, stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    expect(presets.selected).toEqual([ROUTER_PERMISSION_PRESET])
+    expect(policyEvent()).toBe('ask')
+    // A person sets `never` in the GUI: a durable event every reload leaves exactly as it is.
+    events.push({ type: 'approval/policy', data: { policy: 'never' } })
+    set.mockClear()
+    await sessions.ensure(MASTER_ID, stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    expect(set).not.toHaveBeenCalled()
+    expect(policyEvent()).toBe('never')
+    // The person's own reset to `ask` is respected too: once the preset names it, no reload changes anything.
+    events.push({ type: 'approval/policy', data: { policy: 'ask' } })
+    set.mockClear()
+    await sessions.ensure(MASTER_ID, stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    expect(set).not.toHaveBeenCalled()
+    expect(policyEvent()).toBe('ask')
+  })
+
   it('E1/E2: blocks the direct management path but leaves the in-process mutation tools (#28: guarded, not directly callable) callable', async () => {
     // E1: no tool in the Main Session can read the token or reach the HTTP API directly.
     for (const name of catalogOf()) expect(name, name).toMatch(/^(orchestrator_|skill$)/)
@@ -495,9 +561,11 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     const refusedCall = await exec(main, 'orchestrator_settings_save', { block: 'policy', value: policy, revision: 0, trigger_id: SENTINELS[0] })
     expect(refusedCall.isError).toBe(true)
     expect(settingsSave).not.toHaveBeenCalled()
-    // The guard itself answers the same call with its reason and no approval, and its refusal is attributable.
-    expect(() => guard.admit({ agent: main, tool: 'orchestrator_settings_save' },
-      { block: 'policy', value: policy, triggerId: SENTINELS[0] })).toThrow(String(SENTINELS[0]))
+    // The guard itself answers the same call with its reason, and its refusal is attributable.
+    await expect(guard.admit({ agent: main, tool: 'orchestrator_settings_save' },
+      { triggerId: SENTINELS[0], change: () => ({ v: 1, kind: 'settings', block: 'policy', baseRevision: 0, value: policy }) }))
+      .rejects.toThrow(String(SENTINELS[0]))
+    guard.refuse({ agent: main, tool: 'orchestrator_settings_save' }, new Error(String(SENTINELS[0])))
     expect(guardRefusals).toEqual([expect.objectContaining({ path: 'orchestrator_settings_save', result: 'refused' })])
     // B never made the state DB unreachable for the host process itself.
     expect(existsSync(stateDbPath)).toBe(true)

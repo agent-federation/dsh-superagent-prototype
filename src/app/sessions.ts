@@ -14,6 +14,7 @@ import { CapabilityDenials } from './capability-denials.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
+import { TurnProjection } from './turn-input.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
@@ -67,6 +68,23 @@ const MAX_LINEAGE_DEPTH = 64
 
 /** The agent presets Executor Sessions, the main Session and reviewer Sessions are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router', REVIEWER_PRESET = 'dsh-superagent-reviewer'
+/**
+ * The permission preset the main Session runs under: the `danger-full-access` sandbox it always had, with the `ask` approval
+ * policy, so an approval can reach a person (design §3). `ensure` selects it through DSH's `permissionPresets` table, so a profile
+ * that composes the bundle must define the name; a profile without it keeps the Session's own permission, which is where this
+ * deployment's tool-origin saves fail closed anyway.
+ */
+export const ROUTER_PERMISSION_PRESET = 'dsh-superagent-main'
+/** The approval policies a main Session may hold: `ask` lets it ask a person; `never` is a person's lockdown, kept as it is. */
+type ApprovalPolicy = 'ask' | 'never'
+/** What this module reads of DSH's permission presets: the effective preset, the preset's knobs and the knob it may change. */
+interface PermissionPresets {
+  current(session: Agent['session']): string
+  resolve(name: string): { sandbox: string; approval: ApprovalPolicy }
+  set(session: Agent['session'], name: string): void
+}
+/** The `approval/policy` event of a Session log: the last one is the effective policy. */
+const APPROVAL_POLICY = 'approval/policy'
 declare module '@deepseek-ai/cordis' {
   interface Events {
     /** DSH's agent preset registry selected `agentPreset` for a Session. */
@@ -118,6 +136,8 @@ export class Sessions {
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
+  /** The messages each Session's open turn took, which a configuration save must cite its request from (design §5). */
+  private readonly turns = new TurnProjection()
   private readonly denials: CapabilityDenials
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
@@ -134,11 +154,14 @@ export class Sessions {
     const ctx = this.ctx
     ctx.on('agent/disposed', ({ agent }) => {
       this.release(agent)
-      this.retryHealth.clear(agent.id); this.updateModelHealth()
+      this.retryHealth.clear(agent.id); this.turns.forget(agent.id); this.updateModelHealth()
     })
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
+      // The open turn is observed for every Session, whether or not it is bound: the main Session's first turn may start before
+      // its decoration finished, and a save may run in it.
+      if (agent && !binding?.subagent) this.turns.observe(agent.id, event)
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
@@ -162,19 +185,29 @@ export class Sessions {
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx
+    let created = false
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
+      created = true
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
+    // Set the permission baseline before decoration: decoration reasserts the main Session's policy and must see the
+    // baseline (a fresh Session's initial `never`) rather than racing this block into a second preset selection.
+    if (role === 'worker' || created) ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+    if (role !== 'worker') {
+      // A newly created main Session starts from the baseline sandbox it always had; the preset below then raises only the
+      // approval policy to `ask` when the profile provides it. On reload, a policy a person set explicitly — in particular
+      // `never`, the lockdown — is never overwritten.
+      this.permissionPreset(result.agent, created)
+    }
     await this.decorate(result.agent)
-    ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
   }
@@ -195,6 +228,36 @@ export class Sessions {
     } catch { return 'unknown' }
   }
   /**
+   * Bring the main Session's approval policy to where the `ask` preset leaves it, without touching a policy a person set and
+   * without changing the sandbox: with no policy on record the preset is selected, a `never` policy is kept, and a `ask` policy
+   * is already what the preset names. Reasserted at creation and on every reload, so a restart cannot silently widen a lockdown.
+   */
+  private permissionPreset(agent: Agent, fresh = false): void {
+    const session = agent.session
+    // An explicit `never` is the person's lockdown and is never touched on reload; a fresh Session's `never` comes from DSH's
+    // initial default pin, not from a person, so the main preset may raise that one to `ask`.
+    const policies = session.snapshotEvents().flatMap(event => {
+      if (typeof event !== 'object' || event === null) return []
+      const record = event as { type?: unknown; data?: unknown }
+      if (record.type !== APPROVAL_POLICY || typeof record.data !== 'object' || record.data === null) return []
+      const policy = (record.data as { policy?: unknown }).policy
+      return policy === 'ask' || policy === 'never' ? [{ policy }] : []
+    })
+    if (!fresh && policies.at(-1)?.policy === 'never') return
+    try {
+      const presets = this.ctx.get('permissionPresets') as PermissionPresets | undefined
+      if (!presets) return
+      const main = presets.resolve(ROUTER_PERMISSION_PRESET)
+      // A fresh creation always adopts the main preset after the baseline. On reload, selecting a preset changes every knob
+      // it names, so only a Session whose knobs match the preset but for its approval policy is selected; any other sandbox
+      // stays exactly as it is.
+      if (fresh) { presets.set(session, ROUTER_PERMISSION_PRESET); return }
+      const current = presets.resolve(presets.current(session))
+      if (current.sandbox !== main.sandbox || current.approval === main.approval) return
+      presets.set(session, ROUTER_PERMISSION_PRESET)
+    } catch (error) { this.ctx.logger.warn('dsh-superagent could not set the main Session\'s approval policy: %s', String(error)) }
+  }
+  /**
    * Whether Session `sessionId` still exists: loaded as an Agent, stored in DSH's session persistence, or resolvable.
    * A persistence or resolution failure counts as existing so startup reconciliation does not end live work on an unknown.
    */
@@ -208,11 +271,20 @@ export class Sessions {
   }
   /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
   async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
-    accepted?: () => void): Promise<void> {
+    accepted?: (id: string) => void): Promise<void> {
     const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     if ('error' in result) throw result.error
-    await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
+    // A message handed to a running Session joins its open turn; one handed to a Session at rest opens the turn that will take
+    // it, which DSH starts as the delivery lands. Its id is the one the delivery froze the message with, which the callback holds.
+    const running = result.agent.status === 'running'
+    await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, id => {
+      const sent = this.turns.sent(sessionId, id, running)
+      if (!running) sent.opening()
+      accepted?.(id)
+    })
   }
+  /** The ids of the messages Session `sessionId`'s open turn took, which a save's cited request must be among. */
+  openTurnInput(sessionId: string): ReadonlySet<string> { return this.turns.open(sessionId) }
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
   /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
@@ -278,6 +350,8 @@ export class Sessions {
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
   private async decorate(agent: Agent): Promise<void> {
+    // Every reload of the main Session reasserts its approval policy, before the first binding makes it a no-op.
+    if (agent.id === this.host.masterId) this.permissionPreset(agent)
     if (this.bindings.has(agent)) return
     const host = this.host
     const master = agent.id === host.masterId
@@ -289,6 +363,7 @@ export class Sessions {
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
+    this.turns.restore(agent.id, agent.session.snapshotEvents())
     if (agent.status === 'idle') this.retryHealth.clear(agent.id)
     this.updateModelHealth()
     // Disable variable interpolation so literal ${{ ... }} expressions in team prompts are preserved.

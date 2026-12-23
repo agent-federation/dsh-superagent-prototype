@@ -120,6 +120,8 @@ export class Settings {
     if (!entry) this.syncs.set(id, entry = this.host.health.claim(`sync:${id}`))
     return entry
   }
+  /** The Source registry the block schemas validate against: what a change descriptor parses a Source or Policy part with. */
+  sources(): Pick<SourceRegistry, 'kind' | 'validate' | 'validatePolicy'> { return this.host.sources }
   /** Returns the current validated settings from `Store`. */
   current(): SettingsValue { return this.host.store.settings() }
   /**

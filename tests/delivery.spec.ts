@@ -23,7 +23,8 @@ function fixture(history: UserMessage[] = []) {
   ctx.reflect.provide('sessionPersistence', { open, flush })
   const delivery = new AgentDelivery(ctx)
   const signal = new AbortController()
-  const send = (id = 'request', mode: 'queue' | 'steer' = 'steer') => delivery.send(agent, id, '{"event_id":"event"}', mode, signal.signal)
+  const send = (id = 'request', mode: 'queue' | 'steer' = 'steer', accepted?: (id: string) => void) =>
+    delivery.send(agent, id, '{"event_id":"event"}', mode, signal.signal, undefined, accepted)
   const inject = (id: string, summary: string) => delivery.send(agent, id, '{"settings_saved":"policy"}', { inject: summary }, signal.signal)
   const holds = (id: string) => delivery.holds(agent, id)
   const consume = (message: UserMessage) => {
@@ -52,6 +53,18 @@ it.each(['queue', 'steer'] as const)('delivers %s as an orchestrator relay, dedu
   await restored.send('request', mode)
   expect(restored.steer).not.toHaveBeenCalled()
   expect(restored.followup).not.toHaveBeenCalled()
+})
+
+it('does not mark a deduplicated delivered retry as current turn input', async () => {
+  const f = fixture()
+  const accepted = vi.fn()
+  await f.send('request', 'steer', accepted)
+  expect(accepted).toHaveBeenCalledOnce()
+  f.consume(f.steer.mock.calls[0]![0])
+  accepted.mockClear()
+  await f.send('request', 'steer', accepted)
+  expect(accepted).not.toHaveBeenCalled()
+  expect(f.steer).toHaveBeenCalledOnce()
 })
 
 it.each(['pending', 'consumed', 'live'] as const)('recognizes legacy plugin identity in %s input without rewriting it', async location => {

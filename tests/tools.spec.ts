@@ -78,17 +78,22 @@ it('saves with the prompt save tool an override without its base, refuses a part
   const { trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const save = (overrides: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_prompts_save',
     { config: { ...defaultPrompts(), overrides }, baseRevision: h.runtime.prompts.current().revision, trigger_id: trigger.id })
-  await expect(save({ constructor: { text: 'x' } })).rejects.toThrow(new UserError('unknownPromptPart', { part: 'constructor' }))
-  await save({ 'runtime/dispatch': { text: '## dispatch\nOurs.' } })
+  // The prompt save parses its configuration before it describes the change, so a part no version has is refused first.
+  await expect(save({ constructor: { text: 'x' } })).rejects.toThrow(/unknown built-in prompt part constructor/i)
+  // A configuration the save path takes becomes the exact change the guard would approve, and this host approves none: the save
+  // is refused, and nothing is written.
+  await expect(save({ 'runtime/dispatch': { text: '## dispatch\nOurs.' } })).rejects.toThrow(/approval port/)
+  expect(h.runtime.prompts.current().config.overrides).toBeUndefined()
   const dispatch = { text: '## dispatch\nOurs.', base: builtInBase(builtInParts()['runtime/dispatch'].text) }
-  expect(h.runtime.prompts.current().config.overrides).toEqual({ 'runtime/dispatch': dispatch })
-  // The saved version overrides a part this version no longer has: saving back the configuration as read drops it.
+  // The saved version overrides a part this version no longer has: saving back the configuration as read drops it, which the
+  // save's own validation does; the refused save changes nothing.
   const { revision } = h.runtime.prompts.current(), read = { ...defaultPrompts(), overrides: { 'runtime/dispatch': dispatch,
     'runtime/retired': { text: 'Old.', base: 'b' } } }
   h.runtime.store.set(KV.prompts.version(revision + 1), { revision: revision + 1, previousRevision: revision, savedAt: '', source: 'panel', config: read })
   h.runtime.store.set(KV.prompts.revision, revision + 1)
-  await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config: read, baseRevision: revision + 1, trigger_id: trigger.id })
-  expect(h.runtime.prompts.current().config.overrides).toEqual({ 'runtime/dispatch': dispatch })
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config: read, baseRevision: revision + 1, trigger_id: trigger.id }))
+    .rejects.toThrow(/approval port/)
+  expect(h.runtime.prompts.current().revision).toBe(revision + 1)
   // The tool describes the overrides once, in its schema.
   const tool = h.tools.get(h.runtime.masterId)!.get('orchestrator_prompts_save') as unknown as { description: string }
   expect(tool.description).not.toContain('overrides')
@@ -266,44 +271,52 @@ it('checks an acknowledgement against the IM word limit, not a character count',
   expect(await accept(words(IM_WORDS))).toMatchObject({ decision: 'accept', ticket: { title: 'Fix' } })
 })
 
-it('saves a settings block by name, a Source\'s block with the Source\'s id, only for a person\'s explicit request', async () => {
+it('saves no tool-origin settings block until a human approval exists, and tells the model why (#28 Slice 1)', async () => {
   const { trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  // Resuming cites a request of its own: the Trigger that asked to pause is not one that asks to resume.
-  const { trigger: resumeTrigger } = await h.acceptedTicket(feishu('2', '@bot 恢复处理'))
   const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { trigger_id: trigger.id, ...args })
-  const resume = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { trigger_id: resumeTrigger.id, ...args })
   const github = { config: h.runtime.store.settings().sources.github!.config, revision: h.runtime.store.blockRevision('source:github') }
   const off = { enabled: false, config: github.config }
-  await expect(save({ block: 'source', value: off, revision: github.revision })).rejects.toThrow('source names the Source')
-  // The tool names its blocks itself, `source` with the Source's id, so the panel's `source:<id>` name is not one it takes: the
-  // call is refused before anything is saved.
-  // The refusal may come from the tool's schema or from the guard's block table, whichever runs first; either way it is refused
-  // before the settings service saves anything.
+  // The tool names its blocks itself, `source` with the Source's id: the panel's `source:<id>` name is not one it takes, and a
+  // Source without its id is refused by the schema, before anything is saved.
+  await expect(save({ block: 'source', value: off, revision: github.revision })).rejects.toThrow(/source names the Source/)
   await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow(/source/)
+  // The schema carries no approval reason any more: a call that sends one is refused as an unknown field.
+  await expect(save({ block: 'pause', value: { paused: true }, revision: 0, approval: 'zaebee asked to pause' })).rejects.toThrow()
+  // This host composes no approval port, so every tool-origin save fails closed before the settings are written — narrow and
+  // widening alike — and the model is told the reason and not to retry.
+  const paused = h.runtime.store.settings().paused
+  const refused = await save({ block: 'pause', value: { paused: !paused }, revision: 0 }).catch((error: Error) => error)
+  expect(refused).toBeInstanceOf(Error)
+  expect(String((refused as Error).message)).toContain('approval port')
+  expect(String((refused as Error).message)).toContain('do not retry automatically')
+  expect(h.runtime.store.settings().paused).toBe(paused)
+  await expect(save({ block: 'source', source: 'github', value: off, revision: github.revision })).rejects.toThrow(/approval port/)
   expect(h.runtime.store.settings().sources.github?.enabled).toBe(true)
-  expect(await save({ block: 'source', source: 'github', value: off, revision: github.revision })).toMatchObject({ saved: true })
-  expect(h.runtime.store.settings().sources.github?.enabled).toBe(false)
-  // Pausing narrows what the instance does, so the explicit request alone admits it.
-  expect(await save({ block: 'pause', value: { paused: true }, revision: 0 })).toEqual({ paused: true })
-  expect(h.runtime.store.settings().paused).toBe(true)
-  // Without the request's Trigger, a save is refused before it runs and nothing changes: the tool's schema names the field.
-  await expect(h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0 })).rejects.toThrow()
-  expect(h.runtime.store.settings().paused).toBe(true)
-  // Resuming is a widening change, and it names its own request: the Trigger that asked to pause is not one that asks to
-  // resume, so citing it is refused before the save runs, as is resuming without the approval reason.
-  await expect(resume({ block: 'pause', value: { paused: false }, revision: 0 })).rejects.toThrow(/widening change/)
-  // A save that names no request never runs, even with a reason; the guard or the tool's schema answers it.
-  await expect(h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0,
-    approval: 'zaebee asked to resume processing' })).rejects.toThrow()
-  expect(h.runtime.store.settings().paused).toBe(true)
-  expect(await resume({ block: 'pause', value: { paused: false }, revision: 0, approval: 'zaebee asked to resume processing' })).toEqual({ paused: false })
-  const record = h.runtime.audit.list({ after: 0, limit: 500 }).filter(item => item.result === 'applied').at(0)!
-  // The resume's own request authorizes it: its Trigger, its thread (om_2) and the person who sent it.
-  expect(record).toMatchObject({ actor: `main-session:${resumeTrigger.id}`, target: { kind: 'settings', id: `pause via orchestrator_settings_save` },
-    authorization: { principal: 'main-session', trigger: resumeTrigger.id, thread: `feishu:${CHAT}:om_2`, sender: `feishu:${MEMBER}`,
-      approval: expect.stringMatching(/^[0-9a-f]{64}$/) }, previousDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
-    newDigest: expect.stringMatching(/^[0-9a-f]{64}$/) })
-  expect(record.previousDigest).not.toBe(record.newDigest)
+  // A Source block is a change of its own: each attempt claims its own digest, and neither is spent.
+  // Each refusal is recorded with the Trigger the call cited, the change digest and the absent approval, and no reason text.
+  const refusals = h.runtime.audit.list({ after: 0, limit: 500 }).filter(item => item.result === 'refused'
+    && item.authorization?.principal === 'main-session')
+  expect(refusals.map(item => item.target.id).sort()).toEqual(['pause via orchestrator_settings_save', 'source:github via orchestrator_settings_save'])
+  expect(new Set(refusals.map(item => item.authorization!.changeDigest)).size).toBe(2)
+  for (const refusal of refusals) {
+    expect(refusal).toMatchObject({ result: 'refused', authorization: { principal: 'main-session', trigger: trigger.id,
+      sender: `feishu:${MEMBER}`, approvalOutcome: 'absent', changeDigest: expect.stringMatching(/^[0-9a-f]{64}$/) } })
+  }
+  expect(JSON.stringify(refusals)).not.toMatch(/approvalId/)
+  // A known pre-commit refusal wrote nothing, so the request keeps its one claim for a later, approved save.
+  expect(h.runtime.store.get(KV.consumption.entry(trigger.id))).toBeUndefined()
+})
+
+it('refuses a tool-origin save whose request arrived in an earlier turn (#28 Slice 1)', async () => {
+  const { trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const pause = (paused: boolean) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused }, revision: 0,
+    trigger_id: trigger.id })
+  const before = h.runtime.store.settings().paused
+  // The card arrived in a turn that is over: only the turn that received a request may spend it.
+  h.endTurn(h.runtime.masterId)
+  await expect(pause(!before)).rejects.toThrow(/open turn|not part of/)
+  expect(h.runtime.store.settings().paused).toBe(before)
+  expect(h.runtime.store.get(KV.requests.delivered(trigger.id))).toBeDefined()
 })
 
 it('previews a prompt configuration without saving it, and saves one only against the revision it edits', async () => {
@@ -320,10 +333,11 @@ it('previews a prompt configuration without saving it, and saves one only agains
   expect(text).toContain('## Ticket scope\nFinish what was asked.')
   expect(h.runtime.prompts.current().revision).toBe(0)
   await expect(save({ config })).rejects.toThrow('baseRevision')
-  // The preview composed a configuration and saved nothing; the save below applies it at the next model request.
+  // The preview composed a configuration and saved nothing, and a save against the revision it edits still needs an approval this
+  // host cannot ask for, so nothing applies at the next model request either.
   expect(h.runtime.prompts.current().revision).toBe(0)
+  await expect(save({ config, baseRevision: 0 })).rejects.toThrow(/approval port/)
   expect(h.runtime.prompts.current().revision).toBe(0)
-  expect(await save({ config, baseRevision: 0 })).toMatchObject({ revision: 1 })
 })
 
 it('releases the tools it registered for a Session once its agent is disposed, and leaves the other Sessions\' tools', async () => {
@@ -494,11 +508,12 @@ it('tells the main Session of the settings, prompts, requeues and unsubscription
   await h.runtime.idle()
   expect(notices().at(-1)).toEqual({ settings_saved: 'eval', changed: ['eval.mode'], read: 'settings/eval' })
   const before = notices().length
-  // Resuming the executor, and saving the accept mode from `observe` to `auto`, needs the approval reason for the widening.
-  expect(await save({ block: 'pause', value: { paused: true }, revision: 0 })).not.toHaveProperty('context_delivery')
-  expect(await save({ block: 'eval', value: { ...evaluation, mode: 'auto' }, revision: h.runtime.store.blockRevision('eval'), approval: 'zaebee asked to accept proactive candidates' })).not.toHaveProperty('context_delivery')
+  // A tool-origin save is refused until an approval port exists (#28 Slice 1), so it reaches neither the settings nor a notice.
+  await expect(save({ block: 'pause', value: { paused: true }, revision: 0 })).rejects.toThrow(/approval port/)
+  await expect(save({ block: 'eval', value: { ...evaluation, mode: 'auto' }, revision: h.runtime.store.blockRevision('eval') })).rejects.toThrow(/approval port/)
   const config = { ...h.runtime.prompts.current().config, scope: 'Finish what was asked.' }
-  expect(await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config, baseRevision: 0, trigger_id: trigger.id })).not.toHaveProperty('context_delivery')
+  // The prompt save's own value check comes first: this configuration is no revision the prompts path would take for it.
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config, baseRevision: 0, trigger_id: trigger.id })).rejects.toThrow()
   const thanks = feishu('5', '@bot 谢谢')
   h.runtime.receive(thanks); await h.runtime.idle()
   await h.route({ kind: 'ignore', trigger_id: thanks.id, reason: 'thanks' })
@@ -508,16 +523,21 @@ it('tells the main Session of the settings, prompts, requeues and unsubscription
   expect(notices().slice(before).filter(notice => !('ticket_ended' in notice))).toEqual([])
 })
 
-it('answers a policy sync with the counts and what changed, not the whole list, on a person\'s explicit request', async () => {
+it('refuses a policy sync until an approval port covers the synced list, and takes no approval reason (#28 Slice 1)', async () => {
   vi.mocked(Commands.prototype.lark).mockResolvedValue({ users: [{ member_id: 'ou_alice', name: 'Alice' }, { member_id: 'ou_bob', name: 'Bob' }], has_more: false })
   const { trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  // A sync replaces the senders the Policy admits, so it is a widening change: the request alone is not enough.
-  await expect(h.runTool(h.runtime.masterId, 'orchestrator_sync', { source: 'feishu', trigger_id: trigger.id }))
-    .rejects.toThrow(/widening change/)
-  expect(await h.runTool(h.runtime.masterId, 'orchestrator_sync', { source: 'feishu', trigger_id: trigger.id,
-    approval: 'zaebee asked to sync the Feishu chat' })).toEqual({ source: 'feishu', allowed: 2, added: ['Bob'], removed: [] })
-  // Without the request it never runs either.
-  await expect(h.runTool(h.runtime.masterId, 'orchestrator_sync', { source: 'feishu', approval: 'x' })).rejects.toThrow()
+  const allowed = h.runtime.store.settings().policy.sources.feishu!.allowed
+  // A sync replaces the senders the Policy admits, so it is one exact change to approve like any other save; no port, no sync.
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_sync', { source: 'feishu', trigger_id: trigger.id })).rejects.toThrow(/approval port/)
+  expect(h.runtime.store.settings().policy.sources.feishu!.allowed).toEqual(allowed)
+  // The schema takes no approval reason, and the request alone still needs the Trigger's own request.
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_sync', { source: 'feishu', trigger_id: trigger.id, approval: 'x' })).rejects.toThrow()
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_sync', { source: 'feishu' })).rejects.toThrow()
+  // The refusal records the Trigger, the absent approval and the digest of the sync change it asked for; the synced list itself
+  // is not fetched before the approval seam (§13), so the descriptor carries none.
+  const refusal = h.runtime.audit.list({ after: 0, limit: 500 }).filter(item => item.result === 'refused'
+    && item.target.id === 'policy via orchestrator_sync').at(-1)!
+  expect(refusal).toMatchObject({ authorization: { trigger: trigger.id, approvalOutcome: 'absent', changeDigest: expect.stringMatching(/^[0-9a-f]{64}$/) } })
 })
 
 it('shows an Executor Session no id it cannot read: no Decision, no other ticket, no Trigger its ticket did not reach', async () => {

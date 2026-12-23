@@ -34,6 +34,7 @@ export function feishu(id: string, text: string, overrides: Record<string, unkno
 type RegisteredTool = { name: string; execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown> }
 type FakeAgent = {
   id: string; status: string; inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }
+  session?: { id: string; snapshotEvents: () => readonly unknown[]; requestHeader: () => undefined; append: Mock }
   cancel: Mock; inject: Mock<(message: UserMessage) => void>; steer: Mock<(message: UserMessage) => void>; followup: Mock<(message: UserMessage) => void>
 }
 /** A text message, as DSH's job tools and subagents send their notices. */
@@ -223,6 +224,8 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
  * @param before - runs with the provided host context just before the Runtime starts, for spies or seeded Sessions.
  */
 export async function startRuntime(seed?: (store: Store) => void, before?: (ctx: Context) => void, machine?: Partial<Machine>) {
+  // The fixture writes CLIs the deployment checks at startup, so its directory is one the host may execute from: a sandbox whose
+  // temporary directory is mounted noexec points TMPDIR at one it is not.
   const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
   const repository = { default_branch: 'master', permissions: { push: true } }
@@ -298,6 +301,8 @@ export async function startRuntime(seed?: (store: Store) => void, before?: (ctx:
         agent.status = 'running'
         ctx.emit('agent/status', { agent, status: 'running' } as never)
         turn++
+        // DSH says the turn started before its first step takes anything, as it does on a real Session log.
+        ctx.emit('session/event', session as never, { type: 'turn/start', data: { turn } } as never)
         take(true)
       })
       const session = { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
@@ -311,6 +316,7 @@ export async function startRuntime(seed?: (store: Store) => void, before?: (ctx:
           const agent = agents.get(sessionId)!
           if (agent.status === 'idle') return
           agent.status = 'idle'
+          ctx.emit('session/event', session as never, { type: 'turn/end', data: { turn } } as never)
           ctx.emit('agent/status', { agent, status: 'idle' } as never)
         })
       })
@@ -332,8 +338,27 @@ export async function startRuntime(seed?: (store: Store) => void, before?: (ctx:
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
   const modelController = { catalog: vi.fn(() => Promise.resolve({ default: { provider: 'p', model: 'm' }, groups: [], failures: [] })) }
+  /** Every permission preset a Session was given, which `Sessions.ensure` sets for the main Session and for workers. */
+  const permissionSets: [string, string][] = []
+  /**
+   * The main Session's permission as this fixture's service holds it: the `ask` policy its preset names, and `never` once a person
+   * sets the lockdown, which the next `ensure()` must leave as it is.
+   */
+  const permissions = { preset: 'dsh-superagent-main', sandbox: 'danger-full-access', approval: 'ask' as 'ask' | 'never' }
+  const permissionTable = { 'dsh-superagent-main': { sandbox: 'danger-full-access', approval: 'ask' as const },
+    'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' as const },
+    'workspace-write': { sandbox: 'workspace-write', approval: 'ask' as const } }
+  const permissionPresets = {
+    set: (session: { id: string }, name: string) => {
+      permissionSets.push([session.id, name])
+      const chosen = permissionTable[name as keyof typeof permissionTable]
+      if (chosen && session.id === runtime.masterId) Object.assign(permissions, { preset: name, ...chosen })
+    },
+    current: () => permissions.preset,
+    resolve: (name: string) => permissionTable[name as keyof typeof permissionTable] ?? { sandbox: permissions.sandbox, approval: permissions.approval },
+  }
   const services = { agents, llm: { resolveCallConfig: vi.fn((value: unknown) => Promise.resolve(value)) }, sessionController: controller, modelController,
-    sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer,
+    sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets, subprocess, webServer,
     jobs: jobs.service, subagents: subagents.service }
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
@@ -406,9 +431,21 @@ export async function startRuntime(seed?: (store: Store) => void, before?: (ctx:
   async function stop() { await runtime.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) }
   /** The Session's model takes its next step, which takes the messages steered in since its last. */
   const step = (sessionId: string) => { steps.get(sessionId)!() }
+  /**
+   * The Session's model answers without tools, which ends its current turn: the next message waits for a turn of its own. A
+   * test that wants a request from an earlier turn says so this way, since the fixture's model answers nothing by itself.
+   */
+  const endTurn = (sessionId: string) => {
+    const agent = agents.get(sessionId)
+    if (!agent || agent.status === 'idle') return
+    agent.session ??= { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
+    const session = agent.session
+    ctx.emit('session/event', session as never, { type: 'turn/end', data: {} } as never)
+    agent.status = 'idle'
+  }
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
   return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, modelController, subprocess, hooks, resolveDefault, stop,
-    jobs, subagents, step, claim }
+    jobs, subagents, step, claim, endTurn, permissions, permissionSets }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>
