@@ -292,7 +292,7 @@ const sorted = (values: Iterable<string> | undefined): string[] => [...new Set(v
 
 function issuesOf(error: z.ZodError): ReviewFieldError[] {
   // An unrecognized key is reported where it appears, in its container, rather than at the container.
-  return error.issues.map(issue => ({ path: issue.path.map(String).join('.') || (issue.keys ?? []).map(String).join('.'), message: issue.message }))
+  return error.issues.map(issue => ({ path: issue.path.map(String).join('.') || (issue.code === 'unrecognized_keys' ? issue.keys.join('.') : ''), message: issue.message }))
 }
 
 /** Turns a schema into the validator and canonical serializer of one contract value. */
