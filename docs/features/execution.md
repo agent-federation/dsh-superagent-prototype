@@ -33,7 +33,7 @@ A `person` stage means the Ticket cannot continue without human input. A new hum
 
 A `ready` Report without a pull request ends the Ticket as completed. With a pull request, the Ticket follows the pull request it started from and each pull request opened from its branch; it is done when none of them remain open. A later human comment on the Thread resumes an ended Ticket under the same Mandate, unless a person stopped it.
 
-Auto-merge is governed by the **Delivery requirements** prompt, not by host merge logic. By default the Executor never enables auto-merge as the agent account; another account's CLI must be named for it. The default instructions allow auto-merge only for a pull request opened for the Ticket, when it is ready, the required approvals cover the head commit, and additions plus deletions total fewer than 200 lines; before pushing another revision the Executor withdraws it.
+Auto-merge is **prompt-level Delivery guidance**, not host-enforced authority: the host has no merge-specific decision logic. By default the Executor never enables auto-merge as the agent account; another account's CLI must be named for it. The default instructions allow auto-merge only for a pull request opened for the Ticket, when it is ready, the required approvals cover the head commit, and additions plus deletions total fewer than 200 lines; before pushing another revision the Executor withdraws it. The constrained pilot in [012 Federation boundary](../012-federation-boundary.md) configures no merge CLI and leaves auto-merge disabled; autonomous merges are outside the approved operating scope.
 
 ## Worker sandbox
 

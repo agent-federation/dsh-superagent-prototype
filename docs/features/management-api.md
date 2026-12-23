@@ -20,10 +20,12 @@ The origin check is defense in depth, not authentication. The bearer credential 
 
 | Principal | Credential | Can do |
 |---|---|---|
-| **Service** (the instance) | `management-token-<43 base64url characters>`, the text of `<stateDir>/management-token` behind its prefix | Read-only inspection: every `GET` route, including `inspection:read` and `diagnostics:read`. Never a mutation. |
+| **Service** (the instance) | `management-token-<43 base64url characters>`, the text of `<stateDir>/management-token` behind its prefix | Read-only inspection of the management routes (`inspection:read`): every management `GET` route. Never a mutation, and never the separately mounted diagnostics surface. |
 | **Operator** (a named person or named automation) | `management-operator-<43 base64url characters>`, issued through the lifecycle with explicit scopes and a bounded lifetime | Reads within `inspection:read`, and the mutations whose `*:write` scope it holds. |
 
 The rule is deny-by-default on principal kind: the instance token always means the service principal, so holding the token file never yields mutation authority. An operator presents its credential with `x-orchestrator-principal: operator`; without that claim it is not classified as an operator.
+
+The separately mounted diagnostics surface is a **different authentication boundary**: it verifies its own opaque credential through the M2 `DiagnosticsCredentialVerifier` and does not accept the instance management token. A `diagnostics:read` credential is rejected at every management route; the two boundaries are separate. See [Diagnostics](diagnostics.md).
 
 Every route declares its access, and the route table refuses to mount if the declaration and the route disagree. Mutation scopes include `sources:write`, `threads:write`, `triggers:write`, `decisions:write`, `tickets:write`, `executor:write`, `settings:write`, `policy:write`, `setup:write`, `prompts:write` and `credentials:write`; the full table is in [010 Management API](../010-management-api.md).
 

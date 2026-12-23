@@ -35,6 +35,8 @@ A deployment chooses one mode. The gates and the evidence for both are in [014 S
 
 `DiagnosticsHandler` serves only `GET /orchestrator/api/diagnostics` (catalogue) and `GET /orchestrator/api/diagnostics/<query>`. It requires an opaque credential verified by the #35 M2 `DiagnosticsCredentialVerifier`; the instance management token is not accepted here, and there is no loopback/origin-only fallback.
 
+The management API's service principal is not a principal on this surface: the two credential boundaries are separate, and a `diagnostics:read` credential is rejected at every management route ([Management API](management-api.md)).
+
 ## Privacy
 
 Findings contain only opaque internal IDs, fixed codes, enums, counts, timestamps, booleans, allowlisted built-in tool names and folded tallies. Free text, titles, messages, transcripts, paths, errors, prompts, credentials, channel addresses, effect payloads and health details never enter a response. Repository, PR, SHA, URL and commit-message fields are redacted by default. Every finding is a local observation: `historicalIntegrity: "unknown"`, `workerModifiableRisk: "possible"`, `baselineMembership: "unknown"`; S1 v1 never emits `post-cutover` or `mitigated-by-m1`.
