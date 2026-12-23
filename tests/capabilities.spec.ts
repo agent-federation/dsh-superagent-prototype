@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RESOURCES } from '../src/app/resources.ts'
-import { EXECUTOR_RESOURCES, MAX_SUBAGENT_DEPTH, capabilityDenial, capabilityRefusal, capabilityRoots, type CapabilityRoots }
+import { EXECUTOR_RESOURCES, MAX_SUBAGENT_DEPTH, capabilityDenial, capabilityRefusal, capabilityRoots, reviewerCapabilityDenial, type CapabilityRoots }
   from '../src/app/capabilities.ts'
 import { CAPABILITY_DENIED_MAX_AGGREGATE_TOOLS, CAPABILITY_DENIED_MAX_TOOLS, CapabilityDenials, capabilityDeniedSummary, readCapabilityDenial,
   readCapabilityDeniedState } from '../src/app/capability-denials.ts'
@@ -135,6 +135,43 @@ describe('Worker capability checks', () => {
   it('keeps the executor resource prefixes in sync with the resource table', () => {
     const declared = new Set(RESOURCES.filter(resource => resource.executor).map(resource => `${resource.name.split('/')[0]}/`))
     expect(new Set(EXECUTOR_RESOURCES)).toEqual(declared)
+  })
+})
+
+describe('reviewer capability checks', () => {
+  let root: string
+  let workspace: string
+  let outside: string
+
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'reviewer-capabilities-')))
+    workspace = join(root, 'repo')
+    outside = join(root, 'state')
+    mkdirSync(workspace, { recursive: true })
+    mkdirSync(outside, { recursive: true })
+    writeFileSync(join(workspace, 'a.txt'), 'review me')
+    writeFileSync(join(outside, 'management-token'), 'secret')
+  })
+  afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+  it('allows reads and searches inside the reviewer workspace', () => {
+    expect(reviewerCapabilityDenial('read', { file_path: join(workspace, 'a.txt') }, workspace)).toBeUndefined()
+    expect(reviewerCapabilityDenial('glob', { pattern: '**/*.ts' }, workspace)).toBeUndefined()
+    expect(reviewerCapabilityDenial('grep', { pattern: 'review', path: workspace }, workspace)).toBeUndefined()
+    expect(reviewerCapabilityDenial('todo_write', { todos: [] }, workspace)).toBeUndefined()
+  })
+
+  it('refuses writes, shell, web, subagents and application tools by name', () => {
+    for (const tool of ['write', 'edit', 'bash', 'job_output', 'web_search', 'subagent', 'orchestrator_report', 'present'])
+      expect(reviewerCapabilityDenial(tool, {}, workspace)?.reason, tool).toBe('toolDenied')
+  })
+
+  it('refuses absolute and traversing reads outside the workspace', () => {
+    expect(reviewerCapabilityDenial('read', { file_path: join(outside, 'management-token') }, workspace)?.reason).toBe('outsideTicket')
+    expect(reviewerCapabilityDenial('read', { file_path: join(workspace, '..', 'state', 'management-token') }, workspace)?.reason)
+      .toBe('outsideTicket')
+    expect(reviewerCapabilityDenial('glob', { pattern: '../state/**' }, workspace)?.reason).toBe('outsideTicket')
+    expect(reviewerCapabilityDenial('read', { file_path: '~/.dsh/.credentials.yaml' }, workspace)?.reason).toBe('invalidPath')
   })
 })
 

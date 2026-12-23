@@ -59,6 +59,9 @@ export interface CapabilityDenial { message: string; reason: CapabilityDenialRea
  */
 export const WORKER_FILE_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep'] as const
 
+/** The tools a read-only reviewer Session may use; everything else is refused by the host guard. */
+export const REVIEWER_TOOLS: readonly string[] = ['read', 'read_image', 'glob', 'grep', 'todo_write', 'skill']
+
 /** Tools that reach other Sessions or agents, which a v1 Worker does not need. */
 const DENIED_TOOLS = new Set(['send_message', 'list_agents', 'interrupt_agent'])
 
@@ -234,3 +237,27 @@ export function capabilityRefusal(tool: string, args: unknown, check: Capability
   return capabilityDenial(tool, args, check)?.message
 }
 
+/**
+ * A read-only reviewer's host guard: only reads and searches under `root`, plus the
+ * stateless todo and runtime-skill tools. Writes, shell, jobs, web, subagents and
+ * application tools are refused by name; absolute paths and traversal leave no root.
+ * This is a tool-surface guard in trusted code, not an OS boundary.
+ */
+export function reviewerCapabilityDenial(tool: string, args: unknown, root: string): CapabilityDenial | undefined {
+  if (!REVIEWER_TOOLS.includes(tool))
+    return { message: `Capability denied: ${tool} is not available to the reviewer`, reason: 'toolDenied' }
+  if (!['read', 'read_image', 'glob', 'grep'].includes(tool)) return undefined
+  const roots: CapabilityRoots = { ticket: root }
+  if (tool === 'glob') {
+    const bad = patternRefusal(tool, field(args, 'pattern'))
+    if (bad) return bad
+  }
+  const optional = tool === 'glob' || tool === 'grep'
+  const named = field(args, optional ? 'path' : 'file_path')
+  if (named === undefined && !optional)
+    return { message: `Capability denied: ${tool} needs a valid path`, reason: 'invalidPath' }
+  const path = named === undefined ? root : pathOf(named, roots)
+  const refused = outside(tool, path, roots)
+  if (refused) return refused
+  return tool === 'glob' ? patternPrefixRefusal(tool, field(args, 'pattern') as string, path!, roots) : undefined
+}
