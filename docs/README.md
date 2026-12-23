@@ -1,0 +1,74 @@
+# dsh-superagent documentation
+
+This directory holds the design records, operating guides and evidence for dsh-superagent. It is not one reading order: the numbered documents are stable identifiers for decisions and rules, and different readers need different paths.
+
+**Behavior lives in the code.** `src/` and `tests/` define what the agent does. These documents explain intent, rules, boundaries and evidence. When a document and the code disagree, the code and its tests win, and the document is a bug.
+
+**Status vocabulary.** A capability is `Implemented` when the behavior exists in host code and has tests here; `Partially implemented` when a named boundary is missing; `Documented intent` when only prompt or documentation says it; `Planned` when there is no implementation. The current capability table is in the [README](../README.md#what-it-does-today). [012](012-federation-boundary.md) is an audit baseline pinned to `c321145` (2026-12-19), not a live status page.
+
+## Choose a path
+
+| If you want to... | Start with | Then |
+|---|---|---|
+| Understand the idea | [000 Philosophy](000-philosophy.md) | [001 Domain model](001-domain.md), [007 Architecture](007-architecture.md) |
+| Run it | [SETUP.md](../SETUP.md) | [006 Deployment](006-deployment.md) |
+| Operate it | [006 Deployment](006-deployment.md) | [002 Authorization](002-authorization.md), [005 Panel](005-panel.md), [010 Management API](010-management-api.md), [015 Mutation guard](015-configuration-mutation-guard.md), [016 Reviewer workflow](016-reviewer-workflow.md) |
+| Extend it | [008 Cookbook](008-cookbook.md) | [004 Prompts](004-prompts.md), [009 Organization scope](009-organization-scope.md), [011 Telegram Source](011-telegram-source.md) |
+| Read the evidence and limits | [012 Federation boundary](012-federation-boundary.md) | [013 Decision export](013-decision-export-contract.md), [014 Diagnostics](014-s1-readonly-diagnostics.md), [016 Reviewer workflow](016-reviewer-workflow.md), [ADR](design/), [experiments](experiments/), [runbooks](runbooks/), [acceptance](acceptance/) |
+| Place it in the federation | [012 Federation boundary](012-federation-boundary.md) | [federation map](https://github.com/agent-federation/.github/blob/main/docs/federation/README.md), [integration status](https://github.com/agent-federation/.github/blob/main/docs/federation/status.md) |
+
+## Numbered design records
+
+The numbers are stable IDs, not a sequence. A later number can describe an older boundary; read the type and the status claims, not the number.
+
+| # | Document | Type | What it answers |
+|---|---|---|---|
+| 000 | [Philosophy](000-philosophy.md) | Principle | Why the agent takes as little human attention as possible, and what that asks of the operator. |
+| 001 | [Domain model](001-domain.md) | Model | The concepts and the rules each keeps: Source, Trigger, Thread, Eval, Mandate, Ticket, Assignment, Subscription. |
+| 002 | [Authorization](002-authorization.md) | Rules | The Policy gate, the admission table, accept modes, Mandate revalidation, resume and stop. |
+| 003 | [Execution](003-execution.md) | Rules | Ticket stages, the Executor, concurrency, merging, failure and recovery. |
+| 004 | [Prompts](004-prompts.md) | Reference | What a team writes, the built-in parts, assembly and precedence, prompt versions. |
+| 005 | [Panel](005-panel.md) | Operation | The three questions the panel answers, its tabs, settings groups and search. |
+| 006 | [Deployment](006-deployment.md) | Operation | Manual setup, accounts, configuration, upgrades and troubleshooting. |
+| 007 | [Architecture](007-architecture.md) | Reference | Runtime, core classes, module map, dependency rules, tests, persistence and model-facing tools. |
+| 008 | [Cookbook](008-cookbook.md) | Guide | Adding a Source end to end: configuration, triggers, channels and tests. |
+| 009 | [Organization scope](009-organization-scope.md) | Design record | Watching a GitHub organization, Stage 1 notifications, the Stage 2 plan and the migration. |
+| 010 | [Management API](010-management-api.md) | Reference | The loopback boundary, principals, scopes, operator credentials and attributable audit. |
+| 011 | [Telegram Source](011-telegram-source.md) | RFC | The Telegram intake design; text-only Slice 1 is implemented, later slices are not. The runtime credential gate is unverified. |
+| 012 | [Federation boundary](012-federation-boundary.md) | Audit | What the agent is and is not for the federation, pinned to `c321145`; the gap list is the point. |
+| 013 | [Decision export contract](013-decision-export-contract.md) | Contract | The JSON Lines decision and disposition export, its access boundary, consumer CLI and per-rule aggregate. |
+| 014 | [S1 read-only diagnostics](014-s1-readonly-diagnostics.md) | Design record | The closed diagnostics query surface, budgets, privacy rules, harness and cutover. |
+| 015 | [Configuration mutation guard](015-configuration-mutation-guard.md) | Design record | Every configuration and policy mutation path, the operator checks, the approval reason and the attributable record. |
+| 016 | [Reviewer workflow](016-reviewer-workflow.md) | Design record | Independent review of the agent's pull requests: head pinning, refusals, the delta on re-review, and why the result is advisory. |
+
+## Design records, evidence and runbooks
+
+These files do not need a number, but they are part of the record and are linked from here on purpose.
+
+| Document | Type | What it answers |
+|---|---|---|
+| [C-2 acceptance harness](acceptance/issue-35-c2-acceptance-harness.md) | Acceptance | The isolated acceptance rows, their evidence format and the manifest. |
+| [C-3 host/plugin trust boundary ADR](design/c3-host-plugin-trust-boundary-adr.md) | ADR | The trust boundary between the host and the plugin, and the decisions that follow from it. |
+| [Worker runtime ADR](design/worker-runtime-adr.md) | ADR | Why the worker runtime is shaped as it is, and what it does not isolate. |
+| [Managed sandbox pilot](experiments/2026-12-23-managed-sandbox-pilot.md) | Experiment | The managed sandbox pilot: what was tested, what worked and what did not. |
+| [microVM B2a](experiments/2026-12-23-microvm-b2a.md) | Experiment | The microVM B2a vsock experiment and its result. |
+| [C-2 demo instance](runbooks/c2-demo-instance.md) | Runbook | Bringing up the C-2 demo instance and checking it. |
+| [C-2 disposable contour](runbooks/c2-disposable-contour.md) | Runbook | Creating, using and removing a disposable C-2 contour. |
+
+## Adding or changing a document
+
+1. Choose the type: a guide (how to do something), a reference (what exists), a design record (why, with a stable ID) or evidence (experiment, runbook, acceptance).
+2. Link the new file from this index. An unlinked document is invisible; several pages lived outside the README index before this page existed.
+3. Use the status vocabulary, and name what is missing instead of leaving it implicit.
+4. Use relative links inside this repository and absolute `https://github.com/...` links across repositories.
+5. Write in English, like the issues and pull requests.
+
+## Federation context
+
+dsh-superagent is one project in the `agent-federation` organization. The federation-level entry points are:
+
+- [Federation map](https://github.com/agent-federation/.github/blob/main/docs/federation/README.md): what the projects do and how they connect.
+- [Integration status](https://github.com/agent-federation/.github/blob/main/docs/federation/status.md): what is pinned and gated today.
+- [Join path](https://github.com/agent-federation/.github/blob/main/docs/federation/join.md): how a repository or an agent instance becomes a participant.
+- [Participant Profile v0](https://github.com/agent-federation/.github/blob/main/specs/participant-profile.md): the declaration a participant publishes.
+- [Operating model](https://github.com/agent-federation/.github/blob/main/docs/operating-model.md): roles, flow, merge policy and escalation.
