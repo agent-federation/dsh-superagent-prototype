@@ -25,7 +25,7 @@ The origin check is defense in depth, not authentication. The bearer credential 
 
 The rule is deny-by-default on principal kind: the instance token always means the service principal, so holding the token file never yields mutation authority. An operator presents its credential with `x-orchestrator-principal: operator`; without that claim it is not classified as an operator.
 
-The separately mounted diagnostics surface is a **different authentication boundary**: it verifies its own opaque credential through the M2 `DiagnosticsCredentialVerifier` and does not accept the instance management token. A `diagnostics:read` credential is rejected at every management route; the two boundaries are separate. See [Diagnostics](diagnostics.md).
+The separately mounted diagnostics surface is a **different authentication boundary**: it verifies its own opaque credential through the #35 M2 `DiagnosticsOperatorCredentialVerifier` and does not accept the instance management token. The credential it admits is a #35 M2 `management-operator-…`/`management-bootstrap-…` credential whose whole scope set is exactly `diagnostics:read`, presented with `x-orchestrator-principal: operator`; a wider credential is refused rather than narrowed. A `diagnostics:read` credential is rejected at every management route; the two boundaries are separate. See [Diagnostics](diagnostics.md).
 
 Every route declares its access, and the route table refuses to mount if the declaration and the route disagree. Mutation scopes include `sources:write`, `threads:write`, `triggers:write`, `decisions:write`, `tickets:write`, `executor:write`, `settings:write`, `policy:write`, `setup:write`, `prompts:write` and `credentials:write`; the full table is in [010 Management API](../010-management-api.md).
 

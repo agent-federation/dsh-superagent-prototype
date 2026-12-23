@@ -37,11 +37,12 @@ The rule is **deny-by-default on principal kind**. The instance token always mea
 principal, whatever headers accompany it, so holding the token file never yields mutation
 authority. The service principal can never change instance state through the management API.
 
-The `diagnostics:read` scope belongs to the separately mounted diagnostics surface (`docs/014`).
-That surface verifies its own opaque credential through the #35 M2 `DiagnosticsCredentialVerifier`;
-it does not accept the instance management token, and a `diagnostics:read` credential is rejected
-at every management route. The scope appears in the read-scope declaration, but it is not a
-management route grant.
+The service principal's read-scope declaration also names `diagnostics:read`, but that declaration
+is not a grant on the separately mounted diagnostics surface (`docs/014`). That surface admits only
+a #35 M2 `management-operator-…` or `management-bootstrap-…` credential whose whole scope set is
+exactly `diagnostics:read`, presented with `x-orchestrator-principal: operator`; the instance
+management token is refused. A `diagnostics:read` operator credential is rejected at every
+management route, so the two boundaries stay separate.
 
 Only the full prefixed form is a credential. The bare text of `<stateDir>/management-token` is the
 secret but not a credential, so a caller that presents the file's text unchanged — or malformed

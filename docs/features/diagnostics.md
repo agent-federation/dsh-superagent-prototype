@@ -35,6 +35,8 @@ A deployment chooses one mode. The gates and the evidence for both are in [014 S
 
 `DiagnosticsHandler` serves only `GET /orchestrator/api/diagnostics` (catalogue) and `GET /orchestrator/api/diagnostics/<query>`. It requires an opaque credential verified by the #35 M2 `DiagnosticsCredentialVerifier`; the instance management token is not accepted here, and there is no loopback/origin-only fallback.
 
+The verifier is the `DiagnosticsOperatorCredentialVerifier`: it admits only a #35 M2 `management-operator-…`/`management-bootstrap-…` credential whose whole scope set is exactly `diagnostics:read`, presented with `x-orchestrator-principal: operator`. A wider credential is refused rather than narrowed; the instance token and its bare secret are refused. The adapter is not mounted by the Runtime: the diagnostics binding stays disabled until the gate facts, including verified M1/M2 isolation evidence, exist.
+
 The management API's service principal is not a principal on this surface: the two credential boundaries are separate, and a `diagnostics:read` credential is rejected at every management route ([Management API](management-api.md)).
 
 ## Privacy
@@ -43,7 +45,7 @@ Findings contain only opaque internal IDs, fixed codes, enums, counts, timestamp
 
 ## How to enable it
 
-Enabling is a host action, not a panel switch: the deployment must mount the diagnostics binding, provide the M2 credential verifier, pass the gate checks and record the cutover evidence described in [014 S1 read-only diagnostics](../014-s1-readonly-diagnostics.md). The cutover procedure captures a baseline outside Worker reach, runs the M1 harness from the actual Worker context, establishes a deployment-specific instant and classifies records conservatively. Any DSH, sandbox, credential, route or state change invalidates the cutover.
+Enabling is a host action, not a panel switch: the deployment must mount the diagnostics binding, provide the M2 credential verifier, pass the gate checks (including verified M1/M2 isolation evidence and cutover evidence) and record the cutover evidence described in [014 S1 read-only diagnostics](../014-s1-readonly-diagnostics.md). The adapter exists in code, but the Runtime's binding remains disabled; no credential is activated or exposed by the current code. The cutover procedure captures a baseline outside Worker reach, runs the M1 harness from the actual Worker context, establishes a deployment-specific instant and classifies records conservatively. Any DSH, sandbox, credential, route or state change invalidates the cutover.
 
 ## Limits
 
