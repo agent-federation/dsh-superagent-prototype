@@ -7,7 +7,7 @@
  */
 import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
-import { CredentialError, DEFAULT_OPERATOR_TTL_MS, type CredentialDigests, type CredentialRotation, type CredentialStatus,
+import { CredentialError, DEFAULT_OPERATOR_TTL_MS, MAX_OPERATOR_TTL_MS, type CredentialDigests, type CredentialRotation, type CredentialStatus,
   type ManagementPrincipals, type ManagementScope } from './token.ts'
 
 /** Path of the append-only JSON Lines audit trail, relative to the state directory, so the record survives the instance. */
@@ -16,6 +16,14 @@ export const MANAGEMENT_AUDIT_FILE = 'management-audit.jsonl'
 export const AUDIT_MEMORY_LIMIT = 1000
 const LINE_LIMIT = 64 * 1024
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
+/** The plain-words reason a lifecycle change is refused when its audit record could not be durably appended. */
+export const AUDIT_UNAVAILABLE = 'The management audit cannot record this change, so it was refused'
+/** The marker `AuditRecord.error` carries when an action could not be recorded durably, so a caller can tell it apart. */
+export const UNDURABLE = 'not-durably-recorded'
+/** An action whose audit record could not be durably appended: the record is in memory only, and the caller must not act. */
+export class UndurableAuditError extends Error {}
+/** The `newDigest` of a credential that was revoked: it no longer names a credential any request could date. */
+const REVOKED = 'revoked'
 
 /** What an audited action is. Credential events are the lifecycle itself; `mutation` is a management call that changed state. */
 export type AuditAction =
@@ -47,8 +55,8 @@ export interface AuditRecord {
   /** Why a refused action was refused, or what a rotation did: a bounded summary that names no credential. */
   readonly error?: string
 }
-/** A caller that may act: the operator it was admitted as and the credential it presented. */
-export interface AuditActor { readonly operatorId: string; readonly credentialId: string }
+/** A caller that may act: the operator it was admitted as, the credential it presented and the scopes that credential holds. */
+export interface AuditActor { readonly operatorId: string; readonly credentialId: string; readonly scopes: readonly ManagementScope[] }
 /** A lifecycle request as the management API takes it: who issues, for whom, under which id and scopes, and until when. */
 export interface IssueRequest {
   readonly target: string
@@ -85,6 +93,20 @@ export class ManagementAudit {
     if (this.records.length > AUDIT_MEMORY_LIMIT) this.records.shift()
     this.append(record)
     return record
+  }
+
+  /**
+   * Record a security-sensitive change, or fail: the record is kept in memory and returns only once it is durably appended to
+   * the trail. A change that could not be recorded is refused before it happens, so a credential never comes into existence,
+   * or stops existing, without a durable record of who did it (the policy `docs/010-management-api.md` states).
+   * @throws Error when the trail could not be written; the action the caller was about to take must not be taken.
+   */
+  recordDurably(actor: AuditActor, entry: AuditEntry): AuditRecord {
+    const record = this.record(actor, entry)
+    if (this.stateDir === undefined || this.unwritable === undefined) return record
+    // The in-memory record says so plainly, so a reader of `GET audit` never mistakes it for a durable one.
+    this.records.splice(this.records.findIndex(item => item.seq === record.seq), 1, { ...record, error: UNDURABLE })
+    throw new UndurableAuditError(AUDIT_UNAVAILABLE)
   }
 
   /** Records newest first, for the `GET audit` route; `after` keeps only those numbered above it and `limit` bounds the page. */
@@ -147,44 +169,66 @@ export class ManagementAudit {
  * `rotate` after the credential exists, `revoke` after it is withdrawn). The service credential never reaches this class, so
  * the instance cannot issue, rotate or revoke anything. A refusal is recorded too, so a failed attempt is attributable like a
  * successful one.
+ *
+ * **Delegation ceiling.** A caller may grant only the scopes it holds itself, so `credentials:write` makes an operator a
+ * credential administrator over its own authority and never a way to escalate: a caller can hand on at most what it has. The
+ * rule deliberately constrains the scope set and not the target operator, so reassigning a scope an operator should lose is a
+ * new issuance, while a credential narrower than the caller's can be handed to anyone the caller chooses to name. Beyond that,
+ * rotation and revocation are delegation-neutral: the caller is named as their actor, so it never needs the retired secret.
+ * The first credential administrator is bootstrapped in code by the deployment (`docs/010-management-api.md`).
  */
 export class OperatorLifecycle {
   constructor(private readonly principals: ManagementPrincipals, private readonly audit: ManagementAudit,
     private readonly digests: CredentialDigests, private readonly now: () => number = () => Date.now()) {}
 
-  /** Issue a credential for `request.target` on behalf of `actor`; a refused request is audited and rethrown. */
+  /** Issue a credential for `request.target` within `actor`'s own scopes; a refused request is audited and rethrown. */
   issue(actor: AuditActor, request: IssueRequest): { credential: string; status: CredentialStatus; audit: AuditRecord } {
     const at = this.now()
     const expiresAt = request.expiresAt ?? at + DEFAULT_OPERATOR_TTL_MS
     try {
+      this.delegation(actor, request)
       this.future(expiresAt, at)
+      // The record is appended before the credential exists: one that cannot be recorded is never issued.
+      this.audit.recordDurably(actor, { action: 'credential.issue', actor: actor.operatorId, scope: 'credentials:write',
+        target: { kind: 'credential', id: request.credentialId }, result: 'applied' })
       const issued = this.principals.issue({ actor: actor.operatorId, operatorId: request.target,
         credentialId: request.credentialId, scopes: request.scopes }, expiresAt)
+      // The secret's digest needs the secret, so it is the one field an issuance completes after the durable append.
       const audit = this.audit.record(actor, { action: 'credential.issue', actor: actor.operatorId, scope: 'credentials:write',
-        target: { kind: 'credential', id: request.credentialId }, newDigest: this.digests.digest(issued.credential), result: 'applied' })
+        target: { kind: 'credential', id: request.credentialId }, newDigest: this.digests.digest(issued.credential),
+        result: 'applied', error: 'issued' })
       return { ...issued, audit }
     } catch (error) {
+      // A refusal that cannot be recorded still refuses the request; it is reported as the durable-audit failure it is.
       this.refused(actor, 'credential.issue.refused', 'credential', request.credentialId, error)
       throw error
     }
   }
 
-  /** Rotate `credential` into `request.credentialId`: the old secret stops working on the next request and the new one starts. */
-  rotate(actor: AuditActor, credential: string, request: IssueRequest): CredentialRotation & { audit: readonly AuditRecord[] } {
+  /**
+   * Rotate the credential `previousId` names into `request.credentialId`: the old secret stops working on the next request and
+   * the new one starts. The retired credential is named by its id, so its secret never has to be presented again.
+   */
+  rotate(actor: AuditActor, previousId: string, request: IssueRequest): CredentialRotation & { audit: readonly AuditRecord[] } {
     const at = this.now()
     const expiresAt = request.expiresAt ?? at + DEFAULT_OPERATOR_TTL_MS
-    const previousDigest = this.principals.digestOf(credential)
+    const previousDigest = this.principals.digestOf(previousId)
     try {
+      this.delegation(actor, request)
       this.future(expiresAt, at)
-      const rotated = this.principals.rotate(credential, { actor: actor.operatorId, operatorId: request.target,
+      if (this.principals.status(previousId) === undefined) throw new CredentialError('invalid', `Credential ${previousId} is not active`)
+      // The record of the rotation is appended before the secret changes; the digests are completed once the new secret exists.
+      this.audit.recordDurably(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
+        target: { kind: 'credential', id: previousId }, previousDigest, result: 'applied' })
+      const rotated = this.principals.rotate(previousId, { actor: actor.operatorId, operatorId: request.target,
         credentialId: request.credentialId, scopes: request.scopes }, expiresAt)
-      const previousId = rotated.previousCredentialId
+      const retiredId = rotated.previousCredentialId
       const newDigest = this.digests.digest(rotated.credential)
       // Two records: the retired credential ending, and the replacement starting under the id it supersedes.
       const retired = this.audit.record(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
-        target: { kind: 'credential', id: previousId }, previousDigest, newDigest, result: 'applied', error: `superseded by ${request.credentialId}` })
+        target: { kind: 'credential', id: retiredId }, previousDigest, newDigest, result: 'applied', error: `superseded by ${request.credentialId}` })
       const issued = this.audit.record(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
-        target: { kind: 'credential', id: request.credentialId }, previousDigest, newDigest, result: 'applied', error: `supersedes ${previousId}` })
+        target: { kind: 'credential', id: request.credentialId }, previousDigest, newDigest, result: 'applied', error: `supersedes ${retiredId}` })
       return { ...rotated, audit: [retired, issued] }
     } catch (error) {
       this.refused(actor, 'credential.rotate.refused', 'credential', request.credentialId, error)
@@ -192,16 +236,26 @@ export class OperatorLifecycle {
     }
   }
 
-  /** Revoke `credential` by secret or id; it is refused on the next request. */
-  revoke(actor: AuditActor, credential: string): { status: CredentialStatus; audit: AuditRecord } {
-    const previousDigest = this.principals.digestOf(credential)
+  /**
+   * Revoke the credential `credentialId` names; it is refused on the next request. The record names the credential being
+   * ended, so revoking another operator's credential is attributable to the caller without a delegation check.
+   */
+  revoke(actor: AuditActor, credentialId: string): { status: CredentialStatus; audit: AuditRecord } {
+    const previousDigest = this.principals.digestOf(credentialId)
     try {
-      const status = this.principals.revoke(credential, actor)
+      // Revocation is recorded after the credential stops working, and fails the request if the record cannot be appended: a
+      // revocation that leaves no durable trace would disappear on restart with the next instance's memory.
+      // The refusal to revoke without a durable record is checked first, so a trail that cannot be written leaves the
+      // credential working rather than ending it unrecorded.
+      this.audit.recordDurably(actor, { action: 'credential.revoke', actor: actor.operatorId, scope: 'credentials:write',
+        target: { kind: 'credential', id: credentialId }, previousDigest, newDigest: REVOKED, result: 'applied' })
+      const status = this.principals.revoke(credentialId, actor)
+      // The completed record names the id the credential was issued under, which a refusal by an unknown id never observed.
       const audit = this.audit.record(actor, { action: 'credential.revoke', actor: actor.operatorId, scope: 'credentials:write',
-        target: { kind: 'credential', id: status.credentialId }, previousDigest, result: 'applied' })
+        target: { kind: 'credential', id: status.credentialId }, previousDigest, newDigest: REVOKED, result: 'applied', error: 'revoked' })
       return { status, audit }
     } catch (error) {
-      this.refused(actor, 'credential.revoke.refused', 'credential', credential, error)
+      this.refused(actor, 'credential.revoke.refused', 'credential', credentialId, error)
       throw error
     }
   }
@@ -211,15 +265,41 @@ export class OperatorLifecycle {
     return this.principals.list()
   }
 
-  /** Refuse a lifetime that has already run out here, before the principal is asked to issue an already-expired credential. */
-  private future(expiresAt: number, at: number): void {
-    if (expiresAt - at <= 0) throw new CredentialError('invalid', 'An operator credential must expire in the future')
+  /**
+   * Refuse a scope set that is not the caller's own authority to hand on: `credentials:write` administers credentials, and it
+   * must not become a path from a narrower credential to a wider one.
+   */
+  private delegation(actor: AuditActor, request: IssueRequest): void {
+    const beyond = request.scopes.filter(scope => !actor.scopes.includes(scope))
+    if (beyond.length > 0) {
+      throw new CredentialError('forbidden', `An issuer may grant only scopes it holds; it does not hold ${beyond.join(', ')}`)
+    }
   }
 
-  /** Record a refused lifecycle call: the target's current digest and the bounded reason, with no credential in it. */
+  /**
+   * Refuse a lifetime that has already run out, and one beyond the maximum: the lifecycle states the same bound the principal
+   * enforces, so a caller's refusal names the lifetime rather than leaving the defect to be found by the principal.
+   */
+  private future(expiresAt: number, at: number): void {
+    if (expiresAt - at <= 0) throw new CredentialError('invalid', 'An operator credential must expire in the future')
+    if (expiresAt - at > MAX_OPERATOR_TTL_MS) throw new CredentialError('invalid', `An operator credential may live at most ${MAX_OPERATOR_TTL_MS} ms`)
+  }
+
+  /**
+   * Record a refused lifecycle call: the target id, the bounded reason and, when the target exists, its digest. The refusal is
+   * appended durably like the change it refused; when even that fails, the caller's request is refused for the same reason it
+   * would have been, and the failure to record it is reported in place of the original reason.
+   */
   private refused(actor: AuditActor, action: AuditAction, kind: string, id: string, error: unknown): void {
     const message = error instanceof Error ? error.message : String(error)
-    this.audit.record(actor, { action, actor: actor.operatorId, scope: 'credentials:write', target: { kind, id },
-      previousDigest: this.principals.digestOf(id), result: 'refused', error: message.slice(0, 200) })
+    const digest = this.principals.status(id) === undefined ? undefined : this.principals.digestOf(id)
+    try {
+      this.audit.recordDurably(actor, { action, actor: actor.operatorId, scope: 'credentials:write', target: { kind, id },
+        ...digest !== undefined ? { previousDigest: digest } : {}, result: 'refused', error: message.slice(0, 200) })
+    } catch (auditError) {
+      // The request is refused either way: a refusal that cannot be recorded is reported as the audit failure it is, so the
+      // caller learns that the trail is unusable rather than reading an ordinary refusal.
+      throw auditError
+    }
   }
 }

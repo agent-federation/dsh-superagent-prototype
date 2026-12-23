@@ -162,10 +162,14 @@ without a restart of the host.
 | `POST operator/credentials/:id/revoke` | operator + `credentials:write` | revokes the credential the segment names; it is refused on the next request |
 | `GET audit` | `inspection:read` | the attributable audit records, newest first, paged by `after` and `limit` |
 
-The `:id` segment of rotation and revocation is the secret itself: a credential whose secret leaked is
-the one somebody must rotate or revoke, and its id is only known to whoever read the response to the
-issuance. A lifecycle call names its target operator in the body (`operator_id`), and the audit
-names its **actor**, which is the caller, so rotating somebody else's credential records the caller.
+The `:id` segment of rotation and revocation is the **credential id** a caller chose at issuance,
+never a secret: no request path, access log, proxy line or tracing span in this API carries a bearer
+credential. A lifecycle call names its target operator in the body (`operator_id`), and the audit
+names its **actor**, which is the caller, so rotating or revoking somebody else's credential records
+the caller. Rotation and revocation therefore need no possession of the secret being retired or
+revoked; only the credential's id, which the issuance response and `GET operator/credentials` give.
+
+The one place a secret appears is the one-time `credential` field of the issue and rotate responses.
 
 - **Lifetime.** A credential expires at its `expiresAt` instant. When the caller states no lifetime,
   the default is one hour; the longest lifetime is 24 hours, and a non-positive lifetime is refused
@@ -174,9 +178,19 @@ names its **actor**, which is the caller, so rotating somebody else's credential
 - **Rotation.** The previous secret stops being accepted on the very next request and the new secret
   works on the next request, both without a restart. The retired credential keeps its record as
   `rotated`, naming the id that superseded it, so the audit can follow the history of one operator.
+  Rotating a credential that is not active, or into an id another credential holds, is refused.
 - **Revocation.** A revoked credential is refused on the next request with the same generic `401`
   as an absent credential. Revoking a credential that is no longer active changes nothing and is
-  refused as an invalid request instead of being recorded twice.
+  refused as an invalid request (`400`) instead of being recorded twice.
+- **Delegation ceiling.** A caller may grant only the scopes it holds itself: `POST
+  operator/credentials` and the `rotate` body are refused with `403` when they ask for a scope the
+  caller does not hold. `credentials:write` is therefore a credential **administrator over its own
+  authority**, not a root that could mint a wider credential than the one that administers it, and
+  there is no privilege-escalation path through the lifecycle. The first credential administrator is
+  bootstrapped in code by the deployment (`ManagementPrincipals.issueOperator`), with the scopes the
+  deployment grants it; the ceiling constrains the scope set and not the target operator, so a
+  narrower credential may be handed to any operator the caller names, and taking a scope away is a
+  new issuance rather than a rotation each operator must perform.
 - **Fail closed.** An unknown, malformed, expired, rotated or revoked credential, and a service
   credential presented as an operator, are all refused: the instance never falls back to admitting a
   request because a lifecycle route was unavailable. A lifecycle route that the host does not mount
@@ -198,7 +212,7 @@ survive a restart.
 
 ### Attributable audit
 
-Every lifecycle call and every operator mutation produces one record with the same shape:
+Every lifecycle call and every operator mutation produces records with the same shape:
 
 | Field | Meaning |
 | --- | --- |
@@ -207,23 +221,50 @@ Every lifecycle call and every operator mutation produces one record with the sa
 | `actor` | The operator the request was admitted as (`service`/`deployment` where code acted) and, for a person, `actorDigest` of its name |
 | `via` | The credential the caller presented: its id and its digest |
 | `scope` | The lifecycle scope, or the route's `*:write` scope for a mutation |
-| `target` | The credential id the action is about, or the `METHOD path` of the mutation route |
-| `previousDigest`, `newDigest` | The target's digest before, and after, the action; absent when nothing changed |
+| `target` | The concrete object: `{ kind: "credential" \| "ticket" \| "decision" \| "thread" \| "settings" \| … , id }`, or, for a mutation refused for want of authority, `{ kind: "route", id: "POST tickets/t9/stop" }` |
+| `previousDigest`, `newDigest` | Hex SHA-256 of the target's state before and after, or a stated marker (below) |
 | `result` | `applied`, or `refused` with a bounded `error` that names no credential |
 
-Digests are keyed SHA-256 over the credential secret or the actor's name; the key is generated per
-instance and never written, so a record identifies a credential without containing it and cannot be
-replayed against the instance. Records are kept in memory for `GET audit` (the newest 1000) and
-appended as JSON Lines to `<stateDir>/management-audit.jsonl`, which keeps the whole trail across a
-restart. A trail file that cannot be opened is reported, never silently skipped, and does not fail the
-action it describes: the in-memory record is still written.
+**Mutation attribution (K-4).** A mutation's record names the object its path acted on — two tickets
+stopped by the same route are two targets with two pairs of digests — and the digests are SHA-256 of a
+JSON projection of that object's state, read around the route: a Ticket's stage and whether it ended,
+a settings block and its value, whether the executor is paused, a Thread's subscription count, a
+Decision's dismissal, and how many Tickets subscribe to a Thread. A projection leaves out timestamps
+that only a pass advances, so a mutation that changes nothing keeps its digest. Three markers are
+stated, never an omitted digest:
+
+- `not-applicable` — the route has no store state to digest. It is listed in `NOT_DIGESTED`
+  (`src/app/attribution.ts`) with its reason: fetching a Source's member labels, which come from
+  the remote and are not stored (`POST sources/:id/labels`), requeueing a Trigger for the next pass
+  (`POST triggers/:id/requeue`), and the setup check, which reports rather than stores (`POST
+  setup/check`).
+- `absent` — the object did not exist before the mutation that created it.
+- `revoked` — as the `newDigest` of a revocation, which leaves no object for a later reader.
+
+Every other operator-only route is projected, and `registerHttp` projects each one when it mounts, so
+a new mutation that ships without deciding what its record digests fails startup. The lifecycle
+records a credential's digests as the keyed digests the lifecycle issued it under, so those digests
+can be checked against `GET operator/credentials` and the trail.
+
+**Durability policy.** Credential changes are security-sensitive, so each one is recorded **durably
+before it is trusted**: the intent is appended to the trail, and if that append fails the change is
+refused (`UndurableAuditError`, answered `500`) instead of happening unrecorded — no credential
+comes into existence, is rotated or is revoked without a record that outlives the instance, and the
+completion record follows it. Ordinary management mutations stay best effort: their record is kept in
+memory and appended, and a trail that cannot be written is reported by `ManagementAudit.problem`
+without failing a settings save or a ticket stop. A reader of `GET audit` finds the in-memory record
+of such a failure marked `error: "not-durably-recorded"`.
+
+Digests are keyed SHA-256 for credentials and actors — the key is generated per instance and never
+written, so a record identifies a credential without containing it and cannot be replayed — and plain
+SHA-256 for state, so a state digest can be recomputed from the same projection. Records are kept in
+memory for `GET audit` (the newest 1000) and appended as JSON Lines to
+`<stateDir>/management-audit.jsonl`, which keeps the whole trail across a restart.
 
 What the audit does **not** claim: it is written by the same process and Unix account it describes,
 it is not the host-owned append-only store of K-13, and a record does not make the action atomic with
-it (a crash between the two can leave an action applied and, at worst, recorded without its earlier
-entries). The mutation digest is the route that changed state: management state has no rolling digest
-of its own in this slice. The `previousDigest`/`newDigest` of a lifecycle record are the exact
-credential digests; those of a mutation are therefore its target, not a state hash.
+it (a crash between two records of one change can leave the change applied and its completion record
+missing from the file, though both are in memory).
 
 ### What this slice does not do
 

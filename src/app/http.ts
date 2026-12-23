@@ -9,9 +9,10 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type JsonLines, type RouteParams } from './api.ts'
-import { CredentialError, READ_SCOPES, bearerToken, validCredential, type ManagementPrincipals, type ManagementScope,
-  type ManagementToken, type MutationScope, type Principal } from './token.ts'
+import { CredentialError, READ_SCOPES, bearerToken, validCredential, type CredentialStatus, type ManagementPrincipals,
+  type ManagementScope, type ManagementToken, type MutationScope, type Principal } from './token.ts'
 import type { AuditActor, IssueRequest, ManagementAudit, OperatorLifecycle } from './audit.ts'
+import { attributed, mutationSnapshot, type Attribution, type AttributionHost, type MutationTarget } from './attribution.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
@@ -59,6 +60,8 @@ export interface HttpHost {
   readonly lifecycle?: Pick<OperatorLifecycle, 'issue' | 'rotate' | 'revoke' | 'list'>
   /** The attributable audit trail of management actions; absent mounts no `GET audit` route and records no mutation. */
   readonly audit?: Pick<ManagementAudit, 'record' | 'list'>
+  /** What a mutation's target and before/after digests are projected from; absent records a route-only attribution. */
+  readonly attribution?: AttributionHost
   /** Optional host diagnostics binding; absent or disabled mounts no diagnostics route. */
   readonly diagnostics?: DiagnosticsHttpBinding
   /** Read-only version facts shown on the Deployment page. */
@@ -130,7 +133,9 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
   if (error instanceof SettingsConflict || error instanceof PromptConflict) return [409, { error: error.message }]
   // A lifecycle call is refused for its request alone, so its answer names the problem without naming a credential.
-  if (error instanceof CredentialError) return [error.kind === 'conflict' ? 409 : 400, { error: error.message }]
+  if (error instanceof CredentialError) {
+    return [error.kind === 'conflict' ? 409 : error.kind === 'forbidden' ? 403 : 400, { error: error.message }]
+  }
   return [500, { error: error instanceof Error ? error.message : String(error) }]
 }
 
@@ -265,11 +270,49 @@ function admits(principal: Principal, access: Access): boolean {
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
-/** Record a management mutation, applied or refused, naming the route, the scope it needs and the credential the caller used. */
-function auditAction(runtime: HttpHost, principal: Principal, route: string, access: Access, result: 'applied' | 'refused', error?: string): void {
-  runtime.audit?.record({ operatorId: principal.operatorId ?? 'service', credentialId: principal.credentialId ?? 'service' },
-    { action: 'mutation', actor: principal.operatorId ?? 'service', scope: access.scope ?? 'inspection:read', target: { kind: 'route', id: route },
-      result, ...error !== undefined ? { error: error.slice(0, 200) } : {} })
+/**
+ * Record one management mutation — applied or refused — naming the operator and the credential it presented, the scope it
+ * needed, the concrete target and the digests of that target's state before and after. A mutation refused for want of
+ * authority records the target its path names without digests: nothing was read, and the attempt is still attributable.
+ */
+function mutationRecord(runtime: HttpHost, actor: AuditActor, access: Access, target: MutationTarget, digests: Pick<Attribution, 'previousDigest' | 'newDigest'> | undefined,
+  result: 'applied' | 'refused', error?: string): void {
+  runtime.audit?.record(actor, { action: 'mutation', actor: actor.operatorId, scope: access.scope ?? 'inspection:read', target,
+      ...digests ?? {}, result, ...error !== undefined ? { error: error.slice(0, 200) } : {} })
+}
+/** Who an attributable record names: the admitted operator (or the instance, or code), the credential and its scopes. */
+function actorOf(principal: Principal): AuditActor {
+  return { operatorId: principal.operatorId ?? 'service', credentialId: principal.credentialId ?? 'service', scopes: principal.scopes }
+}
+/** The target and state projection of a mutation's route, or a route-only projection when the host mounts no attribution. */
+function snapshot(runtime: HttpHost, route: string, params: Record<string, string>) {
+  return runtime.attribution === undefined
+    ? { target: routeTarget(route, params), state: null }
+    : mutationSnapshot(runtime.attribution, route, params)
+}
+/**
+ * The host a mount-time attribution check reads: the store and derived values answer as an instance that has stored nothing,
+ * so projecting a route fails only when the route itself has no projection.
+ */
+function snapshotHost(): AttributionHost {
+  const empty = { get: () => undefined, list: () => [] }
+  const settings = () => ({ blocks: {}, sources: {}, policy: { sources: {} }, paused: false })
+  return { store: { settings, tickets: empty, threads: empty, triggers: empty, decisions: empty } as unknown as AttributionHost['store'],
+    settings, promptRevision: () => 0, setupProblem: () => undefined }
+}
+/** The parameters a route's pattern names, each as a placeholder, so a mount-time projection can parse the route. */
+function sampleParams(route: string): Record<string, string> {
+  const params: Record<string, string> = {}
+  for (const part of route.split(' ')[1]!.split('/')) if (part.startsWith(':')) params[part.slice(1)] = 'sample'
+  return params
+}
+/**
+ * The target a refused mutation's path names, without reading its state: the route with each captured id in its place, such
+ * as `POST tickets/t9/stop`, so two refused attempts on different tickets stay distinguishable.
+ */
+function routeTarget(route: string, params: Record<string, string>): MutationTarget {
+  const [method, pattern] = route.split(' ') as [string, string]
+  return { kind: 'route', id: `${method} ${pattern.split('/').map(part => part.startsWith(':') ? params[part.slice(1)] ?? part : part).join('/')}` }
 }
 
 /**
@@ -385,6 +428,7 @@ function routes(runtime: HttpHost, panelOrigin: () => string): Routes {
     },
     'POST operator/credentials/:id/rotate': async input => {
       const request = lifecycleRequest(input.actor, await input.body())
+      // The path names the credential by its id: its secret is never required again, so it never travels in a URL.
       const rotated = lifecycle(runtime).rotate(request.actor, input.params.id, request.request)
       return { credential: rotated.credential, previous: rotated.previous, status: rotated.status, audit: rotated.audit.map(record => record.seq) }
     },
@@ -431,6 +475,11 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   for (const key of Object.keys(access)) {
     if (!(key in table)) throw new Error(`Management access for unknown route ${key}`)
   }
+  // Every mutation must say what its audit record digests, so the trail never records only which route was called. Projecting
+  // each one once here fails the mount, not a request, when a new mutation ships without its attribution.
+  for (const key of Object.keys(table)) {
+    if (access[key]?.operator === true) mutationSnapshot(snapshotHost(), key, sampleParams(key))
+  }
   const diagnosticsDisposers = runtime.diagnostics ? runtime.diagnostics.mount(ctx.webServer, port) : []
   const disposers = [
     ctx.webServer.register({ kind: 'exact', path: '/orchestrator/capability', auth: 'required', handler: async (req, res) => {
@@ -471,7 +520,8 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
           // The credential is admitted; only the authority for this mutation is missing, which the panel tells apart. It is
           // recorded, so a valid credential attempting a mutation beyond its scopes is attributable.
           const refused = operatorRequired(route, access)
-          if (mutation) auditAction(runtime, principal, route.key, declared, 'refused', refused ? 'Operator credential required' : 'Unauthorized')
+          const target = routeTarget(route.key, route.params)
+          if (mutation) mutationRecord(runtime, actorOf(principal), declared, target, undefined, 'refused', refused ? 'Operator credential required' : 'Unauthorized')
           if (refused) { json(res, 403, OPERATOR_REQUIRED); return }
           json(res, 401, UNAUTHORIZED)
           return
@@ -481,17 +531,23 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         json(res, 500, { error: 'Management authentication unavailable' })
         return
       }
-      // Who an attributable record names: the admitted operator and the credential id it presented.
+      // Who an attributable record names: the admitted operator, the credential id it presented and its scopes.
       const { principal, access: declared, mutation } = admitted
-      const actor: AuditActor = { operatorId: principal.operatorId ?? 'service', credentialId: principal.credentialId ?? 'service' }
+      const actor = actorOf(principal)
       let streaming = false
+      // A mutation is attributed by the target its path names and the digests of that target's state around the route.
+      let before: ReturnType<typeof mutationSnapshot> | undefined
       try {
         await runtime.ready
+        if (mutation) before = snapshot(runtime, route.key, route.params)
         const query = Object.fromEntries(url.searchParams)
         const result = await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes),
           principal, actor })
-        // A mutation that changed state leaves an attributable record naming the route, the operator and the credential it used.
-        if (mutation) auditAction(runtime, principal, route.key, declared, 'applied')
+        // A mutation that changed state leaves an attributable record naming the object, the operator and the credential.
+        if (mutation) {
+          const after = snapshot(runtime, route.key, route.params)
+          mutationRecord(runtime, actor, declared, after.target, before === undefined ? undefined : attributed(before, after), 'applied')
+        }
         if (isJsonLines(result)) {
           streaming = true
           res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
@@ -511,7 +567,10 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       } catch (error) {
         if (streaming) { if (!res.destroyed && !res.writableEnded) res.end(); return }
         // A mutation that did not happen is recorded too, so an attempt is attributable as well as its effect.
-        if (mutation) auditAction(runtime, principal, route.key, declared, 'refused', errorMessage(error))
+        if (mutation) {
+          const after = snapshot(runtime, route.key, route.params)
+          mutationRecord(runtime, actor, declared, after.target, before === undefined ? undefined : attributed(before, after), 'refused', errorMessage(error))
+        }
         json(res, ...failure(error))
       }
     } })]

@@ -33,6 +33,7 @@ import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
+import { settingsView } from './views/settings.ts'
 import { disabledDiagnosticsBinding } from './diagnostics/handler.ts'
 import { ManagementPrincipals, ManagementToken } from './token.ts'
 import { ManagementAudit, OperatorLifecycle } from './audit.ts'
@@ -249,11 +250,19 @@ export class Runtime extends Service implements SourceHost {
     this.effects.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
+  /** The setup facts the settings view and the sources view report, read when a route or an audit projection needs them. */
+  private setupState() {
+    const { setup } = this
+    return { deployment: setup.configured() ? setup.deployment : undefined, problem: setup.problem, feishuProblem: setup.feishuProblem }
+  }
   private httpHost(): HttpHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
       managementToken: this.managementToken, principals: this.principals, lifecycle: this.lifecycle, audit: this.audit,
+      // A mutation's audit record digests its concrete target, projected from this store before and after the route.
+      attribution: { store, settings: () => settingsView({ store, sources, health, setup: runtime.setupState(),
+        stateDir: machine.stateDir, panelUrl: '' }), promptRevision: () => prompts.current().revision, setupProblem: () => setup.problem },
       versions: this.versions, diagnostics: disabledDiagnosticsBinding(),
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },

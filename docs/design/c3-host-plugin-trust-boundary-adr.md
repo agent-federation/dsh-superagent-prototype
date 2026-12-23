@@ -418,9 +418,11 @@ in process memory with explicit scopes and a bounded TTL. C-3a.2 (#117) adds the
 lifecycle on top of that split: an operator credential is issued with an explicit scope set and a
 bounded TTL (one hour by default, 24 hours at most), rotated and revoked at run time without a
 restart, refused on its next request once it expires, is rotated or is revoked, and every lifecycle
-change and operator mutation leaves an attributable record (actor, scope, target, previous/new
-digest, result) in an audit trail the instance keeps in memory and appends to
-`<stateDir>/management-audit.jsonl`. What remains open is K-3.c's custody half and K-3.b
+change and operator mutation leaves an attributable record (actor, scope, the concrete target,
+previous/new state digest, result) in an audit trail the instance keeps in memory and appends to
+`<stateDir>/management-audit.jsonl`. Rotation and revocation address a credential by its id, never by
+its secret, an issuer may grant only scopes it holds, and a credential change whose record cannot be
+appended is refused rather than applied. What remains open is K-3.c's custody half and K-3.b
 (credentials are held in process memory, and the audit is written by the same process and Unix
 account it describes rather than by the host-owned store of K-13), K-5 approvals, and the trusted
 operator path for the panel. A code-level check is still not an OS boundary (§6.2.3). See

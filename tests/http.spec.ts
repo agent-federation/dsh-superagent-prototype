@@ -507,7 +507,8 @@ it('admits both principal kinds on every read route and only an operator on ever
   // the run: all three must answer like an absent credential.
   const lapsed = principals.issueOperator({ operatorId: 'lapsed', scopes: MANAGEMENT_SCOPES, expiresAt: Date.now() })
   const revoked = principals.issueOperator({ operatorId: 'exited', scopes: MANAGEMENT_SCOPES })
-  principals.revoke(revoked, { operatorId: 'zaebee', credentialId: 'operator-auditor' })
+  // A credential is revoked by the id it was issued under, so the test names it from the grant it holds.
+  principals.revoke(principals.operator(revoked)!.credentialId!, { operatorId: 'zaebee', credentialId: 'operator-auditor' })
   const expiring = principals.issueOperator({ operatorId: 'temp', scopes: MANAGEMENT_SCOPES, expiresAt: Date.now() + 86_400_000 })
   const body = { value: {}, revision: 0, paused: false, config: {}, baseRevision: 0, operatorId: '' }
   for (const key of managementRouteKeys()) {
@@ -598,10 +599,13 @@ it('admits an expiry only while it is in the future and stops admitting a revoke
   expect(principals.operator(lasting, now + 60_000)).toEqual({ operatorId: 'auditor', credentialId: expect.stringMatching(/^issued-/),
     scopes: ['inspection:read'] })
   expect(principals.operator(lasting, now + DEFAULT_OPERATOR_TTL_MS + 1)).toBeUndefined()
-  expect(principals.revoke(lasting, { operatorId: 'zaebee', credentialId: 'operator-auditor' })).toMatchObject({ state: 'revoked' })
+  // Revocation names the credential by its issued id, never by its secret.
+  const lastingId = principals.operator(lasting)?.credentialId
+  expect(lastingId).toMatch(/^issued-/)
+  expect(principals.revoke(lastingId!, { operatorId: 'zaebee', credentialId: 'operator-auditor' })).toMatchObject({ state: 'revoked' })
   expect(principals.operator(lasting, now)).toBeUndefined()
   // Revoking a credential that is already gone changes nothing and is refused rather than recorded a second time.
-  expect(() => principals.revoke(lasting, { operatorId: 'zaebee', credentialId: 'operator-auditor' })).toThrow(/not active/)
+  expect(() => principals.revoke(lastingId!, { operatorId: 'zaebee', credentialId: 'operator-auditor' })).toThrow(/not active/)
   // Issuance refuses an unusable grant instead of producing a credential that could never be used.
   expect(() => principals.issueOperator({ operatorId: 'zaebee', scopes: [] })).toThrow(/at least one scope/)
   expect(() => principals.issueOperator({ operatorId: 'zaebee', scopes: ['tickets:read'] as never })).toThrow(/Unknown management scope/)
@@ -642,7 +646,7 @@ it('lets an authorized operator mutation succeed while the same mutation with th
   expect(paused).toHaveBeenCalledWith(true, 'panel')
   // A read with the service credential still works, and a mutation with a revoked operator credential is refused.
   expect((await send('GET', 'state')).status).toBe(200)
-  principals.revoke(operator, { operatorId: 'zaebee', credentialId: 'operator-issuer' })
+  principals.revoke(principals.operator(operator)!.credentialId!, { operatorId: 'zaebee', credentialId: 'operator-issuer' })
   expect((await send('POST', 'executor/pause', body, { authorization: `Bearer ${operator}`, ...OPERATOR })).status).toBe(401)
 })
 
@@ -672,7 +676,13 @@ it('lets the read-only service credential preview a prompt while only an operato
 it('issues, rotates and revokes an operator credential over the API without a restart, refusing the service principal', async () => {
   const { runtime, principals, operator } = host({ store: { settings: () => SettingsSchema.parse({}),
     read: { decisions: () => ({ items: [], more: false }) } } })
-  const send = serve(runtime)
+  const paths: string[] = []
+  const served = serve(runtime)
+  // Every request is remembered by its path alone, so a test can assert that no secret ever travels in one.
+  const send = async (method: string, path: string, body?: unknown, headers: Record<string, string | undefined> = {}) => {
+    paths.push(path)
+    return await served(method, path, body, headers)
+  }
   const asOperator = { authorization: `Bearer ${operator}`, ...OPERATOR }
   // The service principal cannot reach the lifecycle at all: it is refused every mutation of it, including issuance.
   for (const [method, path, body] of [['POST', 'operator/credentials', { operator_id: 'o', credential_id: 'c', scopes: ['inspection:read'] }],
@@ -696,19 +706,22 @@ it('issues, rotates and revokes an operator credential over the API without a re
   expect(await send('POST', 'executor/pause', { paused: true }, { authorization: `Bearer ${credential}`, ...OPERATOR }))
     .toEqual({ status: 403, body: OPERATOR_REQUIRED })
   // Rotation names the credential by its secret: the old one is refused on its next request and the new one is admitted at once.
-  const rotated = await send('POST', `operator/credentials/${encodeURIComponent(credential)}/rotate`,
+  // Rotation and revocation name the credential by its id, so the secret never appears in a URL.
+  const rotated = await send('POST', 'operator/credentials/c1/rotate',
     { operator_id: 'newcomer', credential_id: 'c2', scopes: ['inspection:read'] }, asOperator)
   expect(rotated.status).toBe(200)
   expect(rotated.body).toMatchObject({ previous: { credentialId: 'c1', state: 'rotated' }, status: { credentialId: 'c2', supersedes: 'c1' } })
   expect(await send('GET', 'decisions', undefined, { authorization: `Bearer ${credential}`, ...OPERATOR })).toMatchObject({ status: 401 })
   expect(await send('GET', 'decisions', undefined, { authorization: `Bearer ${rotated.body.credential as string}`, ...OPERATOR })).toMatchObject({ status: 200 })
   // A rotated credential is gone, so its secret no longer rotates; revocation may name any credential by the secret it leaked.
-  expect(await send('POST', `operator/credentials/${encodeURIComponent(credential)}/rotate`,
+  expect(await send('POST', 'operator/credentials/c1/rotate',
     { operator_id: 'newcomer', credential_id: 'c3', scopes: ['inspection:read'] }, asOperator)).toMatchObject({ status: 400 })
-  const revoked = await send('POST', `operator/credentials/${encodeURIComponent(rotated.body.credential as string)}/revoke`, undefined, asOperator)
+  const revoked = await send('POST', 'operator/credentials/c2/revoke', undefined, asOperator)
   expect(revoked).toMatchObject({ status: 200, body: { status: { credentialId: 'c2', state: 'revoked' } } })
   expect(await send('GET', 'decisions', undefined, { authorization: `Bearer ${rotated.body.credential as string}`, ...OPERATOR }))
     .toMatchObject({ status: 401 })
+  // The lifecycle names credentials by id, so no request URL carried a secret at any step.
+  expect(paths.every(path => !path.includes(credential) && !path.includes(rotated.body.credential as string))).toBe(true)
   // The listing reports state only: no secret and no digest is ever served.
   const listed = await send('GET', 'operator/credentials')
   expect(listed.status).toBe(200)
@@ -726,7 +739,8 @@ it('records an attributable audit record for every operator mutation and for the
   await send('POST', 'operator/credentials', { operator_id: 'newcomer', credential_id: 'c1', scopes: ['inspection:read'] }, asOperator)
   expect(await send('GET', 'decisions')).toMatchObject({ status: 200 })
   // Issuing is itself a mutation route, so it leaves the mutation record and the lifecycle record; a read leaves neither.
-  expect(audit.list().map(record => record.action)).toEqual(['mutation', 'credential.issue'])
+  // An issuance leaves its own record before and after the change, and the route's mutation record after it.
+  expect(audit.list().map(record => record.action)).toEqual(['mutation', 'credential.issue', 'credential.issue'])
   await send('POST', 'executor/pause', { paused: true }, asOperator)
   await send('POST', 'executor/pause', 'not json', asOperator)
   // A mutation refused for authority is recorded as a refusal: same shape, same actor, `refused`.
@@ -736,16 +750,17 @@ it('records an attributable audit record for every operator mutation and for the
   // The lifecycle record is written before the mutation record that names the route, so a change never precedes its cause.
   expect(records.map(record => [record.action, record.actor, record.result])).toEqual([
     ['mutation', 'service', 'refused'], ['mutation', 'zaebee', 'refused'], ['mutation', 'zaebee', 'applied'],
-    ['mutation', 'zaebee', 'applied'], ['credential.issue', 'zaebee', 'applied']])
+    ['mutation', 'zaebee', 'applied'], ['credential.issue', 'zaebee', 'applied'], ['credential.issue', 'zaebee', 'applied']])
   expect(records[0]!.target).toEqual({ kind: 'route', id: 'POST executor/pause' })
   expect(records[0]!.scope).toBe('executor:write')
   expect(records[1]!.error).toBe('The request body is not JSON')
   // Every record names the credential the caller presented, by id and digest, and never the credential itself.
-  expect(records[3]!.via).toEqual({ credentialId: expect.any(String), credential: expect.stringMatching(/^[0-9a-f]{64}$/) })
+  for (const record of records) expect(record.via.credential).toMatch(/^[0-9a-f]{64}$/)
   // The audit route reads newest first and pages by sequence number.
   const page = await send('GET', 'audit?limit=2')
-  expect(page).toMatchObject({ status: 200, body: { next: expect.any(Number) } })
+  expect(page).toMatchObject({ status: 200 })
   expect((page.body.records as Record<string, unknown>[]).map(record => record.seq)).toEqual([records[0]!.seq, records[1]!.seq])
+  expect(page.body.next).toBe(records[1]!.seq)
   expect((await send('GET', `audit?after=${records[1]!.seq}`)).body).toMatchObject({ records: [expect.objectContaining({ seq: records[0]!.seq })] })
 })
 
@@ -759,4 +774,28 @@ it('fails closed when a credential expires, is rotated or is revoked, on the ver
   await new Promise(resolve => setTimeout(resolve, 5))
   const expired = await send('GET', 'decisions', undefined, { authorization: `Bearer ${issued.body.credential as string}`, ...OPERATOR })
   expect(expired).toEqual({ status: 401, body: { error: 'Unauthorized' } })
+})
+
+/** The delegation ceiling keeps `credentials:write` an administrator over its own authority, not a path to a wider one. */
+it('refuses an issuance that asks for a scope the issuer does not hold, and admits one within them', async () => {
+  const { runtime, principals, operator } = host()
+  const send = serve(runtime)
+  const asOperator = { authorization: `Bearer ${operator}`, ...OPERATOR }
+  // Issue a narrow administrator: ticket and credential authority, nothing else.
+  const narrow = await send('POST', 'operator/credentials',
+    { operator_id: 'lead', credential_id: 'lead-1', scopes: ['tickets:write', 'credentials:write'] }, asOperator)
+  expect(narrow.status).toBe(200)
+  const lead = narrow.body.credential as string
+  const asLead = { authorization: `Bearer ${lead}`, ...OPERATOR }
+  // It may hand on what it holds, and the refusal names the scopes it does not, as an authorization failure.
+  expect(await send('POST', 'operator/credentials',
+    { operator_id: 'worker', credential_id: 'w1', scopes: ['tickets:write'] }, asLead)).toMatchObject({ status: 200 })
+  const refused = await send('POST', 'operator/credentials',
+    { operator_id: 'worker', credential_id: 'w2', scopes: ['tickets:write', 'settings:write'] }, asLead)
+  expect(refused).toMatchObject({ status: 403 })
+  expect(String(refused.body.error)).toMatch(/only scopes it holds.*settings:write/)
+  // The refusal issued nothing, and rotation is held to the same ceiling as issuance.
+  expect(principals.status('w2')).toBeUndefined()
+  expect(await send('POST', 'operator/credentials/w1/rotate',
+    { operator_id: 'worker', credential_id: 'w3', scopes: ['settings:write'] }, asLead)).toMatchObject({ status: 403 })
 })
