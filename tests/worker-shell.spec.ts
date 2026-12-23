@@ -197,6 +197,15 @@ describe('container-backed shell executor', () => {
     expect(proc.kill()).toBe(false)
   })
 
+  it('does not reject when the subprocess service is already disposed while killing', async () => {
+    const { executor } = setup(containerHost())
+    const disposed = { spawn: (): never => { throw new Error('subprocess is inactive') } }
+    const killInContainer = (executor as unknown as {
+      killInContainer: (subprocess: typeof disposed, target: ReturnType<typeof containerTarget>, jobId: string) => Promise<void>
+    }).killInContainer.bind(executor)
+    await expect(killInContainer(disposed, containerTarget(), 'job-1')).resolves.toBeUndefined()
+  })
+
   it('classifies the executor timeout as timedOut and terminates the child', async () => {
     const { executor, spawns, handles } = setup({ targetFor: () => ({ mode: 'local' }) }, { timeoutMs: 20, maxTimeoutMs: 20 },
       () => ({ completes: false }))

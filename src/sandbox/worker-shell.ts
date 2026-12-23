@@ -252,7 +252,10 @@ export class ContainerBashExecutor extends ShellExecutor {
     const script = containerScript(spec.command, jobId)
     const argv = containerExecArgv(target, spec.workdir, script, spec.stdin !== undefined)
     const deadline = armDeadline(spec)
-    const handle = this.ctx.subprocess.spawn({
+    // Capture the service while the context is active: the deadline may fire
+    // during deactivation, when `ctx.subprocess` no longer resolves.
+    const subprocess = this.ctx.subprocess
+    const handle = subprocess.spawn({
       argv,
       cwd: target.hostCwd,
       stdio: {
@@ -265,7 +268,12 @@ export class ContainerBashExecutor extends ShellExecutor {
       env: { DOCKER_HOST: target.docker.host, DOCKER_CONTEXT: '' },
     })
     const terminate = (): void => {
-      void this.killInContainer(target, jobId).finally(() => { try { handle.terminate() } catch { /* gone */ } })
+      // Capture the service while the executor is active. A deadline can fire
+      // while the Cordis context is deactivating; accessing `ctx.subprocess`
+      // then throws and would turn a shell timeout into a fatal load failure.
+      void this.killInContainer(subprocess, target, jobId)
+        .catch(() => { /* context or container already gone */ })
+        .finally(() => { try { handle.terminate() } catch { /* gone */ } })
       const fallback = setTimeout(() => { try { handle.terminate() } catch { /* gone */ } }, 3000)
       fallback.unref?.()
     }
@@ -276,14 +284,20 @@ export class ContainerBashExecutor extends ShellExecutor {
   }
 
   /** Stops the in-container pid recorded for `jobId`, then releases the docker exec client. */
-  private async killInContainer(target: Extract<ShellTarget, { mode: 'container' }>, jobId: string): Promise<void> {
-    const handle = this.ctx.subprocess.spawn({
-      argv: [target.docker.binary, '--host', target.docker.host, 'exec', target.containerId, '/bin/sh', '-c', containerKillScript(jobId)],
-      cwd: target.hostCwd,
-      stdio: { stdin: 'ignore', stdout: { maxBytes: 4096 }, stderr: { maxBytes: 4096 } },
-      graceMs: 1000,
-      env: { DOCKER_HOST: target.docker.host, DOCKER_CONTEXT: '' },
-    })
+  private async killInContainer(subprocess: typeof this.ctx.subprocess, target: Extract<ShellTarget, { mode: 'container' }>, jobId: string): Promise<void> {
+    let handle
+    try {
+      handle = subprocess.spawn({
+        argv: [target.docker.binary, '--host', target.docker.host, 'exec', target.containerId, '/bin/sh', '-c', containerKillScript(jobId)],
+        cwd: target.hostCwd,
+        stdio: { stdin: 'ignore', stdout: { maxBytes: 4096 }, stderr: { maxBytes: 4096 } },
+        graceMs: 1000,
+        env: { DOCKER_HOST: target.docker.host, DOCKER_CONTEXT: '' },
+      })
+    } catch {
+      // The service may have been disposed between capture and use.
+      return
+    }
     const timer = setTimeout(() => { try { handle.terminate() } catch { /* gone */ } }, 2500)
     timer.unref?.()
     try { await handle.done } catch { /* the container may be gone */ } finally { clearTimeout(timer) }
