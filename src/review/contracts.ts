@@ -75,7 +75,8 @@ export type EvidenceKind = 'reasoning' | 'static' | 'repro' | 'test'
 /** One finding the engine reported, anchored to a file and line of the reviewed head. */
 export interface ReviewFinding {
   file: string
-  line: number
+  /** The anchored line of the reviewed head; null for a finding about the file as a whole. */
+  line: number | null
   severity: ReviewSeverity
   category: string
   evidence: string
@@ -213,7 +214,7 @@ export const ReviewJobSchema = ReviewJobInputSchema.extend({
 /** One finding; `title` is accepted too, because engines report both `title` and `problem`. */
 const FindingInputSchema = z.strictObject({
   file: repositoryPath('file'),
-  line: z.number().int('line must be an integer').min(1, 'line must be a one-based source line'),
+  line: z.number().int('line must be an integer').min(1, 'line must be a one-based source line').nullish().describe('null for a file-level finding'),
   severity: z.enum(SEVERITIES),
   category: z.string().trim().min(1, 'category must not be empty').max(100),
   title: z.string().trim().min(1, 'title must not be empty').max(500).optional().describe('Engines report the problem as title'),
@@ -330,7 +331,7 @@ const ReviewResultInputSchema = z.strictObject({
 
 /** The finding shape a validated result carries; snake_case input is normalized into it. */
 const FindingSchema = z.strictObject({
-  file: z.string(), line: z.number(), severity: z.enum(SEVERITIES), category: z.string(),
+  file: z.string(), line: z.number().nullable(), severity: z.enum(SEVERITIES), category: z.string(),
   evidence: z.string(), problem: z.string(), fix: z.string(), confidence: z.number(),
   anchor: z.string().nullish(), verdict: z.enum(VERDICTS).nullish(),
   impactScore: z.number().nullish(), evidenceKind: z.enum(EVIDENCE_KINDS).nullish(),
@@ -383,14 +384,25 @@ function contract<T>(schema: z.ZodType<T>, serialize: (value: T) => string): Rev
 }
 
 /**
- * Validates a review job, derives its `jobId` when the caller omitted one, and returns the complete job.
- * `format` renders the first refusal as a sentence, for callers that surface a single message.
+ * Validates a review job and returns it with `jobId` settled against the key.
  * @throws a {@link ReviewContractError} listing every field the job breaks.
  */
 export function parseReviewJob(value: unknown): ReviewJob {
   const parsed = ReviewJobInputSchema.safeParse(value)
   if (!parsed.success) throw new ReviewContractError('Invalid ReviewJob', issuesOf(parsed.error))
-  return { ...parsed.data, jobId: parsed.data.jobId ?? reviewJobId(reviewJobKey(parsed.data)) }
+  return completeReviewJob(parsed.data)
+}
+
+/**
+ * The job with its id settled: a supplied id must already be the one the key derives, so parsing and canonical
+ * serialization always agree and a caller cannot pin a job to a foreign id.
+ */
+function completeReviewJob(input: z.infer<typeof ReviewJobInputSchema>): ReviewJob {
+  const derived = reviewJobId(reviewJobKey(input))
+  if (input.jobId !== undefined && input.jobId !== derived) {
+    throw new ReviewContractError('Invalid ReviewJob', [{ path: 'jobId', message: `jobId must be the id the key derives: ${derived}` }])
+  }
+  return { ...input, jobId: derived }
 }
 
 /** A path of one field in a contract value, as zod reports it. */
@@ -430,11 +442,14 @@ export function reviewJobCanonical(job: ReviewJob): ReviewJob {
   } as ReviewJob
 }
 
+/** Findings in canonical order: file, line, severity, then the whole finding as a tie-break, so equal content serializes equally. */
+const orderedFindings = (findings: ReviewFinding[]): ReviewFinding[] => [...findings].sort((a, b) => byKey(`${a.file}\u0000${String(a.line ?? 0).padStart(9, '0')}\u0000${a.severity}`, `${b.file}\u0000${String(b.line ?? 0).padStart(9, '0')}\u0000${b.severity}`) || byKey(JSON.stringify(a), JSON.stringify(b)))
+
 /** Serializes a job as canonical JSON. */
 export const reviewJobText = (job: ReviewJob): string => JSON.stringify(reviewJobCanonical(job))
-/** Serializes a result as canonical JSON: fixed key order, sorted aspect and path lists, ordered findings. */
+/** Serializes a result as canonical JSON: fixed key order, sorted aspect lists and findings. */
 export function reviewResultText(result: ReviewResult): string {
-  const ordered = { findings: result.findings, summary: result.summary, status: result.status, parseFailed: result.parseFailed,
+  const ordered = { findings: orderedFindings(result.findings), summary: result.summary, status: result.status, parseFailed: result.parseFailed,
     skepticStatus: result.skepticStatus, checkedAspects: sorted(result.checkedAspects), notChecked: sorted(result.notChecked),
     model: { finder: result.model.finder ?? null, skeptic: result.model.skeptic ?? null }, usage: result.usage,
     durationMs: result.durationMs, reviewFingerprint: result.reviewFingerprint, engine: result.engine, reasoningEffort: result.reasoningEffort,
@@ -442,13 +457,17 @@ export function reviewResultText(result: ReviewResult): string {
   return JSON.stringify(ordered)
 }
 
-/** Review job contract; `validate` also derives a missing `jobId`, so callers get the complete job. */
+/** Review job contract; `validate` settles `jobId` against the key, so callers get the complete job. */
 export const ReviewJobContract: ReviewContract<z.infer<typeof ReviewJobInputSchema>, ReviewJob> = {
   schema: ReviewJobInputSchema,
   validate(value) {
     const parsed = ReviewJobInputSchema.safeParse(value)
-    return parsed.success ? { ok: true, value: { ...parsed.data, jobId: parsed.data.jobId ?? reviewJobId(reviewJobKey(parsed.data)) } }
-      : { ok: false, errors: issuesOf(parsed.error) }
+    if (!parsed.success) return { ok: false, errors: issuesOf(parsed.error) }
+    try {
+      return { ok: true, value: completeReviewJob(parsed.data) }
+    } catch (error) {
+      return { ok: false, errors: error instanceof ReviewContractError ? [...error.errors] : [{ path: 'jobId', message: String(error) }] }
+    }
   },
   serialize: reviewJobText,
 }
@@ -464,7 +483,7 @@ export const ReviewResultContract: ReviewContract<z.infer<typeof ReviewResultInp
 
 const optional = <T>(value: T | null | undefined): T | null => value ?? null
 const normalizedFinding = (finding: z.infer<typeof FindingInputSchema>): ReviewFinding => ({
-  file: finding.file, line: finding.line, severity: finding.severity, category: finding.category,
+  file: finding.file, line: finding.line ?? null, severity: finding.severity, category: finding.category,
   evidence: finding.evidence, problem: finding.problem ?? finding.title!, fix: finding.fix, confidence: finding.confidence,
   anchor: optional(finding.anchor), verdict: optional(finding.verdict),
   impactScore: optional(finding.impactScore ?? finding.impact_score), evidenceKind: optional(finding.evidenceKind ?? finding.evidence_kind),
@@ -562,4 +581,150 @@ export function publishable(job: ReviewJob, result: ReviewResult, current: { hea
   if (job.headSha !== current.headSha) return false
   // Fail closed: without the generation on both sides there is no evidence the job is still current.
   return job.baseSequence !== undefined && current.baseSequence !== undefined && job.baseSequence === current.baseSequence
+}
+
+/** Severity a Guardian finding carries; Guardian has no separate `nit`. */
+export const GUARDIAN_SEVERITIES = ['critical', 'major', 'minor'] as const
+/** What Guardian's skeptic pass concluded; `uncertain` is the contract's `unclear`. */
+export const GUARDIAN_VERDICTS = ['confirmed', 'refuted', 'uncertain'] as const
+
+/**
+ * The finding shape `codegraph-brain` emits (`guardian/findings.py`): `line` is null for a file-level finding, the
+ * problem is reported as `title`, and the severity and verdict use Guardian's own words.
+ */
+export const GuardianFindingSchema = z.strictObject({
+  file: z.string(),
+  line: z.number().int().nullish(),
+  severity: z.enum(GUARDIAN_SEVERITIES),
+  category: z.string().optional(),
+  title: z.string().optional(),
+  problem: z.string().optional(),
+  evidence: z.string().optional(),
+  fix: z.string().optional(),
+  confidence: z.number().optional(),
+  anchor: z.string().nullish(),
+  verdict: z.enum(GUARDIAN_VERDICTS).nullish(),
+  impact_score: z.number().nullish(),
+  impactScore: z.number().nullish(),
+  evidence_kind: z.string().nullish(),
+  repro_command: z.string().nullish(),
+  evidence_ref: z.string().nullish(),
+})
+
+/**
+ * The result `codegraph-brain` emits. `parse_failed: true` may still carry findings salvaged from a truncated finder
+ * response, which `salvaged` marks at the boundary.
+ */
+export const GuardianResultSchema = z.strictObject({
+  findings: z.array(GuardianFindingSchema),
+  summary: z.string().optional(),
+  parse_failed: z.boolean().optional(),
+  salvaged: z.boolean().optional(),
+  status: z.string().optional(),
+  skeptic_status: z.enum(SKEPTIC_STATUSES).optional(),
+  checked_aspects: z.array(z.string()).optional(),
+  not_checked: z.array(z.string()).optional(),
+  model: z.strictObject({ finder: z.string().nullish(), skeptic: z.string().nullish() }),
+  usage: z.strictObject({ prompt_tokens: z.number().optional(), completion_tokens: z.number().optional(), total_tokens: z.number().optional() }).optional(),
+  duration_ms: z.number().optional(),
+  review_fingerprint: z.string().optional(),
+  engine: z.string().optional(),
+  reasoning_effort: z.string().optional(),
+})
+/** One finding as Guardian emitted it. */
+export type GuardianFinding = z.infer<typeof GuardianFindingSchema>
+/** A result as Guardian emitted it. */
+export type GuardianResult = z.infer<typeof GuardianResultSchema>
+
+/** Guardian's severity and verdict in the contract's words. */
+export const GUARDIAN_SEVERITY_MAP: Record<(typeof GUARDIAN_SEVERITIES)[number], ReviewSeverity> =
+  { critical: 'blocker', major: 'major', minor: 'minor' }
+export const GUARDIAN_VERDICT_MAP: Record<(typeof GUARDIAN_VERDICTS)[number], FindingVerdict> =
+  { confirmed: 'confirmed', refuted: 'refuted', uncertain: 'unclear' }
+
+/** A Guardian report reduced to the issues a caller must fix; the vocabulary itself never throws. */
+export interface GuardianReport {
+  findings: GuardianFinding[]
+  parseFailed: boolean
+  salvaged: boolean
+  status?: string
+  result: GuardianResult
+  errors: ReviewFieldError[]
+}
+
+/**
+ * Reads a Guardian report: the vocabulary is mapped, so a valid Guardian result is never rejected for using
+ * `critical`, `uncertain` or a null line, and a malformed field is reported once the rest has been mapped.
+ */
+export function readGuardianResult(value: unknown): GuardianReport {
+  const parsed = GuardianResultSchema.safeParse(value)
+  const result = parsed.success ? parsed.data : { findings: [], model: { finder: null, skeptic: null } }
+  return { findings: result.findings, parseFailed: result.parse_failed === true, salvaged: result.salvaged === true, status: result.status,
+    errors: parsed.success ? [] : issuesOf(parsed.error), result }
+}
+
+const guardianFinding = (finding: GuardianFinding): Record<string, unknown> => ({
+  file: finding.file,
+  ...finding.line == null ? {} : { line: finding.line },
+  severity: GUARDIAN_SEVERITY_MAP[finding.severity],
+  category: finding.category ?? 'general',
+  evidence: finding.evidence ?? finding.title ?? finding.problem ?? 'Guardian reported no evidence text',
+  problem: finding.problem ?? finding.title ?? 'Guardian reported no problem text',
+  fix: finding.fix ?? 'Guardian reported no suggested fix',
+  confidence: Math.max(0, Math.min(100, Math.round(finding.confidence ?? 0))),
+  anchor: finding.anchor,
+  verdict: finding.verdict == null ? undefined : GUARDIAN_VERDICT_MAP[finding.verdict],
+  impactScore: finding.impactScore ?? finding.impact_score,
+  evidenceKind: kindOf(finding.evidence_kind),
+  reproCommand: finding.repro_command,
+  evidenceRef: finding.evidence_ref,
+})
+
+/** An evidence kind Guardian reported, when the contract knows it. */
+const kindOf = (kind: string | null | undefined): EvidenceKind | undefined =>
+  kind != null && (EVIDENCE_KINDS as readonly string[]).includes(kind) ? kind as EvidenceKind : undefined
+
+/** A Guardian reasoning effort the contract knows, or undefined. */
+const effortOf = (effort: string | undefined): ReasoningEffort | undefined =>
+  effort !== undefined && (REVIEW_REASONING_EFFORTS as readonly string[]).includes(effort) ? effort as ReasoningEffort : undefined
+
+/**
+ * Maps a Guardian result onto the review contract. Raw Guardian JSON is deliberately not accepted by
+ * {@link parseReviewResult}: this is the adapter boundary, and the only place Guardian's words (`critical`, `uncertain`,
+ * a null line) become the contract's (`blocker`, `unclear`, no line).
+ *
+ * A salvaged parse failure keeps its salvaged findings: the status is `findings` when any survived and `parse_failed`
+ * when none did, and `summary` names the parse failure, so nothing recovered is discarded.
+ * @throws a {@link ReviewContractError} listing every field that could not be mapped.
+ */
+export function parseGuardianResult(value: unknown): ReviewResult {
+  const report = readGuardianResult(value)
+  if (report.errors.length) throw new ReviewContractError('Invalid Guardian result', report.errors)
+  if (report.salvaged && !report.parseFailed) throw new ReviewContractError('Invalid Guardian result', [{ path: 'salvaged', message: 'a salvaged result reports parse_failed: true' }])
+  const result = report.result
+  const usage = result.usage
+  // The mapping is validated as the contract's own normalized result: the raw-report invariants do not apply here,
+  // because a salvaged parse failure is the one outcome that legitimately carries both a flag and findings.
+  const mapped: ReviewResult = {
+    findings: report.findings.map(guardianFinding),
+    summary: report.salvaged ? 'The guardian response was truncated; the findings below were salvaged from it' : result.summary,
+    status: report.parseFailed ? (report.findings.length ? 'findings' : 'parse_failed') : (report.findings.length ? 'findings' : 'ok'),
+    parseFailed: report.parseFailed,
+    skepticStatus: result.skeptic_status ?? 'off',
+    checkedAspects: sorted(result.checked_aspects),
+    notChecked: sorted(result.not_checked),
+    model: { finder: result.model.finder ?? null, skeptic: result.model.skeptic ?? null },
+  }
+  const summary = mapped.summary
+  if (summary === undefined) delete mapped.summary
+  else mapped.summary = summary
+  if (usage) mapped.usage = { promptTokens: usage.prompt_tokens ?? 0, completionTokens: usage.completion_tokens ?? 0, totalTokens: usage.total_tokens ?? (usage.prompt_tokens ?? 0) + (usage.completion_tokens ?? 0) }
+  if (result.duration_ms !== undefined) mapped.durationMs = result.duration_ms
+  if (result.review_fingerprint !== undefined) mapped.reviewFingerprint = result.review_fingerprint
+  if (result.engine !== undefined) mapped.engine = result.engine
+  const effort = effortOf(result.reasoning_effort)
+  if (effort !== undefined) mapped.reasoningEffort = effort
+  const checked = ReviewResultSchema.safeParse(mapped)
+  if (!checked.success) throw new ReviewContractError('Invalid Guardian result', issuesOf(checked.error))
+  return checked.data as ReviewResult
 }

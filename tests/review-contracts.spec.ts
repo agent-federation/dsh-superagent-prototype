@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  parseReviewJob, parseReviewResult, publishable, reviewEngineFingerprint, reviewJobCanonical, reviewJobId, reviewJobKey, reviewJobKeyText,
+  parseGuardianResult, parseReviewJob, parseReviewResult, publishable, reviewEngineFingerprint, reviewJobCanonical, reviewJobId, reviewJobKey, reviewJobKeyText,
   reviewJobText, reviewResultText, REVIEW_LIMITS, ReviewContractError, ReviewJobContract, ReviewResultContract, supersedes,
   type ReviewJob, type ReviewResult,
 } from '../src/review/contracts.ts'
@@ -39,8 +39,13 @@ describe('ReviewJob contract', () => {
     expect(parsed.jobId).toMatch(/^review-agent-federation-dsh-superagent-prototype-110-[0-9a-f]{40}-[0-9a-f]{16}$/)
   })
 
-  it('keeps a caller-supplied job id', () => {
-    expect(parseReviewJob(job({ jobId: 'review-custom' })).jobId).toBe('review-custom')
+  it('accepts the derived id and refuses a foreign one', () => {
+    const derived = parseReviewJob(job()).jobId
+    expect(parseReviewJob(job({ jobId: derived })).jobId).toBe(derived)
+    expect(parseReviewJob.bind(null, job({ jobId: 'review-custom' }))).toThrow(/jobId must be the id the key derives/)
+    expect(pathsOf(job({ jobId: 'review-custom' }))).toEqual(['jobId'])
+    // parse and serialize agree, so a round trip cannot change the id.
+    expect(reviewJobText(parseReviewJob(job()))).toBe(reviewJobText(parseReviewJob(job({ jobId: derived }))))
   })
 
   it('requires headSha', () => {
@@ -310,6 +315,13 @@ describe('ReviewResult contract', () => {
     expect(() => parseReviewResult(result({ findings: [finding({ severity: 'fatal' })] }))).toThrow(ReviewContractError)
   })
 
+  it('serializes equal findings equally whatever their order', () => {
+    const first = parseReviewResult(result({ findings: [finding(), finding({ file: 'src/app/y.ts', line: 7, title: 'Another', problem: undefined })] }))
+    const reversed = parseReviewResult(result({ findings: [finding({ file: 'src/app/y.ts', line: 7, title: 'Another', problem: undefined }), finding()] }))
+    expect(reviewResultText(first)).toBe(reviewResultText(reversed))
+    expect(JSON.parse(reviewResultText(reversed)).findings.map((item: { file: string }) => item.file)).toEqual(['src/app/x.ts', 'src/app/y.ts'])
+  })
+
   it('serializes to canonical JSON: sorted lists, fixed key order, stable across equal results', () => {
     const parsed = parseReviewResult(result())
     const reordered = parseReviewResult(result({ checked_aspects: ['graph', 'tests', 'diff'] }))
@@ -320,5 +332,82 @@ describe('ReviewResult contract', () => {
     expect(JSON.parse(text).checkedAspects).toEqual(['diff', 'graph', 'tests'])
     const checked = ReviewResultContract.validate(result())
     expect(checked.ok && reviewResultText(checked.value)).toBe(reviewResultText(parsed))
+  })
+})
+
+/** A Guardian finding in the shape `codegraph-brain` emits (`guardian/findings.py`). */
+const guardianFinding = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+  file: 'src/cgis/guardian/findings.py', line: 88, severity: 'critical', category: 'security',
+  title: 'The sanitizer trusts a caller-supplied path', problem: 'A path from the diff reaches an open() call.',
+  evidence: 'open(spec.root / entry)', fix: 'Resolve the path and refuse anything outside the root.', confidence: 91,
+  anchor: 'open(spec.root / entry)', verdict: 'uncertain', impact_score: 8, ...overrides,
+})
+/** A Guardian result in the shape `codegraph-brain` emits. */
+const guardianResult = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+  findings: [guardianFinding()], summary: 'One security problem.', parse_failed: false, skeptic_status: 'ok',
+  checked_aspects: ['graph', 'diff'], not_checked: ['runtime'], model: { finder: 'deepseek-v4.1', skeptic: 'deepseek-v4.1' },
+  usage: { prompt_tokens: 900, completion_tokens: 100, total_tokens: 1_000 }, duration_ms: 12_000, review_fingerprint: 'sha256:abc',
+  engine: 'guardian', reasoning_effort: 'high', ...overrides,
+})
+
+describe('Guardian adapter boundary', () => {
+  it('maps the Guardian vocabulary onto the contract', () => {
+    const parsed = parseGuardianResult(guardianResult())
+    expect(parsed.status).toBe('findings')
+    expect(parsed.parseFailed).toBe(false)
+    expect(parsed.findings[0]).toMatchObject({ severity: 'blocker', verdict: 'unclear', line: 88, impactScore: 8, confidence: 91 })
+    expect(parsed.findings[0]?.problem).toBe('A path from the diff reaches an open() call.')
+    expect(parsed.skepticStatus).toBe('ok')
+    expect(parsed.checkedAspects).toEqual(['diff', 'graph'])
+    expect(parsed.usage).toEqual({ promptTokens: 900, completionTokens: 100, totalTokens: 1_000 })
+    expect(parsed.reasoningEffort).toBe('high')
+  })
+
+  it('maps every Guardian severity and verdict', () => {
+    expect(parseGuardianResult(guardianResult({ findings: [guardianFinding({ severity: 'major', verdict: 'confirmed' })] })).findings[0])
+      .toMatchObject({ severity: 'major', verdict: 'confirmed' })
+    expect(parseGuardianResult(guardianResult({ findings: [guardianFinding({ severity: 'minor', verdict: 'refuted' })] })).findings[0])
+      .toMatchObject({ severity: 'minor', verdict: 'refuted' })
+    expect(parseGuardianResult(guardianResult({ findings: [guardianFinding({ severity: 'critical', verdict: 'uncertain' })] })).findings[0])
+      .toMatchObject({ severity: 'blocker', verdict: 'unclear' })
+  })
+
+  it('keeps a file-level finding, which has no line', () => {
+    const parsed = parseGuardianResult(guardianResult({ findings: [guardianFinding({ line: null }), guardianFinding({ line: undefined })] }))
+    expect(parsed.findings.map(item => item.line)).toEqual([null, null])
+    expect(() => parseGuardianResult(guardianResult())).not.toThrow()
+  })
+
+  it('keeps findings salvaged from a truncated response', () => {
+    const salvaged = parseGuardianResult(guardianResult({ parse_failed: true, salvaged: true }))
+    expect(salvaged.parseFailed).toBe(true)
+    expect(salvaged.status).toBe('findings')
+    expect(salvaged.findings).toHaveLength(1)
+    expect(salvaged.summary).toMatch(/salvaged/)
+    // A parse failure that salvaged nothing is still its own outcome.
+    const empty = parseGuardianResult(guardianResult({ findings: [], parse_failed: true, salvaged: true }))
+    expect(empty).toMatchObject({ status: 'parse_failed', parseFailed: true })
+    expect(empty.findings).toEqual([])
+    expect(parseGuardianResult(guardianResult({ findings: [], parse_failed: true }))).toMatchObject({ status: 'parse_failed', parseFailed: true })
+    expect(parseGuardianResult(guardianResult({ findings: [] }))).toMatchObject({ status: 'ok', parseFailed: false })
+  })
+
+  it('fills what Guardian leaves out and refuses what it gets wrong', () => {
+    const bare = parseGuardianResult(guardianResult({ findings: [{ file: 'a/b.ts', severity: 'major', line: 3 }], usage: undefined }))
+    expect(bare.findings[0]).toMatchObject({ category: 'general', confidence: 0, problem: 'Guardian reported no problem text' })
+    expect(bare.usage).toBeUndefined()
+    const refuse = (value: unknown): string[] => { try { parseGuardianResult(value); return [] } catch (error) { return error instanceof ReviewContractError ? error.errors.map(field => field.path) : ['unexpected'] } }
+    expect(refuse(guardianResult({ findings: [guardianFinding({ severity: 'fatal' })] }))).toContain('findings.0.severity')
+    expect(refuse(guardianResult({ findings: [guardianFinding({ verdict: 'maybe' })] }))).toContain('findings.0.verdict')
+    expect(refuse(guardianResult({ salvaged: true, parse_failed: false }))).toContain('salvaged')
+  })
+
+  it('does not accept raw Guardian JSON as a contract result', () => {
+    // The boundary is explicit: the engine's words are not the contract's.
+    expect(ReviewResultContract.validate(guardianResult()).ok).toBe(false)
+    expect(() => parseReviewResult(guardianResult())).toThrow(ReviewContractError)
+    // `critical` and `uncertain` are refused by name, not silently rewritten.
+    expect(ReviewResultContract.validate(guardianResult({ findings: [guardianFinding()] })).ok).toBe(false)
+    expect(ReviewResultContract.validate(guardianResult({ findings: [guardianFinding({ severity: 'major', verdict: 'confirmed' })] })).ok).toBe(false)
   })
 })
