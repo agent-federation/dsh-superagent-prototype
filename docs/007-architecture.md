@@ -293,6 +293,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Path | Responsibility |
 | --- | --- |
+| `src/review/contracts.ts` | The orchestrator-owned review contract: the SHA-pinned `ReviewJob` and its validation, the idempotency key and job id, and the normalized `ReviewResult` with its canonical JSON. Contract only: it runs no review and calls no model, provider or GitHub |
 | `src/index.ts` | The main plugin entry: checks the running DSH and Node against the package engine ranges, reads the machine settings, starts the Runtime, and gives it the restart that a save of a Source's account uses |
 | `src/deployment.ts` | The plugin `Config` and `Machine`; `resolveDeployment` and `resolveFeishuBot` read the repository and the accounts from the Source settings, each CLI run as Executor shells run it; `SETUP_FIELDS` lists the Source fields setup reads. The code names no person, account or organization |
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
@@ -497,6 +498,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
+| `tests/review-contracts.spec.ts` | The review contract: valid and invalid jobs (repository, SHA, budget, graph path, engine, unknown fields), `headSha` required, key stability with the engine fingerprint, `supersedes`, and result normalization across every outcome and the optional execution-evidence fields |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/tool-dispatch.integration.spec.ts` | Production `ToolsService.execute` enforcement (2c-2): real `ToolsService`, the shipped `dsh-tool-registry-native` root, real Cordis scopes and real `Sessions` decoration through the serial Agent carrier; the six file-tool names absent from and refused for the Worker, a direct subagent and a nested subagent; local shadow registrations visible in the Agent's own catalog but refused by the real guard with `toolDenied` counters; the guard `toolNotAllowed` and dispatcher `UNKNOWN_TOOL` paths; allowed tools execute; the main Session keeps only its allow list (`skill`) and adds no Worker denials |
 | `tests/tool-fs-routing.integration.spec.ts` | Real `tool-fs` routing through the guarded adapter (2c-3): real `dsh-tool-fs`, `GuardedFileSystem` over a real `GuardedRoot`/`TrustedAnchor`, and `LocalFileSystem` for the main Session; per-Session adapter instances and identity checks; Worker, direct and nested subagent read/write/edit in-root effects; full absolute/traversal negative matrix; absolute in-root refusal; wrong-cwd refusal; main Session host effects |
