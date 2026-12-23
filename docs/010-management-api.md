@@ -176,15 +176,18 @@ The one place a secret appears is the one-time `credential` field of the issue a
   rather than issued already expired. An expired credential is refused from its expiry instant, and
   `GET operator/credentials` reports it as `expired`.
 - **Rotation.** The previous secret stops being accepted on the very next request and the new secret
-  works on the next request, both without a restart. The retired credential keeps its record as
+  works on the next request, both without a restart. The previous credential is ended only after both
+  of the rotation's records are durable, so a trail that fails mid-rotation leaves the old credential
+  working rather than an operator holding neither. The retired credential keeps its record as
   `rotated`, naming the id that superseded it, so the audit can follow the history of one operator.
   Rotating a credential that is not active, or into an id another credential holds, is refused.
 - **Revocation.** A revoked credential is refused on the next request with the same generic `401`
   as an absent credential. Revoking a credential that is no longer active changes nothing and is
   refused as an invalid request (`400`) instead of being recorded twice.
 - **Delegation is bound to the issuer.** A caller issues only **for its own operator id**
-  (`operator_id` must equal the caller's own name) and only with **scopes it holds itself**; either
-  difference is refused with `403`. `credentials:write` is therefore a credential administrator
+  (`operator_id` must equal the caller's own name), rotates or revokes only **its own
+  credentials**, and grants only **scopes it holds itself**; any difference is refused with `403`.
+  One operator therefore cannot end or replace a more privileged operator's credential. `credentials:write` is therefore a credential administrator
   over its own identity and authority: it cannot mint a wider credential than the one that administers
   it, and it cannot obtain a credential under another operator's name, so the operator an audit
   record names is always the operator that holds and used the credential. Reassigning a scope an
@@ -282,8 +285,11 @@ has been handed to the storage device. A failed write **or a failed sync** refus
 record that is only in the page cache. What this boundary does not cover, and does not claim: a
 storage device that acknowledges the sync and loses it, a filesystem that ignores sync hints, and the
 tamper evidence of a host-owned store — those are K-13 and remain out of scope. Ordinary management
-mutations stay best effort: their record is kept in memory and appended, and a trail that cannot be
-written is reported by `ManagementAudit.problem` without failing a settings save or a ticket stop.
+mutations are recorded durably too, before their answer goes out: a mutate that changed state is not
+reported as succeeded until its record is on storage, and if that record cannot be written the answer
+carries `audit: "degraded"`, which states plainly that the state changed and the trail did not. Routine
+non-lifecycle, non-mutation records remain best effort, and a trail that cannot be written is reported
+by `ManagementAudit.problem`.
 
 **Restart and crash.** Records are numbered by a sequence that continues across a restart: a
 reopened trail is read when the instance starts and the next record is numbered above every complete

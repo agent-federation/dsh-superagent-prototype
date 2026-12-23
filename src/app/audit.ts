@@ -323,9 +323,18 @@ export class OperatorLifecycle {
         credentialId: request.credentialId, scopes: request.scopes }, expiresAt)
       // The applied record completes the intent with the digest of the secret the principal minted. It is synchronized too,
       // so a restart can tell a completed change from one whose intent has no terminal record.
-      const audit = this.audit.durable(actor, { action: 'credential.issue', actor: actor.operatorId, scope: 'credentials:write',
-        target: { kind: 'credential', id: request.credentialId }, newDigest: this.digests.digest(issued.credential),
-        result: 'applied', error: `issued after intent ${intent.seq}` })
+      const applied: AuditEntry = { action: 'credential.issue', actor: actor.operatorId, scope: 'credentials:write',
+      target: { kind: 'credential', id: request.credentialId }, newDigest: this.digests.digest(issued.credential),
+      result: 'applied', error: `issued after intent ${intent.seq}` }
+      let audit: AuditRecord
+      try {
+        audit = this.audit.durable(actor, applied)
+      } catch (error) {
+        // The secret was minted but cannot be reported durably, so it is withdrawn: a credential nobody holds a record of
+        // must not stay live either.
+        this.principals.discard(request.credentialId)
+        throw error
+      }
       return { ...issued, audit }
     } catch (error) {
       this.outcomeFailed(actor, 'credential.issue', { kind: 'credential', id: request.credentialId }, intent, error)
@@ -344,6 +353,7 @@ export class OperatorLifecycle {
     let intent: AuditRecord
     try {
       this.delegation(actor, request)
+      this.owned(actor, previousId, 'rotation')
       this.future(expiresAt, at)
       if (this.principals.status(previousId) === undefined) throw new CredentialError('invalid', `Credential ${previousId} is not active`)
       if (this.principals.status(request.credentialId) !== undefined) {
@@ -361,14 +371,17 @@ export class OperatorLifecycle {
         credentialId: request.credentialId, scopes: request.scopes }, expiresAt)
       const retiredId = rotated.previousCredentialId
       const newDigest = this.digests.digest(rotated.credential)
-      // Two applied records complete the intent: the retired credential ending, and the replacement it was superseded by.
-      // Both applied records are synchronized, so the intent they complete has a terminal record on storage.
+      // Two applied records complete the intent, and both are synchronized before the previous credential is ended: a trail
+      // that cannot record the rotation leaves the old credential working and the replacement unused, never the operator
+      // holding neither.
       const retired = this.audit.durable(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
         target: { kind: 'credential', id: retiredId }, previousDigest, newDigest, result: 'applied',
         error: `superseded by ${request.credentialId} after intent ${intent.seq}` })
       const issued = this.audit.durable(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
         target: { kind: 'credential', id: request.credentialId }, previousDigest, newDigest, result: 'applied', error: `supersedes ${retiredId}` })
-      return { ...rotated, audit: [retired, issued] }
+      this.principals.commitRotation(retiredId, request.credentialId)
+      // The answer describes the rotation as it now stands: the previous credential has ended, and the replacement is active.
+      return { ...rotated, previous: this.principals.status(retiredId) ?? rotated.previous, audit: [retired, issued] }
     } catch (error) {
       this.outcomeFailed(actor, 'credential.rotate', { kind: 'credential', id: previousId }, intent, error)
       throw error
@@ -383,6 +396,7 @@ export class OperatorLifecycle {
     const previousDigest = this.principals.digestOf(credentialId)
     let intent: AuditRecord
     try {
+      this.owned(actor, credentialId, 'revocation')
       // The credential must be active before anything is claimed about it: an unknown or ended credential gets a refusal and
       // no intent, so the trail never says a revocation was attempted on a credential that was not there.
       if (!this.active(credentialId)) throw new CredentialError('invalid', `Credential ${credentialId} is not active`)
@@ -415,6 +429,18 @@ export class OperatorLifecycle {
         error: `intent ${intent.seq} did not apply: ${reason(error)}` })
     } catch {
       // The original failure is what the caller must act on; the intent itself stays durable and is read as pending.
+    }
+  }
+
+  /**
+   * Refuse a lifecycle operation on a credential issued for another operator: rotate and revoke are bound to the caller's own
+   * operator id exactly as issuance is, so `credentials:write` cannot end or replace a higher-privileged operator's
+   * credential, and an operator's audit records come only from actions on its own credentials.
+   */
+  private owned(actor: AuditActor, credentialId: string, action: string): void {
+    const status = this.principals.status(credentialId)
+    if (status !== undefined && status.operatorId !== actor.operatorId) {
+      throw new CredentialError('forbidden', `${action} is limited to the issuer's own credentials, not ${credentialId}`)
     }
   }
 

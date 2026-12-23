@@ -328,3 +328,42 @@ it('persists the outcome of every lifecycle change durably, not just its intent'
   // Each change left an intent followed by its applied outcome: no intent is the last word for a change already made.
   expect(results).toEqual(['intent', 'applied', 'intent', 'applied', 'applied', 'intent', 'applied'])
 })
+
+/**
+ * A trail that fails while a rotation is being recorded must not strand the operator: the previous credential is ended only
+ * after both of the rotation's records are durable, so a failed record leaves the old credential working.
+ */
+it('keeps the previous credential working when a rotation cannot record its outcome', () => {
+  // The lifecycle's clock is the instance's, so a lifetime stated here must follow it rather than the wall clock.
+  const clock = Date.now()
+  const principals = new ManagementPrincipals()
+  const open = { principals, lifecycle: new OperatorLifecycle(principals, new ManagementAudit(undefined, id => principals.digestOf(id)), principals.digests) }
+  const administrator = { operatorId: 'zaebee', credentialId: 'issuer-1', scopes: READ_SCOPES }
+  const first = open.lifecycle.issue(administrator, { target: 'zaebee', credentialId: 'c1', scopes: [...READ_SCOPES], expiresAt: clock + 3_600_000 })
+  // The intent is recorded, then the first applied record fails: the rotation is refused for want of a durable trail.
+  let writes = 0
+  const blocked = new ManagementAudit(temporary(), id => open.principals.digestOf(id), () => clock, () => {
+    if (++writes > 1) throw new Error('EIO: device error')
+  })
+  const lifecycle = new OperatorLifecycle(open.principals, blocked, open.principals.digests, () => clock)
+  expect(() => lifecycle.rotate(administrator, 'c1', { target: 'zaebee', credentialId: 'c2', scopes: [...READ_SCOPES],
+    expiresAt: clock + 3_600_000 })).toThrow(/cannot record/)
+  // The old credential still authenticates, so the operator is not locked out, and its state is unchanged.
+  expect(open.principals.operator(first.credential)).toBeDefined()
+  expect(open.principals.status('c1')?.state).toBe('active')
+})
+
+/** Rotate and revoke are bound to the caller's own credentials, exactly as issuance is bound to the caller's own name. */
+it('refuses to rotate or revoke a credential issued for another operator', () => {
+  const { principals, lifecycle } = setup()
+  const administrator = { operatorId: 'zaebee', credentialId: 'issuer-1', scopes: READ_SCOPES }
+  // A deployment-issued credential for somebody else: only the deployment can provision it, and only it may end it.
+  const theirs = principals.issueOperator({ operatorId: 'colleague', scopes: [...READ_SCOPES] })
+  const theirId = principals.operator(theirs)!.credentialId!
+  expect(() => lifecycle.revoke(administrator, theirId)).toThrow(/own credentials/)
+  expect(() => lifecycle.rotate(administrator, theirId, { target: 'colleague', credentialId: 'x', scopes: [...READ_SCOPES] }))
+    .toThrow(/own credentials|own operator id/)
+  // Refusals are recorded, and the colleague's credential still works.
+  expect(principals.operator(theirs)).toBeDefined()
+  expect(lifecycle.list().some(status => status.credentialId === theirId && status.state === 'active')).toBe(true)
+})

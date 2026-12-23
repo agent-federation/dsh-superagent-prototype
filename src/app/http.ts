@@ -60,7 +60,7 @@ export interface HttpHost {
   /** Operator credential lifecycle (issue, rotate, revoke) with its attributable audit; absent mounts no lifecycle route. */
   readonly lifecycle?: Pick<OperatorLifecycle, 'issue' | 'rotate' | 'revoke' | 'list'>
   /** The attributable audit trail of management actions; absent mounts no `GET audit` route and records no mutation. */
-  readonly audit?: Pick<ManagementAudit, 'record' | 'list'>
+  readonly audit?: Pick<ManagementAudit, 'record' | 'durable' | 'list'>
   /** What a mutation's target and before/after digests are projected from; absent records a route-only attribution. */
   readonly attribution?: AttributionHost
   /** Optional host diagnostics binding; absent or disabled mounts no diagnostics route. */
@@ -287,6 +287,22 @@ function mutationRecord(runtime: HttpHost, actor: AuditActor, access: Access, ta
   result: 'applied' | 'appliedWithErrors' | 'refused', error?: string): void {
   runtime.audit?.record(actor, { action: 'mutation', actor: actor.operatorId, scope: access.scope ?? 'inspection:read', target,
     ...digests ?? {}, result, ...error !== undefined ? { error: error.slice(0, 200) } : {} })
+}
+/**
+ * Record an applied mutation durably before its answer goes out: the change stands, so its record is on storage before the
+ * caller learns it succeeded. The record names no secret; when it cannot be written the answer carries `audit: "degraded"`,
+ * which says the state changed and the trail did not.
+ */
+function durableMutation(runtime: HttpHost, actor: AuditActor, access: Access, target: MutationTarget,
+  digests: Pick<Attribution, 'previousDigest' | 'newDigest'> | undefined, result: 'applied' | 'appliedWithErrors', error?: string): boolean {
+  if (runtime.audit === undefined) return true
+  try {
+    runtime.audit.durable(actor, { action: 'mutation', actor: actor.operatorId, scope: access.scope ?? 'inspection:read', target,
+      ...digests ?? {}, result, ...error !== undefined ? { error: error.slice(0, 200) } : {} })
+    return true
+  } catch {
+    return false
+  }
 }
 /**
  * The routes whose lifecycle owns their audit records: issue, rotate and revoke record an intent, an outcome and, on failure, a
@@ -568,10 +584,15 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         const query = Object.fromEntries(url.searchParams)
         const result = await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes),
           principal, actor })
-        // A mutation that changed state leaves an attributable record naming the object, the operator and the credential.
+        // A mutation that changed state is recorded durably before the answer: the caller learns it succeeded only when the
+        // trail holds it, or with an explicit `audit: "degraded"` saying the state changed and the record could not be stored.
         if (mutation && !LIFE_CYCLED.has(route.key)) {
           const after = snapshot(runtime, route.key, route.params)
-          mutationRecord(runtime, actor, declared, after.target, before === undefined ? undefined : attributed(before, after), 'applied')
+          const digests = before === undefined ? undefined : attributed(before, after)
+          if (!durableMutation(runtime, actor, declared, after.target, digests, 'applied')) {
+            json(res, 200, { ...result as Record<string, unknown>, audit: 'degraded' })
+            return
+          }
         }
         if (isJsonLines(result)) {
           streaming = true

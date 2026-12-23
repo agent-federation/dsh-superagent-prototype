@@ -362,11 +362,30 @@ export class ManagementPrincipals {
     const found = this.live(previousId, at)
     if (!found) throw new CredentialError('invalid', `Credential ${previousId} is not active`)
     if (this.identifiers.has(call.credentialId)) throw new CredentialError('conflict', `Credential ${call.credentialId} already exists`)
-    found.record.rotatedAt = at
-    found.record.retiredBy = call.credentialId
-    this.retire(found)
     const issued = this.create({ ...call, supersedes: found.record.credentialId }, scopes, at, expiresAt)
     return { ...call, scopes, previousCredentialId: found.record.credentialId, previous: this.statusOf(found.record), ...issued }
+  }
+
+  /** Withdraw a credential this instance minted but could not report: it ends as if revoked, and its record says so. */
+  discard(credentialId: string): void {
+    const found = this.found(credentialId)
+    if (found === undefined || !found.live) return
+    found.record.revokedAt = this.now()
+    found.record.revokedBy = 'deployment'
+    this.retire(found)
+  }
+
+  /**
+   * End the credential a completed rotation replaced: the caller makes this its last step, once both credentials are
+   * recorded, so a rotation whose records could not be written leaves the previous credential working and the replacement
+   * unused instead of stranding an operator with neither.
+   */
+  commitRotation(previousId: string, replacementId: string): void {
+    const found = this.found(previousId)
+    if (found === undefined || !found.live) return
+    found.record.rotatedAt = this.now()
+    found.record.retiredBy = replacementId
+    this.retire(found)
   }
 
   /**

@@ -860,3 +860,20 @@ it('records exactly one refusal record for an issuance the lifecycle refuses', a
   expect(refused).toMatchObject({ status: 400 })
   expect(audit.list().map(record => [record.action, record.result])).toEqual([['credential.issue.refused', 'refused']])
 })
+
+/**
+ * An applied mutation is recorded durably before its answer; when that record cannot be written, the state change still
+ * stands and the answer says so with an explicit degraded marker instead of presenting it as fully attributable.
+ */
+it('answers an applied mutation with a degraded audit marker when its record cannot be stored', async () => {
+  const paused: boolean[] = []
+  const { runtime, operator } = host({ settings: { pause: async (value: boolean) => { paused.push(value); return { paused: value } } } })
+  // The host's audit accepts the record in memory but cannot store it.
+  runtime.audit = { record: (actor: never, entry: never) => ({ actor, entry }) as never, list: () => [],
+    durable: () => { throw new Error('the trail is unwritable') } } as never
+  const send = serve(runtime)
+  const answer = await send('POST', 'executor/pause', { paused: true }, { authorization: `Bearer ${operator}`, ...OPERATOR })
+  // The pause happened, and the answer reports that while marking the record as not stored.
+  expect(paused).toEqual([true])
+  expect(answer).toMatchObject({ status: 200, body: { paused: true, audit: 'degraded' } })
+})
