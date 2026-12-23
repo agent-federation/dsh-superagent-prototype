@@ -286,10 +286,11 @@ section 10, and can be accepted or rejected without the others.
 | **K-11.1** | **Per-Ticket GitHub authorization**: every broker-mediated operation is bound to an authenticated caller principal and to one Ticket/Assignment grant — grant id/generation, audience, scopes, repository and operation allowlists, expiry and revocation, checked at point of use ([section 6.2](#62-enforcement-points)) | #101 |
 | **K-11.2** | **Broker operation allowlist**: the broker accepts only an enumerated subcommand and `gh api` shape and refuses repository-root and ref manipulation regardless of who asks | #101, #93 |
 | **K-11.3** | **Per-Ticket GitHub credential**: the GitHub credential itself is narrowed to the grant (for example a short-TTL installation token per Assignment) instead of the deployment account's org-wide session | #101 |
-| **K-11.4** | **Authorization freshness**: no credential-bearing operation is authorized by a stale snapshot; revocation, generation and Policy/Mandate changes take effect on the next request, decided by revision ordering and failing closed when freshness cannot be established ([section 6.2.2](#622-authorization-freshness-normative)) | #101, #99 |
+| **K-11.4** | **Authorization freshness and dispatch linearization**: no credential-bearing operation is authorized by a stale decision; the external call starts only under a validated single-use dispatch ticket at a defined linearization point, so a concurrent revocation either precedes the start (and refuses it) or observes it as already started, and a crash between them is reported as outcome unknown rather than retried ([section 6.2.2](#622-authorization-freshness-and-the-dispatch-linearization-point-normative)) | #101, #99 |
 | **K-12.1** | **Provenance/taint split and dispatch refusal**: provenance is recorded but never treated as trust; taint propagates through every derived chunk; a content-blind trust decision over {provenance, taint, authorization} refuses dispatch whenever it cannot establish permission, with no warning-and-proceed path ([section 7.1.1](#711-d0-refusal-rule-normative)) | #93 |
 | **K-12.2** | **Reduced mode**: a named reduced mode with an enumerated capability set proven not to cross the prohibited boundary ([section 7.4](#74-reduced-mode)) | #93 |
 | **K-12.3** | **Late-attachment gate**: a chunk attached to a live Assignment is evaluated in quarantine and delivered atomically with an `allowed` decision, or never delivered, with a defined and audited Ticket/Assignment state ([section 7.1.2](#712-late-attachment-gate-normative)) | #93 |
+| **K-12.4** | **Main Session input boundary**: the host plane offers the Main Session and in-process tools only surfaces that the taint-aware gate has admitted, with its own acceptance evidence (adversarial prompt-injection tests against the Main Session, a cold-start and resume path that cannot bypass the gate, and per-tool input provenance); until it is verified, `D1` refuses external input ([section 7.1.1](#711-d0-refusal-rule-normative)) | #93, #97 |
 | **K-13** | **Host-owned append-only audit store** outside Worker/plugin write reach, for privileged actions and authorization decisions | #100 |
 | **K-14** | **Integrity checking** (hash chain or equivalent) that detects modification, truncation and reordering within the stated guarantee; export for independent verification by a party other than the host | #100 |
 | **K-15** | **Ticket-scoped filesystem visibility**: a Worker sees only its Assignment directory; main-session and control-plane paths are invisible to it | #93, #101 |
@@ -490,73 +491,110 @@ a host-owned replay cache, and requires the coordinator to issue grants with Tic
 generations. It is **not** a local change to the C-2 broker: it is the #101 work, and this ADR only
 fixes its contract.
 
-#### 6.2.2 Authorization freshness (normative)
+#### 6.2.2 Authorization freshness and the dispatch linearization point (normative)
 
 Section 6.2.1 binds a request to a caller and a grant. This subsection fixes **how current** that
-binding must be, because a grant checked against a snapshot that has since been invalidated is an
-authorization that outlives its revocation.
+binding must be and **when** an operation becomes irrevocably started, because a grant checked
+against a snapshot that has since been invalidated is an authorization that outlives its
+revocation, and "check, then dispatch a moment later" reopens the same window.
 
-> **Invariant K11-FR (freshness).** Every broker-mediated, credential-bearing operation is
-> authorized against the **current** authorization state at the moment it is dispatched. A stale
-> snapshot may never authorize an operation after a revocation, a generation change or a
-> Policy/Mandate change. When freshness cannot be established, the operation is **refused**.
+> **Invariant K11-FR (freshness).** Every authorization decision is made against the current
+> authorization state, and every credential-bearing external operation starts only under a validated
+> **dispatch ticket** that is neither revoked nor expired at the linearization point. A stale
+> decision, a superseded ticket or an unavailable freshness source **refuses** the operation.
 
-**Authorization state.** The broker gates on a single tuple that the coordinator owns:
+**Authorization state.** The broker gates on a tuple the coordinator owns:
 
 `s = (ticketGeneration, assignmentGeneration, grantId, grantGeneration, mandateGeneration,
 policyVersion, revocationEpoch)`
 
 It advances (`revision+1`) on any of: an operator revoking a grant (K-3.c); an Assignment ending,
 being recreated or restarted; a Ticket ending, resuming or being revised; a Mandate change; a Policy
-change; or a capability-expanding change approved under K-5. Nothing else advances it, so it is a
-conservative upper bound on "something that matters changed".
+change; or a capability-expanding change approved under K-5. Nothing else advances it, so revision
+is a conservative upper bound on "something that matters changed", and it is the only ordering
+primitive used (never wall-clock time).
 
-**Two-mode protocol.** The broker uses a transactional check where it can and a watermark where it
-cannot, and it knows which mode it is in:
+**Decision, then dispatch, under a fencing ticket.** The naive order — read `s`, check, dispatch —
+has an unavoidable window in which a revocation commits between check and use. This contract
+removes the window rather than narrowing it. Every allowed decision mints a **dispatch ticket**: a
+single-use capability `{ticketId, nonce, s, revision, operation digest, startedAt, expiry}` that the
+broker must present to the **dispatch authority** (the component that actually starts the external
+operation — the credential broker for connector calls, the git runner for host Git) immediately
+before the operation starts. The external operation is **effectively started only when the dispatch
+authority accepts the ticket**, and every retry or sub-operation inside one request needs its own
+ticket.
 
-| Mode | Where it applies | Required behavior |
-| --- | --- | --- |
-| **Transactional current-state check** | The broker and the coordinator share a store it can read in the same database transaction as the audit append (D2, and D1's single-account case) | Read `s` in the transaction, evaluate §6.2.1 steps 2–7, append the audit row, commit. Any concurrent revocation either commits before (and is seen) or after (and is ordered after the operation), never between check and use |
-| **Watermark with fail-closed invalidation** | The broker cannot share a transaction with the coordinator (separate accounts, separate processes) | The coordinator publishes `(revision, s, signature)` on a channel the broker reads; the broker caches `s` with `revision` and grants, and **must re-read the watermark every request**. If the published `revision` is newer than the cached one, the cache entry is invalid, the broker re-fetches `s` with a signature check, and refuses the request if that fails |
+| Step | Who | What it does | On failure |
+| --- | --- | --- | --- |
+| 1. Decide | Broker | Validates §6.2.1 steps 1–7 against the current `s`; on success mints a dispatch ticket and records it as `issued` in the audit store | Refuse with the §6.2.1 code |
+| 2. Start | Dispatch authority | Atomically (in one store transaction, or under the revocation barrier in watermark mode): reload `s`; refuse if `revision` changed, the ticket is `issued` no longer (revoked/superseded), it expired, or its operation digest differs; otherwise mark it `started` and record `linearizedAt` — **this commit is the linearization point** | Refuse with `ticket_stale` / `ticket_revoked` / `ticket_expired`, and the broker must not start the operation |
+| 3. Act | Dispatch authority | Performs the external operation | Record `failed`; the ticket is spent and cannot be retried without a new decision |
+| 4. Fence | Dispatch authority | On completion or failure, record `settled`, publish the new `revision` if the state changed, and signal the operation's cancellation channel | Cancellation is best effort for the in-flight call; the *next* request is refused regardless |
 
-**Freshness rules.** These are normative for both modes:
+**Revocation barrier (watermark mode).** When the dispatch authority and the coordinator do not
+share a store, the coordinator acquires the **revocation barrier** (a named lock, or an equivalent
+atomic compare-and-append on the watermark) that `revoke` and `start` must both pass. The barrier
+serializes exactly two events — a revocation commit and a ticket start — so one happens entirely
+before the other. Under the barrier:
 
-1. **No TTL-only caching.** A cache entry is never trusted because it is young. Age may bound when
-   the broker *probes*, but a probe failure is a refusal, not an extension.
-2. **Bounded staleness, stated.** In watermark mode the maximum staleness is **zero for revocation
-   and generation changes**: the coordinator publishes synchronously, and the broker reads the
-   watermark on every request, so a revocation is visible to the next request by construction. If
-   the watermark cannot be read or fails signature verification, every request is refused
-   (`authorization_stale`) until it can.
-3. **Revocation is immediate and unilateral.** An operator revocation under K-3.c revokes the grant
-   and the Assignment's authority in the coordinator's store; the broker's next request is refused
-   even if the grant record it cached still says `revokedAt: null`.
-4. **Generation change beats a live request.** A request whose Ticket/Assignment generation differs
-   from the current one is refused (`binding_stale`) even when it passes signature and expiry. An
-   in-flight operation that started before a revocation may *finish*; no operation may start after
-   it.
-5. **Policy and Mandate changes invalidate derived authority.** If `policyVersion` or
-   `mandateGeneration` advanced past the grant's `basis`, the grant is not automatically re-issued;
-   the request is refused until the coordinator re-evaluates and either re-issues a new grant
-   generation or revokes it. This is the K-11.1 counterpart of the Mandate revalidation rule in
-   [`docs/012`](../012-federation-boundary.md) §3.3.
-6. **Clock independence.** Freshness is decided by `revision` ordering, not by wall-clock time, so
-   a skewed clock cannot extend a grant. `expiresAt` is checked in addition, never instead.
-7. **Audit carries the decision basis.** Each audit record names the `revision` and `s` the decision
-   was made against (§6.2.1 step 8), so an operator can reconstruct whether a given operation was
-   authorized under the state that later changed.
+- **A revocation committed first** bumps `revision`, marks every ticket at the old revision
+  `revoked`, and publishes the watermark. A `start` that arrives afterwards sees the new revision,
+  finds its ticket revoked, and refuses: the operation **never starts**.
+- **A ticket started first** has already bumped nothing but has committed `started` at revision `N`;
+  a later revocation cannot retroactively deny it. The operation therefore **started before** the
+  revocation in the observable order, and may finish. Its completion is fenced: the dispatch
+  authority checks cancellation (where the transport supports it) and records `fencedBy` the
+  revoking event, so an operator can see which in-flight calls a revocation interrupted.
+- **A crash between `started` and the external call** leaves the ledger entry `started` with no
+  `settled`. The dispatch authority must treat any `started` entry without `settled` as unresolved
+  and **refuse new tickets** for that grant until an operator reconciles it. There is no
+  automatic "assume it did not run" path in the write direction.
+
+**Failure between commit and dispatch.** The linearization point is the `started` commit, so it is
+deliberately *before* the external call. A crash after `started` and before the call is reported
+honestly as `started, outcome unknown`; it is never silently re-issued (that would be either a
+duplicate write or a silent drop), and it never counts as an authorized operation that succeeded.
+
+**Freshness rules.** Normative for both modes:
+
+1. **No TTL-only caching.** A cached state is never trusted because it is young; a probe failure is
+   a refusal, not an extension.
+2. **Zero staleness for revocation and generation changes.** Revisions are published synchronously,
+   and a ticket carries the revision it was decided at, so a superseded decision cannot start an
+   operation.
+3. **A ticket is single-use and revision-bound.** Replay is refused (`replay_detected`), a ticket
+   from an older revision is refused (`ticket_stale`), and a ticket is never valid for a different
+   operation digest.
+4. **Revocation is immediate and unilateral.** Revocation revokes the grant, marks outstanding
+   tickets `revoked` and publishes the new revision; the broker's next request and every un-started
+   ticket are refused.
+5. **Generation change beats a live request.** A request or ticket whose Ticket/Assignment
+   generation differs from the current one is refused (`binding_stale` / `ticket_stale`).
+6. **Policy and Mandate changes invalidate derived authority.** A ticket whose `s` predates the
+   current `policyVersion` or `mandateGeneration` is refused until the coordinator re-evaluates and
+   re-issues or revokes.
+7. **Clock independence.** Ordering is decided by `revision`, never by wall-clock time;
+   `expiresAt` is checked in addition, so a skewed clock cannot extend or revive a ticket.
+8. **Audit carries the decision basis and the linearization.** Every record names `revision` and
+   `s`, the ticket id, and `linearizedAt` once it is set, so an operator can reconstruct both the
+   decision and the exact point at which the operation became irrevocably started.
 
 **Testable cases** (proposed for
 [#101](https://github.com/agent-federation/dsh-superagent-prototype/issues/101) and
-[#99](https://github.com/agent-federation/dsh-superagent-prototype/issues/99)): a revoked grant
-refuses the next request in both modes; a watermark read failure refuses; a stale cached grant after
-`revision+1` refuses; an Assignment restart refuses the old generation; a Policy change refuses a
-grant whose `basis` predates it; a skewed clock does not extend expiry; an in-flight operation is
-allowed to finish while a new one is refused.
+[#99](https://github.com/agent-federation/dsh-superagent-prototype/issues/99)): the reviewer's
+ordering — decision at revision `N`, revocation commits `N+1`, then start — **refuses** the start in
+both modes; a `start` takes the barrier first and the revocation then observes it as started; a
+replayed ticket is refused; a ticket with a different operation digest is refused; an expired ticket
+is refused; a crash between `started` and the external call blocks new tickets and is reported as
+outcome unknown; a revocation fences an in-flight call and records `fencedBy`; a watermark read
+failure refuses; a stale cache after `revision+1` refuses; a skewed clock neither extends expiry nor
+reorders events.
 
-**Interface impact.** The coordinator must publish a signed `(revision, s)` watermark and the broker
-must hold its cache to it; in D1 this means either a shared store transaction or a dedicated
-watermark channel. This is new infrastructure, listed in section 8; it is **Proposed**.
+**Interface impact.** Beyond §6.2.1, this adds a dispatch-ticket store with four states, a dispatch
+authority that both brokers delegate their final start to, and a revocation barrier shared with the
+coordinator. In D1 this means a shared store transaction; with separate accounts it means a small
+dispatch-authority service plus the watermark channel. This is new infrastructure, listed in
+section 8; it is **Proposed**.
 
 ### 6.3 Sequencing
 
@@ -591,11 +629,13 @@ D0 stays a provenance-only gate.
 | Tier | Configuration | Workers run in | What is isolated | What is not | Status |
 | --- | --- | --- | --- | --- | --- |
 | **D0 default** | `sandbox.enabled: false`, one service UID | **M-same-uid** | Nothing at OS level | Everything: Workers, Main, plugin and tools share the account; Workers get `gh`/`lark-cli` shims | **Implemented**; permissible only under the refusal rule in §7.1.1 |
-| **D1 single-account + C-2** | `sandbox.enabled: true`, one service UID, rootless Docker | **M-sandboxed** | Worker plane from the host (mounts, network, host credentials, socket) — AC-36 fleet PASS | Main, plugin, in-process tools and the trusted core from each other; token, state, socket from the service UID | **Implemented** for the Worker plane (AC-36, §7.3); host-plane residual accepted at the C-2 gate |
-| **D2 C-3 separated** | Trusted core, credential broker, container manager on separate accounts; plugin host without ambient secrets; per-Ticket grants | **M-sandboxed** | Everything in D1 plus the control plane | Residual plugin-runtime and supply-chain risk inside each role; kernel and host admin | **Proposed** |
+| **D1 single-account + C-2** | `sandbox.enabled: true`, one service UID, rootless Docker | **M-sandboxed** | Worker plane from the host (mounts, network, host credentials, socket) — AC-36 fleet PASS | Main, plugin, in-process tools and the trusted core from each other; token, state, socket from the service UID — so **the Main Session input boundary (K-12.4) is absent and D1 refuses external input** (§7.1.1) | **Implemented** for the Worker plane (AC-36, §7.3); external input **refused** until the host plane is separated; host-plane residual accepted at the C-2 gate |
+| **D2 C-3 separated** | Trusted core, credential broker, container manager on separate accounts; plugin host without ambient secrets; per-Ticket grants | **M-sandboxed** | Everything in D1 plus the control plane, including the Main Session input boundary (K-12.4) with its acceptance evidence | Residual plugin-runtime and supply-chain risk inside each role; kernel and host admin | **Proposed** |
 
 D1 is the current maximum and it protects the Worker plane only. Neither D0 nor D1 may be described
-as a K-3 boundary. The mode × exposure matrix below is what "the Worker plane" and "the host plane"
+as a K-3 boundary, and **neither accepts external input**: D0 has no Worker boundary and D1 has no
+Main Session input boundary (K-12.4), so both refuse any surface that includes externally sourced
+content (§7.1.1). The mode × exposure matrix below is what "the Worker plane" and "the host plane"
 mean concretely.
 
 #### 7.1.1 D0 refusal rule (normative)
@@ -661,36 +701,69 @@ recomputed from scratch at dispatch, and no producer may clear it.
 4. **Declassification requires positive evidence.** A clean chunk may only be produced by one of:
    (a) host code that read **no** chunk in producing it (for example a health snapshot, a host
    timestamp, a Decision computed from Policy and Ticket state alone), which records
-   `derivedFrom: []`; or (b) an operator action recorded under K-4/K-5 that explicitly
-   declassifies a named chunk and records the operator principal, the reason and the chunk's hash.
-   There is no other declassification path, and a model or Worker can never take one.
+   `derivedFrom: []`; or (b) an operator action recorded under K-4/K-5 that declassifies a named
+   chunk and records the operator principal, the reason and the chunk's hash. There is no other
+   declassification path, and a model or Worker can never take one. What declassification means
+   precisely is fixed in rule 6 below.
 5. **Unclassified poisons lineage.** A chunk that could not be classified taints its lineage with
    `unclassified`; any derived chunk whose lineage reaches it is unclassified too.
-6. **Taint is sticky across the Ticket.** Once a tainted chunk is in the evaluated surface, the
-   Ticket remains tainted through every resume, summary and re-derivation. Removing the chunk from
-   the surface does not clear the Ticket.
+6. **Two declassification levels, never confused.** Declassification is a property of **chunks**,
+   and Ticket-level taint is a separate, monotone fact. The rule is deliberately asymmetric so that
+   a declassified derivative cannot launder the originals and a Ticket cannot be scrubbed back into
+   D0 eligibility:
+   - **(a) Chunk declassification.** An operator action of rule 4(b) sets `declassifiedAt`,
+     `declassifiedBy`, `reason` and `contentHash` on **exactly one immutable chunk version**. It
+     clears that chunk's *own* taint markers — only for the version whose hash is recorded; an edit
+     produces a new version with its own taint. It does **not** touch descendants: every derived
+     chunk keeps its full lineage, so a new clean derivative still lists the original in
+     `derivedFrom` and inherits its markers. Declassified material can be **cited** by an
+     operator-authored artifact, never **cited as authority** by a model or Worker, and the
+     declassification is itself an audited K-4/K-5 record.
+   - **(b) Ticket taint is sticky and is not cleared by (a).** The Ticket keeps a monotone
+     `ticketTaint = ⋃ taint(c)` over every chunk that has **ever** entered its evaluated surface,
+     plus the resolved markers of every declassified version. Rule 6(a) changes which chunks are
+     *eligible* to drive a dispatch; it does not subtract from `ticketTaint`. Removing chunks,
+     summarizing them, re-deriving or declassifying does not lower it.
+   - **(c) Ticket-level reset is a re-mint, not a subtraction.** The only way to obtain a Ticket
+     with a smaller `ticketTaint` is to **end the Ticket and create a new one** whose evaluated
+     surface excludes the tainted lineage, with an operator-recorded decision naming the old
+     Ticket, the new Ticket and the reason (K-4). There is no in-place reset. In `D0` and `D1`
+     (absent a verified host-plane boundary) the new Ticket is still refused any external
+     content, by rule 3 of the trust decision; in `D2` it is allowed.
+   - **(d) Test alignment.** Test (g) below covers (a): a declassified chunk version makes a
+     **host-generated** surface eligible. Test (h2) covers (b): declassifying the original does
+     **not** make a D0/D1 Ticket with external lineage dispatchable, and a Ticket-level reset
+     requires a new Ticket. Neither test contradicts the other, and neither rule lets a summary
+     launder the original.
 
 **Trust decision (normative).** The gate calls a governed decision function with a **content-blind
 input**: the Ticket's provenance records, its taint set and its authorization records. The decision
 never receives chunk text, so a prompt-injected chunk cannot influence its own verdict.
 
-| Surface condition | D0 | D1 / D2 |
-| --- | --- | --- |
-| Taint set is empty and every chunk has a provenance record | `allowed` | `allowed` |
-| Taint set contains `external-nonterminal` (any externally sourced content, however trusted the sender) | **`refused_external`** | `allowed` under that tier's controls (C-2 sandbox plus K-11.1 authority binding) |
-| Taint set contains `policy-widening` (a derived chunk restates or summarises a Mandate, Decision, Policy or approval) | **`refused_derived_authority`** | `allowed`, but only with the K-8.b approval record; never used as the authorization itself |
-| Taint set contains `unclassified` | `refused_unclassified` | `refused_unclassified` |
-| An `external` chunk has **no** trust decision record, its lineage is incomplete, or two decisions disagree | `refused_unclassified` | `refused_unclassified` |
-| The selected trust profile is unknown, or cannot be resolved | `refused_profile_unknown` | `refused_profile_unknown` |
+The **dispatch profile** is what the relevant boundaries actually establish, not what the tier is
+named: `dispatchProfile = D0` means no Worker boundary; `D1` means a C-2 Worker boundary with no
+host-plane boundary; `D2` means the C-2 Worker boundary **and** a verified host-plane boundary
+(K-1/K-2/K-3.b/K-5, each with its own acceptance evidence). A tier cannot dispatch under a profile
+its boundaries do not establish.
 
-**Consequence, stated plainly:** under D0, a Ticket whose evaluated surface includes any content
-read from a Source — including an issue, a chat message or a document from a trusted sender — is
-**refused**. D0 therefore admits only Tickets whose surface is entirely host-generated or
-explicitly declassified by an operator, and in practice D0 is a **development and fully trusted
-operator** tier. That is the intended reading of this rule, not an accident: an M-same-uid Worker
-runs with the full service-UID surface, so provenance alone can never justify starting one against
-external text.
+| Surface condition | `D0` | `D1` | `D2` |
+| --- | --- | --- | --- |
+| Taint set empty, every chunk has a provenance record | `allowed` | `allowed` | `allowed` |
+| Taint set has `external-nonterminal` (any externally sourced content, however trusted the sender) | `refused_external` | **`refused_host_plane_boundary`** unless a host-plane boundary for K-12.4 is in force and verified, in which case `allowed` | `allowed` |
+| Taint set has `policy-widening` (a derived chunk restates a Mandate, Decision, Policy or approval) | `refused_derived_authority` | `refused_derived_authority` (never a basis for any tier's authorization) | `allowed` only with the K-8.b approval record, never as the authorization itself |
+| Taint set has `unclassified` | `refused_unclassified` | `refused_unclassified` | `refused_unclassified` |
+| An `external` chunk has no trust-decision record, an incomplete lineage, or two decisions disagree | `refused_unclassified` | `refused_unclassified` | `refused_unclassified` |
+| Profile unknown or unresolvable | `refused_profile_unknown` | `refused_profile_unknown` | `refused_profile_unknown` |
 
+**Consequence, stated plainly:** under `D0` a Ticket is refused as soon as its evaluated surface
+includes any content read from a Source, and in practice D0 is a development and fully-trusted-
+operator tier. Under `D1` the same refusal applies **by default**: D1 confines the Worker, not the
+operator tier. Under `D1` the same refusal applies **by default**: D1 confines the Worker, not
+the Main Session, the plugin host or the in-process `orchestrator_*` tools, and K-11.1
+constrains brokered Worker authority only. D1 therefore refuses external input unless the
+host-plane input boundary of K-12.4 is actually in force and its acceptance evidence is
+recorded — which is the D2 boundary. The tier table in §7.1 says the same thing; the two must
+always agree, and a change to either is a change to both.
 **Enforcement points.** Both the initial gate and the late-attachment gate are host code on the path
 that creates, resumes or delivers into an Assignment — not a prompt, not the Main Session's own
 reasoning, and not the Worker.
@@ -708,16 +781,25 @@ propagation rule, so each is one test — proposed for
 still refused in D0; (c) a Worker report that quotes an external chunk refuses the Ticket
 (no laundering); (d) a host summary of that report also refuses; (e) a diagnostic snapshot echoing a
 tool result refuses; (f) a derived chunk `derivedFrom: []` from host code dispatches; (g) an
-operator declassification with a recorded principal and reason dispatches, and one without them does
-not; (h) an unclassified ancestor poisons a clean-derived descendant; (i) removing a tainted chunk
-does not clear the Ticket; (j) no configuration value makes a `refused_*` outcome dispatch and no
-warning-only mode exists; (k) no refusal path produces a Worker Session or a shell; (l) a decision
-function that is handed chunk text fails the suite (it must be content-blind).
+operator declassification with a recorded principal, reason and hash makes that **chunk version**
+tool result refuses; (f) a derived chunk `derivedFrom: []` from host code dispatches; (g) an
+operator declassification with a recorded principal, reason and hash makes that **chunk
+version** eligible, one without them does not, and an edited version is tainted again; (h) an
+unclassified ancestor poisons a clean-derived descendant; (h1) **D1 refuses an external chunk
+while the host-plane boundary of K-12.4 is absent or unproven, and the tier table and the
+decision table agree for every row**; (h2) declassifying the original does not let a D0/D1
+Ticket with external lineage dispatch, removing a chunk does not clear `ticketTaint`, and a
+Ticket-level reset only happens through a new Ticket with a recorded decision; (h3) a new
+summary over a declassified original still lists the original in `derivedFrom` and stays
+tainted; (i) no configuration value makes a `refused_*` outcome dispatch and no warning-only
+mode exists; (j) no refusal path produces a Worker Session or a shell; (k) a decision function
+that is handed chunk text fails the suite (it must be content-blind).
 
-**What D0-FC does not do.** It does not make D0 safe for external input in any stronger sense: an
-M-same-uid Worker still holds the whole service-UID surface (B-1b, §7.2). It bounds *whether* a D0
-Worker may run, not what it can do once it runs. The only tier that both protects the host plane and
-accepts external input is D2.
+**What the refusal rules do not do.** They do not make D0 or D1 safe for external input in a
+stronger sense. In D0 an M-same-uid Worker still holds the whole service-UID surface (B-1b, §7.2),
+and in D1 the host plane is untouched, so refusing external input bounds *whether* such a Worker may
+run, not what it can do once it runs. The only tier that both protects the host plane and accepts
+external input is D2.
 
 #### 7.1.2 Late-attachment gate (normative)
 
@@ -891,6 +973,7 @@ everything in one account and one process:
 | Every authenticated management call carries one instance token, and the panel bootstrap hands it to the browser | K-3.b, K-3.c | Service and operator principals must be separated (already separable for reads, but the bootstrap route and the launcher must move to a service principal without mutation authority) |
 | `gh`/`lark-cli` shims are written into the Worker PATH when the sandbox is off | K-8.a, K-8.b | Removing them changes the default Worker toolchain |
 | The broker acts with the deployment account and its request header carries only `op` + raw `argv`/`refs` | K-10, K-11.1, K-11.3, K-11.4 | Per-Ticket authority needs a protocol version bump, a grant store, generation checks and a replay cache (§6.2.1), plus either per-Assignment installation tokens or a grant filter over the session; freshness (§6.2.2) adds a coordinator-owned signed revision watermark or a shared-store transaction, and both are new infrastructure |
+| The Main Session reads Trigger text, linked documents and worker reports directly, and the router preset has no input gate | K-12.4 | Until a Main Session input boundary exists with its own adversarial evidence, D1 must refuse external input, which is why the D1 row of §7.1 and the D1 column of the §7.1.1 decision table both say so |
 | Triggers, comments, reports and summaries are stored and delivered as plain text, and nothing records what a derived chunk was produced from | K-12.1, K-12.3 | Provenance and lineage must be persisted for every chunk and every derivation, derived content must stay inside the same delivery path as its inputs, and D0 needs a quarantine area no Session can read — otherwise the taint rules cannot be evaluated at all |
 | Session content is pushed to a running Session as soon as it arrives (notices, effect queue, thread subscription fan-out) | K-12.3 | The attachment gate inserts a mandatory evaluate-then-deliver step into every one of those paths; "deliver now, evaluate later" is not an acceptable implementation of this contract |
 | Rootless Docker requires the socket under `/run/user/<uid>` of the account that runs containers | K-6 | Separating the container manager account means moving the Docker socket, the `BROKER_FS` ownership and the Assignment directory ownership to that account |
@@ -923,7 +1006,8 @@ mechanism. Compound claims are split exactly as in
 | 7 | The Telegram token is unavailable to Workers at runtime | K-8.a | Both | **Partially implemented / unverified** (no file in an M-sandboxed container and host-side resolution, but same-UID storage and the runtime gate never recorded) |
 | 8 | Workers cannot alter host-owned audit records | K-13 | Both | **Absent** for the main store; broker records are host-owned but not tamper-evident |
 | 9 | Each execution has an explicit, inspectable capability set | K-10 | Both | **Absent** (uniform worker surface) |
-| 10 | A revoked or superseded grant cannot authorize a new credential-bearing operation | K-11.4 | Both | **Absent** (no grant model and no freshness protocol) |
+| 10 | A revoked or superseded grant cannot authorize a new credential-bearing operation | K-11.4 | Both | **Absent** (no grant model, no dispatch ticket and no linearization point) |
+| 12 | External content cannot reach the Main Session without a boundary | K-12.4 | Host plane | **Absent** (the Main Session reads external text directly; D1 therefore refuses external input) |
 | 11 | Derived content cannot launder the trust of what it quotes | K-12.1 | Both | **Absent** (no lineage is recorded, so nothing can be propagated) |
 
 ## 10. Mapping to acceptance criteria
@@ -1014,11 +1098,13 @@ review, and K-1, K-2, K-6, K-7.a and K-9 are targets rather than commitments (§
 5. **Where does the audit store live** if both the Worker host and the DSH host can write
    everything the operator's account writes? Append-only device, separate account with write-only
    access, or an operator-held key signing a hash chain?
-6. **What is the minimum tier to authorise production Tickets** with external input: D1 with #97/#99
-   accepted, or only D2? Note that D1 leaves the host plane at B-1b exposure (§7.2), so naming D1
-   means accepting that host-plane residual explicitly.
+6. **What is the minimum tier to authorise production Tickets** with external input? As written,
+   only D2 can: D1 has no Main Session input boundary (K-12.4), so it refuses external input. The
+   open question is whether a verified K-12.4 boundary on D1 should count as sufficient, or whether
+   the full D2 separation is required before any external input drives a Worker.
 7. **Sandbox-off default.** Do we turn `sandbox.enabled` default to fail-closed (start only when
-   the sandbox can be provisioned) or keep D0 as an explicit opt-in? Either answer is subject to
+   the sandbox can be provisioned) or keep D0 as an explicit opt-in? D0 never accepts external
+   input either way. Either answer is subject to
    D0-FC (§7.1.1): there is no warning-and-proceed path in D0 in any configuration, and under
    the taint rules D0 admits only surfaces with no externally sourced content.
 8. **Who may declassify content, and how narrowly?** §7.1.1 rule 4 lets an operator declassify a
@@ -1047,6 +1133,7 @@ review, and K-1, K-2, K-6, K-7.a and K-9 are targets rather than commitments (§
 | **Run credential-bearing adapters inside the plugin host and rely on redaction** (credential custody option 2: "adapter executes inside the credential trust domain") | Rejected in §6.1.1. If the adapter runs in `dsh-plugin` it has the credential and the plugin host is no longer secret-free; if the credential stays behind IPC the adapter is just the broker with a wider surface. Redaction protects diagnostics, not the boundary. |
 | **Source or sender allowlisting as a D0 trust decision** | Rejected in §7.1.1. An allowlisted GitHub sender, chat participant or document owner can still submit prompt injection; the allowlist establishes *who wrote it*, which is provenance, not that the content may drive an M-same-uid execution. D0 instead requires an empty taint set. |
 | **Classifying derived content by its producer** ("a Worker report is in-process, so it is trusted") | Rejected in §7.1.1. It launders taint: a report that quotes an issue carries the issue's injection. Taint is inherited through lineage, and relaying content through the host or a Worker never clears it. |
+| **Check the authorization, then dispatch a moment later** (no dispatch ticket) | Rejected in §6.2.2. Reading a revision and dispatching after the check leaves the exact window the reviewer asked about; the operation starts only when a single-use, revision-bound ticket is accepted at the linearization point, so a revocation and a start are ordered against each other. |
 | **Deliver first, re-evaluate later** for chunks that arrive during a run | Rejected in §7.1.2. Any window in which the Session can read a chunk before the decision is a bypass; the chunk is quarantined and delivered atomically with an `allowed` decision. |
 | **TTL-only caching of the broker's authorization state** | Rejected in §6.2.2. A cache entry that is trusted because it is young keeps authorizing after a revocation; freshness is decided by revision ordering and a failed probe is a refusal. |
 | **Treat process identity (SO_PEERCRED/cgroup) as the broker's authorization** | Rejected in §6.2. It proves *which process* is calling, not *what it may do for which Ticket*; a valid container peer with a valid capability would otherwise be a confused deputy (S-16). |
@@ -1084,6 +1171,23 @@ resolved:
 | 4 | High — D0 fail-closed behavior is not normative | New §7.1.1: invariant D0-FC, definitions of inbound input chunk, evaluated surface and untrusted input, a trust classification with an explicit `unclassified` state and the host as classifier, the enforcement point (host dispatch gate), an exact per-condition outcome table, no warning-and-proceed path, an eight-case testability plan, and what D0-FC does not do; new §7.4 enumerates the reduced mode and proves its read-only capability set crosses no prohibited boundary; K-12 split into K-12.1/b |
 | 5 | Medium — status taxonomy is not internally consistent | [Status granularity](#status-granularity) rule plus split sub-controls (K-3, K-7, K-8, K-11, K-12), split boundaries B-1a/B-1b and B-2/B-2b and B-6a/B-6b, split asset rows, and a §9 table with one control per row. Control IDs were also renamed from `C-n` to `K-n` after the split, because `C-1.a…C-3.c` would have collided with the established slice names C-2/C-3/C-3a |
 | 6 | Medium — same-UID claims are not qualified by execution mode | [Execution modes](#execution-modes) (M-sandboxed / M-same-uid), the new §7.2 mode × exposure matrix, and mode qualifications on §1, §2 (all nine assets), §3.1–§3.3, §4, §5, §7.1, §7.5 and §9 |
+
+### 14.3 Revision 4 — third review round
+
+**Revision 4** addresses the three items in the follow-up audit of PR #108
+([6472235491](https://github.com/agent-federation/dsh-superagent-prototype/pull/108#pullrequestreview-6472235491)).
+
+| # | Reviewer finding | Where it is resolved |
+| --- | --- | --- |
+| 1 | P1 — the D1 decision row permits external input while the host plane stays outside the boundary | §7.1.1's decision table is now keyed by the **dispatch profile that the boundaries actually establish**, not by the tier's name; `D1` refuses external content (`refused_host_plane_boundary`) unless the host-plane input boundary **K-12.4** is in force with recorded acceptance evidence, which is the D2 boundary. The §7.1 tier table, its intro paragraph and open question 6 were changed to make the same claim, and test (h1) fails the suite if the two tables ever disagree. New control **K-12.4** with its own evidence requirement; §8 records why the Main Session needs it; §9 row 12 records it as absent |
+| 2 | P1 — explicit declassification conflicts with sticky Ticket-level taint | §7.1.1 rule 6 is now a **two-level** contract: (a) declassification applies to exactly one immutable chunk **version** by hash and never to its descendants, whose lineage keeps the original; (b) the Ticket's `ticketTaint` is monotone over everything that ever entered its surface and is **not** reduced by (a); (c) the only Ticket-level reset is a **re-mint** — end the Ticket and create a new one with a recorded decision, and that new Ticket is still refused external content in D0/D1. Rule 4(b) points at rule 6, and the tests are split into (g) chunk-version declassification, (h2) declassification does not reset Ticket taint, (h3) a new summary over a declassified original stays tainted. The previous test (g) and rule 6 no longer conflict |
+| 3 | P1 — K11-FR has no linearization point for starting an external operation | §6.2.2 rewritten around a **dispatch ticket** and a **revocation barrier**. The operation starts only when the dispatch authority accepts a single-use `{ticketId, nonce, s, revision, operation digest, startedAt, expiry}` ticket, and the `started` commit is the linearization point; a revocation and a start are serialized, so one wholly precedes the other. The reviewer's exact ordering (decide at `N`, revoke commits `N+1`, then start) now **refuses the start**. A crash between `started` and the external call is reported as `started, outcome unknown`, blocks new tickets for that grant until an operator reconciles it, and is never silently retried; a revocation fences an in-flight call and records `fencedBy`. Eight freshness rules and eleven test cases replace the previous ones |
+
+Supporting edits: K-11.4 restated to cover the linearization point; rejected-alternative entry for
+"check then dispatch a moment later"; §8, §9 and §11 updated.
+
+What revision 4 deliberately did **not** change: the taint model itself, the late-attachment gate,
+the credential-custody rules and the C-2 evidence record, all of which this round accepted.
 
 ### 14.2 Revision 3 — second review round
 
