@@ -1039,8 +1039,15 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   await expect(runtime.settings.save('executor', { ...draft, paused: false }, revision, 'panel')).rejects.toThrow('paused')
   await runtime.settings.save('executor', { ...draft, maxWorkers: 5 }, revision, 'panel')
   expect(runtime.store.settings()).toMatchObject({ paused: true, executor: { maxWorkers: 5 } })
-  // The orchestrator pauses and resumes the same way, through the settings tool's pause block.
-  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0 })
+  // The orchestrator pauses and resumes the same way, through the settings tool's pause block — on a person's explicit
+  // request, which the tool cites by its Trigger, and with the approval reason that resuming a paused executor needs.
+  const { trigger } = await acceptedTicket()
+  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: trigger.id })
+  expect(runtime.store.settings().paused).toBe(true)
+  await expect(runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: trigger.id }))
+    .rejects.toThrow(/capability-expanding or security-weakening/)
+  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: trigger.id,
+    approval: 'zaebee asked to resume processing' })
   expect(runtime.store.settings().paused).toBe(false)
 })
 
@@ -1394,11 +1401,12 @@ it('refuses a settings save with an unknown model or a Source kind that is not i
   MUTATION_OPERATOR.operator ||= runtime.principals.issueOperator({ operatorId: 'zaebee', scopes: MUTATION_SCOPES })
   vi.mocked(services.llm as { resolveCallConfig: ReturnType<typeof vi.fn> }).resolveCallConfig.mockRejectedValueOnce(new Error('unknown provider nowhere'))
   const evalBlock = { ...runtime.store.settings().eval, model: { provider: 'nowhere', model: 'x' } }
-  expect(await mutate('PUT', 'settings/eval', { value: evalBlock, revision: runtime.store.blockRevision('eval') }))
+  // The eval block is capability-expanding, so each save of it records why: the reason is given here to reach the checks below.
+  expect(await mutate('PUT', 'settings/eval', { value: evalBlock, revision: runtime.store.blockRevision('eval'), approval: 'zaebee asked for this model' }))
     .toMatchObject({ status: 400, body: { code: 'modelUnavailable', values: { block: 'eval', error: 'unknown provider nowhere' } } })
   const stored = runtime.store.settings()
   runtime.store.saveSettings({ ...stored, sources: { ...stored.sources, slack: { enabled: false, config: {} } } })
-  expect(await mutate('PUT', 'settings/source:slack', { value: { enabled: true, config: {} }, revision: 0 }))
+  expect(await mutate('PUT', 'settings/source:slack', { value: { enabled: true, config: {} }, revision: 0, approval: 'zaebee asked to enable slack' }))
     .toMatchObject({ status: 400, body: { code: 'sourceNotInstalled', values: { source: 'slack' } } })
   const huge = { ...runtime.prompts.current().config, delivery: 'x'.repeat(runtime.machine.promptMaxChars.get()) }
   // Preview composes a candidate prompt and persists nothing, so it is a read the service credential may use.
@@ -1479,7 +1487,9 @@ it('applies a changed prompt size limit to the next save and request without a r
     .toMatchObject({ status: 400, body: { code: 'promptTooLong', values: { limit: String(size + 1000) } } })
   // So does the request body limit, four bytes a character and a margin.
   const bytes = 4 * (size + 1000) + 4096
-  expect(await put({ ...config, delivery: 'z'.repeat(bytes) })).toMatchObject({ status: 400, body: { error: `Request exceeds ${bytes} bytes` } })
+  // The body limit is checked before the approval is read, so the oversized request answers with the limit it exceeded.
+  expect(await mutate('PUT', 'prompts', { config: { ...config, delivery: 'z'.repeat(bytes) }, baseRevision: next.prompts.current().revision }))
+    .toMatchObject({ status: 400, body: { error: `Request exceeds ${bytes} bytes` } })
   expect(restarts).not.toHaveBeenCalled()
 })
 

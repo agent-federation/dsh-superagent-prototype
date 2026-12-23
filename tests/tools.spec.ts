@@ -271,7 +271,9 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id, onl
   const github = { config: h.runtime.store.settings().sources.github!.config, revision: h.runtime.store.blockRevision('source:github') }
   const off = { enabled: false, config: github.config }
   await expect(save({ block: 'source', value: off, revision: github.revision })).rejects.toThrow('source names the Source')
-  await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow()
+  // The tool names its blocks itself: `source:github` is the panel's name for the block, and `source` with the Source's id
+  // is the tool's, so the block name it does not take is refused before anything is saved.
+  await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow(/not a settings block this tool saves/)
   expect(await save({ block: 'source', source: 'github', value: off, revision: github.revision })).toMatchObject({ saved: true })
   expect(h.runtime.store.settings().sources.github?.enabled).toBe(false)
   // Pausing narrows what the instance does, so the explicit request alone admits it.

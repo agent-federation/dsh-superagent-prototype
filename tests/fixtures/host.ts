@@ -386,15 +386,19 @@ export async function startRuntime(seed?: (store: Store) => void, before?: (ctx:
    * mutation route refuses, so mutating calls present this scoped operator principal instead.
    */
   const operator = runtime.principals.issueOperator({ operatorId: 'operator-fixture', scopes: MUTATION_SCOPES })
-  /** Call one management route; `credential` replaces the fixture's own operator credential, e.g. with a bootstrap one. */
-  async function api(method: string, path: string, json?: unknown, credential?: string) {
+  /**
+   * Call one management route; `credential` replaces the fixture's own operator credential, e.g. with a bootstrap one. A
+   * credential is presented with the operator claim unless `claim` is false, which presents it as the service token is
+   * presented: the instance token means the service principal only without the claim.
+   */
+  async function api(method: string, path: string, json?: unknown, credential?: string, claim = true) {
     let status = 0, text = ''
     const chunks = json === undefined ? [] : [Buffer.from(JSON.stringify(json))]
     const service = `Bearer management-token-${readFileSync(join(directory, 'management-token'), 'utf8')}`
     const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1',
       authorization: credential !== undefined ? `Bearer ${credential}`
         : method === 'GET' ? service : `Bearer ${operator}`,
-      ...credential !== undefined ? { 'x-orchestrator-principal': 'operator' } : method === 'GET' ? {} : { 'x-orchestrator-principal': 'operator' } },
+      ...credential !== undefined ? claim ? { 'x-orchestrator-principal': 'operator' } : {} : method === 'GET' ? {} : { 'x-orchestrator-principal': 'operator' } },
       async *[Symbol.asyncIterator]() { yield* chunks } }
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }

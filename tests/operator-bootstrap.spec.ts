@@ -85,8 +85,12 @@ it('lets a fresh instance obtain its first operator credential from the deployme
     // The instance token is the read-only service principal: it reads, and a mutation presented with it is refused for want
     // of an operator credential, exactly as before the bootstrap existed.
     const service = `management-token-${readFileSync(join(host.directory, 'management-token'), 'utf8')}`
-    expect((await host.api('GET', 'state', undefined, service)).status).toBe(200)
-    expect(await host.api('POST', 'executor/pause', { paused: true }, service)).toMatchObject({ status: 403 })
+    // The service token is presented without an operator claim, as the panel and the launcher present it.
+    expect((await host.api('GET', 'state', undefined, service, false)).status).toBe(200)
+    expect(await host.api('POST', 'executor/pause', { paused: true }, service, false)).toMatchObject({ status: 403,
+      body: { code: 'operatorRequired' } })
+    // Claiming to be an operator while presenting the instance token is refused as an unusable credential.
+    expect((await host.api('POST', 'executor/pause', { paused: true }, service)).status).toBe(401)
     // The adoption is one record by the deployment, carrying the credential's digest so the trail distinguishes it.
     const adoption = host.runtime.audit.list().find(record => record.actor === 'deployment')!
     expect(adoption).toMatchObject({ action: 'credential.issue', target: { kind: 'credential', id: 'bootstrap-zaebee' }, result: 'applied' })

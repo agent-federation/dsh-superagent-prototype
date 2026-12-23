@@ -277,8 +277,10 @@ export class ConfigurationGuard {
         `${call.tool} changes the instance's configuration and runs only in the main Session, not in a Worker, subagent or reviewer Session`)
       const trigger = this.explicitRequest(call.tool, request.triggerId)
       const approval = request.approval?.trim() === '' ? undefined : request.approval?.trim()
-      if (!(request.block in TOOL_BLOCKS)) throw new ConfigurationRefusal('unknown-path', call.tool, `${request.block} is not a settings block this tool saves`)
-      if (toolNeedsApproval(TOOL_BLOCKS[request.block as ToolBlock], request.value) && approval === undefined) throw new ConfigurationRefusal('approval-required', call.tool,
+      // The settings tool names its blocks by the tool's own names; the prompts tool saves one path and names no block.
+      if (call.tool === 'orchestrator_settings_save' && !(request.block in TOOL_BLOCKS)) throw new ConfigurationRefusal('unknown-path', call.tool,
+        `${request.block} is not a settings block this tool saves`)
+      if (toolNeedsApproval(TOOL_BLOCKS[request.block as ToolBlock] ?? '', request.value) && approval === undefined) throw new ConfigurationRefusal('approval-required', call.tool,
         `${request.block} is capability-expanding or security-weakening: cite the approval reason in approval, the record the operator approved; ` +
         `the tool replies with it in the request's thread`)
       const sender = `${trigger.actor.source}:${trigger.actor.id}`

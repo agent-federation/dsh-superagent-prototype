@@ -464,19 +464,20 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     expect(hostCalls.slice(beforeHost)).toEqual([])
   })
 
-  it('E1/E2: blocks the direct management path but leaves the in-process mutation tools (still #28) callable', async () => {
+  it('E1/E2: blocks the direct management path but leaves the in-process mutation tools (#28: guarded, not directly callable) callable', async () => {
     // E1: no tool in the Main Session can read the token or reach the HTTP API directly.
     for (const name of catalogOf()) expect(name, name).toMatch(/^(orchestrator_|skill$)/)
     expect(root.tools.get('web_fetch', main)).toBeUndefined()
     expect(root.tools.get('web_search', main)).toBeUndefined()
-    // E2: the allowed in-process mutation tool still runs through the real orchestrator definition.
+    // E2: the in-process mutation tools still run through the real orchestrator definitions, and now pass the configuration
+    // guard (#28, C-3b.1): a call without the Trigger of a person's explicit request never reaches the settings they save.
     expect(catalogOf()).toContain('orchestrator_settings_save')
     expect(catalogOf()).toContain('orchestrator_prompts_save')
     expect(catalogOf()).toContain('orchestrator_policy_sync')
-    const result = await exec(main, 'orchestrator_settings_save', { block: 'policy', value: {}, revision: 0 })
-    expect(result.isError).toBe(false)
-    expect(settingsSave).toHaveBeenCalledWith('policy', {}, 0, 'tool')
-    expect(result.value).toEqual({ saved: true })
+    const result = await exec(main, 'orchestrator_settings_save', { block: 'policy', value: {}, revision: 0, trigger_id: 'trigger-none' })
+    expect(result.isError).toBe(true)
+    expect(String(result.value)).toMatch(/trigger-none is not a Trigger of this instance/)
+    expect(settingsSave).not.toHaveBeenCalled()
     // B never made the state DB unreachable for the host process itself.
     expect(existsSync(stateDbPath)).toBe(true)
   })
