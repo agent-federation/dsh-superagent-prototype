@@ -1,0 +1,246 @@
+import { describe, expect, it } from 'vitest'
+import {
+  parseReviewJob, parseReviewResult, reviewEngineFingerprint, reviewJobCanonical, reviewJobId, reviewJobKey, reviewJobKeyText,
+  reviewJobText, reviewResultText, REVIEW_LIMITS, ReviewContractError, ReviewJobContract, ReviewResultContract, supersedes,
+  type ReviewJob, type ReviewResult,
+} from '../src/review/contracts.ts'
+
+const BASE = '9f5d2c8b1a0e4f6d8c2b0a9e7f513d4c6b8a2e10'
+const HEAD = '1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d'
+const NEXT = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012a3b4c5'
+const REPOSITORY = 'agent-federation/dsh-superagent-prototype'
+
+const job = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+  repository: REPOSITORY,
+  prNumber: 110,
+  baseRef: BASE,
+  headSha: HEAD,
+  diff: 'diff --git a/src/app/x.ts b/src/app/x.ts',
+  issue: 'Slice 1 of #109',
+  graph: { mode: 'artifact', path: 'graph/review.db' },
+  engine: { name: 'guardian', finderModel: 'deepseek-v4.1', skepticModel: 'deepseek-v4.1', reasoningEffort: 'high' },
+  budget: { timeoutMs: 900_000, maxTokens: 200_000 },
+  ...overrides,
+})
+
+const errorsOf = (value: unknown): { path: string; message: string }[] => {
+  const result = ReviewJobContract.validate(value)
+  return result.ok ? [] : result.errors
+}
+const pathsOf = (value: unknown): string[] => errorsOf(value).map(error => error.path)
+
+describe('ReviewJob contract', () => {
+  it('accepts a complete job and derives the job id from the key', () => {
+    const parsed = parseReviewJob(job())
+    expect(parsed.repository).toBe(REPOSITORY)
+    expect(parsed.headSha).toBe(HEAD)
+    expect(parsed.engine.name).toBe('guardian')
+    expect(parsed.jobId).toBe(reviewJobId(reviewJobKey(parsed)))
+    expect(parsed.jobId).toMatch(/^review-agent-federation-dsh-superagent-prototype-110-[0-9a-f]{40}-[0-9a-f]{16}$/)
+  })
+
+  it('keeps a caller-supplied job id', () => {
+    expect(parseReviewJob(job({ jobId: 'review-custom' })).jobId).toBe('review-custom')
+  })
+
+  it('requires headSha', () => {
+    const missing = job()
+    delete missing.headSha
+    expect(pathsOf(missing)).toContain('headSha')
+    expect(parseReviewJob.bind(null, missing)).toThrow(/headSha/)
+  })
+
+  it('refuses a head that is not an exact 40-character lowercase hex SHA', () => {
+    for (const headSha of ['', 'main', HEAD.toUpperCase(), HEAD.slice(0, 39), `${HEAD}0`, ` ${HEAD}`, 'g'.repeat(40)]) {
+      expect(pathsOf(job({ headSha })), headSha).toContain('headSha')
+    }
+    expect(pathsOf(job({ baseRef: 'main' }))).toContain('baseRef')
+    expect(pathsOf(job({ baseRef: HEAD.toUpperCase() }))).toContain('baseRef')
+  })
+
+  it('refuses a repository that is not owner/name', () => {
+    for (const repository of ['', 'widgets', 'acme/', '/widgets', 'acme/widgets/extra', 'acme widgets', '-acme/widgets']) {
+      expect(pathsOf(job({ repository })), repository).toContain('repository')
+    }
+    expect(pathsOf(job({ repository: 'acme/.github' }))).not.toContain('repository')
+  })
+
+  it('refuses a prNumber that is not a positive integer', () => {
+    for (const prNumber of [0, -1, 1.5, '110', Number.NaN]) expect(pathsOf(job({ prNumber })), String(prNumber)).toContain('prNumber')
+  })
+
+  it('refuses unknown fields at every level', () => {
+    expect(pathsOf(job({ budgetMs: 1 }))).toContain('budgetMs')
+    expect(pathsOf(job({ graph: { mode: 'artifact', path: 'g.db', coverage: 0.5 } }))).toContain('graph.coverage')
+    expect(pathsOf(job({ engine: { name: 'guardian', temperature: 0.2 } }))).toContain('engine.temperature')
+    expect(pathsOf(job({ budget: { timeoutMs: 900_000, maxTokens: 200_000, retries: 2 } }))).toContain('budget.retries')
+  })
+
+  it('refuses a graph layout that does not match its mode', () => {
+    expect(pathsOf(job({ graph: { mode: 'artifact' } }))).toContain('graph.path')
+    expect(pathsOf(job({ graph: { mode: 'artifact', path: 'g.db', sourceRoot: 'src' } }))).toContain('graph.sourceRoot')
+    expect(pathsOf(job({ graph: { mode: 'build' } }))).toContain('graph.sourceRoot')
+    expect(pathsOf(job({ graph: { mode: 'build', sourceRoot: 'checkout', path: 'g.db' } }))).toContain('graph.path')
+    expect(pathsOf(job({ graph: { mode: 'remote', path: 'g.db' } }))).toContain('graph.mode')
+    expect(errorsOf(job({ graph: { mode: 'build' } }))[0]?.message).toBe('graph.mode=build requires sourceRoot')
+  })
+
+  it('refuses a graph path that is absolute, escapes its root or uses backslashes', () => {
+    for (const path of ['/var/run/graph.db', '../graph.db', 'graph/../../etc/graph.db', 'graph\\review.db', 'C:/graph.db', '']) {
+      expect(pathsOf(job({ graph: { mode: 'artifact', path } })), path).toContain('graph.path')
+    }
+    for (const sourceRoot of ['/srv/checkout', '..', 'checkout/../..', 'checkout\\src']) {
+      expect(pathsOf(job({ graph: { mode: 'build', sourceRoot } })), sourceRoot).toContain('graph.sourceRoot')
+    }
+    expect(pathsOf(job({ graph: { mode: 'build', sourceRoot: 'checkout/src' } }))).toEqual([])
+  })
+
+  it('refuses a budget outside its explicit bounds', () => {
+    const outOfRange = [
+      { timeoutMs: 0, maxTokens: 1_000 }, { timeoutMs: REVIEW_LIMITS.timeoutMs.max + 1, maxTokens: 1_000 },
+      { timeoutMs: 1.5, maxTokens: 1_000 }, { timeoutMs: 60_000, maxTokens: 0 }, { timeoutMs: 60_000, maxTokens: REVIEW_LIMITS.maxTokens.max + 1 },
+      { timeoutMs: 60_000, maxTokens: 'lots' }, { timeoutMs: Number.POSITIVE_INFINITY, maxTokens: 1_000 },
+    ]
+    for (const budget of outOfRange) expect(pathsOf(job({ budget })), JSON.stringify(budget)).toContain(budget.maxTokens === 1_000 ? 'budget.timeoutMs' : 'budget.maxTokens')
+    expect(pathsOf(job({ budget: { maxTokens: 2_000 } }))).toContain('budget.timeoutMs')
+    expect(errorsOf(job({ budget: { timeoutMs: -1, maxTokens: -1 } })).length).toBe(2)
+  })
+
+  it('refuses an engine outside the contract', () => {
+    expect(pathsOf(job({ engine: { name: 'claude-review' } }))).toContain('engine.name')
+    expect(pathsOf(job({ engine: { name: 'guardian', reasoningEffort: 'extreme' } }))).toContain('engine.reasoningEffort')
+    expect(pathsOf(job({ engine: { name: 'guardian', finderModel: 'not a model' } }))).toContain('engine.finderModel')
+  })
+
+  it('reports every broken field at once with a clear sentence', () => {
+    const error = (() => { try { parseReviewJob(job({ repository: 'widgets', headSha: 'main' })) } catch (caught) { return caught } })()
+    expect(error).toBeInstanceOf(ReviewContractError)
+    const refused = error as ReviewContractError
+    expect(refused.errors.map(field => field.path).sort()).toEqual(['headSha', 'repository'])
+    expect(refused.message).toMatch(/^Invalid ReviewJob: repository: /)
+    expect(refused.message).toContain('headSha: headSha must be a 40-character lowercase hex SHA')
+  })
+})
+
+describe('ReviewJob idempotency', () => {
+  const parsed = parseReviewJob(job())
+
+  it('derives a deterministic key', () => {
+    const key = reviewJobKey(parsed)
+    expect(reviewJobKey(parseReviewJob(job()))).toEqual(key)
+    expect(reviewJobKeyText(key)).toBe(`${REPOSITORY.toLowerCase()}#110@${HEAD}:${key.engineFingerprint}`)
+    expect(reviewJobId(key)).toBe(reviewJobId(reviewJobKey(parsed)))
+  })
+
+  it('includes the engine fingerprint', () => {
+    const skepticOff = parseReviewJob(job({ engine: { name: 'guardian', finderModel: 'deepseek-v4.1' } }))
+    expect(reviewJobKey(skepticOff).engineFingerprint).not.toBe(reviewJobKey(parsed).engineFingerprint)
+    const otherEngine = parseReviewJob(job({ engine: { name: 'guardian', finderModel: 'deepseek-v4.1', skepticModel: 'other-model', reasoningEffort: 'high' } }))
+    expect(reviewJobKey(otherEngine).engineFingerprint).not.toBe(reviewJobKey(parsed).engineFingerprint)
+    expect(reviewEngineFingerprint(parsed.engine)).toMatch(/^[0-9a-f]{16}$/)
+    // A different engine configuration is a different job, even at the same head.
+    expect(reviewJobId(reviewJobKey(otherEngine))).not.toBe(reviewJobId(reviewJobKey(parsed)))
+  })
+
+  it('ignores what does not change the review', () => {
+    const elsewhere = parseReviewJob(job({ diff: 'different diff', budget: { timeoutMs: 600_000, maxTokens: 50_000 }, graph: { mode: 'build', sourceRoot: 'checkout' } }))
+    expect(reviewJobKey(elsewhere)).toEqual(reviewJobKey(parsed))
+  })
+
+  it('gives a newer head its own key and lets it supersede the older job', () => {
+    const newer = parseReviewJob(job({ headSha: NEXT }))
+    expect(reviewJobKey(newer).headSha).toBe(NEXT)
+    expect(reviewJobId(reviewJobKey(newer))).not.toBe(reviewJobId(reviewJobKey(parsed)))
+    expect(supersedes(newer, parsed)).toBe(true)
+    expect(supersedes(parsed, parsed)).toBe(false)
+    expect(supersedes(parseReviewJob(job({ prNumber: 111 })), parsed)).toBe(false)
+    expect(supersedes(parseReviewJob(job({ headSha: NEXT, engine: { name: 'guardian', finderModel: 'other' } })), parsed)).toBe(false)
+  })
+
+  it('serializes one job to one canonical text', () => {
+    expect(reviewJobText(parsed)).toBe(reviewJobText(parseReviewJob(job())))
+    // A stale caller id never reaches the canonical text: the id follows the key.
+    expect(reviewJobText(parseReviewJob(job({ jobId: 'review-stale' })))).toBe(reviewJobText(parsed))
+    expect(JSON.parse(reviewJobText(reviewJobCanonical(parsed)))).toMatchObject({ jobId: parsed.jobId, graph: { mode: 'artifact', path: 'graph/review.db' } })
+    const built = parseReviewJob(job({ graph: { mode: 'build', sourceRoot: 'checkout' } }))
+    expect(Object.keys(reviewJobCanonical(built).graph)).toEqual(['mode', 'sourceRoot'])
+  })
+})
+
+const finding = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+  file: 'src/app/x.ts', line: 42, severity: 'major', category: 'logic', title: 'Null dereference on an empty list',
+  evidence: 'const first = list[0].id', problem: 'An empty list makes the first access throw.', fix: 'Guard the empty list.',
+  confidence: 85, anchor: 'const first = list[0].id', verdict: 'confirmed', impact_score: 6, ...overrides,
+})
+
+const result = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+  findings: [finding()], summary: 'One blocking logic problem.', status: 'findings', parse_failed: false, skeptic_status: 'ok',
+  checked_aspects: ['tests', 'diff', 'graph'], not_checked: ['runtime'], model: { finder: 'deepseek-v4.1', skeptic: 'deepseek-v4.1' },
+  usage: { prompt_tokens: 1_200, completion_tokens: 300, total_tokens: 1_500 }, duration_ms: 41_000,
+  review_fingerprint: 'sha256:0123456789abcdef', ...overrides,
+})
+
+describe('ReviewResult contract', () => {
+  it('normalizes a finding from the engine snake_case report', () => {
+    const parsed = parseReviewResult(result())
+    expect(parsed.status).toBe('findings')
+    expect(parsed.parseFailed).toBe(false)
+    expect(parsed.skepticStatus).toBe('ok')
+    expect(parsed.checkedAspects).toEqual(['diff', 'graph', 'tests'])
+    expect(parsed.findings[0]).toMatchObject({ file: 'src/app/x.ts', line: 42, severity: 'major', impactScore: 6, verdict: 'confirmed' })
+    expect(parsed.usage).toEqual({ promptTokens: 1_200, completionTokens: 300, totalTokens: 1_500 })
+    expect(parsed.durationMs).toBe(41_000)
+    expect(parsed.reviewFingerprint).toBe('sha256:0123456789abcdef')
+  })
+
+  it('supports every outcome', () => {
+    for (const status of ['ok', 'findings', 'parse_failed', 'provider_error', 'timeout', 'cancelled', 'graph_missing'] as const) {
+      const parsed = parseReviewResult(result({ status, findings: status === 'findings' ? [finding()] : [] }))
+      expect(parsed.status).toBe(status)
+    }
+    expect(parseReviewResult(result({ status: 'parse_failed', findings: [] })).parseFailed).toBe(true)
+    expect(parseReviewResult(result({ status: 'bogus' })).status).toBe('ok')
+  })
+
+  it('carries execution evidence ready for the codegraph-brain contract', () => {
+    const parsed = parseReviewResult(result({ findings: [finding({ evidence_kind: 'repro', repro_command: 'pnpm exec vitest run tests/review-contracts.spec.ts', evidence_ref: 'artifact://review/42' })] }))
+    expect(parsed.findings[0]).toMatchObject({ evidenceKind: 'repro', reproCommand: 'pnpm exec vitest run tests/review-contracts.spec.ts', evidenceRef: 'artifact://review/42' })
+    const omitted = parseReviewResult(result())
+    expect(omitted.findings[0]?.evidenceKind).toBeNull()
+    expect(omitted.findings[0]?.reproCommand).toBeNull()
+    expect(omitted.findings[0]?.evidenceRef).toBeNull()
+  })
+
+  it('accepts the camelCase form too', () => {
+    const parsed = parseReviewResult({
+      findings: [finding({ impactScore: 4, evidenceKind: 'static' })], status: 'findings', parseFailed: false, skepticStatus: 'partial',
+      checkedAspects: ['diff'], notChecked: [], model: { finder: 'm', skeptic: null }, usage: { promptTokens: 1, completionTokens: 2 }, durationMs: 5,
+      reviewFingerprint: 'fp', reasoningEffort: 'high',
+    })
+    expect(parsed.skepticStatus).toBe('partial')
+    expect(parsed.usage).toEqual({ promptTokens: 1, completionTokens: 2, totalTokens: 3 })
+    expect(parsed.findings[0]).toMatchObject({ impactScore: 4, evidenceKind: 'static' })
+  })
+
+  it('refuses a result that breaks the contract', () => {
+    const refuse = (value: unknown) => { const checked = ReviewResultContract.validate(value); return checked.ok ? [] : checked.errors.map(error => error.path) }
+    expect(refuse(result({ findings: [finding({ confidence: 101 })] }))).toEqual(['findings.0.confidence'])
+    expect(refuse(result({ findings: [finding({ line: 0 })] }))).toEqual(['findings.0.line'])
+    expect(refuse(result({ findings: [{ ...finding(), extra: true }] }))).toEqual(['findings.0.extra'])
+    expect(refuse(result({ status: 'findings', reviewer: 'someone' }))).toEqual(['reviewer'])
+    expect(refuse(result({ skeptic_status: 'maybe' }))).toEqual(['skeptic_status'])
+    expect(() => parseReviewResult(result({ findings: [finding({ severity: 'fatal' })] }))).toThrow(ReviewContractError)
+  })
+
+  it('serializes to canonical JSON: sorted lists, fixed key order, stable across equal results', () => {
+    const parsed = parseReviewResult(result())
+    const reordered = parseReviewResult(result({ checked_aspects: ['graph', 'tests', 'diff'] }))
+    expect(reviewResultText(parsed)).toBe(reviewResultText(reordered))
+    const text = reviewResultText(parsed)
+    expect(Object.keys(JSON.parse(text))).toEqual(['findings', 'summary', 'status', 'parseFailed', 'skepticStatus', 'checkedAspects', 'notChecked',
+      'model', 'usage', 'durationMs', 'reviewFingerprint'])
+    expect(JSON.parse(text).checkedAspects).toEqual(['diff', 'graph', 'tests'])
+    const checked = ReviewResultContract.validate(result())
+    expect(checked.ok && reviewResultText(checked.value)).toBe(reviewResultText(parsed))
+  })
+})

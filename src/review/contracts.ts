@@ -1,0 +1,457 @@
+/**
+ * Orchestrator-owned review job contract: the immutable SHA-pinned job an adapter runs, the structured result it
+ * returns, and the idempotency key that makes a re-run of the same head replace rather than duplicate a job.
+ *
+ * This module is contract only: it validates and canonicalizes values, and never runs a review, calls a model or a
+ * provider, or reaches GitHub. Execution, evidence collection and posting belong to the adapter and the host gate.
+ */
+import { createHash } from 'node:crypto'
+import { z } from 'zod'
+
+/** Validation bounds of the review job contract. */
+export const REVIEW_LIMITS = {
+  /** `budget.timeoutMs`: one minute at least, one hour at most. */
+  timeoutMs: { min: 60_000, max: 3_600_000 },
+  /** `budget.maxTokens`: at least one thousand tokens, ten million at most. */
+  maxTokens: { min: 1_000, max: 10_000_000 },
+  /** `prNumber`: at most GitHub's own upper bound for an issue number. */
+  prNumber: { min: 1, max: Number.MAX_SAFE_INTEGER },
+  /** Characters kept of each textual snapshot, so a job stays bounded and serializable. */
+  text: 100_000,
+  /** Characters kept of a model identifier. */
+  model: 200,
+  /** Characters kept of a path, command or evidence reference. */
+  path: 1_000,
+} as const
+
+/** Layout of a graph artifact: a prebuilt database (`artifact`) or one the runtime builds from a source root (`build`). */
+export const REVIEW_GRAPH_MODES = ['artifact', 'build'] as const
+/** Review engines the job contract admits; the first slice wires only `guardian`. */
+export const REVIEW_ENGINES = ['guardian'] as const
+/** Models of the finder and skeptic passes, or the reasoning effort, that the engine configuration admits. */
+export const REVIEW_REASONING_EFFORTS = ['low', 'medium', 'high'] as const
+
+/** Severities, skeptic verdicts and evidence kinds of a finding. */
+export const SEVERITIES = ['blocker', 'major', 'minor', 'nit'] as const
+export const VERDICTS = ['confirmed', 'refuted', 'unclear'] as const
+export const EVIDENCE_KINDS = ['reasoning', 'static', 'repro', 'test'] as const
+
+/** Distinct outcomes of a review, so an empty review, a broken parse, a provider failure and a cancelled run never collapse. */
+export const REVIEW_OUTCOMES = ['ok', 'findings', 'parse_failed', 'provider_error', 'timeout', 'cancelled', 'graph_missing'] as const
+/** Whether the skeptic pass ran: not requested (`off`), ran on every finding (`ok`), ran on some (`partial`) or failed (`failed`). */
+export const SKEPTIC_STATUSES = ['off', 'ok', 'partial', 'failed'] as const
+/** Engine, graph layout, reasoning effort and outcome unions of the job and result contracts. */
+export type ReviewEngineName = (typeof REVIEW_ENGINES)[number]
+export type GraphMode = (typeof REVIEW_GRAPH_MODES)[number]
+export type ReasoningEffort = (typeof REVIEW_REASONING_EFFORTS)[number]
+export type ReviewStatus = (typeof REVIEW_OUTCOMES)[number]
+export type SkepticStatus = (typeof SKEPTIC_STATUSES)[number]
+
+const LOWER_HEX_40 = /^[0-9a-f]{40}$/
+const OWNER_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/
+// GitHub dotfiles (for example `.github/workflows/ci.yml`) are legitimate repository paths.
+const REPOSITORY_NAME = /^\.?[A-Za-z0-9_.-]+$/
+const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/
+
+/** A field a caller must refuse: the exact property path, the rejected value, and a message that names the rule. */
+export interface ReviewFieldError { path: string; message: string; value?: unknown }
+/** Result of validating a value against the review contract. */
+export type ReviewValidation<T> = { ok: true; value: T } | { ok: false; errors: ReviewFieldError[] }
+/** One contract value: its schema, plus the validator and canonical serializer of the same value. */
+export interface ReviewContract<T, R = T> {
+  /** The schema `validate` runs. */
+  schema: z.ZodType<T>
+  /** Validates an unknown value and returns the normalized result; invalid input yields every field error, never throws. */
+  validate(value: unknown): ReviewValidation<R>
+  /** Canonical JSON of a validated value: fixed key order and normalized fields, equal for equal content. */
+  serialize(value: R): string
+}
+/** Severity of one finding; `blocker` stops the review from passing. */
+export type ReviewSeverity = 'blocker' | 'major' | 'minor' | 'nit'
+/** What the skeptic pass concluded about a finding. */
+export type FindingVerdict = 'confirmed' | 'refuted' | 'unclear'
+/** How a finding's evidence was obtained; execution evidence (`repro`, `test`) arrives with a later slice. */
+export type EvidenceKind = 'reasoning' | 'static' | 'repro' | 'test'
+/** One finding the engine reported, anchored to a file and line of the reviewed head. */
+export interface ReviewFinding {
+  file: string
+  line: number
+  severity: ReviewSeverity
+  category: string
+  evidence: string
+  problem: string
+  fix: string
+  confidence: number
+  /** The verbatim quote from the diff or file the finding anchors to. */
+  anchor?: string | null
+  /** What the skeptic pass concluded about the finding. */
+  verdict?: FindingVerdict | null
+  impactScore?: number | null
+  evidenceKind?: EvidenceKind | null
+  reproCommand?: string | null
+  evidenceRef?: string | null
+}
+/** Provider and model usage of one review, in the finder/skeptic pair shape of the reviewed contract. */
+export interface ReviewResult {
+  findings: ReviewFinding[]
+  summary?: string
+  status: ReviewStatus
+  parseFailed: boolean
+  skepticStatus: SkepticStatus
+  checkedAspects: string[]
+  notChecked: string[]
+  model: { finder?: string | null; skeptic?: string | null }
+  usage?: { promptTokens: number; completionTokens: number; totalTokens: number }
+  durationMs?: number
+  reviewFingerprint?: string
+  engine?: string
+  reasoningEffort?: string | null
+  error?: string
+}
+/** Immutable, SHA-pinned input of one review; no job runs without `headSha`. */
+export interface ReviewJob {
+  jobId?: string
+  repository: string
+  prNumber: number
+  baseRef: string
+  headSha: string
+  diff?: string
+  issue?: string
+  checks?: string
+  graph: { mode: GraphMode; path?: string; sourceRoot?: string }
+  engine: { name: ReviewEngineName; finderModel?: string; skepticModel?: string; reasoningEffort?: ReasoningEffort }
+  budget: { timeoutMs: number; maxTokens: number }
+}
+/** Idempotency key of a review job: the repository and pull request at one head, under one engine configuration. */
+export interface ReviewJobKey { repository: string; prNumber: number; headSha: string; engineFingerprint: string }
+
+const pathText = (rule: string) => z.string().trim().min(1, rule).max(REVIEW_LIMITS.path, rule)
+const graphPath = (name: 'path' | 'sourceRoot') => pathText(`${name} must be a path inside the review runtime`)
+  .refine(value => !value.includes('\\'), { message: `${name} must not contain backslashes; use forward slashes` })
+  .refine(value => !value.startsWith('/') && !/^[A-Za-z]:/.test(value), { message: `${name} must be relative, not absolute` })
+  .refine(value => !value.split('/').includes('..'), { message: `${name} must not escape its root with '..'` })
+
+/** Layout of the symbol graph the engine reads: an artifact path, or a source root the runtime builds the graph from. */
+export const ReviewGraphSchema = z.strictObject({
+  mode: z.enum(REVIEW_GRAPH_MODES).describe('artifact reads a prebuilt graph database; build produces one from sourceRoot'),
+  path: graphPath('path').optional().describe('Graph artifact location, relative to the review runtime'),
+  sourceRoot: graphPath('sourceRoot').optional().describe('Source tree to build the graph from, relative to the review runtime'),
+}).superRefine((graph, ctx) => {
+  if (graph.mode === 'artifact') {
+    if (graph.path === undefined) ctx.addIssue({ code: 'custom', path: ['path'], message: 'graph.mode=artifact requires path' })
+    if (graph.sourceRoot !== undefined) ctx.addIssue({ code: 'custom', path: ['sourceRoot'], message: 'graph.mode=artifact must not take sourceRoot' })
+    return
+  }
+  if (graph.sourceRoot === undefined) ctx.addIssue({ code: 'custom', path: ['sourceRoot'], message: 'graph.mode=build requires sourceRoot' })
+  if (graph.path !== undefined) ctx.addIssue({ code: 'custom', path: ['path'], message: 'graph.mode=build must not take path' })
+})
+
+/** Engine and model selection; the finder and skeptic passes share one reasoning effort. */
+export const ReviewEngineSchema = z.strictObject({
+  name: z.enum(REVIEW_ENGINES).describe('Review engine that runs the job'),
+  finderModel: z.string().trim().min(1, 'finderModel must name a model').max(REVIEW_LIMITS.model).regex(MODEL, 'finderModel must be a model identifier').optional(),
+  skepticModel: z.string().trim().min(1, 'skepticModel must name a model').max(REVIEW_LIMITS.model).regex(MODEL, 'skepticModel must be a model identifier').optional(),
+  reasoningEffort: z.enum(REVIEW_REASONING_EFFORTS).optional().describe('Reasoning effort both passes run with'),
+})
+
+/** Hard ceiling of one review: wall-clock timeout and token budget. */
+export const ReviewBudgetSchema = z.strictObject({
+  timeoutMs: z.number().int('timeoutMs must be an integer').min(REVIEW_LIMITS.timeoutMs.min, `timeoutMs must be at least ${REVIEW_LIMITS.timeoutMs.min}`)
+    .max(REVIEW_LIMITS.timeoutMs.max, `timeoutMs must be at most ${REVIEW_LIMITS.timeoutMs.max}`),
+  maxTokens: z.number().int('maxTokens must be an integer').min(REVIEW_LIMITS.maxTokens.min, `maxTokens must be at least ${REVIEW_LIMITS.maxTokens.min}`)
+    .max(REVIEW_LIMITS.maxTokens.max, `maxTokens must be at most ${REVIEW_LIMITS.maxTokens.max}`),
+})
+
+/** What the caller supplies: `jobId` is derived when omitted, and every other field is required. */
+export const ReviewJobInputSchema = z.strictObject({
+  jobId: z.string().trim().min(1, 'jobId must not be empty').optional(),
+  repository: z.string().trim().regex(/^(?:[^/]+\/){1}[^/]+$/, 'repository must be owner/name')
+    .refine(value => { const [owner, name] = value.split('/') as [string, string]; return OWNER_NAME.test(owner) && REPOSITORY_NAME.test(name) },
+      { message: 'repository must be owner/name with a GitHub-valid owner and name' }),
+  prNumber: z.number().int('prNumber must be an integer').min(1, 'prNumber must be a positive pull request number'),
+  /** The reviewed commit: the base branch tip the diff applies to. */
+  baseRef: z.string().regex(LOWER_HEX_40, 'baseRef must be a 40-character lowercase hex SHA'),
+  /** The reviewed head; required, so a job can never run against a moving reference. */
+  headSha: z.string().regex(LOWER_HEX_40, 'headSha must be a 40-character lowercase hex SHA'),
+  diff: z.string().max(REVIEW_LIMITS.text).optional().describe('Snapshot of the pull request diff'),
+  issue: z.string().max(REVIEW_LIMITS.text).optional().describe('Linked issue or body, as untrusted review data'),
+  checks: z.string().max(REVIEW_LIMITS.text).optional().describe('CI summary, as untrusted review data'),
+  graph: ReviewGraphSchema,
+  engine: ReviewEngineSchema,
+  budget: ReviewBudgetSchema,
+})
+
+/** A validated, complete review job. */
+export const ReviewJobSchema = ReviewJobInputSchema.extend({
+  jobId: z.string().trim().min(1, 'jobId must not be empty').describe('Stable id derived from the job key'),
+})
+
+/** One finding; `title` is accepted too, because engines report both `title` and `problem`. */
+const FindingInputSchema = z.strictObject({
+  file: pathText('file must be a repository-relative path'),
+  line: z.number().int('line must be an integer').min(1, 'line must be a one-based source line'),
+  severity: z.enum(SEVERITIES),
+  category: z.string().trim().min(1, 'category must not be empty').max(100),
+  title: z.string().trim().min(1, 'title must not be empty').max(500),
+  evidence: z.string().trim().min(1, 'evidence must not be empty').max(REVIEW_LIMITS.text),
+  problem: z.string().trim().min(1, 'problem must not be empty').max(REVIEW_LIMITS.text),
+  fix: z.string().trim().min(1, 'fix must not be empty').max(REVIEW_LIMITS.text),
+  confidence: z.number().int('confidence must be an integer 0-100').min(0).max(100),
+  anchor: z.string().max(REVIEW_LIMITS.text).nullish(),
+  verdict: z.enum(VERDICTS).nullish(),
+  impact_score: z.number().int('impact_score must be an integer 0-10').min(0).max(10).nullish(),
+  impactScore: z.number().int('impactScore must be an integer 0-10').min(0).max(10).nullish(),
+  evidence_kind: z.enum(EVIDENCE_KINDS).nullish(),
+  evidenceKind: z.enum(EVIDENCE_KINDS).nullish(),
+  repro_command: z.string().max(REVIEW_LIMITS.path).nullish(),
+  reproCommand: z.string().max(REVIEW_LIMITS.path).nullish(),
+  evidence_ref: z.string().max(REVIEW_LIMITS.path).nullish(),
+  evidenceRef: z.string().max(REVIEW_LIMITS.path).nullish(),
+})
+
+/** Provider and model usage, accepted as camelCase or in the snake_case shape of an engine's report. */
+const UsageInputSchema = z.strictObject({
+  prompt_tokens: z.number().int().min(0).optional(),
+  completion_tokens: z.number().int().min(0).optional(),
+  total_tokens: z.number().int().min(0).optional(),
+  promptTokens: z.number().int().min(0).optional(),
+  completionTokens: z.number().int().min(0).optional(),
+  totalTokens: z.number().int().min(0).optional(),
+}).superRefine((usage, ctx) => {
+  const prompt = usage.promptTokens ?? usage.prompt_tokens
+  const completion = usage.completionTokens ?? usage.completion_tokens
+  if (prompt === undefined) ctx.addIssue({ code: 'custom', path: ['promptTokens'], message: 'usage needs prompt tokens' })
+  if (completion === undefined) ctx.addIssue({ code: 'custom', path: ['completionTokens'], message: 'usage needs completion tokens' })
+})
+
+/** Result fields a caller supplies; legacy snake_case names are accepted for the fields the engine emits that way. */
+const ReviewResultInputSchema = z.strictObject({
+  findings: z.array(FindingInputSchema),
+  summary: z.string().max(20_000).optional(),
+  status: z.enum(REVIEW_OUTCOMES),
+  parse_failed: z.boolean().optional(),
+  parseFailed: z.boolean().optional(),
+  skeptic_status: z.enum(SKEPTIC_STATUSES).optional(),
+  skepticStatus: z.enum(SKEPTIC_STATUSES).optional(),
+  checked_aspects: z.array(z.string().trim().min(1)).optional(),
+  checkedAspects: z.array(z.string().trim().min(1)).optional(),
+  not_checked: z.array(z.string().trim().min(1)).optional(),
+  notChecked: z.array(z.string().trim().min(1)).optional(),
+  model: z.strictObject({
+    finder: z.string().trim().min(1).max(REVIEW_LIMITS.model).nullish(),
+    skeptic: z.string().trim().min(1).max(REVIEW_LIMITS.model).nullish(),
+  }),
+  usage: UsageInputSchema.optional(),
+  duration_ms: z.number().int().min(0).optional(),
+  durationMs: z.number().int().min(0).optional(),
+  review_fingerprint: z.string().trim().min(1).max(500).optional(),
+  reviewFingerprint: z.string().trim().min(1).max(500).optional(),
+  engine: z.string().trim().min(1).max(REVIEW_LIMITS.model).optional(),
+  reasoningEffort: z.enum(REVIEW_REASONING_EFFORTS).nullish(),
+  error: z.string().max(REVIEW_LIMITS.text).optional(),
+}).superRefine((result, ctx) => {
+  if (result.parseFailed !== undefined && result.parse_failed !== undefined && result.parseFailed !== result.parse_failed) {
+    ctx.addIssue({ code: 'custom', path: ['parseFailed'], message: 'parseFailed and parse_failed disagree' })
+  }
+  if (result.skepticStatus !== undefined && result.skeptic_status !== undefined && result.skepticStatus !== result.skeptic_status) {
+    ctx.addIssue({ code: 'custom', path: ['skepticStatus'], message: 'skepticStatus and skeptic_status disagree' })
+  }
+})
+
+/** The finding shape a validated result carries; snake_case input is normalized into it. */
+const FindingSchema = z.strictObject({
+  file: z.string(), line: z.number(), severity: z.enum(SEVERITIES), category: z.string(),
+  evidence: z.string(), problem: z.string(), fix: z.string(), confidence: z.number(),
+  anchor: z.string().nullish(), verdict: z.enum(VERDICTS).nullish(),
+  impactScore: z.number().nullish(), evidenceKind: z.enum(EVIDENCE_KINDS).nullish(),
+  reproCommand: z.string().nullish(), evidenceRef: z.string().nullish(),
+})
+
+/** The normalized result contract. */
+export const ReviewResultSchema = z.strictObject({
+  findings: z.array(FindingSchema),
+  summary: z.string().optional(),
+  status: z.enum(REVIEW_OUTCOMES),
+  parseFailed: z.boolean(),
+  skepticStatus: z.enum(SKEPTIC_STATUSES),
+  checkedAspects: z.array(z.string()),
+  notChecked: z.array(z.string()),
+  model: z.strictObject({ finder: z.string().nullish(), skeptic: z.string().nullish() }),
+  usage: z.strictObject({ promptTokens: z.number(), completionTokens: z.number(), totalTokens: z.number() }).optional(),
+  durationMs: z.number().optional(),
+  reviewFingerprint: z.string().optional(),
+  engine: z.string().optional(),
+  reasoningEffort: z.enum(REVIEW_REASONING_EFFORTS).nullish(),
+  error: z.string().optional(),
+})
+
+const oneOf = (values: readonly string[], fallback: string): string => values.includes(fallback) ? fallback : values[0]!
+const byKey = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+/** Stable order of free-text lists, so equal findings serialize equally regardless of the engine's emission order. */
+const sorted = (values: Iterable<string> | undefined): string[] => [...new Set(values ?? [])].sort(byKey)
+
+function issuesOf(error: z.ZodError): ReviewFieldError[] {
+  return error.issues.map(issue => ({ path: issue.path.map(String).join('.') || '(root)', message: issue.message }))
+}
+
+/** Turns a schema into the validator and canonical serializer of one contract value. */
+function contract<T>(schema: z.ZodType<T>, serialize: (value: T) => string): ReviewContract<T> {
+  return {
+    schema,
+    validate(value: unknown) {
+      const parsed = schema.safeParse(value)
+      return parsed.success ? { ok: true, value: parsed.data } : { ok: false, errors: issuesOf(parsed.error) }
+    },
+    serialize,
+  }
+}
+
+/**
+ * Validates a review job, derives its `jobId` when the caller omitted one, and returns the complete job.
+ * `format` renders the first refusal as a sentence, for callers that surface a single message.
+ * @throws a {@link ReviewContractError} listing every field the job breaks.
+ */
+export function parseReviewJob(value: unknown): ReviewJob {
+  const parsed = ReviewJobInputSchema.safeParse(value)
+  if (!parsed.success) throw new ReviewContractError('Invalid ReviewJob', issuesOf(parsed.error))
+  return { ...parsed.data, jobId: parsed.data.jobId ?? reviewJobId(reviewJobKey(parsed.data)) }
+}
+
+/** A refused contract value: which fields broke which rule, and one sentence combining them. */
+export class ReviewContractError extends Error {
+  readonly errors: readonly ReviewFieldError[]
+  constructor(subject: string, errors: readonly ReviewFieldError[]) {
+    super(`${subject}: ${errors.map(error => `${error.path}: ${error.message}`).join('; ')}`)
+    this.name = 'ReviewContractError'
+    this.errors = errors
+  }
+}
+
+/** Canonical form of one job: fixed key order, normalized fields and a derived `jobId` when the caller omitted it. */
+export function reviewJobCanonical(job: ReviewJob): ReviewJob {
+  const graph = job.graph.mode === 'artifact' ? { mode: job.graph.mode, ...job.graph.path === undefined ? {} : { path: job.graph.path } }
+    : { mode: job.graph.mode, ...job.graph.sourceRoot === undefined ? {} : { sourceRoot: job.graph.sourceRoot } }
+  const engine = { name: job.engine.name, ...job.engine.finderModel === undefined ? {} : { finderModel: job.engine.finderModel },
+    ...job.engine.skepticModel === undefined ? {} : { skepticModel: job.engine.skepticModel },
+    ...job.engine.reasoningEffort === undefined ? {} : { reasoningEffort: job.engine.reasoningEffort } }
+  return {
+    // A derived id always matches the key, even when the caller passed an older id for the same job.
+    jobId: reviewJobId(reviewJobKey(job)),
+    repository: job.repository,
+    prNumber: job.prNumber,
+    baseRef: job.baseRef,
+    headSha: job.headSha,
+    ...job.diff === undefined ? {} : { diff: job.diff },
+    ...job.issue === undefined ? {} : { issue: job.issue },
+    ...job.checks === undefined ? {} : { checks: job.checks },
+    graph,
+    engine,
+    budget: { timeoutMs: job.budget.timeoutMs, maxTokens: job.budget.maxTokens },
+  } as ReviewJob
+}
+
+/** Serializes a job as canonical JSON. */
+export const reviewJobText = (job: ReviewJob): string => JSON.stringify(reviewJobCanonical(job))
+/** Serializes a result as canonical JSON: fixed key order, sorted aspect and path lists, ordered findings. */
+export function reviewResultText(result: ReviewResult): string {
+  const ordered = { findings: result.findings, summary: result.summary, status: result.status, parseFailed: result.parseFailed,
+    skepticStatus: result.skepticStatus, checkedAspects: sorted(result.checkedAspects), notChecked: sorted(result.notChecked),
+    model: { finder: result.model.finder ?? null, skeptic: result.model.skeptic ?? null }, usage: result.usage,
+    durationMs: result.durationMs, reviewFingerprint: result.reviewFingerprint, engine: result.engine, reasoningEffort: result.reasoningEffort,
+    error: result.error }
+  return JSON.stringify(ordered)
+}
+
+/** Review job contract; `validate` also derives a missing `jobId`, so callers get the complete job. */
+export const ReviewJobContract: ReviewContract<z.infer<typeof ReviewJobInputSchema>, ReviewJob> = {
+  schema: ReviewJobInputSchema,
+  validate(value) {
+    const parsed = ReviewJobInputSchema.safeParse(value)
+    return parsed.success ? { ok: true, value: { ...parsed.data, jobId: parsed.data.jobId ?? reviewJobId(reviewJobKey(parsed.data)) } }
+      : { ok: false, errors: issuesOf(parsed.error) }
+  },
+  serialize: reviewJobText,
+}
+/** Review result contract. */
+export const ReviewResultContract = contract(ReviewResultSchema, reviewResultText)
+
+const optional = <T>(value: T | null | undefined): T | null => value ?? null
+const normalizedFinding = (finding: z.infer<typeof FindingInputSchema>): ReviewFinding => ({
+  file: finding.file, line: finding.line, severity: finding.severity, category: finding.category,
+  evidence: finding.evidence, problem: finding.problem, fix: finding.fix, confidence: finding.confidence,
+  anchor: optional(finding.anchor), verdict: optional(finding.verdict),
+  impactScore: optional(finding.impactScore ?? finding.impact_score), evidenceKind: optional(finding.evidenceKind ?? finding.evidence_kind),
+  reproCommand: optional(finding.reproCommand ?? finding.repro_command), evidenceRef: optional(finding.evidenceRef ?? finding.evidence_ref),
+})
+
+/** Validates a review result from raw JSON (snake_case or camelCase), returns the normalized result. */
+export function parseReviewResult(value: unknown): ReviewResult {
+  const parsed = ReviewResultInputSchema.safeParse(value)
+  if (!parsed.success) throw new ReviewContractError('Invalid ReviewResult', issuesOf(parsed.error))
+  const input = parsed.data
+  const usage = input.usage
+  const prompt = usage ? (usage.promptTokens ?? usage.prompt_tokens)! : undefined
+  const completion = usage ? (usage.completionTokens ?? usage.completion_tokens)! : undefined
+  const result: ReviewResult = {
+    findings: input.findings.map(normalizedFinding),
+    parseFailed: input.parseFailed ?? input.parse_failed ?? input.status === 'parse_failed',
+    status: oneOf(REVIEW_OUTCOMES, input.status) as ReviewResult['status'],
+    skepticStatus: oneOf(SKEPTIC_STATUSES, input.skepticStatus ?? input.skeptic_status ?? 'off') as ReviewResult['skepticStatus'],
+    checkedAspects: sorted(input.checkedAspects ?? input.checked_aspects),
+    notChecked: sorted(input.notChecked ?? input.not_checked),
+    model: { finder: optional(input.model.finder), skeptic: optional(input.model.skeptic) },
+  }
+  if (input.summary !== undefined) result.summary = input.summary
+  if (prompt !== undefined && completion !== undefined) {
+    result.usage = { promptTokens: prompt, completionTokens: completion, totalTokens: usage?.totalTokens ?? usage?.total_tokens ?? prompt + completion }
+  }
+  const duration = input.durationMs ?? input.duration_ms
+  if (duration !== undefined) result.durationMs = duration
+  const fingerprint = input.reviewFingerprint ?? input.review_fingerprint
+  if (fingerprint !== undefined) result.reviewFingerprint = fingerprint
+  if (input.engine !== undefined) result.engine = input.engine
+  if (input.reasoningEffort !== undefined) result.reasoningEffort = input.reasoningEffort
+  if (input.error !== undefined) result.error = input.error
+  return result
+}
+
+/**
+ * The engine fingerprint of the idempotency key: which engine, models and reasoning effort run the review, ignoring
+ * fields that do not change what the review produces.
+ */
+export function reviewEngineFingerprint(engine: ReviewJob['engine']): string {
+  const normalized = JSON.stringify({ name: engine.name, finderModel: engine.finderModel ?? null, skepticModel: engine.skepticModel ?? null,
+    reasoningEffort: engine.reasoningEffort ?? null })
+  return createHash('sha256').update(normalized).digest('hex').slice(0, 16)
+}
+
+/**
+ * Idempotency key of the job: repository, pull request, the exact reviewed head and the engine fingerprint. The
+ * repository and engine name compare case-insensitively; SHA-1 hex compares exactly. The key deliberately omits
+ * `baseRef`, `diff`, `graph` and `budget`: re-running the same head under the same engine is one job.
+ */
+export function reviewJobKey(job: Pick<ReviewJob, 'repository' | 'prNumber' | 'headSha' | 'engine'>): ReviewJobKey {
+  return { repository: job.repository.toLowerCase(), prNumber: job.prNumber, headSha: job.headSha,
+    engineFingerprint: reviewEngineFingerprint(job.engine) }
+}
+
+/** Canonical text of a review job key, the value a store indexes jobs by. */
+export const reviewJobKeyText = (key: ReviewJobKey): string =>
+  `${key.repository}#${key.prNumber}@${key.headSha}:${key.engineFingerprint}`
+
+/** Stable job id derived from the key: `review-<owner>-<name>-<pr>-<headSha>-<engineFingerprint>`. */
+export const reviewJobId = (key: ReviewJobKey): string =>
+  `review-${key.repository.replaceAll('/', '-')}-${key.prNumber}-${key.headSha}-${key.engineFingerprint}`
+
+/**
+ * Whether a candidate job may replace the current job of the idempotency line (repository, pull request, engine).
+ * A different line, or the same head, never supersedes: a re-run of the same head is the same job, so it is joined
+ * rather than replaced. Which head is newer is the orchestrator's to know — a job id carries no ordering — so the
+ * caller passes the head it knows is newer, and the older job is then cancelled and cannot post.
+ */
+export function supersedes(candidate: ReviewJob, current: ReviewJob): boolean {
+  const left = reviewJobKey(candidate)
+  const right = reviewJobKey(current)
+  return left.repository.toLowerCase() === right.repository.toLowerCase() && left.prNumber === right.prNumber &&
+    left.engineFingerprint === right.engineFingerprint && left.headSha !== right.headSha
+}
