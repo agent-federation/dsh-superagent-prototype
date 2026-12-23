@@ -675,7 +675,7 @@ const guardianFinding = (finding: GuardianFinding): ReviewFinding => ({
   ...finding.anchor == null ? {} : { anchor: finding.anchor },
   ...finding.verdict == null ? {} : { verdict: GUARDIAN_VERDICT_MAP[finding.verdict] },
   ...finding.impactScore ?? finding.impact_score == null ? {} : { impactScore: finding.impactScore ?? finding.impact_score },
-  ...{ evidenceKind: kindOf(finding.evidence_kind) },
+  ...kindOf(finding.evidence_kind) === undefined ? {} : { evidenceKind: kindOf(finding.evidence_kind)! },
   ...finding.repro_command == null ? {} : { reproCommand: finding.repro_command },
   ...finding.evidence_ref == null ? {} : { evidenceRef: finding.evidence_ref },
 })
