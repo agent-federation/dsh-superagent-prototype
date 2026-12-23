@@ -622,7 +622,7 @@ The envelope, the grant record and the refusal codes render as follows:
 | Claimed versus derived principal | `principal_mismatch`, `principal_unknown` |
 | Current Ticket and Assignment generations | `binding_stale` |
 | Grant identity, revocation, expiry, principal | `grant_unknown`, `grant_revoked`, `grant_expired` |
-| Role, operation and derived scope | `grant_scope` |
+| Role, operation and derived scope (a declared value that contradicts the payload is refused) | `grant_scope` |
 | Per-request nonce | `replay_detected` |
 | Dispatch and audit | none: the operation runs |
 
