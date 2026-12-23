@@ -99,8 +99,9 @@ export function useMutation<V>(action: () => Promise<V>, { reload }: { reload?: 
  * one and a gated control is honest where an enabled one would fail.
  */
 export function readOnlyPrincipal(principal: { kind?: string; scopes?: readonly string[] } | undefined): boolean {
-  if (!principal || principal.kind !== 'operator') return true
-  return !(principal.scopes ?? []).some(scope => scope.endsWith(':write'))
+  if (principal?.kind !== 'operator') return true
+  const scopes = principal.scopes ?? []
+  return !scopes.some(scope => scope.endsWith(':write'))
 }
 /**
  * Whether a failed management call was refused because the panel's credential may read but not mutate. The management API
