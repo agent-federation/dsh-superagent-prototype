@@ -115,6 +115,12 @@ export interface PanelServer {
   capabilityRequests: number
   /** Authorization header seen on each management API request, in request order. */
   apiAuthorizations: (string | null)[]
+  /**
+   * How the fake answers a management write. The panel only ever holds the read-only service credential, so by default every
+   * write is refused with the gate answer. A test that exercises what a mutation does after an authorized operator action
+   * switches this to `'accepted'`, the state the host-side operator path will produce.
+   */
+  mutations: 'refused' | 'accepted'
   form?: ConfigForm<Record<string, unknown>> | undefined
   opened: string[]
   dropped: DroppedReply[]
@@ -261,6 +267,7 @@ function initial(): PanelServer {
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
     health: {}, down: false, pending: 0, capabilityToken: CAPABILITY_TOKEN, capabilityRequests: 0, apiAuthorizations: [],
+    mutations: 'refused',
     panelUrl: 'http://127.0.0.1:3082',
     opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
@@ -464,6 +471,10 @@ export function usePanelServer(cleanup: () => void) {
       server.apiAuthorizations.push(authorization)
       // The bootstrap hands the panel the token file's secret; the panel presents it as the service credential.
       if (authorization !== `Bearer management-token-${server.capabilityToken}`) return new Reply({ error: 'Unauthorized' }, 401)
+      // The panel holds only the service credential, which may read and never write: a write is answered as the API does.
+      if (server.mutations === 'refused' && method !== 'GET') {
+        return new Reply({ error: 'Operator credential required', code: 'operatorRequired' }, 403)
+      }
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined
       server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...body === undefined ? {} : { body } })
       const route = match(method, path.split('/'))

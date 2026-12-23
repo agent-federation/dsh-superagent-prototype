@@ -16,6 +16,8 @@ const TEXT = {
   offline: ['无法连接到 dsh-superagent 服务。请确认它正在运行（dsh-superagent status），然后重试。', 'Cannot reach the dsh-superagent service. Check that it is running (dsh-superagent status), then retry.'],
   serverError: ['dsh-superagent 服务内部错误（{status}），请查看运行日志后重试。', 'dsh-superagent service error ({status}). Check the log, then retry.'],
   requestFailed: ['请求失败（{status}）。', 'Request failed ({status}).'],
+  operatorRequired: ['这个面板只持有实例的只读凭据，所以变更操作不可用：管理 API 的写入需要已认证的操作员凭据，而面板的操作员凭据流程尚未提供。读取不受影响。',
+    'This panel holds only the instance\'s read-only credential, so changes are unavailable: management writes need an operator credential, and the panel has no operator sign-in yet. Reads are unaffected.'],
   empty: ['—', '—'],
   yes: ['是', 'Yes'],
   no: ['否', 'No'],

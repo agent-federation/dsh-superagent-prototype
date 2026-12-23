@@ -3,7 +3,7 @@
  */
 import { useEffect, useLayoutEffect, useReducer, useRef, type FormEvent } from 'react'
 import { ApiError } from './api.ts'
-import { usePanel } from './provider.tsx'
+import { needsOperator, usePanel } from './provider.tsx'
 import { errorText, type T } from './text.ts'
 import { Button } from './controls.tsx'
 
@@ -134,7 +134,7 @@ export interface DraftOptions<V> {
 }
 /** Manage a settings draft, persisting unsaved edits in `sessionStorage` and rebasing them when newer server revisions arrive. */
 export function useDraft<V, M = undefined>({ key, saved, revision, save, reload }: DraftOptions<V>) {
-  const { restart } = usePanel()
+  const { t, restart, needOperator, operatorRequired } = usePanel()
   const [state, dispatch] = useReducer(draftReducer<V, M>, undefined, () => {
     const stored = read<V, M>(key)
     const initial: DraftState<V, M> = stored ? { phase: 'editing', draft: stored, notice: { kind: 'restored' } } : { phase: 'clean' }
@@ -154,8 +154,12 @@ export function useDraft<V, M = undefined>({ key, saved, revision, save, reload 
     dispatch({ type: 'submit' })
     let result: { revision: number; restarting?: boolean }
     try {
+      // Interlock: a panel that may only read never sends a mutation, whatever control offered it.
+      if (operatorRequired()) return
       result = await save(draft.value, draft.revision, draft.base)
     } catch (failure) {
+      // A save refused for want of an operator credential is not a failed save: the panel is gated and says why.
+      if (needsOperator(failure)) { needOperator(); dispatch({ type: 'refused', notice: { kind: 'failed', error: t('operatorRequired') } }); return }
       const fields = failure instanceof ApiError ? failure.issues.map(issue => issue.path) : []
       if (failure instanceof ApiError && failure.status === 409) {
         await reload().then(() => dispatch({ type: 'refused', notice: { kind: 'rebasing' } }), failed)
@@ -177,7 +181,8 @@ export function SaveBar({ state, dirty, busy, words, status, onDiscard, onSave }
   state: DraftState<unknown, unknown>; dirty: boolean; busy: boolean; words?: DraftWords; status?: string | undefined
   onDiscard: () => void; onSave?: () => void
 }) {
-  const { t } = usePanel()
+  const { t, operatorRequired } = usePanel()
+  const gated = operatorRequired()
   const line = saveBarText(t, state, words)
   const shown = dirty || busy || !!line.error
   const bar = useRef<HTMLDivElement>(null)
@@ -196,7 +201,9 @@ export function SaveBar({ state, dirty, busy, words, status, onDiscard, onSave }
     {line.error ? <p className="dt-error dt-clamp" role="alert">{line.error}</p>
       : <p className="dt-hint" aria-live="polite">{status ?? line.status}</p>}
     <Button variant="ghost" size="sm" disabled={!dirty || busy} onClick={onDiscard}>{t('discard')}</Button>
-    <Button variant="primary" size="sm" disabled={!dirty || busy} {...onSave ? { onClick: onSave } : { type: 'submit' as const }}>
+    {/* Saving is a mutation: it is disabled with the reason while this panel may only read. */}
+    <Button variant="primary" size="sm" disabled={!dirty || busy || gated} title={gated ? t('operatorRequired') : undefined}
+      {...onSave ? { onClick: onSave } : { type: 'submit' as const }}>
       {t('save')}
     </Button>
   </div>

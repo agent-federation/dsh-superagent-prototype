@@ -75,11 +75,15 @@ export function ClampText({ text }: { text: string }) {
 export function ConfirmButton({ label, title, message, onConfirm, variant = 'ghost', icon }: {
   label: string; title: string; message: string; onConfirm: () => Promise<unknown>; variant?: 'ghost' | 'outline'; icon?: IconName
 }) {
-  const { t } = usePanel()
+  const { t, operatorRequired } = usePanel()
   const [open, setOpen] = useState(false)
-  const confirm = useAction(onConfirm)
+  // Every confirmation in the panel guards a mutation.
+  const confirm = useAction(onConfirm, { mutation: true })
+  // A mutation this panel may not make is disabled with the reason, instead of opening a confirmation that cannot succeed.
+  const gated = operatorRequired()
   return <>
-    <Button variant={variant} size="sm" icon={icon && <Icon name={icon} size={14} />} onClick={() => setOpen(true)}>{label}</Button>
+    <Button variant={variant} size="sm" icon={icon && <Icon name={icon} size={14} />} disabled={gated}
+      title={gated ? t('operatorRequired') : title} onClick={() => setOpen(true)}>{label}</Button>
     <Modal open={open} onClose={() => setOpen(false)} title={title} closeLabel={t('close')} description={message}
       footer={<>
         <Button variant="ghost" onClick={() => setOpen(false)}>{t('cancel')}</Button>
@@ -132,16 +136,20 @@ export function PageHead({ title, children }: { title: ReactNode; children?: Rea
 }
 /** Trigger a host setup re-check and restart, prompting for confirmation when running Assignments would be interrupted. */
 export function CheckSetupButton() {
-  const { t, call, notify, restart } = usePanel()
+  const { t, call, notify, restart, operatorRequired } = usePanel()
   const { running } = usePanelData()
   const check = async () => { await call('POST setup/check'); notify(t('setupChecking')); restart() }
-  const action = useAction(check)
+  const action = useAction(check, { mutation: true })
+  const icon = <Icon name="refresh" size={14} />
+  // The check is a mutation: disabled with the reason while this panel may only read. No hook may follow this early return.
+  if (operatorRequired()) {
+    return <Button variant="outline" size="sm" icon={icon} disabled title={t('operatorRequired')}>{t('setupCheck')}</Button>
+  }
   if (running > 0) {
     const message = t('setupCheckInterrupts', { count: running })
     return <ConfirmButton variant="outline" icon="refresh" label={t('setupCheck')} title={t('setupCheck')} message={message}
       onConfirm={check} />
   }
-  const icon = <Icon name="refresh" size={14} />
   return <Button variant="outline" size="sm" icon={icon} disabled={action.busy}
     onClick={() => { void action.run() }}>{t('setupCheck')}</Button>
 }

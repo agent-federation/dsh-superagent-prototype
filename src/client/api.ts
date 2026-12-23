@@ -15,10 +15,16 @@ export interface UserFailure { code: UserErrorCode; values: Record<string, strin
  */
 export class ApiError extends Error {
   constructor(message: string, readonly status: number,
-    readonly details: { issues?: { path: string; message: string }[]; setup?: SetupProblem; user?: UserFailure; unreachable?: boolean } = {}) {
+    readonly details: { issues?: { path: string; message: string }[]; setup?: SetupProblem; user?: UserFailure; unreachable?: boolean
+      code?: string } = {}) {
     super(message)
   }
   get issues() { return this.details.issues ?? [] }
+  /**
+   * The machine-readable code of a refusal the panel acts on rather than only reports, such as `operatorRequired` when the
+   * panel's read-only credential may not perform a mutation (docs/010); undefined for ordinary failures.
+   */
+  get code() { return this.details.code }
   /** True when the host confirmed the record does not exist, rather than being unreachable. */
   get missing() { return this.status === 404 && !this.details.unreachable }
 }
@@ -35,12 +41,14 @@ function failureError(messages: ApiMessages, status: number, text: string, value
     values?: Record<string, string> }
   const issues = Array.isArray(failure.issues) ? failure.issues as { path: string; message: string }[] : []
   const user = isUserError(failure.code) ? { code: failure.code, values: failure.values ?? {} } : undefined
+  // A refusal the panel must act on keeps its code even when it is not a user error message.
+  const refusal = !user && typeof failure.code === 'string' ? failure.code : undefined
   // dsh-superagent always responds with a body; an empty 404 comes from the DSH web server when dsh-superagent routes are unmounted during startup or restart.
   const message = failure.setup ? messages.setup(failure.setup) : user ? messages.user(user)
     : typeof failure.error === 'string' ? failure.error : !text && status === 404 ? messages.notRunning
     : status >= 500 ? messages.serverError(status) : messages.requestFailed(status)
   return new ApiError(message, status, { issues, ...failure.setup ? { setup: failure.setup } : {}, ...user ? { user } : {},
-    ...text ? {} : { unreachable: true } })
+    ...refusal ? { code: refusal } : {}, ...text ? {} : { unreachable: true } })
 }
 /**
  * Fetch the instance's bearer token from the DSH Peer-authenticated bootstrap route; the caller keeps it in memory only.

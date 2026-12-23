@@ -15,9 +15,15 @@ export interface PanelContext {
   openSession: (sessionId: string) => Promise<void>
   notify: (text: string) => void
   restart: () => void
+  /** Record that a mutation was refused for want of an operator credential, so every mutation control reads as unavailable. */
+  needOperator: () => void
+  /** Whether a mutation control is unavailable because this panel holds only the read-only service credential. */
+  operatorRequired: () => boolean
 }
 export interface PanelData {
   state: StateView | undefined
+  /** Whether the panel's credential may only read, so every mutation control is unavailable. */
+  operatorRequired: boolean
   error: Error | undefined
   reload: () => Promise<void>
   setup: SetupView | undefined
@@ -38,21 +44,41 @@ export function usePanelData(): PanelData {
   if (!value) throw new Error('dsh-superagent page rendered outside its panel')
   return value
 }
-/** Wrap an async action with re-entrancy protection, busy state, optional reload, and error toast reporting. */
+/**
+ * Wrap an async action with re-entrancy protection, busy state, optional reload, and error toast reporting.
+ * An action that mutates passes `{ mutation: true }`: once the panel is gated such an action is not sent at all, and a
+ * refusal for want of an operator credential raises the gate for every mutation control instead of reporting a failure.
+ * Reads are never gated.
+ */
 export function useAction<A extends unknown[]>(action: (...args: A) => Promise<unknown>,
-  { reload }: { reload?: () => Promise<unknown> } = {}) {
-  const { notify } = usePanel()
+  { reload, mutation = false }: { reload?: () => Promise<unknown>; mutation?: boolean } = {}) {
+  const { notify, needOperator, operatorRequired } = usePanel()
   const [busy, setBusy] = useState(false)
   const running = useRef(false)
   const run = async (...args: A): Promise<boolean> => {
-    if (running.current) return false
+    // Interlock: once a refusal shows this panel may not mutate, no mutation is sent at all.
+    if (running.current || (mutation && operatorRequired())) return false
     running.current = true
     setBusy(true)
     try { await action(...args); await reload?.(); return true }
-    catch (failure) { notify(errorText(failure)); return false }
+    catch (failure) {
+      // A mutation the panel may not make needs an operator credential: say so plainly and mark the panel gated.
+      if (mutation && needsOperator(failure)) needOperator()
+      else notify(errorText(failure))
+      return false
+    }
     finally { running.current = false; setBusy(false) }
   }
   return { run, busy }
+}
+/**
+ * Whether a failed management call was refused because the panel's credential may read but not mutate. The management API
+ * answers such a mutation with `403 {"error":"Operator credential required","code":"operatorRequired"}`; the panel shows that
+ * mutation as unavailable instead of retrying or pretending it worked.
+ */
+export function needsOperator(failure: unknown): boolean {
+  const code = (failure as { code?: unknown } | undefined)?.code
+  return code === 'operatorRequired'
 }
 
 const messages = (t: T): ApiMessages => ({
@@ -82,6 +108,10 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, nav
   const call = useMemo(() => caller(() => messages(copy.current)), [])
   const [toast, setToast] = useState<{ text: string; id: number }>()
   const notify = useCallback((text: string) => setToast({ text, id: Date.now() }), [])
+  // The panel's credential is the instance's service credential, which may read but never mutate (docs/010). Until a trusted
+  // operator path exists for the panel, its mutation controls are marked unavailable rather than failing on each click.
+  const [operatorRequired, setOperatorRequired] = useState(false)
+  const needOperator = useCallback(() => setOperatorRequired(true), [])
   // Poll at 1s during a restart until the server goes down and answers again, or time out after 30s if the restart completed between polls.
   const [restarting, setRestarting] = useState<{ down: boolean }>()
   const [restarts, setRestarts] = useState(0)
@@ -96,10 +126,11 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, nav
     const timer = setTimeout(() => setRestarting(undefined), 30_000)
     return () => clearTimeout(timer)
   }, [restarting])
-  const context = useMemo(() => ({ t, call, navigate, back, backLabel, openSession, notify, restart }), [t, call, navigate, back, backLabel,
-    openSession, notify, restart])
-  const data = useMemo(() => ({ state, error, reload, setup: state?.setup, running: state?.load.running ?? 0, restarts }), [state, error,
-    reload, restarts])
+  const context = useMemo(() => ({ t, call, navigate, back, backLabel, openSession, notify, restart,
+    needOperator, operatorRequired: () => operatorRequired }), [t, call, navigate, back, backLabel, openSession, notify, restart,
+    operatorRequired, needOperator])
+  const data = useMemo(() => ({ state, error, operatorRequired, reload, setup: state?.setup, running: state?.load.running ?? 0, restarts }),
+    [state, error, operatorRequired, reload, restarts])
   return <Panel.Provider value={context}><PanelState.Provider value={data}>
     <style>{STYLES}</style>
     {children}

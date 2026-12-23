@@ -95,11 +95,17 @@ function isJsonLines(value: unknown): value is JsonLines {
     && typeof (value as { jsonl?: { [Symbol.iterator]?: unknown } }).jsonl?.[Symbol.iterator] === 'function'
 }
 /**
- * One answer for every refused credential: an absent, malformed, unknown, expired, revoked, wrongly scoped, wrongly claimed
- * credential and an operator-only mutation presented by the service principal all get it, so a caller cannot learn which
- * check failed or which principal kinds the instance issues.
+ * One answer for every refused credential: an absent, malformed, unknown, expired, revoked, wrongly scoped or wrongly claimed
+ * credential all get it, so a caller cannot learn which check failed or which principal kinds the instance issues.
  */
 const UNAUTHORIZED = { error: 'Unauthorized' } as const
+/**
+ * The answer to an admitted principal that is not allowed to mutate: an operator credential without the route's mutation
+ * scope, or the read-only service principal on any mutation. It is not a credential failure, so it does not answer `401`;
+ * it tells a caller that holds a valid credential that this operation needs an operator credential it does not have, and the
+ * panel gates its mutation controls on it. It still names no route and grants nothing.
+ */
+const OPERATOR_REQUIRED = { error: 'Operator credential required', code: 'operatorRequired' } as const
 /** The header and value by which a caller presents itself as a named operator; see `classify`. */
 const CLAIMED_PRINCIPAL_HEADER = 'x-orchestrator-principal'
 const CLAIM_OPERATOR = 'operator'
@@ -236,6 +242,14 @@ function admits(principal: Principal, access: Access): boolean {
   return access.operator !== true || principal.kind === 'operator'
 }
 
+/**
+ * Whether a refused route is a mutation the principal is not allowed to make, rather than an unknown route or a read: such
+ * a request gets `OPERATOR_REQUIRED` instead of the generic `401`, because its credential is admitted but lacks authority.
+ */
+function operatorRequired(route: { key: string }, access: Record<string, Access>): boolean {
+  return access[route.key]?.operator === true
+}
+
 function routes(runtime: HttpHost, panelOrigin: () => string): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
@@ -368,7 +382,13 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         if (!route) { json(res, 401, UNAUTHORIZED); return }
         const required = access[route.key]
         // A route without a declaration was refused at registration; refusing it here too keeps this path fail-closed.
-        if (!required || !admits(principal, required)) { json(res, 401, UNAUTHORIZED); return }
+        if (!required) { json(res, 401, UNAUTHORIZED); return }
+        if (!admits(principal, required)) {
+          // The credential is admitted; only the authority for this mutation is missing, which the panel tells apart.
+          if (operatorRequired(route, access)) { json(res, 403, OPERATOR_REQUIRED); return }
+          json(res, 401, UNAUTHORIZED)
+          return
+        }
       } catch {
         json(res, 500, { error: 'Management authentication unavailable' })
         return

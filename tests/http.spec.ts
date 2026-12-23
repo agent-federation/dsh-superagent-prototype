@@ -23,6 +23,11 @@ const SERVICE = `management-token-${TEST_TOKEN}`
 /** The header by which a caller presents itself as a named operator rather than by the credential alone. */
 const OPERATOR = { 'x-orchestrator-principal': 'operator' }
 /**
+ * The answer to an admitted principal that may not mutate: the read-only service principal, or an operator without the
+ * route's mutation scope. It tells a caller holding a valid credential that the operation needs an operator credential.
+ */
+const OPERATOR_REQUIRED = { error: 'Operator credential required', code: 'operatorRequired' }
+/**
  * A function whose every property is another such function, so calling it or reading any path already returns the same stub:
  * a call therefore chain-returns the stub, and a value read from it can be called, indexed or iterated further.
  */
@@ -228,9 +233,11 @@ it('refuses every management request without an admitted principal before dispat
   expect(read.text).not.toContain(TEST_TOKEN)
   // A mutation needs an operator: the service principal's own credential is refused with the same body, and an operator
   // that mutates is admitted.
+  // A mutation needs an operator: the service principal's own credential is admitted but refused for want of authority,
+  // which is not the generic credential failure the requests above receive.
   const service = await send('POST', 'threads/github%3A1/unsubscribe')
-  expect(service.status).toBe(401)
-  expect(service.text).toBe(missing.text)
+  expect(service.status).toBe(403)
+  expect(JSON.parse(service.text)).toEqual(OPERATOR_REQUIRED)
   expect(await send('POST', 'threads/github%3A1/unsubscribe', undefined,
     { authorization: `Bearer ${operator}`, ...OPERATOR })).toMatchObject({ status: 200 })
   expect(calls).toEqual(['read', 'github:1'])
@@ -510,18 +517,18 @@ it('admits both principal kinds on every read route and only an operator on ever
     // The service principal may read with its own credential and must never mutate, claim or not.
     if (entry.operator) {
       const serviceMutation = await send(method, path, body, as(SERVICE))
-      expect(serviceMutation.status, key).toBe(401)
-      expect(refused(serviceMutation.text), key).toEqual({ error: 'Unauthorized' })
+      expect(serviceMutation.status, key).toBe(403)
+      expect(refused(serviceMutation.text), key).toEqual(OPERATOR_REQUIRED)
       const serviceClaim = await send(method, path, body, as(SERVICE))
-      expect(serviceClaim.status, key).toBe(401)
+      expect(serviceClaim.status, key).toBe(403)
     }
     // Negative: an operator without the route's scope fails closed with the same generic body as an absent credential.
     // A scope name contains a colon, which an operator name may not, so the name is derived from the prefix only.
     const narrow = principals.issueOperator({ operatorId: `narrow-${entry.scope.split(':')[0]}`, scopes: [entry.scope === 'inspection:read'
       ? 'diagnostics:read' : 'inspection:read'] })
     const unequipped = await send(method, path, body, as(narrow))
-    expect(unequipped.status, key).toBe(401)
-    expect(refused(unequipped.text), key).toEqual({ error: 'Unauthorized' })
+    expect(unequipped.status, key).toBe(entry.operator ? 403 : 401)
+    expect(refused(unequipped.text), key).toEqual(entry.operator ? OPERATOR_REQUIRED : { error: 'Unauthorized' })
     // Negative: a bare credential without the operator claim is not admitted even though it is a valid operator credential.
     expect((await send(method, path, body, as(operator, 'service'))).status, key).toBe(401)
     // Negative: missing, malformed, unknown, expired and revoked credentials all answer the same generic 401.
@@ -534,7 +541,7 @@ it('admits both principal kinds on every read route and only an operator on ever
     }
     // The read-only operator keeps its reads and loses every mutation.
     const readOnlyAnswer = await send(method, path, body, as(readOnly))
-    expect(readOnlyAnswer.status, key).toBe(entry.scope === 'inspection:read' ? admitted : 401)
+    expect(readOnlyAnswer.status, key).toBe(entry.scope === 'inspection:read' ? admitted : 403)
     // A live credential that expires only much later is admitted exactly where the unexpiring one is.
     expect((await send(method, path, body, as(expiring))).status, key).toBe(admitted)
   }
@@ -562,9 +569,9 @@ it('reads with a service credential but refuses every service mutation, whatever
   const send = mount(runtime)
   expect((await send('GET', 'state')).status).toBe(200)
   for (const claim of [undefined, { 'x-orchestrator-principal': 'operator' }, { 'x-orchestrator-principal': 'service' }]) {
-    expect(await send('POST', 'executor/pause', { paused: true }, claim)).toMatchObject({ status: 401,
-      text: JSON.stringify({ error: 'Unauthorized' }) })
-    expect(await send('POST', 'tickets/t1/retry', undefined, claim)).toMatchObject({ status: 401 })
+    expect(await send('POST', 'executor/pause', { paused: true }, claim)).toMatchObject({ status: 403,
+      text: JSON.stringify(OPERATOR_REQUIRED) })
+    expect(await send('POST', 'tickets/t1/retry', undefined, claim)).toMatchObject({ status: 403 })
   }
   expect(pause).not.toHaveBeenCalled()
   expect(retry).not.toHaveBeenCalled()
@@ -598,4 +605,31 @@ it('admits an expiry only while it is in the future and stops admitting a revoke
     .not.toBe(principals.issueOperator({ operatorId: 'zaebee', scopes: ['inspection:read'] }))
   expect(principals.operator(`management-token-${'C'.repeat(43)}`, now)).toBeUndefined()
   expect(principals.size).toBeGreaterThan(0)
+})
+
+it('lets an authorized operator mutation succeed while the same mutation with the service credential is denied', async () => {
+  // End to end through the real route handler: the same request, first as the service principal, then as an operator that
+  // holds exactly the scope the route declares.
+  const paused = vi.fn(async (value: boolean) => ({ paused: value }))
+  const { runtime, principals, operator } = host({ settings: { pause: paused } })
+  const send = mount(runtime)
+  const body = { paused: true }
+  const asService = await send('POST', 'executor/pause', body, { authorization: `Bearer ${SERVICE}` })
+  expect(asService.status).toBe(403)
+  expect(JSON.parse(asService.text)).toEqual(OPERATOR_REQUIRED)
+  expect(paused).not.toHaveBeenCalled()
+  // An operator without the route's scope is refused the same way: authority, not credential, is what is missing.
+  const unequipped = principals.issueOperator({ operatorId: 'auditor', scopes: ['inspection:read'] })
+  const narrow = await send('POST', 'executor/pause', body, { authorization: `Bearer ${unequipped}`, ...OPERATOR })
+  expect(narrow.status).toBe(403)
+  expect(paused).not.toHaveBeenCalled()
+  // The operator holding `executor:write` performs the same mutation, and the state changes.
+  const authorized = await send('POST', 'executor/pause', body, { authorization: `Bearer ${operator}`, ...OPERATOR })
+  expect(authorized.status).toBe(200)
+  expect(JSON.parse(authorized.text)).toEqual({ paused: true })
+  expect(paused).toHaveBeenCalledWith(true, 'panel')
+  // A read with the service credential still works, and a mutation with a revoked operator credential is refused.
+  expect((await send('GET', 'state')).status).toBe(200)
+  principals.revoke(operator)
+  expect((await send('POST', 'executor/pause', body, { authorization: `Bearer ${operator}`, ...OPERATOR })).status).toBe(401)
 })

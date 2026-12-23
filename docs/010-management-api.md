@@ -14,7 +14,7 @@ questions and must not be conflated:
 | --- | --- | --- |
 | Network origin | Did the request come from this loopback Web server's own origin? | `403` "Same-origin management request required" |
 | Authentication | Is the presented bearer credential an issued management credential? | `401` `{ "error": "Unauthorized" }` |
-| Authorization | May that credential's **principal kind and scopes** use this route? | the same `401` body |
+| Authorization | May that credential's **principal kind and scopes** use this route? | a read: the same `401` body; a mutation: `403` `{ "error": "Operator credential required", "code": "operatorRequired" }` |
 
 The origin check is **not** authentication: a forged `Host`, `Origin` or `x-orchestrator-request`
 header from a local process is rejected, but the checks alone never say who the caller is. The
@@ -66,6 +66,28 @@ An operator presents its credential with `Authorization: Bearer management-opera
 header `x-orchestrator-principal: operator`; a credential without that claim is not classified as
 an operator.
 
+A mutation refused for want of authority — the service principal, or an operator credential
+without the route's `*:write` scope — is **not** a credential failure: the credential is admitted,
+so it answers `403` with `code: "operatorRequired"` rather than the generic `401`. That answer
+names no route and grants nothing; it tells a caller holding a valid credential which operation it
+cannot perform, and the panel uses it to gate its mutation controls instead of retrying.
+
+## The panel's read-only credential
+
+The web panel obtains the instance token from `GET /orchestrator/capability` and presents it as the
+service credential, so by construction it can read every management view and cannot mutate. No
+operator credential reaches the browser in this version: a trusted operator path for the panel is a
+follow-up slice (host-side authenticated operator context and a narrow action capability rather
+than a long-lived bearer in browser code), and `/orchestrator/capability` will not mint operator
+authority for merely presenting the service token.
+
+Until that slice lands, the panel is explicit about it: every mutation control is unavailable once
+the panel learns it may only read, showing the localized reason instead of a failed request, and
+reads are unaffected. The panel raises that state from the first `operatorRequired` answer it
+receives, and a mutation refused that way is never shown as successful. Deployment note: a release
+that makes mutations operator-only is therefore released together with this panel behaviour, so no
+deployed panel appears to work while its existing mutations are refused.
+
 ## What admits a request
 
 The service credential authenticates the instance; its token file is still the per-instance
@@ -78,7 +100,8 @@ capability token:
   `Authorization: Bearer management-token-<token>`. A missing, malformed, unknown, expired,
   revoked or wrongly scoped credential receives the same generic `401` body as an absent one,
   without route details, so a caller cannot learn which check failed or which principal kinds the
-  instance issues. The comparison checks the lengths first and then uses `timingSafeEqual`.
+  instance issues (a mutation refused for authority alone answers `operatorRequired`, above). The
+  comparison checks the lengths first and then uses `timingSafeEqual`.
 - The state directory must be a private directory owned by the process user. An existing
   directory with group or other permission bits (for example `0755` or `0770`) is not repaired
   or trusted: it fails startup and requests.
