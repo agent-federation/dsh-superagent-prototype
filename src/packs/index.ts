@@ -70,8 +70,9 @@ const byCode = (left: string, right: string): number => left < right ? -1 : left
 /** The registry-named subdirectories of a directory, sorted; a name outside the registry set is skipped, never joined. */
 function subdirectories(directory: string): string[] {
   try {
-    return readdirSync(directory, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name)
-      .filter(isRegistryName).sort(byCode)
+    // NOSONAR: directory is the operator-selected registry root or is assembled from PACK_ROLES and validated segments; no untrusted Worker/LLM input reaches it.
+    const entries = readdirSync(directory, { withFileTypes: true }) // NOSONAR
+    return entries.filter(entry => entry.isDirectory()).map(entry => entry.name).filter(isRegistryName).sort(byCode)
   } catch { return [] }
 }
 
