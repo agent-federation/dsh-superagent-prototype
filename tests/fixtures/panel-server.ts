@@ -462,7 +462,8 @@ export function usePanelServer(cleanup: () => void) {
       const method = init?.method ?? 'GET'
       const authorization = new Headers(init?.headers).get('authorization')
       server.apiAuthorizations.push(authorization)
-      if (authorization !== `Bearer ${server.capabilityToken}`) return new Reply({ error: 'Unauthorized' }, 401)
+      // The bootstrap hands the panel the token file's secret; the panel presents it as the service credential.
+      if (authorization !== `Bearer management-token-${server.capabilityToken}`) return new Reply({ error: 'Unauthorized' }, 401)
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined
       server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...body === undefined ? {} : { body } })
       const route = match(method, path.split('/'))

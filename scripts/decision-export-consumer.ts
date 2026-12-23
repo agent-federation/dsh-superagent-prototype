@@ -4,8 +4,8 @@
  *
  * It streams JSON Lines with bounded memory, validates every record against the export contract (schemaVersion 1
  * or the current schemaVersion 2), and fails clearly on malformed or unsupported records instead of skipping them.
- * It reads the instance's existing management token and sends the same authenticated management request as the
- * service launcher; it has no separate credentials.
+ * It reads the instance's existing management token and authenticates as the service principal, the same principal the
+ * service launcher uses; it has no separate credentials and cannot mutate anything.
  */
 import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
@@ -24,6 +24,8 @@ export const DISPOSITION_OUTCOMES = [...DECISION_OUTCOMES, 'filtered'] as const
 export const RECORD_TYPES = ['decision', 'disposition'] as const
 export const DEFAULT_MAX_LINE_CHARS = 4 * 1024 * 1024
 const MANAGEMENT_TOKEN_FILE = 'management-token'
+// The token file holds the secret; the management API authenticates the service credential, the prefixed form.
+const SERVICE_CREDENTIAL_PREFIX = 'management-token-'
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/
 const ERROR_BODY_LIMIT = 64 * 1024
 const TOKEN_READ_LIMIT = 128
@@ -595,7 +597,7 @@ export async function runConsumer(options: CliOptions, io?: { stdout: NodeJS.Wri
     try {
       response = await fetch(url, {
         method: 'GET',
-        headers: { authorization: `Bearer ${token}`, 'x-orchestrator-request': '1', accept: 'application/x-ndjson' },
+        headers: { authorization: `Bearer ${SERVICE_CREDENTIAL_PREFIX}${token}`, 'x-orchestrator-request': '1', accept: 'application/x-ndjson' },
         redirect: 'manual',
       })
     } catch (error) {

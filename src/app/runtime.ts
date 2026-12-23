@@ -34,7 +34,7 @@ import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import { disabledDiagnosticsBinding } from './diagnostics/handler.ts'
-import { ManagementToken } from './token.ts'
+import { ManagementPrincipals, ManagementToken } from './token.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
@@ -80,6 +80,8 @@ export class Runtime extends Service implements SourceHost {
   readonly ready: Promise<void>
   /** Per-instance bearer secret for the management API, created atomically at plugin init and read per request. */
   readonly managementToken: ManagementToken
+  /** Operator credentials this instance holds; in memory only, so nothing next to the service token is written. */
+  readonly principals: ManagementPrincipals
   /** Running DSH, prototype commit, database schema and Node versions shown read-only on Deployment. */
   readonly versions: RuntimeVersions
   private readonly board = new HealthBoard()
@@ -101,6 +103,7 @@ export class Runtime extends Service implements SourceHost {
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
     this.managementToken = new ManagementToken(machine.stateDir)
+    this.principals = new ManagementPrincipals()
     const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
     const release = lockSync(machine.stateDir, { stale: 30_000, onCompromised: compromised })
     this.releaseLock = async () => { release() }
@@ -242,7 +245,7 @@ export class Runtime extends Service implements SourceHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
-      managementToken: this.managementToken, versions: this.versions, diagnostics: disabledDiagnosticsBinding(),
+      managementToken: this.managementToken, principals: this.principals, versions: this.versions, diagnostics: disabledDiagnosticsBinding(),
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),

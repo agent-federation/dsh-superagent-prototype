@@ -42,7 +42,12 @@ function failureError(messages: ApiMessages, status: number, text: string, value
   return new ApiError(message, status, { issues, ...failure.setup ? { setup: failure.setup } : {}, ...user ? { user } : {},
     ...text ? {} : { unreachable: true } })
 }
-/** Fetch the instance's bearer token from the DSH Peer-authenticated bootstrap route; the caller keeps it in memory only. */
+/**
+ * Fetch the instance's bearer token from the DSH Peer-authenticated bootstrap route; the caller keeps it in memory only.
+ * The route returns the token file's secret, and the panel presents it as the service credential the management API
+ * authenticates: the instance principal, which may read but never mutate (docs/010-management-api.md).
+ */
+const SERVICE_CREDENTIAL_PREFIX = 'management-token-'
 async function requestCapability(messages: () => ApiMessages): Promise<string> {
   const current = messages()
   let response: Response
@@ -68,10 +73,10 @@ async function requestCapability(messages: () => ApiMessages): Promise<string> {
 async function api<T>(messages: () => ApiMessages, path: string, method: string, body: unknown,
   acquire: () => Promise<string>, invalidate: () => void): Promise<T> {
   const json = body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
-  const send = async (token: string): Promise<Response> => {
+  const send = async (secret: string): Promise<Response> => {
     try {
       return await fetch(`/orchestrator/api/${path}`, { method, ...json,
-        headers: { 'x-orchestrator-request': '1', authorization: `Bearer ${token}`, ...json.headers } })
+        headers: { 'x-orchestrator-request': '1', authorization: `Bearer ${SERVICE_CREDENTIAL_PREFIX}${secret}`, ...json.headers } })
     } catch {
       throw new ApiError(messages().offline, 0, { unreachable: true })
     }

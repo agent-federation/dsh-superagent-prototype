@@ -216,8 +216,9 @@ def state(url, state_dir):
     token = read_token(state_dir)
     if token is None:
         return None
+    # The token file holds the secret; the service credential is the prefixed form the management API authenticates.
     request = urllib.request.Request(url.rstrip('/') + '/orchestrator/api/state',
-                                     headers={'x-orchestrator-request': '1', 'Authorization': f'Bearer {token}'})
+                                     headers={'x-orchestrator-request': '1', 'Authorization': f'Bearer management-token-{token}'})
     try:
         with urllib.request.urlopen(request, timeout=2) as response:
             value = json.load(response)

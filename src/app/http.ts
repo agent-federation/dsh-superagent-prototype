@@ -1,4 +1,7 @@
-/** Loopback-only management HTTP routes with same-origin enforcement and capability-token authentication for the web panel. */
+/**
+ * Loopback-only management HTTP routes: same-origin enforcement, then a management principal classified as service or
+ * operator, then the scope the matched route requires, before route dispatch (`docs/010-management-api.md`).
+ */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -6,7 +9,8 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type JsonLines, type RouteParams } from './api.ts'
-import { bearerToken, type ManagementToken } from './token.ts'
+import { READ_SCOPES, bearerToken, validCredential, type ManagementPrincipals, type ManagementScope, type ManagementToken,
+  type MutationScope, type Principal } from './token.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
@@ -48,6 +52,8 @@ export interface HttpHost {
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly managementToken: ManagementToken
+  /** Operator credentials held by this instance; absent means no operator principal can be admitted. */
+  readonly principals?: Pick<ManagementPrincipals, 'operator' | 'size'>
   /** Optional host diagnostics binding; absent or disabled mounts no diagnostics route. */
   readonly diagnostics?: DiagnosticsHttpBinding
   /** Read-only version facts shown on the Deployment page. */
@@ -88,6 +94,15 @@ function isJsonLines(value: unknown): value is JsonLines {
   return typeof value === 'object' && value !== null && 'jsonl' in value
     && typeof (value as { jsonl?: { [Symbol.iterator]?: unknown } }).jsonl?.[Symbol.iterator] === 'function'
 }
+/**
+ * One answer for every refused credential: an absent, malformed, unknown, expired, revoked, wrongly scoped, wrongly claimed
+ * credential and an operator-only mutation presented by the service principal all get it, so a caller cannot learn which
+ * check failed or which principal kinds the instance issues.
+ */
+const UNAUTHORIZED = { error: 'Unauthorized' } as const
+/** The header and value by which a caller presents itself as a named operator; see `classify`. */
+const CLAIMED_PRINCIPAL_HEADER = 'x-orchestrator-principal'
+const CLAIM_OPERATOR = 'operator'
 export function sameOrigin(req: Pick<IncomingMessage, 'headers'>, port: number): boolean {
   const host = req.headers.host
   if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return false
@@ -173,6 +188,54 @@ const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 
+/** What a route requires beyond an admitted principal: a scope, and for a mutation an operator rather than the service. */
+interface Access { readonly scope?: ManagementScope; readonly operator?: true }
+
+const READ = { scope: 'inspection:read' } as const satisfies Access
+const WRITE = (scope: MutationScope) => ({ scope, operator: true }) as const satisfies Access
+
+/**
+ * The access each management route requires, keyed exactly like the route table: reads need `inspection:read`, mutations
+ * need their resource's mutation scope and an operator principal. A route without an entry is a programming error and is
+ * refused, never admitted by default.
+ */
+function accessTable(): Record<string, Access> {
+  const table: Record<string, Access> = {
+    'GET state': READ, 'GET overview': READ, 'GET search': READ, 'GET sources': READ, 'GET settings': READ,
+    'GET threads': READ, 'GET threads/:key': READ, 'GET decisions': READ, 'GET decisions/export': READ,
+    'GET decisions/aggregate': READ, 'GET tickets': READ, 'GET tickets/:id': READ, 'GET policy/history': READ,
+    'GET models': READ, 'GET prompts': READ,
+    'POST sources/:id/labels': WRITE('sources:write'), 'POST threads/:key/unsubscribe': WRITE('threads:write'),
+    'POST triggers/:id/requeue': WRITE('triggers:write'), 'POST decisions/:id/dismiss': WRITE('decisions:write'),
+    'POST tickets/:id/retry': WRITE('tickets:write'), 'POST tickets/:id/stop': WRITE('tickets:write'),
+    'POST executor/pause': WRITE('executor:write'), 'PUT settings/:block': WRITE('settings:write'),
+    'POST policy-sync/:id': WRITE('policy:write'), 'POST setup/check': WRITE('setup:write'),
+    'PUT prompts': WRITE('prompts:write'), 'POST prompts/preview': WRITE('prompts:write'),
+  }
+  return table
+}
+
+/**
+ * Classify a present credential as the service or an operator principal. The instance token always means the service
+ * principal, whatever the request claims; an operator credential needs `x-orchestrator-principal: operator` besides, so a
+ * caller that deliberately presents an operator credential must also declare that it acts as a named operator.
+ * Unusable token state throws, and the caller refuses the request.
+ */
+function classify(runtime: HttpHost, req: Pick<IncomingMessage, 'headers'>, credential: string): Principal | undefined {
+  if (runtime.managementToken.verify(credential)) return { kind: 'service', scopes: READ_SCOPES }
+  if (req.headers[CLAIMED_PRINCIPAL_HEADER] !== CLAIM_OPERATOR) return undefined
+  const grant = runtime.principals?.operator(credential)
+  if (!grant) return undefined
+  return { kind: 'operator', operatorId: grant.operatorId, scopes: grant.scopes }
+}
+
+/** Whether an admitted principal may use a route: reads within its scopes, mutations only as an operator holding that scope. */
+function admits(principal: Principal, access: Access): boolean {
+  if (access.scope === undefined) return true
+  if (!principal.scopes.includes(access.scope)) return false
+  return access.operator !== true || principal.kind === 'operator'
+}
+
 function routes(runtime: HttpHost, panelOrigin: () => string): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
@@ -254,7 +317,7 @@ function match(table: Routes, method: string, segments: string[]) {
     if (verb !== method || !fits) continue
     const params: Record<string, string> = {}
     pattern.forEach((part, index) => { if (part.startsWith(':')) params[part.slice(1)] = decoded(segments[index]!) })
-    return { run: run as (input: Input<keyof Api>) => unknown, params }
+    return { key: route, run: run as (input: Input<keyof Api>) => unknown, params }
   }
   return undefined
 }
@@ -267,6 +330,13 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   // capability token directly; registerHttp verifies that token before dispatch. The loopback bind, Host, Origin and
   // x-orchestrator-request checks remain defense in depth (docs/010-management-api.md).
   const table = routes(runtime, () => ctx.webServer.getOrigin())
+  const access = accessTable()
+  for (const key of Object.keys(table)) {
+    if (!access[key]) throw new Error(`Management route ${key} declares no access`)
+  }
+  for (const key of Object.keys(access)) {
+    if (!(key in table)) throw new Error(`Management access for unknown route ${key}`)
+  }
   const diagnosticsDisposers = runtime.diagnostics ? runtime.diagnostics.mount(ctx.webServer, port) : []
   const disposers = [
     ctx.webServer.register({ kind: 'exact', path: '/orchestrator/capability', auth: 'required', handler: async (req, res) => {
@@ -282,12 +352,23 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      let route: ReturnType<typeof match>
       try {
-        if (!runtime.managementToken.verify(bearerToken(req.headers.authorization))) {
-          // Missing and wrong tokens receive the same generic answer without route details.
-          json(res, 401, { error: 'Unauthorized' })
+        const credential = bearerToken(req.headers.authorization)
+        // An absent or malformed credential is classified like any other failed one and never reaches route dispatch.
+        const principal = credential === undefined ? undefined
+          : validCredential(credential) ? classify(runtime, req, credential) : undefined
+        if (!principal) {
+          // Every refused credential receives the same generic answer without route details (docs/010-management-api.md).
+          json(res, 401, UNAUTHORIZED)
           return
         }
+        route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
+        // Unknown routes are classed with every refused credential, so a probe learns nothing about the route table.
+        if (!route) { json(res, 401, UNAUTHORIZED); return }
+        const required = access[route.key]
+        // A route without a declaration was refused at registration; refusing it here too keeps this path fail-closed.
+        if (!required || !admits(principal, required)) { json(res, 401, UNAUTHORIZED); return }
       } catch {
         json(res, 500, { error: 'Management authentication unavailable' })
         return
@@ -295,8 +376,6 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       let streaming = false
       try {
         await runtime.ready
-        const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
-        if (!route) throw new RouteError(404, 'Unknown operation')
         const query = Object.fromEntries(url.searchParams)
         const result = await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) })
         if (isJsonLines(result)) {
@@ -327,4 +406,13 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
 /** Every management route key (`METHOD path`) for route-table tests; building the table performs no operation. */
 export function managementRouteKeys(): string[] {
   return Object.keys(routes({ store: {} } as unknown as HttpHost, () => ''))
+}
+
+/**
+ * The scope each management route requires and whether it is an operator-only mutation, for tests and documentation that
+ * must cover every route. Service principals hold `READ_SCOPES` only, so `operator` entries are unreachable for them.
+ */
+export function managementRouteAccess(): Record<string, { scope: ManagementScope; operator: boolean }> {
+  return Object.fromEntries(Object.entries(accessTable()).map(([key, entry]) =>
+    [key, { scope: entry.scope ?? 'inspection:read', operator: entry.operator === true }]))
 }
