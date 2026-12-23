@@ -22,10 +22,13 @@ const PORT = 3082
 
 type Headers = Record<string, string | undefined>
 
+/** The operator claim #35 M2 requires beside a credential and the S1 handler requires by default. */
+const CLAIM = { 'x-orchestrator-principal': 'operator' }
+
 function request(method: string, url: string, headers: Headers = {}) {
   const sent = Object.fromEntries(Object.entries({
     host: `127.0.0.1:${PORT}`, 'x-orchestrator-request': '1',
-    authorization: `Bearer ${TEST_DIAGNOSTIC_TOKEN}`, ...headers,
+    authorization: `Bearer ${TEST_DIAGNOSTIC_TOKEN}`, ...CLAIM, ...headers,
   }).filter(([, value]) => value !== undefined))
   const req = { method, url, headers: sent }
   let status = 0

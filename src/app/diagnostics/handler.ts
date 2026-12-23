@@ -18,7 +18,7 @@ export interface DiagnosticsHandlerOptions {
   readonly gate: DiagnosticsGate
   readonly service: DiagnosticsService
   readonly verifier?: DiagnosticsCredentialVerifier
-  /** Whether the verified credential must also carry #35 M2's operator claim (`docs/010-management-api.md`). */
+  /** Whether the credential must carry #35 M2's operator claim; only a value exactly `false` relaxes it (`claimRequired`). */
   readonly requirePrincipalClaim?: boolean
   readonly sameOrigin: (req: Pick<IncomingMessage, 'headers'>, port: number) => boolean
   readonly port: number
@@ -40,6 +40,17 @@ function bearerCredential(header: string | string[] | undefined): string | undef
   const value = header.slice('Bearer '.length)
   if (value.length === 0 || /[\r\n\0]/.test(value) || /\s/.test(value)) return undefined
   return value
+}
+
+/**
+ * Whether a presented credential must also carry #35 M2's operator claim `x-orchestrator-principal: operator`: the claim
+ * #35 M2 requires beside every operator credential on the management API (`docs/010-management-api.md`). It is mandatory
+ * unless a host passes exactly `false`, so one #35 M2 principal never has two claim requirements depending on the entry
+ * path; an unset, malformed or inherited value stays required. A repeated header arrives as an array, exactly as it does on
+ * the management API, and is not one plain claim.
+ */
+export function claimRequired(requirePrincipalClaim: boolean | undefined): boolean {
+  return requirePrincipalClaim !== false
 }
 
 /** Host handler for the closed diagnostics routes; mounted only when the gate verified at startup. */
@@ -98,11 +109,8 @@ export class DiagnosticsHandler {
     let available = false
     try { available = verifier.available() === true } catch { available = false }
     if (!available) return [503, 'Diagnostics authentication unavailable']
-    // The #35 M2 operator principal is claim-gated: a credential presented without its claim is not classified at all.
-    // A repeated header arrives as an array, exactly as it arrives on the management API, and is not one plain claim.
-    if (this.options.requirePrincipalClaim === true && req.headers[OPERATOR_PRINCIPAL_CLAIM_HEADER] !== OPERATOR_PRINCIPAL_CLAIM) {
-      return [401, 'Unauthorized']
-    }
+    if (claimRequired(this.options.requirePrincipalClaim)
+      && req.headers[OPERATOR_PRINCIPAL_CLAIM_HEADER] !== OPERATOR_PRINCIPAL_CLAIM) return [401, 'Unauthorized']
     const credential = bearerCredential(req.headers.authorization)
     if (!credential) return [401, 'Unauthorized']
     let decision
@@ -146,6 +154,7 @@ export interface DiagnosticsBindingOptions {
   readonly gate: DiagnosticsGate
   readonly service: DiagnosticsService
   readonly verifier?: DiagnosticsCredentialVerifier
+  /** Mandatory unless exactly `false`, as on `DiagnosticsHandler`; the binding never relaxes it by omitting the field. */
   readonly requirePrincipalClaim?: boolean
   readonly sameOrigin: (req: Pick<IncomingMessage, 'headers'>, port: number) => boolean
   readonly now?: () => Date
@@ -160,7 +169,7 @@ export function createDiagnosticsBinding(options: DiagnosticsBindingOptions): Di
       const verifier = options.verifier ?? options.gate.credentialVerifier()
       if (!verifier) return []
       const handler = new DiagnosticsHandler({ gate: options.gate, service: options.service, ...(verifier ? { verifier } : {}),
-        ...(options.requirePrincipalClaim === true ? { requirePrincipalClaim: true } : {}),
+        requirePrincipalClaim: claimRequired(options.requirePrincipalClaim),
         sameOrigin: options.sameOrigin, port, ...(options.now ? { now: options.now } : {}) })
       return [webServer.register({
         kind: 'prefix', path: DIAGNOSTICS_QUERY_PATH, auth: 'anonymous',

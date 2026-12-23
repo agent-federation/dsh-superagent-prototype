@@ -163,8 +163,13 @@ unrevoked, unexpired credential — and issues, stores, rotates or revokes nothi
   other than the verifier's own. There is no fallback to an instance-wide token, loopback-only or
   origin-only admission.
 - **Claim:** #35 M2's operator principal is claim-gated (`x-orchestrator-principal: operator`,
-  `docs/010-management-api.md`). A binding created with `requirePrincipalClaim: true` refuses a
-  credential presented without that claim with the generic 401 before any verification runs.
+  `docs/010-management-api.md`), and S1 requires the same claim so one #35 M2 principal never has
+  two claim requirements depending on the entry path. It is mandatory by default: the handler and
+  the HTTP binding require it unless a host passes exactly `false` (`claimRequired()`), and a
+  missing, malformed or inherited option still requires it. A credential presented without the
+  claim, or with the header repeated, gets the generic 401 before any verification runs.
+  Relaxing it is a deliberate host decision, and it grants nothing by itself: the adapter still
+  verifies the credential and its exact scope.
 - **Unavailable:** the adapter reports itself unavailable — and every verification fails closed —
   unless #35 M2's credential source is present, the verifier is bound to an instance id, and the
   M1/M2 isolation evidence is verified. Nothing in this repository verifies that evidence yet, so a

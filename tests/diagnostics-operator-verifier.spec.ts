@@ -13,7 +13,7 @@ import type { HttpHost } from '../src/app/http.ts'
 import { Store } from '../src/app/store.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { DiagnosticsGate } from '../src/app/diagnostics/gate.ts'
-import { createDiagnosticsBinding, DiagnosticsHandler, disabledDiagnosticsBinding } from '../src/app/diagnostics/handler.ts'
+import { claimRequired, createDiagnosticsBinding, DiagnosticsHandler, disabledDiagnosticsBinding } from '../src/app/diagnostics/handler.ts'
 import { DiagnosticsService } from '../src/app/diagnostics/service.ts'
 import { DIAGNOSTICS_QUERY_PATH, DIAGNOSTICS_READ_SCOPE } from '../src/app/diagnostics/types.ts'
 import { DiagnosticsOperatorCredentialVerifier, type DiagnosticsCredentialVerifier } from '../src/app/diagnostics/verifier.ts'
@@ -159,8 +159,9 @@ describe('the claim-gated S1 handler over the real #35 M2 verifier', () => {
     })
   })
 
-  const handlerFor = (verifier: DiagnosticsCredentialVerifier = adapter(principals)) => new DiagnosticsHandler({ gate, service, verifier,
-    requirePrincipalClaim: true, sameOrigin, port: PORT })
+  const handlerFor = (verifier: DiagnosticsCredentialVerifier = adapter(principals), requirePrincipalClaim?: boolean) =>
+    new DiagnosticsHandler({ gate, service, verifier, ...(requirePrincipalClaim === undefined ? {} : { requirePrincipalClaim }),
+      sameOrigin, port: PORT })
 
   const query = async (handler: DiagnosticsHandler, headers: Record<string, string | undefined>) => {
     const sent = request('GET', `${DIAGNOSTICS_QUERY_PATH}/ticket_invariants`, headers)
@@ -184,10 +185,24 @@ describe('the claim-gated S1 handler over the real #35 M2 verifier', () => {
     // No broad-token fallback: the instance token is not a diagnostics credential, with or without the claim.
     expect(await query(handler, { authorization: `Bearer ${SERVICE}`, ...CLAIM })).toMatchObject({ status: 401 })
     expect(await query(handler, { authorization: `Bearer ${SERVICE}` })).toMatchObject({ status: 401 })
-    // A handler that does not require the claim still refuses every credential the adapter refuses.
-    const permissive = new DiagnosticsHandler({ gate, service, verifier: adapter(principals), sameOrigin, port: PORT })
+    // The claim is the default, whatever a host says: unset, inherited or malformed still requires it.
+    for (const option of [undefined, 0 as never, 'yes' as never, null as never]) {
+      const defaulted = new DiagnosticsHandler({ gate, service, verifier: adapter(principals), requirePrincipalClaim: option,
+        sameOrigin, port: PORT })
+      expect(await query(defaulted, { authorization: `Bearer ${diagnosticsOnly}` }), String(option))
+        .toMatchObject({ status: 401, body: { error: 'Unauthorized' } })
+      expect(await query(defaulted, { authorization: `Bearer ${diagnosticsOnly}`, ...CLAIM })).toMatchObject({ status: 200 })
+    }
+    expect(claimRequired(undefined)).toBe(true)
+    expect(claimRequired(true)).toBe(true)
+    expect(claimRequired(false)).toBe(false)
+    // Only a host that opts out by exactly `false` reaches the verifier without the claim, and even then every credential the
+    // adapter refuses stays refused.
+    expect(await query(handlerFor(adapter(principals), false), { authorization: `Bearer ${diagnosticsOnly}` })).toMatchObject({ status: 200 })
+    // It grants nothing by itself: the verifier still refuses the instance token and every credential it does not admit.
+    const permissive = handlerFor(adapter(principals), false)
     expect(await query(permissive, { authorization: `Bearer ${SERVICE}` })).toMatchObject({ status: 401 })
-    expect(await query(permissive, { authorization: `Bearer ${diagnosticsOnly}` })).toMatchObject({ status: 200 })
+    expect(await query(permissive, { authorization: `Bearer ${diagnosticsOnly}`, ...CLAIM })).toMatchObject({ status: 200 })
   })
 
   it('refuses a wider credential, a retired one and an unavailable verifier with generic answers', async () => {
@@ -209,7 +224,8 @@ describe('the claim-gated S1 handler over the real #35 M2 verifier', () => {
   it('mounts the claim-gated handler only once the gate verified, and the runtime binding stays disabled', async () => {
     const routes: { kind: string; path: string; handler: (req: unknown, res: unknown) => Promise<void> }[] = []
     const webServer = { register: (route: typeof routes[number]) => { routes.push(route); return () => {} } }
-    const binding = createDiagnosticsBinding({ gate, service, verifier: adapter(principals), requirePrincipalClaim: true, sameOrigin })
+    // The binding requires the claim by default: omitting the option mounts a handler that refuses a credential without it.
+    const binding = createDiagnosticsBinding({ gate, service, verifier: adapter(principals), sameOrigin })
     expect(binding.mount(webServer as never, PORT)).toHaveLength(1)
     expect(routes[0]).toMatchObject({ kind: 'prefix', path: DIAGNOSTICS_QUERY_PATH, auth: 'anonymous' })
     const withoutClaim = request('GET', `${DIAGNOSTICS_QUERY_PATH}/ticket_invariants`, { authorization: `Bearer ${diagnosticsOnly}` })
@@ -218,6 +234,13 @@ describe('the claim-gated S1 handler over the real #35 M2 verifier', () => {
     const withClaim = request('GET', `${DIAGNOSTICS_QUERY_PATH}/ticket_invariants`, { authorization: `Bearer ${diagnosticsOnly}`, ...CLAIM })
     await routes[0]!.handler(withClaim.req, withClaim.res)
     expect(withClaim.result()).toMatchObject({ status: 200, body: SENTINEL_CATALOG })
+    // Only an explicit `false` mounts a binding that lets the credential through unclaimed, and it is never the default.
+    const relaxed: typeof routes = []
+    createDiagnosticsBinding({ gate, service, verifier: adapter(principals), requirePrincipalClaim: false, sameOrigin })
+      .mount({ register: (route: typeof routes[number]) => { relaxed.push(route); return () => {} } } as never, PORT)
+    const unclaimed = request('GET', `${DIAGNOSTICS_QUERY_PATH}/ticket_invariants`, { authorization: `Bearer ${diagnosticsOnly}` })
+    await relaxed[0]!.handler(unclaimed.req, unclaimed.res)
+    expect(unclaimed.result()).toMatchObject({ status: 200 })
     // The Runtime's own binding mounts nothing, so no route exists while diagnostics are disabled.
     expect(disabledDiagnosticsBinding().mount(webServer as never, PORT)).toEqual([])
     // An unverified gate mounts nothing at all, whatever it is handed.
