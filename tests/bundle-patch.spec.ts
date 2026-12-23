@@ -115,3 +115,14 @@ it('defines a reviewer preset with read/search tools and no write, shell, web, j
     '@deepseek-ai/dsh-tool-present', '@deepseek-ai/dsh-plan-mode', '@deepseek-ai/dsh-tool-schedule',
     '@deepseek-ai/dsh-tool-goal', '@deepseek-ai/dsh-tool-workflow']) expect(names, name).not.toContain(name)
 })
+
+it('labels every preset in English', async () => {
+  const rows = await patched()
+  const presets = rows.map(row => row.config as { name?: string; description?: string; id?: string } | undefined)
+    .filter((config): config is { name?: string; description?: string; id?: string } => typeof config?.id === 'string')
+  const cjk = /[\u3400-\u9fff]/
+  for (const preset of presets) {
+    expect(preset.name, `${preset.id} name`).not.toMatch(cjk)
+    expect(preset.description, `${preset.id} description`).not.toMatch(cjk)
+  }
+})
