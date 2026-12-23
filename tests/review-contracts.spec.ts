@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  parseReviewJob, parseReviewResult, reviewEngineFingerprint, reviewJobCanonical, reviewJobId, reviewJobKey, reviewJobKeyText,
+  parseReviewJob, parseReviewResult, publishable, reviewEngineFingerprint, reviewJobCanonical, reviewJobId, reviewJobKey, reviewJobKeyText,
   reviewJobText, reviewResultText, REVIEW_LIMITS, ReviewContractError, ReviewJobContract, ReviewResultContract, supersedes,
   type ReviewJob, type ReviewResult,
 } from '../src/review/contracts.ts'
@@ -147,14 +147,40 @@ describe('ReviewJob idempotency', () => {
     expect(reviewJobKey(elsewhere)).toEqual(reviewJobKey(parsed))
   })
 
-  it('gives a newer head its own key and lets it supersede the older job', () => {
-    const newer = parseReviewJob(job({ headSha: NEXT }))
+  it('gives a newer head its own key', () => {
+    const newer = parseReviewJob(job({ headSha: NEXT, baseSequence: 2 }))
     expect(reviewJobKey(newer).headSha).toBe(NEXT)
     expect(reviewJobId(reviewJobKey(newer))).not.toBe(reviewJobId(reviewJobKey(parsed)))
-    expect(supersedes(newer, parsed)).toBe(true)
-    expect(supersedes(parsed, parsed)).toBe(false)
-    expect(supersedes(parseReviewJob(job({ prNumber: 111 })), parsed)).toBe(false)
-    expect(supersedes(parseReviewJob(job({ headSha: NEXT, engine: { name: 'guardian', finderModel: 'other' } })), parsed)).toBe(false)
+  })
+
+  it('supersedes only a strictly newer head generation of the same line', () => {
+    const older = parseReviewJob(job({ baseSequence: 1 }))
+    const newer = parseReviewJob(job({ headSha: NEXT, baseSequence: 2 }))
+    expect(supersedes(newer, older)).toBe(true)
+    // Completion order proves nothing: a stale candidate never displaces the newer job.
+    expect(supersedes(older, newer)).toBe(false)
+    expect(supersedes(older, older)).toBe(false)
+    expect(supersedes(parseReviewJob(job({ baseSequence: 1 })), older)).toBe(false)
+    // Without a trusted generation on both sides the order is unproven.
+    expect(supersedes(newer, parsed)).toBe(false)
+    expect(supersedes(parseReviewJob(job({ headSha: NEXT, baseSequence: 2 })), parsed)).toBe(false)
+    // A different line never supersedes, however new its head.
+    expect(supersedes(parseReviewJob(job({ prNumber: 111, baseSequence: 9 })), older)).toBe(false)
+    expect(supersedes(parseReviewJob(job({ headSha: NEXT, baseSequence: 9, engine: { name: 'guardian', finderModel: 'other' } })), older)).toBe(false)
+    expect(pathsOf(job({ baseSequence: -1 }))).toContain('baseSequence')
+    expect(pathsOf(job({ baseSequence: 1.5 }))).toContain('baseSequence')
+  })
+
+  it('publishes a result only for the head and generation it pinned', () => {
+    const head = parseReviewJob(job({ baseSequence: 1 }))
+    const ok = parseReviewResult({ findings: [], status: 'ok', model: { finder: 'm', skeptic: null } })
+    const findings = parseReviewResult({ findings: [finding()], status: 'findings', model: { finder: 'm', skeptic: null } })
+    const failed = parseReviewResult({ findings: [], status: 'timeout', model: { finder: 'm', skeptic: null } })
+    expect(publishable(head, ok, { headSha: HEAD, baseSequence: 1 })).toBe(true)
+    expect(publishable(head, findings, { headSha: HEAD, baseSequence: 1 })).toBe(true)
+    expect(publishable(head, failed, { headSha: HEAD, baseSequence: 1 })).toBe(false)
+    expect(publishable(head, ok, { headSha: NEXT, baseSequence: 2 })).toBe(false)
+    expect(publishable(head, ok, { headSha: HEAD, baseSequence: 2 })).toBe(false)
   })
 
   it('serializes one job to one canonical text', () => {
@@ -181,6 +207,36 @@ const result = (overrides: Record<string, unknown> = {}): Record<string, unknown
 })
 
 describe('ReviewResult contract', () => {
+  it('refuses a finding path that is not repository-relative', () => {
+    const refuse = (file: string) => { const checked = ReviewResultContract.validate(result({ findings: [finding({ file })] })); return checked.ok ? [] : checked.errors.map(error => error.path) }
+    for (const file of ['', '.', './src/app/x.ts', '../outside.ts', 'src/../../outside.ts', '/etc/passwd', 'C:/x.ts', 'c:\\x.ts', '\\\\server\\share\\x.ts',
+      'src\\app\\x.ts', 'src//x.ts', 'src/app/', 'src/app/x.ts/']) {
+      expect(refuse(file), JSON.stringify(file)).toContain('findings.0.file')
+    }
+    for (const file of ['src/app/x.ts', '.github/workflows/ci.yml', 'a/b c/d.ts']) expect(refuse(file), file).toEqual([])
+  })
+
+  it('refuses contradicting outcome and finding states', () => {
+    const refuse = (value: unknown) => { const checked = ReviewResultContract.validate(value); return checked.ok ? [] : checked.errors.map(error => error.path) }
+    expect(refuse(result({ status: 'ok' }))).toContain('status')
+    expect(refuse(result({ status: 'findings', findings: [] }))).toContain('findings')
+    expect(refuse(result({ status: 'parse_failed', findings: [], parse_failed: false }))).toContain('parseFailed')
+    expect(refuse(result({ status: 'ok', findings: [finding()], parse_failed: true }))).toEqual(expect.arrayContaining(['status', 'findings']))
+    expect(refuse(result({ status: 'parse_failed', findings: [finding()], parse_failed: true }))).toContain('findings')
+  })
+
+  it('refuses conflicting alias fields instead of preferring one', () => {
+    const refuse = (value: unknown) => { const checked = ReviewResultContract.validate(value); return checked.ok ? [] : checked.errors.map(error => error.path) }
+    expect(refuse(result({ findings: [finding({ impactScore: 3, impact_score: 6 })] }))).toEqual(['findings.0.impactScore'])
+    expect(refuse(result({ findings: [finding({ evidenceKind: 'static', evidence_kind: 'repro' })] }))).toEqual(['findings.0.evidenceKind'])
+    expect(refuse(result({ findings: [finding({ reproCommand: 'a', repro_command: 'b' })] }))).toEqual(['findings.0.reproCommand'])
+    expect(refuse(result({ findings: [finding({ evidenceRef: 'a', evidence_ref: 'b' })] }))).toEqual(['findings.0.evidenceRef'])
+    expect(refuse(result({ findings: [finding({ title: 'one thing', problem: 'another thing' })] }))).toEqual(['findings.0.title'])
+    expect(refuse(result({ findings: [finding({ title: undefined })] }))).toEqual(['findings.0.problem'])
+    expect(refuse(result({ usage: { prompt_tokens: 1, promptTokens: 2, completion_tokens: 3, total_tokens: 4 } }))).toContain('usage.promptTokens')
+    expect(refuse(result({ usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 99 } }))).toContain('usage.totalTokens')
+    expect(refuse(result({ findings: [finding({ impactScore: 3, impact_score: 3 })] }))).toEqual([])
+  })
   it('normalizes a finding from the engine snake_case report', () => {
     const parsed = parseReviewResult(result())
     expect(parsed.status).toBe('findings')
@@ -199,7 +255,8 @@ describe('ReviewResult contract', () => {
       expect(parsed.status).toBe(status)
     }
     expect(parseReviewResult(result({ status: 'parse_failed', findings: [] })).parseFailed).toBe(true)
-    expect(parseReviewResult(result({ status: 'bogus' })).status).toBe('ok')
+    expect(parseReviewResult(result({ status: 'timeout', findings: [] })).parseFailed).toBe(false)
+    expect(() => parseReviewResult(result({ status: 'bogus' }))).toThrow(ReviewContractError)
   })
 
   it('carries execution evidence ready for the codegraph-brain contract', () => {
@@ -225,7 +282,7 @@ describe('ReviewResult contract', () => {
   it('refuses a result that breaks the contract', () => {
     const refuse = (value: unknown) => { const checked = ReviewResultContract.validate(value); return checked.ok ? [] : checked.errors.map(error => error.path) }
     expect(refuse(result({ findings: [finding({ confidence: 101 })] }))).toEqual(['findings.0.confidence'])
-    expect(refuse(result({ findings: [finding({ line: 0 })] }))).toEqual(['findings.0.line'])
+    expect(refuse(result({ findings: [finding({ line: 1.5 })] }))).toEqual(['findings.0.line'])
     expect(refuse(result({ findings: [{ ...finding(), extra: true }] }))).toEqual(['findings.0.extra'])
     expect(refuse(result({ status: 'findings', reviewer: 'someone' }))).toEqual(['reviewer'])
     expect(refuse(result({ skeptic_status: 'maybe' }))).toEqual(['skeptic_status'])

@@ -114,6 +114,7 @@ export interface ReviewJob {
   repository: string
   prNumber: number
   baseRef: string
+  baseSequence?: number
   headSha: string
   diff?: string
   issue?: string
@@ -126,6 +127,13 @@ export interface ReviewJob {
 export interface ReviewJobKey { repository: string; prNumber: number; headSha: string; engineFingerprint: string }
 
 const pathText = (rule: string) => z.string().trim().min(1, rule).max(REVIEW_LIMITS.path, rule)
+/** A finding's file: a POSIX path inside the repository, never absolute, never escaping through '..' or a backslash. */
+const REPOSITORY_PATH = /^(?![A-Za-z]:)(?![\\/])(?![\\/]{2})[^\\/\x00](?:[^\\/\x00]*[^\\/\x00])*(?:\/[^\\/\x00]+)*$/
+const repositoryPath = (name: string) => z.string().max(REVIEW_LIMITS.path, `${name} must be at most ${REVIEW_LIMITS.path} characters`)
+  .refine(value => !value.includes('\\'), { message: `${name} must use forward slashes, not backslashes` })
+  .refine(value => !value.startsWith('/') && !/^[A-Za-z]:/.test(value), { message: `${name} must be repository-relative, not absolute` })
+  .refine(value => !value.split('/').some(segment => segment === '' || segment === '.' || segment === '..'), { message: `${name} must not contain empty, '.' or '..' segments` })
+  .refine(value => REPOSITORY_PATH.test(value) && !/\x00/.test(value), { message: `${name} must be a repository-relative path` })
 const graphPath = (name: 'path' | 'sourceRoot') => pathText(`${name} must be a path inside the review runtime`)
   .refine(value => !value.includes('\\'), { message: `${name} must not contain backslashes; use forward slashes` })
   .refine(value => !value.startsWith('/') && !/^[A-Za-z]:/.test(value), { message: `${name} must be relative, not absolute` })
@@ -166,6 +174,8 @@ export const ReviewJobInputSchema = z.strictObject({
   prNumber: z.number().int('prNumber must be an integer').min(1, 'prNumber must be a positive pull request number'),
   /** The reviewed commit: the base branch tip the diff applies to. */
   baseRef: z.string().regex(LOWER_HEX_40, 'baseRef must be a 40-character lowercase hex SHA'),
+  /** The pull request's monotonic head generation from GitHub; only a strictly newer generation may supersede a job. */
+  baseSequence: z.number().int('baseSequence must be an integer').min(0, 'baseSequence must not be negative').optional(),
   /** The reviewed head; required, so a job can never run against a moving reference. */
   headSha: z.string().regex(LOWER_HEX_40, 'headSha must be a 40-character lowercase hex SHA'),
   diff: z.string().max(REVIEW_LIMITS.text).optional().describe('Snapshot of the pull request diff'),
@@ -183,13 +193,13 @@ export const ReviewJobSchema = ReviewJobInputSchema.extend({
 
 /** One finding; `title` is accepted too, because engines report both `title` and `problem`. */
 const FindingInputSchema = z.strictObject({
-  file: pathText('file must be a repository-relative path'),
+  file: repositoryPath('file'),
   line: z.number().int('line must be an integer').min(1, 'line must be a one-based source line'),
   severity: z.enum(SEVERITIES),
   category: z.string().trim().min(1, 'category must not be empty').max(100),
-  title: z.string().trim().min(1, 'title must not be empty').max(500),
+  title: z.string().trim().min(1, 'title must not be empty').max(500).optional().describe('Engines report the problem as title'),
   evidence: z.string().trim().min(1, 'evidence must not be empty').max(REVIEW_LIMITS.text),
-  problem: z.string().trim().min(1, 'problem must not be empty').max(REVIEW_LIMITS.text),
+  problem: z.string().trim().min(1, 'problem must not be empty').max(REVIEW_LIMITS.text).optional(),
   fix: z.string().trim().min(1, 'fix must not be empty').max(REVIEW_LIMITS.text),
   confidence: z.number().int('confidence must be an integer 0-100').min(0).max(100),
   anchor: z.string().max(REVIEW_LIMITS.text).nullish(),
@@ -202,6 +212,18 @@ const FindingInputSchema = z.strictObject({
   reproCommand: z.string().max(REVIEW_LIMITS.path).nullish(),
   evidence_ref: z.string().max(REVIEW_LIMITS.path).nullish(),
   evidenceRef: z.string().max(REVIEW_LIMITS.path).nullish(),
+}).superRefine((finding, ctx) => {
+  if (finding.title === undefined && finding.problem === undefined) ctx.addIssue({ code: 'custom', path: ['problem'], message: 'a finding needs problem or title' })
+  if (finding.title !== undefined && finding.problem !== undefined && finding.title !== finding.problem) {
+    ctx.addIssue({ code: 'custom', path: ['title'], message: 'title and problem disagree' })
+  }
+  for (const [canonical, alias] of [['impactScore', 'impact_score'], ['evidenceKind', 'evidence_kind'], ['reproCommand', 'repro_command'], ['evidenceRef', 'evidence_ref']] as const) {
+    const left = finding[canonical as keyof typeof finding]
+    const right = finding[alias as keyof typeof finding]
+    if (left !== undefined && left !== null && right !== undefined && right !== null && left !== right) {
+      ctx.addIssue({ code: 'custom', path: [canonical], message: `${canonical} and ${alias} disagree` })
+    }
+  }
 })
 
 /** Provider and model usage, accepted as camelCase or in the snake_case shape of an engine's report. */
@@ -215,8 +237,21 @@ const UsageInputSchema = z.strictObject({
 }).superRefine((usage, ctx) => {
   const prompt = usage.promptTokens ?? usage.prompt_tokens
   const completion = usage.completionTokens ?? usage.completion_tokens
+  const total = usage.totalTokens ?? usage.total_tokens
   if (prompt === undefined) ctx.addIssue({ code: 'custom', path: ['promptTokens'], message: 'usage needs prompt tokens' })
   if (completion === undefined) ctx.addIssue({ code: 'custom', path: ['completionTokens'], message: 'usage needs completion tokens' })
+  if (usage.promptTokens !== undefined && usage.prompt_tokens !== undefined && usage.promptTokens !== usage.prompt_tokens) {
+    ctx.addIssue({ code: 'custom', path: ['promptTokens'], message: 'promptTokens and prompt_tokens disagree' })
+  }
+  if (usage.completionTokens !== undefined && usage.completion_tokens !== undefined && usage.completionTokens !== usage.completion_tokens) {
+    ctx.addIssue({ code: 'custom', path: ['completionTokens'], message: 'completionTokens and completion_tokens disagree' })
+  }
+  if (usage.totalTokens !== undefined && usage.total_tokens !== undefined && usage.totalTokens !== usage.total_tokens) {
+    ctx.addIssue({ code: 'custom', path: ['totalTokens'], message: 'totalTokens and total_tokens disagree' })
+  }
+  if (prompt !== undefined && completion !== undefined && total !== undefined && total !== prompt + completion) {
+    ctx.addIssue({ code: 'custom', path: ['totalTokens'], message: 'usage totalTokens must equal promptTokens + completionTokens' })
+  }
 })
 
 /** Result fields a caller supplies; legacy snake_case names are accepted for the fields the engine emits that way. */
@@ -245,6 +280,20 @@ const ReviewResultInputSchema = z.strictObject({
   reasoningEffort: z.enum(REVIEW_REASONING_EFFORTS).nullish(),
   error: z.string().max(REVIEW_LIMITS.text).optional(),
 }).superRefine((result, ctx) => {
+  // The outcome must agree with the findings and the parse state; a contradiction is refused, never repaired.
+  if (result.findings.length > 0 && result.status !== 'findings') {
+    ctx.addIssue({ code: 'custom', path: ['status'], message: `status must be 'findings' when findings are present` })
+  }
+  if (result.status === 'findings' && result.findings.length === 0) {
+    ctx.addIssue({ code: 'custom', path: ['findings'], message: `status 'findings' requires at least one finding` })
+  }
+  if (result.status === 'parse_failed' && result.parseFailed === false && result.parse_failed === false) {
+    ctx.addIssue({ code: 'custom', path: ['parseFailed'], message: `status 'parse_failed' contradicts parseFailed: false` })
+  }
+  if (result.parseFailed === true || result.parse_failed === true) {
+    if (result.status !== 'parse_failed') ctx.addIssue({ code: 'custom', path: ['status'], message: `parseFailed: true requires status 'parse_failed'` })
+    if (result.findings.length > 0) ctx.addIssue({ code: 'custom', path: ['findings'], message: 'a parse failure cannot carry findings' })
+  }
   if (result.parseFailed !== undefined && result.parse_failed !== undefined && result.parseFailed !== result.parse_failed) {
     ctx.addIssue({ code: 'custom', path: ['parseFailed'], message: 'parseFailed and parse_failed disagree' })
   }
@@ -280,7 +329,6 @@ export const ReviewResultSchema = z.strictObject({
   error: z.string().optional(),
 })
 
-const oneOf = (values: readonly string[], fallback: string): string => values.includes(fallback) ? fallback : values[0]!
 const byKey = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
 /** Stable order of free-text lists, so equal findings serialize equally regardless of the engine's emission order. */
 const sorted = (values: Iterable<string> | undefined): string[] => [...new Set(values ?? [])].sort(byKey)
@@ -336,6 +384,7 @@ export function reviewJobCanonical(job: ReviewJob): ReviewJob {
     repository: job.repository,
     prNumber: job.prNumber,
     baseRef: job.baseRef,
+    ...job.baseSequence === undefined ? {} : { baseSequence: job.baseSequence },
     headSha: job.headSha,
     ...job.diff === undefined ? {} : { diff: job.diff },
     ...job.issue === undefined ? {} : { issue: job.issue },
@@ -381,7 +430,7 @@ export const ReviewResultContract: ReviewContract<z.infer<typeof ReviewResultInp
 const optional = <T>(value: T | null | undefined): T | null => value ?? null
 const normalizedFinding = (finding: z.infer<typeof FindingInputSchema>): ReviewFinding => ({
   file: finding.file, line: finding.line, severity: finding.severity, category: finding.category,
-  evidence: finding.evidence, problem: finding.problem, fix: finding.fix, confidence: finding.confidence,
+  evidence: finding.evidence, problem: finding.problem ?? finding.title!, fix: finding.fix, confidence: finding.confidence,
   anchor: optional(finding.anchor), verdict: optional(finding.verdict),
   impactScore: optional(finding.impactScore ?? finding.impact_score), evidenceKind: optional(finding.evidenceKind ?? finding.evidence_kind),
   reproCommand: optional(finding.reproCommand ?? finding.repro_command), evidenceRef: optional(finding.evidenceRef ?? finding.evidence_ref),
@@ -402,8 +451,8 @@ function normalizeReviewResult(input: z.infer<typeof ReviewResultInputSchema>): 
   const result: ReviewResult = {
     findings: input.findings.map(normalizedFinding),
     parseFailed: input.parseFailed ?? input.parse_failed ?? (input.status === 'parse_failed' ? true : false),
-    status: oneOf(REVIEW_OUTCOMES, input.status) as ReviewStatus,
-    skepticStatus: oneOf(SKEPTIC_STATUSES, input.skepticStatus ?? input.skeptic_status ?? 'off') as SkepticStatus,
+    status: input.status,
+    skepticStatus: input.skepticStatus ?? input.skeptic_status ?? 'off',
     checkedAspects: sorted(input.checkedAspects ?? input.checked_aspects),
     notChecked: sorted(input.notChecked ?? input.not_checked),
     model: { finder: optional(input.model.finder), skeptic: optional(input.model.skeptic) },
@@ -452,13 +501,28 @@ export const reviewJobId = (key: ReviewJobKey): string =>
 
 /**
  * Whether a candidate job may replace the current job of the idempotency line (repository, pull request, engine).
+ *
  * A different line, or the same head, never supersedes: a re-run of the same head is the same job, so it is joined
- * rather than replaced. Which head is newer is the orchestrator's to know — a job id carries no ordering — so the
- * caller passes the head it knows is newer, and the older job is then cancelled and cannot post.
+ * rather than replaced. Between two heads the pull request's monotonic `baseSequence` decides: only a candidate with
+ * a strictly greater sequence displaces the current job, so a stale job completing late cannot cancel the job of a
+ * newer head. Without a sequence on both jobs the order is unproven, and neither displaces the other.
  */
 export function supersedes(candidate: ReviewJob, current: ReviewJob): boolean {
   const left = reviewJobKey(candidate)
   const right = reviewJobKey(current)
-  return left.repository.toLowerCase() === right.repository.toLowerCase() && left.prNumber === right.prNumber &&
-    left.engineFingerprint === right.engineFingerprint && left.headSha !== right.headSha
+  if (left.repository.toLowerCase() !== right.repository.toLowerCase() || left.prNumber !== right.prNumber) return false
+  if (left.engineFingerprint !== right.engineFingerprint || left.headSha === right.headSha) return false
+  if (candidate.baseSequence === undefined || current.baseSequence === undefined) return false
+  return candidate.baseSequence > current.baseSequence
+}
+
+/**
+ * Whether a result for the job may still be published as the review of its head. A result is publishable only for an
+ * `ok` or `findings` outcome from the head the job pinned, while that head is still the generation the caller vouches
+ * for: a stale job finishing after a newer head must not post for the pull request.
+ */
+export function publishable(job: ReviewJob, result: ReviewResult, current: { headSha: string; baseSequence?: number }): boolean {
+  if (job.headSha !== current.headSha) return false
+  if (job.baseSequence !== undefined && current.baseSequence !== undefined && job.baseSequence !== current.baseSequence) return false
+  return result.status === 'ok' || result.status === 'findings'
 }
