@@ -1041,10 +1041,10 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   expect(runtime.store.settings()).toMatchObject({ paused: true, executor: { maxWorkers: 5 } })
   // The orchestrator pauses and resumes the same way, through the settings tool's pause block — on a person's explicit
   // request, which the tool cites by its Trigger, and with the approval reason that resuming a paused executor needs.
-  // The thread's already accepted request, which its Decision records as explicit; a newer message on the thread would be
-  // evaluated in a later pass, which this test does not wait for.
-  const asked = runtime.store.tickets.list()[0]!.origin
-  const askedTrigger = runtime.store.triggers.get(asked.triggerId)!
+  // The request that opened this test's ticket, which the Decision it reached records as a person's explicit request. DSH renders
+  // a Session's tools through the guard and the schema, which this harness registers without; the guard's own spec covers those
+  // paths, and this case covers the settings end to end.
+  const askedTrigger = runtime.store.triggers.get(runtime.store.tickets.list()[0]!.origin.triggerId)!
   expect(askedTrigger.human).toBe(true)
   // Pausing narrows what the instance does, so the explicit request alone admits it; resuming widens, so it needs the reason.
   await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: askedTrigger.id })
