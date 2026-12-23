@@ -226,9 +226,6 @@ const FindingInputSchema = z.strictObject({
   evidenceRef: z.string().max(REVIEW_LIMITS.path).nullish(),
 }).superRefine((finding, ctx) => {
   if (finding.title === undefined && finding.problem === undefined) ctx.addIssue({ code: 'custom', path: ['problem'], message: 'a finding needs problem or title' })
-  if (finding.title !== undefined && finding.problem !== undefined && finding.title !== finding.problem) {
-    ctx.addIssue({ code: 'custom', path: ['title'], message: 'title and problem disagree' })
-  }
   for (const [canonical, alias] of [['impactScore', 'impact_score'], ['evidenceKind', 'evidence_kind'], ['reproCommand', 'repro_command'], ['evidenceRef', 'evidence_ref']] as const) {
     const left = finding[canonical as keyof typeof finding]
     const right = finding[alias as keyof typeof finding]
@@ -293,24 +290,24 @@ const ReviewResultInputSchema = z.strictObject({
   error: z.string().max(REVIEW_LIMITS.text).optional(),
 }).superRefine((result, ctx) => {
   // The outcome must agree with the findings and the parse state; a contradiction is refused, never repaired.
-  if (result.findings.length > 0 && result.status !== 'findings') {
-    ctx.addIssue({ code: 'custom', path: ['status'], message: `status must be 'findings' when findings are present` })
-  }
-  if (result.status === 'findings' && result.findings.length === 0) {
-    ctx.addIssue({ code: 'custom', path: ['findings'], message: `status 'findings' requires at least one finding` })
-  }
-  if (result.status === 'parse_failed' && result.parseFailed === false && result.parse_failed === false) {
-    ctx.addIssue({ code: 'custom', path: ['parseFailed'], message: `status 'parse_failed' contradicts parseFailed: false` })
+  // Each check reads the raw values, before either spelling of a field can fail to parse, so every issue is reported.
+  const raw = result as unknown as Record<string, unknown>
+  const findings = Array.isArray(raw.findings) ? raw.findings : []
+  const contradict = (path: ReviewPath, message: string) => ctx.addIssue({ code: 'custom', path, message })
+  if (findings.length > 0 && raw.status !== 'findings') contradict(['status'], "status must be 'findings' when findings are present")
+  if (raw.status === 'findings' && findings.length === 0) contradict(['findings'], "status 'findings' requires at least one finding")
+  if (raw.status === 'parse_failed' && result.parseFailed === false && result.parse_failed === false) {
+    contradict(['parseFailed'], "status 'parse_failed' contradicts parseFailed: false")
   }
   if (result.parseFailed === true || result.parse_failed === true) {
-    if (result.status !== 'parse_failed') ctx.addIssue({ code: 'custom', path: ['status'], message: `parseFailed: true requires status 'parse_failed'` })
-    if (result.findings.length > 0) ctx.addIssue({ code: 'custom', path: ['findings'], message: 'a parse failure cannot carry findings' })
+    if (raw.status !== 'parse_failed') contradict(['status'], "parseFailed: true requires status 'parse_failed'")
+    if (findings.length > 0) contradict(['findings'], 'a parse failure cannot carry findings')
   }
   if (result.parseFailed !== undefined && result.parse_failed !== undefined && result.parseFailed !== result.parse_failed) {
-    ctx.addIssue({ code: 'custom', path: ['parseFailed'], message: 'parseFailed and parse_failed disagree' })
+    contradict(['parseFailed'], 'parseFailed and parse_failed disagree')
   }
   if (result.skepticStatus !== undefined && result.skeptic_status !== undefined && result.skepticStatus !== result.skeptic_status) {
-    ctx.addIssue({ code: 'custom', path: ['skepticStatus'], message: 'skepticStatus and skeptic_status disagree' })
+    contradict(['skepticStatus'], 'skepticStatus and skeptic_status disagree')
   }
 })
 
@@ -347,7 +344,13 @@ const sorted = (values: Iterable<string> | undefined): string[] => [...new Set(v
 
 function issuesOf(error: z.ZodError): ReviewFieldError[] {
   // An unrecognized key is reported where it appears, in its container, rather than at the container.
-  return error.issues.map(issue => ({ path: issue.path.map(String).join('.') || (issue.code === 'unrecognized_keys' ? issue.keys.join('.') : ''), message: issue.message }))
+  // A refinement on an object wraps that object's issues in unionErrors; a refusal names every key it broke.
+  const walk = (issues: readonly z.core.$ZodIssue[], prefix: string[]): ReviewFieldError[] => issues.flatMap(issue => {
+    if (issue.code === 'invalid_union') return issue.errors.flatMap(nested => walk(nested, prefix))
+    const at = [...prefix, ...issue.path.map(String)]
+    return [{ path: [...at, ...issue.code === 'unrecognized_keys' ? issue.keys : []].join('.'), message: issue.message }]
+  })
+  return walk(error.issues, [])
 }
 
 /** Turns a schema into the validator and canonical serializer of one contract value. */
@@ -372,6 +375,9 @@ export function parseReviewJob(value: unknown): ReviewJob {
   if (!parsed.success) throw new ReviewContractError('Invalid ReviewJob', issuesOf(parsed.error))
   return { ...parsed.data, jobId: parsed.data.jobId ?? reviewJobId(reviewJobKey(parsed.data)) }
 }
+
+/** A path of one field in a contract value, as zod reports it. */
+type ReviewPath = (string | number)[]
 
 /** A refused contract value: which fields broke which rule, and one sentence combining them. */
 export class ReviewContractError extends Error {

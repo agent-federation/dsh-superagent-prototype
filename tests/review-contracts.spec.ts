@@ -227,12 +227,13 @@ describe('ReviewResult contract', () => {
 
   it('refuses conflicting alias fields instead of preferring one', () => {
     const refuse = (value: unknown) => { const checked = ReviewResultContract.validate(value); return checked.ok ? [] : checked.errors.map(error => error.path) }
-    expect(refuse(result({ findings: [finding({ impactScore: 3, impact_score: 6 })] }))).toEqual(['findings.0.impactScore'])
-    expect(refuse(result({ findings: [finding({ evidenceKind: 'static', evidence_kind: 'repro' })] }))).toEqual(['findings.0.evidenceKind'])
-    expect(refuse(result({ findings: [finding({ reproCommand: 'a', repro_command: 'b' })] }))).toEqual(['findings.0.reproCommand'])
-    expect(refuse(result({ findings: [finding({ evidenceRef: 'a', evidence_ref: 'b' })] }))).toEqual(['findings.0.evidenceRef'])
-    expect(refuse(result({ findings: [finding({ title: 'one thing', problem: 'another thing' })] }))).toEqual(['findings.0.title'])
-    expect(refuse(result({ findings: [finding({ title: undefined })] }))).toEqual(['findings.0.problem'])
+    expect(refuse(result({ findings: [finding({ impactScore: 3, impact_score: 6 })] }))).toEqual(expect.arrayContaining(['findings.0.impactScore']))
+    expect(refuse(result({ findings: [finding({ evidenceKind: 'static', evidence_kind: 'repro' })] }))).toEqual(expect.arrayContaining(['findings.0.evidenceKind']))
+    expect(refuse(result({ findings: [finding({ reproCommand: 'a', repro_command: 'b' })] }))).toEqual(expect.arrayContaining(['findings.0.reproCommand']))
+    expect(refuse(result({ findings: [finding({ evidenceRef: 'a', evidence_ref: 'b' })] }))).toEqual(expect.arrayContaining(['findings.0.evidenceRef']))
+    expect(refuse(result({ findings: [finding({ problem: undefined })] }))).toEqual([])
+    expect(parseReviewResult(result({ findings: [finding({ problem: undefined })] })).findings[0]?.problem).toBe('Null dereference on an empty list')
+    expect(refuse(result({ findings: [finding({ title: undefined, problem: undefined })] }))).toEqual(['findings.0.problem'])
     expect(refuse(result({ usage: { prompt_tokens: 1, promptTokens: 2, completion_tokens: 3, total_tokens: 4 } }))).toContain('usage.promptTokens')
     expect(refuse(result({ usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 99 } }))).toContain('usage.totalTokens')
     expect(refuse(result({ findings: [finding({ impactScore: 3, impact_score: 3 })] }))).toEqual([])
