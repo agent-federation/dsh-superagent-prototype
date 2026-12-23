@@ -42,6 +42,7 @@ import ToolsService from '@deepseek-ai/dsh-tools'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { ROUTER_PRESET, Sessions, type SessionsHost } from '../src/app/sessions.ts'
 import { mainTools, type MainToolsHost } from '../src/app/tools/main.ts'
+import { ConfigurationGuard } from '../src/app/mutation-guard.ts'
 import { sessionsHost } from './helpers/session-persistence.ts'
 
 const MASTER_ID = 'orchestrator-b1'
@@ -105,6 +106,10 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
   let hostCalls: string[]
   let orchestratorNames: string[]
   let settingsSave: ReturnType<typeof vi.fn>
+  /** Every record the configuration guard wrote: a refusal is attributable before the save path runs. */
+  let guardRefusals: unknown[]
+  /** The configuration guard this spec drives, over the instance it builds. */
+  let guard: ConfigurationGuard
   let hostPrompts: SessionsHost['prompts']
   const agents = new Map<string, Agent>()
   const restrictCalls: RestrictCall[] = []
@@ -214,10 +219,20 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     expect(root.tools.get('skill', presetKey), 'preset skill').toBeDefined()
 
     settingsSave = vi.fn(async () => ({ saved: true }))
+    // A real guard over an instance with no Triggers, a record sink and the main Session id: a save the model asks for reaches
+    // the settings service only when the configuration guard admits it, so a call without a person's request never does.
+    guardRefusals = []
+    // The guard reads the settings it compares against, so this save answers about them before it reads any Trigger.
+    // The settings the guard compares against are the ones this instance holds, read when the call runs.
+    guard = new ConfigurationGuard({ masterId: MASTER_ID, current: () => store.settings(),
+      store: { triggers: { get: () => undefined, disposition: () => undefined }, decisions: { get: () => undefined } },
+      audit: { record: (_actor: unknown, entry: unknown) => { guardRefusals.push(entry) }, durable: () => {} } as never })
     const toolsHost = {
       resources: {},
       sessions: {},
       settings: { save: settingsSave },
+      guard,
+      store: { triggers: { get: () => undefined, disposition: () => undefined } },
     } as unknown as MainToolsHost
     orchestratorNames = mainTools(toolsHost, { id: MASTER_ID } as unknown as Agent).map(tool => tool.name)
     expect(orchestratorNames).toHaveLength(14)
@@ -464,19 +479,26 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     expect(hostCalls.slice(beforeHost)).toEqual([])
   })
 
-  it('E1/E2: blocks the direct management path but leaves the in-process mutation tools (still #28) callable', async () => {
+  it('E1/E2: blocks the direct management path but leaves the in-process mutation tools (#28: guarded, not directly callable) callable', async () => {
     // E1: no tool in the Main Session can read the token or reach the HTTP API directly.
     for (const name of catalogOf()) expect(name, name).toMatch(/^(orchestrator_|skill$)/)
     expect(root.tools.get('web_fetch', main)).toBeUndefined()
     expect(root.tools.get('web_search', main)).toBeUndefined()
-    // E2: the allowed in-process mutation tool still runs through the real orchestrator definition.
+    // E2: the in-process mutation tools still run through the real orchestrator definitions, and now pass the configuration
+    // guard (#28, C-3b.1): a call without the Trigger of a person's explicit request never reaches the settings they save.
     expect(catalogOf()).toContain('orchestrator_settings_save')
     expect(catalogOf()).toContain('orchestrator_prompts_save')
-    expect(catalogOf()).toContain('orchestrator_policy_sync')
-    const result = await exec(main, 'orchestrator_settings_save', { block: 'policy', value: {}, revision: 0 })
-    expect(result.isError).toBe(false)
-    expect(settingsSave).toHaveBeenCalledWith('policy', {}, 0, 'tool')
-    expect(result.value).toEqual({ saved: true })
+    expect(catalogOf()).toContain('orchestrator_sync')
+    // A call whose Trigger is not a person's explicit request is refused before the settings service is reached. The tool
+    // refuses it with its own reason; DSH renders a thrown refusal as the tool result, with or without its message.
+    const policy = { rules: [] }
+    const refusedCall = await exec(main, 'orchestrator_settings_save', { block: 'policy', value: policy, revision: 0, trigger_id: SENTINELS[0] })
+    expect(refusedCall.isError).toBe(true)
+    expect(settingsSave).not.toHaveBeenCalled()
+    // The guard itself answers the same call with its reason and no approval, and its refusal is attributable.
+    expect(() => guard.admit({ agent: main, tool: 'orchestrator_settings_save' },
+      { block: 'policy', value: policy, triggerId: SENTINELS[0] })).toThrow(String(SENTINELS[0]))
+    expect(guardRefusals).toEqual([expect.objectContaining({ path: 'orchestrator_settings_save', result: 'refused' })])
     // B never made the state DB unreachable for the host process itself.
     expect(existsSync(stateDbPath)).toBe(true)
   })

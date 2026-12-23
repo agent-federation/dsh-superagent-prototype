@@ -268,6 +268,7 @@ Every lifecycle call and every operator mutation produces records with the same 
 | `target` | The concrete object: `{ kind: "credential" \| "ticket" \| "decision" \| "thread" \| "settings" \| … , id }`, or, for a mutation refused for want of authority, `{ kind: "route", id: "POST tickets/t9/stop" }` |
 | `previousDigest`, `newDigest` | Hex SHA-256 of the target's state before and after, or a stated marker (below) |
 | `result` | `intent` (a lifecycle change about to be made), `applied`, `appliedWithErrors` (the state changed and a follow-up delivery failed), or `refused` with a bounded `error` that names no credential |
+| `authorization` | How a mutation was authorized: `principal` (`operator`, `main-session` or `deployment`), `scope` (the scopes the path required, or `main-session` for a tool call), and, for a main-Session save, the `trigger`, `thread` and `sender` of the explicit request it cited; for an approved save, `approval`, the digest of the reason (never its text) |
 
 **Mutation attribution (K-4).** A mutation's record names the object its path acted on — two tickets
 stopped by the same route are two targets with two pairs of digests — and the digests are SHA-256 of a
@@ -359,6 +360,34 @@ missing, which the preceding `intent` record names).
 - no change to the service token, the production state directory, connector credentials or the
   broker: this is a code-level check that reduces accidental misuse and is not an OS boundary
   (ADR §6.2.3).
+
+## Configuration and policy mutations (C-3b.1)
+
+Every configured mutation path is enumerated in `MUTATION_INVENTORY` (`src/app/mutation-guard.ts`) and
+enforced by host code before the path runs; `docs/015-configuration-mutation-guard.md` states the
+inventory, the operator and main-Session checks, the approval reason and the record. Three points
+belong beside the routes above:
+
+- **Authority comes from the inventory.** `PUT settings/:block` declares `settings:write` and requires
+  `sources:write` as well for a Source's block, because a Source is connector configuration. An operator
+  holding one of the two is admitted and refused with `403` `{ "code": "scopesRequired", "scopes": [...] }`;
+  an operator holding neither is told it needs an operator credential, so a scope it does not hold is
+  never named to it. The route table refuses to mount if it and the inventory disagree about which
+  routes are operator-only.
+- **A capability-expanding or security-weakening settings save needs a reason.** `PUT settings/:block`
+  accepts `approval` (at most 500 characters) and refuses a change of the Policy, the eval block, an
+  enabled Source or the executor's paths and commands without one, answered
+  `400` `{ "code": "approvalRequired", "block": … }`. A value carrying its own `approval` field is
+  refused: the reason belongs to the request, never to the configuration. The saved revision's
+  `origin` records `approval:<reason>`, and the audit records the reason's digest.
+- **A record says how the change was authorized.** A management record's `authorization` names the
+  principal (`operator`), the scopes the path required and, for an approved save, the reason's digest; a
+  main-Session tool's record names `main-session`, the Trigger of the explicit request it cited, that
+  Trigger's thread, the sender and the approval's digest.
+
+The panel remains read-only: it holds only the service credential and cannot mutate anything, so no
+operator credential reaches the browser. The guard is code-level until K-1/K-2 and K-13 exist, and it
+does not stop same-UID code from writing the store directly.
 
 ## Deployment gate
 

@@ -54,6 +54,7 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
+import { ConfigurationGuard } from './mutation-guard.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
@@ -101,6 +102,8 @@ export class Runtime extends Service implements SourceHost {
   private stopping?: Promise<void>
   private readonly sourceDeps: SourceContextDeps
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
+  /** The guard every configuration save passes: this instance's main Session, an explicit request, and an approval reason. */
+  private readonly configurationGuard: ConfigurationGuard
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
@@ -159,15 +162,25 @@ export class Runtime extends Service implements SourceHost {
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
-      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
-        lifetime: this.lifetime,
-        closing: () => this.closing(), environment,
-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
-      const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
-      this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
-        sourceHost: this, setup, requestPass: () => { this.passes.request() } })
+      const policyChanged: EngineForSettings['policyChanged'] = (from, to, changes) => { this.engine.policyChanged(from, to, changes) }
+      // The settings service is built before the Sessions, and reaches them through late lookups: a save made while startup is
+      // still running records and returns before any notice exists to deliver.
+      this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime,
+        sessions: { notify: (...notice) => this.sessions.notify(...notice), delivery: name => this.sessions.delivery(name) },
+        sourceHost: this, setup, requestPass: () => { this.passes.request() }, audit: this.audit })
       this.sandboxes = new WorkerSandboxes(ctx, { machine, store, environment: ticket => this.ticketEnvironment(ticket),
         deployment: () => setup.deployment })
+      // The configuration guard is built before the main Session exists, and reads that Session's id when a tool call runs.
+      this.configurationGuard = new ConfigurationGuard({ store, get masterId() { return runtime.masterId }, audit: this.audit,
+        current: () => store.settings() })
+      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
+        lifetime: this.lifetime, closing: () => this.closing(), environment,
+        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+      this.toolHost = { context: ctx, get engine() { return runtime.engine }, store, prompts, sessions, settings: this.settings,
+        get assessor() { return runtime.assessor }, resources,
+        get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
+        guard: this.configurationGuard, requestPass: () => { this.passes.request() }, sendReplies: () => outbox.sent(),
+        quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         sandbox: this.sandboxes, repliedTo: trigger => repliedTo({ store, sources }, trigger) })
@@ -202,10 +215,6 @@ export class Runtime extends Service implements SourceHost {
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
-      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
-        get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
-        requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
-        quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.

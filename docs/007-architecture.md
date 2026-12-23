@@ -389,6 +389,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/diagnostics/mode-b.ts` | Mode B (`subprocess-os-limits`) executor: per-request cgroup v2 limits, `RLIMIT_CPU`, namespaces/read-only WAL mount, helper protocol, termination/reaping/cleanup and fail-closed mode verification |
 | `src/app/token.ts` | `ManagementToken`: the `<stateDir>/management-token` service secret, atomic `0600` creation at plugin init, cached per-request reads, constant-time verification of the prefixed service credential, state-directory permission validation and fail-closed handling of malformed or insecure token state; the read and mutation scope lists and the bounded operator lifetimes; `ManagementPrincipals`: in-memory named operator credentials issued under an id with an explicit scope set and a bounded TTL, rotated and revoked without a restart, each kept as a public `CredentialStatus` after it ends, verified in constant time and keyed for `CredentialDigests` |
 | `src/app/audit.ts` | `ManagementAudit`: the attributable trail of management actions (actor, scope, target, previous/new digest, result) kept in memory and appended as JSON Lines under the state directory, with `recordDurably` refusing an action whose record is not written **and synchronized**; `OperatorLifecycle`: issue, list, rotate and revoke by credential id within the caller's delegation ceiling, each an `intent` record before the change and an `applied` or `refused` record after it, and a partial effect recorded as `appliedWithErrors` |
+| `src/app/mutation-guard.ts` | The configuration and policy mutation guard (K-5, `docs/015`): `MUTATION_INVENTORY` enumerates every mutation path with the scopes it requires, `WRITE` in `http.ts` takes each route's authority from it, `needsApproval` and `settingsChanges` decide and describe the changes that need a recorded reason, and `ConfigurationGuard` admits a main-Session save only in the main Session, only with the Trigger of a person's explicit request, and only with an approval reason when the change widens what the instance does, recording the actor, the target, the digests and the authorization |
 | `src/app/attribution.ts` | What a management mutation changed: `mutationSnapshot` projects a route's concrete target and the state it can alter from the Store, `attributed` turns the projections before and after into digests, and `NOT_DIGESTED` states the routes with no state to digest |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
@@ -460,6 +461,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | --- | --- |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
+| `tests/configuration-guard.spec.ts` | The configuration and policy mutation guard: the inventory against the route table, the guarded tools and the attribution; the service principal and partial operators refused; the approval reason for widening saves and its absence for narrowing ones; the main-Session identity, the explicit-request Trigger and the applied record with its digests and authorization |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, revert-commit regret facts, health |
@@ -597,7 +599,7 @@ The main Session has 14 application tools:
 | Re-evaluate | `orchestrator_trigger_requeue` |
 | Assess proactive work | `orchestrator_eval`, `orchestrator_eval_read`, `orchestrator_eval_decide` |
 | Communicate and unsubscribe | `orchestrator_reply`, `orchestrator_thread_unsubscribe` |
-| Configure | `orchestrator_settings_save`, `orchestrator_policy_sync`, `orchestrator_prompts_save` |
+| Configure | `orchestrator_settings_save`, `orchestrator_sync`, `orchestrator_prompts_save` |
 
 `orchestrator_route` accepts 1–20 decisions in order. Each accept, attach, stop or ignore runs as a separate Engine command. It also permits ignoring an inferred candidate directly from its card. `orchestrator_ticket_note` sends a fact as context, not authority.
 

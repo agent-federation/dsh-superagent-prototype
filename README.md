@@ -34,6 +34,7 @@ Read the numbered documents in order; each builds only on the ones before it.
 - [011 Telegram Source](docs/011-telegram-source.md): proposed RFC for Telegram intake and the agent-federation maintainer flow; text-only Slice 1 implemented, runtime credential gate unverified
 - [012 Federation boundary baseline](docs/012-federation-boundary.md): current DSH mapping, enforcement limits, credential/isolation gaps and the constrained pilot baseline
 - [013 Decision export contract](docs/013-decision-export-contract.md): the consumer-facing JSONL contract, its independent export consumer and the per-rule regret aggregate
+- [015 Configuration and policy mutation guard](docs/015-configuration-mutation-guard.md): every configuration and policy mutation path, the operator and explicit-request checks, the approval reason and the attributable record (C-3b.1)
 
 ## Development
 

@@ -14,6 +14,7 @@ import { DEFAULT_OPERATOR_TTL_MS, MANAGEMENT_SCOPES, ManagementPrincipals, Manag
   from '../src/app/token.ts'
 import { ManagementAudit, OperatorLifecycle } from '../src/app/audit.ts'
 import { SettingsSchema } from '../src/policy.ts'
+import { approvalDigest } from '../src/app/mutation-guard.ts'
 import { SetupError } from '../src/setup.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
@@ -57,6 +58,9 @@ function defaults(): Partial<Record<keyof HttpHost, unknown>> {
       tickets: { get: () => undefined, open: () => [], list: () => [], count: () => 0 },
       threads: { list: () => [], get: () => undefined }, triggers: { get: () => undefined } }),
     sources: { instances: () => [], environments: () => [], declarations: () => [] },
+    // A save route's record belongs to the request guard, which asks the settings service who owns it and hands it the sink.
+    settings: { save: async () => ({ saved: true, revision: 1, restarting: false }), pause: async (paused: boolean) => ({ paused }),
+      sync: async () => ({ allowed: [] }), refreshLabels: async () => ({}), view: () => ({}), recordsItself: () => true },
     links: () => () => ({ url: '', label: { zh: '', en: '' } }),
     // Session notice delivery is awaited by the unsubscribe route; a resolved delivery keeps it dispatchable.
     sessions: { delivery: () => Promise.resolve('injected'), status: () => ({}), notify: () => {} },
@@ -117,6 +121,12 @@ function mount(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
   }
   return Object.assign(call, { routes })
 }
+/**
+ * The answer to a credential that presents the instance token while claiming to be an operator. The token always means the
+ * service principal, which has no other identity to claim, so the claim makes the credential unusable and it is refused like
+ * an unknown one instead of being admitted as the service principal.
+ */
+const MISCLAIMED = { error: 'Unauthorized' }
 /** Return a request helper that also parses the JSON response body for ordinary routes. */
 function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1', panelOrigin?: () => string) {
   const send = mount(runtime, host, panelOrigin)
@@ -129,7 +139,9 @@ function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
 it('answers each kind of failure with its own status', async () => {
   const saves: unknown[] = []
   const { runtime, operator } = host({
-    store: { tickets: { get: () => undefined }, blockRevision: () => 0 },
+    store: { tickets: { get: () => undefined }, blockRevision: () => 0,
+      // The executor sends these values, which the instance already holds: a parameter change inside authority needs no reason.
+      settings: () => SettingsSchema.parse({ executor: { directory: '', prepare: '', blockedCommands: [] } }) },
     sources: { instances: () => [{ id: 'github' }] },
     settings: { save: async (...args: unknown[]) => {
       saves.push(args)
@@ -138,18 +150,22 @@ it('answers each kind of failure with its own status', async () => {
       if (args[1] === 'refused') throw new SetupError('agentCliUnset')
       if (args[1] === 'broken') throw new Error('disk full')
       return { saved: true, revision: 1, restarting: false }
-    } },
+    }, recordsItself: () => true },
   })
   // Every mutation below is presented by an operator holding settings, tickets and executor scopes.
   const call = serve(runtime)
   const mutate = (method: string, path: string, body?: unknown) => call(method, path, body, { authorization: `Bearer ${operator}`, ...OPERATOR })
   expect(await mutate('PUT', 'settings/executor', { value: 'stale', revision: 0 })).toMatchObject({ status: 409 })
   expect(await mutate('PUT', 'settings/executor', { value: 'invalid', revision: 0 })).toMatchObject({ status: 400, body: { issues: [{ path: 'maxWorkers' }] } })
-  expect(await mutate('PUT', 'settings/source:github', { value: 'refused', revision: 0 })).toMatchObject({ status: 400, body: { setup: { code: 'agentCliUnset', place: 'github' } } })
+  // A Source's block is connector configuration: an enabled Source needs the approval reason before the setup check runs.
+  expect(await mutate('PUT', 'settings/source:github', { value: 'refused', revision: 0 })).toMatchObject({ status: 400, body: { code: 'approvalRequired' } })
+  expect(await mutate('PUT', 'settings/source:github', { value: 'refused', revision: 0, approval: 'keep the connector as it is' }))
+    .toMatchObject({ status: 400, body: { setup: { code: 'agentCliUnset', place: 'github' } } })
   expect(await mutate('PUT', 'settings/executor', { value: 'broken', revision: 0 })).toEqual({ status: 500, body: { error: 'disk full' } })
   // Block names are validated before calling settings.save: reject unknown blocks or non-existent Sources.
   expect(await mutate('PUT', 'settings/pause', { value: {}, revision: 0 })).toMatchObject({ status: 400 })
   expect(await mutate('PUT', 'settings/source:feishu', { value: {}, revision: 0 })).toEqual({ status: 404, body: { error: 'Source not found' } })
+  // The four saves that reached the settings service: the stale, invalid and broken executor saves and the approved Source one.
   expect(saves).toHaveLength(4)
   expect(await mutate('POST', 'tickets/t9/retry')).toEqual({ status: 404, body: { error: 'Ticket not found' } })
   // An unknown route is refused like any failed credential, before the route table would answer it.
@@ -501,7 +517,10 @@ it('admits both principal kinds on every read route and only an operator on ever
   const send = mount(runtime)
   // Operator credentials are presented with the operator claim; any other claim arrives as an operator header value.
   // A claim of `undefined` omits the header, so the credential is presented without the operator claim.
-  const as = (credential: string, claim: string | undefined = 'operator') => ({ authorization: `Bearer ${credential}`, 'x-orchestrator-principal': claim })
+  // The operator claim is presented unless a case passes `null`, which sends the credential without it, as the panel and the
+  // launcher present the service token.
+  const as = (credential: string, claim: string | null = 'operator') => ({ authorization: `Bearer ${credential}`,
+    ...claim === null ? {} : { 'x-orchestrator-principal': claim } })
   const refused = (text: string) => JSON.parse(text) as Record<string, unknown>
   // Credentials that are already unusable (expired at issue instant, revoked after issue) and one that cannot lapse during
   // the run: all three must answer like an absent credential.
@@ -524,11 +543,14 @@ it('admits both principal kinds on every read route and only an operator on ever
     expect(admitted, key).not.toBe(401)
     // The service principal may read with its own credential and must never mutate, claim or not.
     if (entry.operator) {
-      const serviceMutation = await send(method, path, body, as(SERVICE))
+      // Presented plainly, the service credential is admitted and refused for want of an operator; presented with the
+      // operator claim, it is no usable credential at all.
+      const serviceMutation = await send(method, path, body, as(SERVICE, null))
       expect(serviceMutation.status, key).toBe(403)
       expect(refused(serviceMutation.text), key).toEqual(OPERATOR_REQUIRED)
       const serviceClaim = await send(method, path, body, as(SERVICE))
-      expect(serviceClaim.status, key).toBe(403)
+      expect(serviceClaim.status, key).toBe(401)
+      expect(refused(serviceClaim.text), key).toEqual(MISCLAIMED)
     }
     // Negative: an operator without the route's scope fails closed with the same generic body as an absent credential.
     // A scope name contains a colon, which an operator name may not, so the name is derived from the prefix only.
@@ -541,7 +563,7 @@ it('admits both principal kinds on every read route and only an operator on ever
     expect((await send(method, path, body, as(operator, 'service'))).status, key).toBe(401)
     // Negative: missing, malformed, unknown, expired and revoked credentials all answer the same generic 401.
     for (const headers of [{ authorization: undefined }, { authorization: 'Bearer' }, { authorization: 'Bearer not-a-credential' },
-      { authorization: `Bearer management-operator-${'A'.repeat(43)}`, ...OPERATOR }, as(lapsed, undefined), as(revoked),
+      { authorization: `Bearer management-operator-${'A'.repeat(43)}`, ...OPERATOR }, as(lapsed, null), as(revoked),
       { authorization: `Bearer management-token-${'B'.repeat(43)}` }, { authorization: `Bearer ${TEST_TOKEN}` }]) {
       const denied = await send(method, path, body, { ...headers, authorization: headers.authorization })
       expect(denied.status, `${key} ${JSON.stringify(headers)}`).toBe(401)
@@ -573,13 +595,17 @@ it('refuses alternate methods and unknown routes with the authentication answer,
 it('reads with a service credential but refuses every service mutation, whatever the request claims', async () => {
   const pause = vi.fn(async (paused: boolean) => ({ paused }))
   const retry = vi.fn()
-  const { runtime } = host({ settings: { pause }, engine: { retryTicket: retry } })
+  const { runtime } = host({ settings: { ...((host().runtime as { settings?: object }).settings ?? {}), pause }, engine: { retryTicket: retry } })
   const send = mount(runtime)
   expect((await send('GET', 'state')).status).toBe(200)
-  for (const claim of [undefined, { 'x-orchestrator-principal': 'operator' }, { 'x-orchestrator-principal': 'service' }]) {
-    expect(await send('POST', 'executor/pause', { paused: true }, claim)).toMatchObject({ status: 403,
-      text: JSON.stringify(OPERATOR_REQUIRED) })
-    expect(await send('POST', 'tickets/t1/retry', undefined, claim)).toMatchObject({ status: 403 })
+  // The service principal is refused every mutation, unclaimed or claimed: it can read, never write.
+  expect(await send('POST', 'executor/pause', { paused: true })).toMatchObject({ status: 403, text: JSON.stringify(OPERATOR_REQUIRED) })
+  expect(await send('POST', 'tickets/t1/retry')).toMatchObject({ status: 403, text: JSON.stringify(OPERATOR_REQUIRED) })
+  // A caller that presents the instance token while claiming to be an operator is refused as an unusable credential: the
+  // token never acquires an operator's identity, whatever it claims.
+  for (const claim of [{ 'x-orchestrator-principal': 'operator' }, { 'x-orchestrator-principal': 'service' }]) {
+    expect(await send('POST', 'executor/pause', { paused: true }, claim)).toMatchObject({ status: 401, text: JSON.stringify(MISCLAIMED) })
+    expect(await send('POST', 'tickets/t1/retry', undefined, claim)).toMatchObject({ status: 401 })
   }
   expect(pause).not.toHaveBeenCalled()
   expect(retry).not.toHaveBeenCalled()
@@ -643,11 +669,82 @@ it('lets an authorized operator mutation succeed while the same mutation with th
   const authorized = await send('POST', 'executor/pause', body, { authorization: `Bearer ${operator}`, ...OPERATOR })
   expect(authorized.status).toBe(200)
   expect(JSON.parse(authorized.text)).toEqual({ paused: true })
-  expect(paused).toHaveBeenCalledWith(true, 'panel')
+  // The mock takes the request's own record sink besides: the record belongs to that request, not to the service.
+  expect(paused).toHaveBeenCalledWith(true, 'panel', expect.any(Function))
   // A read with the service credential still works, and a mutation with a revoked operator credential is refused.
   expect((await send('GET', 'state')).status).toBe(200)
   principals.revoke(principals.operator(operator)!.credentialId!, { operatorId: 'zaebee', credentialId: 'operator-issuer' })
   expect((await send('POST', 'executor/pause', body, { authorization: `Bearer ${operator}`, ...OPERATOR })).status).toBe(401)
+})
+
+it('records two concurrent settings saves each under its own request\'s principal, scope and approval', async () => {
+  // The settings service hands each save's digests to the request that made it: two saves in flight at once never take each
+  // other's record, actor, reason or target.
+  const saves: { block: string; origin: string; approval?: string }[] = []
+  const save = async (block: string, _value: unknown, _revision: number, origin: string,
+    record?: (block: string, origin: string, digests: { previousDigest: string; newDigest: string }) => void) => {
+    const approval = origin.startsWith('approval:') ? origin.slice('approval:'.length) : undefined
+    saves.push({ block, origin, approval })
+    // Each save waits for the other to start, so both requests are in flight when their records are written.
+    await new Promise(resolve => setTimeout(resolve, 5))
+    record?.(block, origin, { previousDigest: 'a'.repeat(64), newDigest: 'b'.repeat(64) })
+    return { saved: true, revision: 1, restarting: false }
+  }
+  const { runtime, principals, audit, operator } = host({ settings: { save, recordsItself: () => false },
+    sources: { instances: () => [{ id: 'github' }] },
+    store: { settings: () => SettingsSchema.parse({}), blockRevision: () => 0, tickets: { get: () => undefined } } })
+  const send = mount(runtime)
+  // Two operators, each with the levels a Source's block needs, saving at the same moment.
+  const scopes = [...READ_SCOPES, 'settings:write', 'sources:write'] as const
+  const alice = principals.issueOperator({ operatorId: 'alice', scopes: [...scopes] })
+  const bob = principals.issueOperator({ operatorId: 'bob', scopes: [...scopes] })
+  const [first, second] = await Promise.all([
+    send('PUT', 'settings/source:github', { value: { enabled: false, config: {} }, revision: 0, approval: 'alice disabled github' },
+      { authorization: `Bearer ${alice}`, ...OPERATOR }),
+    send('PUT', 'settings/source:github', { value: { enabled: true, config: {} }, revision: 0, approval: 'bob enabled github' },
+      { authorization: `Bearer ${bob}`, ...OPERATOR }),
+  ])
+  expect([first.status, second.status]).toEqual([200, 200])
+  const records = audit.list({ after: 0, limit: 100 }).filter(entry => entry.result === 'applied' && entry.action === 'mutation')
+  expect(records).toHaveLength(2)
+  // Each record names its own operator, and keeps the digest of the reason that request gave, not the other request's.
+  const byActor = new Map(records.map(entry => [entry.actor, entry]))
+  expect([...byActor.keys()].sort()).toEqual(['alice', 'bob'])
+  const digest = (reason: string) => approvalDigest(reason)
+  expect(byActor.get('alice')!.authorization).toMatchObject({ principal: 'operator', approval: digest('alice disabled github') })
+  expect(byActor.get('bob')!.authorization).toMatchObject({ principal: 'operator', approval: digest('bob enabled github') })
+  // The target names the block, never the reason: the trail keeps only the reason's digest, and a reader of `GET audit` — the
+  // service principal included — must not learn what was said.
+  expect(byActor.get('alice')!.target).toEqual({ kind: 'source', id: 'source:github' })
+  expect(byActor.get('bob')!.target).toEqual({ kind: 'source', id: 'source:github' })
+  for (const reason of ['alice disabled github', 'bob enabled github']) expect(JSON.stringify(records)).not.toContain(reason)
+  // The service principal's own view is unchanged: one record per change, never one shared between the two.
+  expect(records.filter(entry => entry.authorization?.approval === digest('alice disabled github'))).toHaveLength(1)
+})
+
+it('answers a policy sync that cites no approval with 400, and records an approved one once', async () => {
+  const synced: { id: string; approval?: boolean }[] = []
+  const sync = async (id: string, record?: (block: string, origin: string, digests: { previousDigest: string; newDigest: string }) => void) => {
+    synced.push({ id, approval: record !== undefined })
+    record?.('policy', 'approval:zaebee asked to sync', { previousDigest: 'c'.repeat(64), newDigest: 'd'.repeat(64) })
+    return { allowed: [] }
+  }
+  const { runtime, audit, operator } = host({ settings: { sync, recordsItself: () => false } })
+  const send = mount(runtime)
+  const asOperator = { authorization: `Bearer ${operator}`, ...OPERATOR }
+  // A sync replaces the senders the Policy admits: without the reason the route refuses it and nothing runs.
+  expect(await send('POST', 'policy-sync/feishu', { approval: '' }, asOperator))
+    .toMatchObject({ status: 400, text: expect.stringContaining('"approvalRequired"') as unknown as string })
+  expect(synced).toEqual([])
+  // With the reason it runs, and its change leaves one record that keeps the reason's digest.
+  expect((await send('POST', 'policy-sync/feishu', { approval: 'zaebee asked to sync' }, asOperator)).status).toBe(200)
+  expect(synced).toEqual([{ id: 'feishu', approval: true }])
+  const records = audit.list({ after: 0, limit: 100 }).filter(entry => entry.result === 'applied' && entry.action === 'mutation')
+  expect(records).toHaveLength(1)
+  expect(records[0]!.authorization).toMatchObject({ principal: 'operator', approval: approvalDigest('zaebee asked to sync') })
+  // The record's target is the block, and the reason's text never reaches the trail, which a service principal can read.
+  expect(records[0]!.target).toEqual({ kind: 'settings', id: 'policy' })
+  expect(JSON.stringify(records)).not.toContain('zaebee asked to sync')
 })
 
 it('lets the read-only service credential preview a prompt while only an operator may save one', async () => {
