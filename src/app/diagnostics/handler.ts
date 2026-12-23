@@ -99,6 +99,7 @@ export class DiagnosticsHandler {
     try { available = verifier.available() === true } catch { available = false }
     if (!available) return [503, 'Diagnostics authentication unavailable']
     // The #35 M2 operator principal is claim-gated: a credential presented without its claim is not classified at all.
+    // A repeated header arrives as an array, exactly as it arrives on the management API, and is not one plain claim.
     if (this.options.requirePrincipalClaim === true && req.headers[OPERATOR_PRINCIPAL_CLAIM_HEADER] !== OPERATOR_PRINCIPAL_CLAIM) {
       return [401, 'Unauthorized']
     }

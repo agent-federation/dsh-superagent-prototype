@@ -176,6 +176,11 @@ describe('the claim-gated S1 handler over the real #35 M2 verifier', () => {
     expect(await query(handler, { authorization: `Bearer ${diagnosticsOnly}` })).toMatchObject({ status: 401, body: { error: 'Unauthorized' } })
     expect(await query(handler, { authorization: `Bearer ${diagnosticsOnly}`, 'x-orchestrator-principal': 'service' }))
       .toMatchObject({ status: 401 })
+    // A repeated claim header arrives as an array, never as the one plain claim #35 M2 requires.
+    const repeated = request('GET', `${DIAGNOSTICS_QUERY_PATH}/ticket_invariants`, { authorization: `Bearer ${diagnosticsOnly}` })
+    repeated.req.headers['x-orchestrator-principal'] = ['operator', 'operator'] as never
+    await handler.handle(repeated.req as never, repeated.res as never)
+    expect(repeated.result()).toMatchObject({ status: 401, body: { error: 'Unauthorized' } })
     // No broad-token fallback: the instance token is not a diagnostics credential, with or without the claim.
     expect(await query(handler, { authorization: `Bearer ${SERVICE}`, ...CLAIM })).toMatchObject({ status: 401 })
     expect(await query(handler, { authorization: `Bearer ${SERVICE}` })).toMatchObject({ status: 401 })
