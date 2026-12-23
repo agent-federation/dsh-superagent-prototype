@@ -153,6 +153,7 @@ describe('WorkerSandboxes enabled', () => {
     if (target.mode === 'container') {
       expect(target.environment.DSH_HOME).toBeUndefined()
       expect(target.hostCwd).toBe(join(config.brokerFs, 'assignment-1', 'work', 'control', 'cli-cwd'))
+      expect(existsSync(target.hostCwd)).toBe(true)
     }
     // Resolved by working directory when no Session id is present (e.g. a subagent).
     expect(service.targetFor({ workdir: join(ticketDirectory, 'sub') })).toMatchObject({ mode: 'container', containerId: 'container-1' })

@@ -271,7 +271,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     if (!directory || !existsSync(directory)) throw new Error(`The Ticket directory does not exist: ${directory}`)
     const config = this.options.machine.sandbox
     const layout = this.layout.forAssignment(generation.assignmentId)
-    for (const path of [layout.root, layout.gitDirectory, layout.work, layout.control, layout.tmp, layout.mirror]) {
+    for (const path of [layout.root, layout.gitDirectory, layout.work, layout.control, layout.tmp, layout.mirror, join(layout.control, 'cli-cwd')]) {
       if (!existsSync(path)) mkdirSync(path, { recursive: true, mode: 0o700 })
     }
     const secret = randomBytes(32)
