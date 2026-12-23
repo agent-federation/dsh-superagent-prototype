@@ -13,7 +13,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statfsSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pathToFileURL } from 'node:url'
@@ -313,6 +313,7 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
   const gitPipeline = new SandboxGit({
     layout, brokerFs, grant, gitPath: GIT, gate, capacity, records, instanceId,
     brokerPid: process.pid, brokerStarttime: '12345', githubCli: '/bin/true', remoteUrl: options.remoteUrl,
+    host: { hostHome: options.hostHome ?? homedir() },
     ...options.terminationDelayMs !== undefined ? { terminationDelayMs: options.terminationDelayMs } : {},
     ...options.maxObjects !== undefined ? { maxObjects: options.maxObjects } : {},
     ...options.maxPackObjects !== undefined ? { maxPackObjects: options.maxPackObjects } : {},

@@ -28,6 +28,7 @@ import { SandboxClis } from '../sandbox/commands.ts'
 import { allowlistedWorkerEnvironment, sandboxGeneration, type ShellTarget, type WorkerSandboxShellHost } from '../sandbox/worker.ts'
 import { randomToken } from '../sandbox/protocol.ts'
 import type { SandboxConfig } from '../sandbox/config.ts'
+import type { HostCredentials } from '../sandbox/environment.ts'
 
 /** Operations the Executor needs from the Worker sandbox runtime. */
 export interface WorkerSandboxOperations {
@@ -374,16 +375,23 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       ...headBranch ? { headBranch } : {},
       ...active.environment.DSH_SUPERAGENT_GITHUB_PR_HEAD ? { pullRef: active.environment.DSH_SUPERAGENT_GITHUB_PR_HEAD } : {},
     }
+    const hostCredentials: HostCredentials = { hostHome: this.options.hostHome ?? homedir(),
+      ...process.env.GH_CONFIG_DIR ? { ghConfigDir: process.env.GH_CONFIG_DIR } : {} }
     const git = new SandboxGit({
       layout: active.layout, brokerFs: this.layout.brokerFs, grant, gitPath: config.gitPath, gate: this.gate,
       capacity: this.capacity, records: this.records, instanceId: this.instanceId, brokerPid: process.pid,
-      brokerStarttime: this.brokerStarttime, githubCli: deployment.github.cli, report: message => this.report(message),
+      brokerStarttime: this.brokerStarttime, githubCli: deployment.github.cli,
+      // The host Git child's HOME is a temp dir: the credential helper must be told where the CLI's config lives.
+      host: hostCredentials,
+      // With systemd user scopes configured, the credential probe runs in a scope of its own so the OS reaps it.
+      ...this.gate ? { scopeRoot: config.socketRoot } : {},
+      report: message => this.report(message),
     })
     const cwd = join(active.layout.control, 'cli-cwd')
     if (!existsSync(cwd)) mkdirSync(cwd, { recursive: true, mode: 0o700 })
     const clis = new SandboxClis({
       repository, ghCli: deployment.github.cli, ...deployment.feishu ? { larkCli: deployment.feishu.cli } : {},
-      hostHome: this.options.hostHome ?? homedir(), ghConfigDir: process.env.GH_CONFIG_DIR, cwd,
+      hostHome: hostCredentials.hostHome, ...hostCredentials.ghConfigDir ? { ghConfigDir: hostCredentials.ghConfigDir } : {}, cwd,
     })
     const services: AssignmentServices = {
       assignmentId, ticketId: ticket.id, generation: active.generation.generation, containerId: active.containerId,
