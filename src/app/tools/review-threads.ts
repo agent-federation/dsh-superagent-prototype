@@ -8,13 +8,14 @@ const ReviewThreadsSchema = z.object({
     repository: z.object({
       pullRequest: z.object({
         reviewThreads: z.object({
+          pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullish() }),
           nodes: z.array(z.object({
             id: z.string().min(1),
             isResolved: z.boolean(),
             comments: z.object({
               nodes: z.array(z.object({
                 databaseId: z.number().int().positive(),
-                author: z.object({ login: z.string(), type: z.string().optional() }),
+                author: z.object({ login: z.string(), type: z.string().optional() }).nullish(),
               }).loose()),
             }),
           }).loose()),
@@ -30,10 +31,11 @@ const ResolveSchema = z.object({
     }),
   }),
 })
-const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!){
+const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
-      reviewThreads(first:100){
+      reviewThreads(first:100,after:$after){
+        pageInfo{hasNextPage endCursor}
         nodes{id isResolved comments(first:1){nodes{databaseId author{login type}}}}
       }
     }
@@ -48,12 +50,19 @@ export async function resolveAutomatedReviewThread(commands: Pick<Commands, 'gh'
   ref: { repository: string; number: number }, commentId: number): Promise<{ thread_id: string; resolved: true; already: boolean }> {
   const [owner, name] = ref.repository.split('/')
   if (!owner || !name) throw new Error(`"${ref.repository}" is not a repository identifier (owner/name)`)
-  const threads = ReviewThreadsSchema.safeParse(await commands.gh([
-    'api', 'graphql', '-f', `query=${THREADS_QUERY}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${ref.number}`,
-  ]))
-  if (!threads.success) throw new Error('GitHub returned no readable review threads')
-  const thread = threads.data.data.repository.pullRequest.reviewThreads.nodes
-    .find(item => item.comments.nodes[0]?.databaseId === commentId)
+  let after: string | null = null
+  let thread: z.infer<typeof ReviewThreadsSchema>['data']['repository']['pullRequest']['reviewThreads']['nodes'][number] | undefined
+  for (;;) {
+    const required = ['api', 'graphql', '-f', `query=${THREADS_QUERY}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${ref.number}`]
+    if (after !== null) required.push('-f', `after=${after}`)
+    const threads = ReviewThreadsSchema.safeParse(await commands.gh(required))
+    if (!threads.success) throw new Error('GitHub returned no readable review threads')
+    const page = threads.data.data.repository.pullRequest.reviewThreads
+    thread = page.nodes.find(item => item.comments.nodes[0]?.databaseId === commentId)
+    if (thread || !page.pageInfo.hasNextPage) break
+    if (!page.pageInfo.endCursor) throw new Error('GitHub returned an incomplete review-thread page')
+    after = page.pageInfo.endCursor
+  }
   if (!thread) throw new Error(`Review thread for comment ${commentId} was not found on ${ref.repository}#${ref.number}`)
   if (thread.isResolved) return { thread_id: thread.id, resolved: true, already: true }
   const author = thread.comments.nodes[0]?.author
