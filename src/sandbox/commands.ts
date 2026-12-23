@@ -165,13 +165,23 @@ export function rootFieldsOf(query: string): string[] {
   return fields
 }
 
-export function isReviewThreadMutation(query: string, allowed: readonly string[] = ['resolveReviewThread', 'resolveConversationFromComment']): boolean {
+/**
+ * Whether a GraphQL document is exactly one reply-bound review-thread resolve that the host can scope.
+ *
+ * The allowlist admits this one mutation and no other review-thread form: resolving a thread by its own id
+ * (the old `resolveReviewThread` form) would need a read of that thread that this allowlist does not have,
+ * so its target could not be established before the mutation ran. The document must name the reply it
+ * answers with literal, equal `threadId` and `replyId` ids; a document that binds either through a
+ * variable names no reply the host can read, so it is refused rather than run unscoped.
+ */
+export function isReviewThreadMutation(query: string): boolean {
   if (!query.trimStart().startsWith('mutation')) return false
   // A GraphQL operation names its fields directly in its outermost selection set; arguments and nested
-  // selections are other calls. The document must open with the one allowed mutation, and ask for no
-  // other mutation beside it.
+  // selections are other calls. The document must be that one mutation and ask for no other field beside it.
   const roots = rootFieldsOf(query)
-  return roots.length === 1 && allowed.includes(roots[0]!)
+  if (roots.length !== 1 || roots[0] !== 'resolveConversationFromComment') return false
+  const args = resolveConversationArguments([`-f`, `query=${query}`])
+  return args !== undefined && args.replyBound
 }
 
 /** Kept for callers that mean the whole review-thread mutation set. */
@@ -220,10 +230,10 @@ function validateGhApi(args: readonly string[], repository: string): void {
     if (!query || !isReviewThreadMutation(query)) refused('gh api graphql is limited to review-thread resolve mutations')
     return
   }
-  if (/^users\/[A-Za-z0-9-]+$/.test(endpoint)) {
-    if (method !== 'GET') refused('gh api users/<login> only allows GET')
-    return
-  }
+  // An endpoint that names no repository reads nothing this repository's grant covers, so it is refused:
+  // a grant authorizes operations in its repository, never account-wide reads.
+  if (/^users\/[A-Za-z0-9-]+$/.test(endpoint))
+    refused('gh api users/<login> is not scoped to a repository, so no grant covers it')
   if (endpoint.startsWith('repos/')) {
     const path = endpoint.split('?')[0] ?? ''
     // Percent-encoded separators or dot segments could hide `git/refs` or `..` from the checks below.
@@ -267,6 +277,13 @@ function validateGhFileArguments(argv: readonly string[]): void {
   }
 }
 
+/** True when the argv names a repository with `--repo <owner/name>` or `--repo=<owner/name>`. */
+function namesRepository(argv: readonly string[]): boolean {
+  return argv.some((argument, index) => argument === '--repo' || argument === '-R'
+    ? typeof argv[index + 1] === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(argv[index + 1]!)
+    : /^(?:--repo|-R)=[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(argument))
+}
+
 /** Validates a `gh` argv against the broker's allowlist before any host process starts. */
 export function validateGhArgv(argv: readonly string[], repository: string): void {
   assertArgvShape(argv)
@@ -284,6 +301,9 @@ export function validateGhArgv(argv: readonly string[], repository: string): voi
     if (!sub || !allowed.includes(sub)) refused(`gh ${group} ${sub ?? ''} is not allowed`)
     if (group === 'pr' && sub === 'merge' && !argv.includes('--auto') && !argv.includes('--disable-auto'))
       refused('gh pr merge is only allowed with --auto or --disable-auto')
+    // Every other command reads or writes the commit repository when --repo is absent (GH_REPO), so a
+    // search, which is not repository-bound that way, may run only against the grant's repository.
+    if (group === 'search' && !namesRepository(argv)) refused('gh search must name the repository with --repo')
     return
   }
   refused(`gh ${group ?? ''} is not allowed`)
@@ -349,13 +369,16 @@ export function resolveConversationArguments(argv: readonly string[]): { threadI
   // Called both with the full argv (`api graphql ...`) and with the arguments after `api`.
   const query = graphqlQuery(argv[0] === 'api' ? argv.slice(2) : argv.slice(1))
   if (query === undefined || !/\bresolveConversationFromComment\s*\(/.test(query)) return undefined
+  // A variable-bound id (\`threadId: $id\`) names no reply this host can read, so it cannot be scoped.
+  if (/\b(?:threadId|replyId)\s*:\s*\$/.test(query)) return undefined
   const value = (name: string): string | undefined => {
     const match = new RegExp(`\\b${name}\\s*:\\s*"([^"\\\\]+)"`).exec(query)
     return match?.[1]
   }
   const threadId = value('threadId'), replyId = value('replyId')
   if (threadId === undefined || replyId === undefined) return undefined
-  if (!/^[A-Za-z0-9_+/=-]{1,256}$/.test(threadId) || !/^[A-Za-z0-9_+/=-]{1,256}$/.test(replyId)) return undefined
+  // A GitHub node id or REST comment id: letters, digits and _ - + / =, with no space or quote.
+  if (!/^[A-Za-z0-9_+/().=-]{1,256}$/.test(threadId) || !/^[A-Za-z0-9_+/().=-]{1,256}$/.test(replyId)) return undefined
   return { threadId, replyId, replyBound: threadId === replyId }
 }
 
@@ -491,6 +514,14 @@ export class SandboxClis {
     // review comment, or as a GraphQL mutation whose `--repo` names the repository. GitHub serves that
     // reply's id as the REST comment id, so the target is established from data the host reads, never
     // from the ids the query declares about itself.
+    // A review-thread mutation is scoped by the reply it answers; one whose target this host cannot
+    // establish is refused here rather than run. Only the reply-bound literal form can be established,
+    // so the allowlist is re-checked on the payload that actually reaches the CLI.
+    if (argv[0] === 'graphql' || (argv[0] === 'api' && argv[1] === 'graphql')) {
+      const query = graphqlQuery(argv[0] === 'api' ? argv.slice(2) : argv.slice(1))
+      if (query === undefined || !isReviewThreadMutation(query))
+        throw new SandboxCommandError('gh_operation_refused', 'a GraphQL review-thread resolve must name one literal reply as both its thread and its reply id')
+    }
     const graphqlReply = reply === undefined ? graphqlReplyOf(argv) : undefined
     if (graphqlReply !== undefined) {
       if (!graphqlReply.ok) throw new SandboxCommandError('gh_operation_refused', graphqlReply.message)

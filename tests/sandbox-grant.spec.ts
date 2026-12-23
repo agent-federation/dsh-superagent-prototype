@@ -184,14 +184,18 @@ describe('point-of-use binding', () => {
     const grant = grantRecordFor(POLICY, NOW, { instanceId: 'instance-1' })
     const replay = new GrantReplayCache()
     expect(decide(grant, { nonce: 'nonce-replay', capabilityNonce: 'cap-replay' }, { replay })).toMatchObject({ ok: true })
+    // The identical request nonce again is a replay, whatever capability it arrives with.
+    expect(decide(grant, { nonce: 'nonce-replay', capabilityNonce: 'cap-replay' }, { replay })).toMatchObject({ ok: false, code: 'replay_detected' })
     expect(decide(grant, { nonce: 'nonce-replay', capabilityNonce: 'cap-other' }, { replay })).toMatchObject({ ok: false, code: 'replay_detected' })
+    // The container's long-lived capability keeps serving: each request is new through its own nonce.
+    expect(decide(grant, { nonce: 'nonce-next', capabilityNonce: 'cap-replay' }, { replay })).toMatchObject({ ok: true })
     // A refused request never consumes a nonce: it is recorded only after every other check passed.
     expect(decide(grant, { nonce: 'nonce-refused', capabilityNonce: 'cap-refused', scope: { repository: 'other/repo' } }, { replay }))
       .toMatchObject({ ok: false, code: 'grant_scope' })
     expect(decide(grant, { nonce: 'nonce-refused', capabilityNonce: 'cap-refused' }, { replay })).toMatchObject({ ok: true })
     // The cache is per Assignment generation: the same nonce under a new generation is a new request.
     expect(replay.record('assignment-1:2', 'nonce-replay', NOW)).toBe(true)
-    expect(replay.size('assignment-1:1')).toBe(4)
+    expect(replay.size('assignment-1:1')).toBe(3)
   })
 
   it('never forgets an accepted nonce while the credentials live: a full key refuses instead of evicting', () => {
@@ -215,28 +219,30 @@ describe('point-of-use binding', () => {
     expect(replay.size('assignment-2:1')).toBe(1)
   })
 
-  it('admits the request nonce and the capability nonce together, all or nothing', () => {
+  it('refuses a capability issued for another grant', () => {
     const grant = grantRecordFor(POLICY, NOW, { instanceId: 'instance-1' })
-    const replay = new GrantReplayCache()
-    expect(decide(grant, { nonce: 'n-1', capabilityNonce: 'c-1' }, { replay })).toMatchObject({ ok: true })
-    // Replaying the request nonce or the capability nonce of an accepted request is a replay.
-    expect(decide(grant, { nonce: 'n-1', capabilityNonce: 'c-2' }, { replay })).toMatchObject({ ok: false, code: 'replay_detected' })
-    expect(decide(grant, { nonce: 'n-2', capabilityNonce: 'c-1' }, { replay })).toMatchObject({ ok: false, code: 'replay_detected' })
-    expect(decide(grant, { nonce: 'n-2', capabilityNonce: 'c-2' }, { replay })).toMatchObject({ ok: true })
-    // A refused admission records nothing, so neither of its nonces is consumed.
-    expect(decide(grant, { nonce: 'n-2', capabilityNonce: 'c-2' }, { replay })).toMatchObject({ ok: false, code: 'replay_detected' })
-    expect(replay.size('assignment-1:1')).toBe(4)
+    const other = grantRecordFor(POLICY, NOW, { instanceId: 'instance-1', grantId: 'g-other' })
+    const decideWith = (target: GrantRecord, issued: { grantId: string; grantGeneration: number }) =>
+      bindGrant(request({ binding: { grantId: target.grantId, grantGeneration: target.grantGeneration, role: 'worker-tool' } }) as never, {
+        instanceId: 'instance-1', authenticated: WORKER, now: NOW,
+        authority: { grant: id => (id === grant.grantId ? grant : id === other.grantId ? other : undefined),
+          state: () => ({ active: true, ticketId: 'ticket-1', assignmentId: 'assignment-1', ticketGeneration: 1, assignmentGeneration: 1 }) },
+        replay: new GrantReplayCache(), scope: { repository: 'owner/name' }, capabilityGrant: issued,
+      })
+    // The capability was issued for `grant`; presenting it under another grant is refused before dispatch.
+    expect(decideWith(grant, { grantId: grant.grantId, grantGeneration: grant.grantGeneration })).toMatchObject({ ok: true })
+    expect(decideWith(other, { grantId: grant.grantId, grantGeneration: grant.grantGeneration })).toMatchObject({ ok: false, code: 'capability_mismatch' })
   })
 
   it('fails closed with replay_cache_exhausted when the cache for a generation is full', () => {
     const grant = grantRecordFor(POLICY, NOW, { instanceId: 'instance-1' })
-    // Two slots hold one request's two nonces; a second request has no room and is refused.
-    const replay = new GrantReplayCache(2)
-    expect(decide(grant, { nonce: 'n-1', capabilityNonce: 'c-1' }, { replay })).toMatchObject({ ok: true })
-    expect(decide(grant, { nonce: 'n-2', capabilityNonce: 'c-2' }, { replay })).toMatchObject({ ok: false, code: 'replay_cache_exhausted' })
-    // The accepted request's nonces are still protected: no eviction happened.
-    expect(decide(grant, { nonce: 'n-1', capabilityNonce: 'c-1' }, { replay })).toMatchObject({ ok: false, code: 'replay_detected' })
-    expect(replay.size('assignment-1:1')).toBe(2)
+    // One slot holds one request's nonce; the next request has no room and is refused, not evicted.
+    const replay = new GrantReplayCache(1)
+    expect(decide(grant, { nonce: 'n-1' }, { replay })).toMatchObject({ ok: true })
+    expect(decide(grant, { nonce: 'n-2' }, { replay })).toMatchObject({ ok: false, code: 'replay_cache_exhausted' })
+    // The accepted request's nonce is still protected: no eviction happened.
+    expect(decide(grant, { nonce: 'n-1' }, { replay })).toMatchObject({ ok: false, code: 'replay_detected' })
+    expect(replay.size('assignment-1:1')).toBe(1)
   })
 })
 

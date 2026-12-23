@@ -139,8 +139,8 @@ export interface AssignmentServices {
 export interface BrokerHost {
   assignment(assignmentId: string): AssignmentServices | undefined
   audit: BrokerAudit
-  /** The host grant authority (K-11.1): current grant records and Ticket/Assignment state. */
-  grants: GrantAuthority
+  /** The host grant authority (K-11.1): current grant records, Ticket/Assignment state, and the grant each capability was issued for. */
+  grants: GrantAuthority & { capabilityGrant?(capabilityNonce: string): { grantId: string; grantGeneration: number } | undefined }
   /** The host-owned replay cache of request nonces. */
   replay: GrantReplayCache
   /**
@@ -249,6 +249,9 @@ export class SandboxBroker {
   }
 
   private get layout(): AssignmentLayout { return this.options.layout }
+
+  /** The capability nonce of a capability this broker issued, which the host binds to its grant. */
+  capabilityNonce(capability: string): string { return readCapability(capability, this.options.secret, this.now()).nonce }
 
   private now(): number { return this.options.host.now?.() ?? Date.now() }
 
@@ -491,6 +494,7 @@ export class SandboxBroker {
           if (derived.refusal !== undefined) throw new BrokerRefusal('grant_scope', derived.refusal)
           // Steps 4–8: claimed principal, current generations, the grant, role/operation/scope and the
           // nonce recorded last, so a refused request never consumes a nonce it was not entitled to.
+          const capabilityGrant = this.options.host.grants.capabilityGrant?.(claims.nonce)
           const decision = bindGrant({
             instanceId: this.options.instanceId,
             principal: auth.principal,
@@ -501,7 +505,8 @@ export class SandboxBroker {
             op: value.op,
             scope: derived.scope,
           }, { instanceId: this.options.instanceId, authenticated: auth.principal, now,
-            authority: this.options.host.grants, replay: this.options.host.replay, scope: derived.scope })
+            authority: this.options.host.grants, replay: this.options.host.replay, scope: derived.scope,
+            ...capabilityGrant !== undefined ? { capabilityGrant } : {} })
           if (!decision.ok) throw new BrokerRefusal(decision.code, decision.message)
           acceptance = decision
           opId = `${value.op === 'git.push' ? 'push' : value.op === 'git.fetch' ? 'fetch' : value.op}-${randomToken(8)}`

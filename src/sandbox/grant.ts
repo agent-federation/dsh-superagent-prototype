@@ -77,8 +77,12 @@ export interface GrantRecord {
   basis?: GrantBasis
 }
 
-/** The grant identity a request names: what the caller believes its authority is. */
-export interface GrantBinding { grantId: string; grantGeneration: number; role: GrantRole }
+/**
+ * The grant identity a request names: what the caller believes its authority is. It also names the
+ * capability that carried it, so each capability is bound to one grant on the host and a request that
+ * presents a capability issued for another grant is refused.
+ */
+export interface GrantBinding { grantId: string; grantGeneration: number; role: GrantRole; capabilityNonce?: string }
 
 /** Fail-closed reasons a grant is refused at issue time. */
 export class GrantIssueError extends Error {
@@ -214,7 +218,7 @@ export interface GrantRequest {
   nonce: string
   op: 'git.fetch' | 'git.push' | 'gh' | 'lark'
   scope: GrantScopeInput
-  /** The capability nonce the connection was issued with (C-2); each one is single-use per generation. */
+  /** The capability nonce the capability file carries (C-2); recorded with the grant it was issued for. */
   capabilityNonce: string
 }
 
@@ -301,6 +305,8 @@ export interface BindGrantOptions {
   now: number
   authority: GrantAuthority
   replay: GrantReplayCache
+  /** The grant the host issued the request's capability for; a capability names exactly one grant. */
+  capabilityGrant?: { grantId: string; grantGeneration: number }
   /** The operation scope derived from the request payload (repository, refs, head, destination). */
   scope: GrantScopeInput
 }
@@ -352,16 +358,20 @@ export function bindGrant(request: GrantRequest, options: BindGrantOptions): Gra
   if (!grantOperationAllowed(grant, request.op)) return deny('grant_scope', `The grant does not authorize ${request.op}`)
   const refusal = grantScopeRefusal(grant.scopes, request.op, options.scope)
   if (refusal !== undefined) return deny('grant_scope', refusal)
-  // Both nonces are admitted together: the request's own, and the capability nonce that is bound to
-  // this Assignment generation. A replay of either is a replay of the connection, and a cache with no
-  // room refuses rather than forgetting a nonce an accepted request may still be replayed from.
-  const admission = options.replay.admit([
-    { key: replayKey(request.assignmentId, request.assignmentGeneration), nonce: request.nonce },
-    { key: replayKey(request.assignmentId, request.assignmentGeneration), nonce: request.capabilityNonce },
-  ].filter(entry => entry.nonce.length > 0), options.now)
+  // A capability is issued for exactly one grant: the host records which, so a capability obtained for one
+  // grant can never be presented to act under another (it is checked before the replay key is spent).
+  if (options.capabilityGrant !== undefined && (options.capabilityGrant.grantId !== grant.grantId
+    || options.capabilityGrant.grantGeneration !== grant.grantGeneration))
+    return deny('capability_mismatch', 'The capability was issued for another grant than the one the request names')
+  // The request nonce is the replay key: it is fresh for every request, and a cache with no room refuses
+  // rather than forgetting a nonce an accepted request could still be replayed from. The capability is
+  // long-lived for its Assignment (the container holds one credential file), so its own nonce is not a
+  // replay key — it is a one-time-by-construction transport credential whose grant this options record
+  // names, which is what binds a capability to the one grant it was issued for.
+  const admission = options.replay.admit([{ key: replayKey(request.assignmentId, request.assignmentGeneration), nonce: request.nonce }], options.now)
   if (!admission.ok) {
     return admission.reason === 'replay'
-      ? deny('replay_detected', 'The request or capability nonce has already been used for this Assignment generation')
+      ? deny('replay_detected', 'The request nonce has already been used for this Assignment generation')
       : deny('replay_cache_exhausted', 'The replay cache for this Assignment generation is full; no request is admitted rather than forgetting an accepted nonce')
   }
   return { ok: true, grant }
@@ -431,6 +441,8 @@ export function copyGrant(record: GrantRecord): GrantRecord {
  */
 export class GrantAuthorityStore implements GrantAuthority {
   private readonly records = new Map<string, GrantRecord>()
+  /** The grant each live capability was issued for, keyed by the capability nonce the container holds. */
+  private readonly capabilities = new Map<string, { grantId: string; grantGeneration: number; assignmentId: string }>()
   constructor(private readonly tickets: GrantTicketSource) {}
 
   /** Issues (or replaces with a newer generation/revision) a grant after validating it. */
@@ -467,6 +479,25 @@ export class GrantAuthorityStore implements GrantAuthority {
   /** The current Ticket/Assignment authorization state, re-read from the store on every call. */
   state(ticketId: string, assignmentId: string): GrantBindingState | undefined {
     return assignmentGrantState(this.tickets, ticketId, assignmentId)
+  }
+
+  /** Records which grant the capability a container holds was issued for; it is the only grant that credential may act under. */
+  bindCapability(capabilityNonce: string, grant: Pick<GrantRecord, 'grantId' | 'grantGeneration' | 'assignmentId'>): void {
+    this.capabilities.set(capabilityNonce, { grantId: grant.grantId, grantGeneration: grant.grantGeneration, assignmentId: grant.assignmentId })
+  }
+
+  /** The grant a capability was issued for, while that capability and its Assignment are alive. */
+  capabilityGrant(capabilityNonce: string): { grantId: string; grantGeneration: number } | undefined {
+    const entry = this.capabilities.get(capabilityNonce)
+    return entry === undefined ? undefined : { grantId: entry.grantId, grantGeneration: entry.grantGeneration }
+  }
+
+  /** Forgets a capability: the container is gone, so neither its nonce nor its grant binding can act again. */
+  forgetCapability(capabilityNonce: string): void { this.capabilities.delete(capabilityNonce) }
+
+  /** Forgets every capability of an Assignment, when the Assignment is retired. */
+  forgetAssignmentCapabilities(assignmentId: string): void {
+    for (const [nonce, entry] of [...this.capabilities]) if (entry.assignmentId === assignmentId) this.capabilities.delete(nonce)
   }
 }
 

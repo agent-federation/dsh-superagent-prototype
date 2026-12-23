@@ -26,7 +26,7 @@ import { readProcessState, ScopeRunner, systemdUserScopeAvailable, type Terminat
 import { SandboxGit, directoryBytes, fetchRefsOf, pushRefsOf, type SandboxGitGrant } from '../sandbox/git.ts'
 import { SandboxClis } from '../sandbox/commands.ts'
 import { allowlistedWorkerEnvironment, sandboxGeneration, type ShellTarget, type WorkerSandboxShellHost } from '../sandbox/worker.ts'
-import { randomToken } from '../sandbox/protocol.ts'
+import { randomToken, readCapability } from '../sandbox/protocol.ts'
 import { GrantAuthorityStore, GrantReplayCache, grantRecordFor, type AssignmentGrantPolicy, type GrantRecord } from '../sandbox/grant.ts'
 import type { SandboxConfig } from '../sandbox/config.ts'
 import type { HostCredentials } from '../sandbox/environment.ts'
@@ -72,7 +72,11 @@ interface ActiveAssignment {
 const deploymentRepositoryOf = (options: WorkerSandboxesOptions, ticket: Ticket): string =>
   allowlistedWorkerEnvironment(options.environment(ticket)).DSH_SUPERAGENT_GITHUB_REPOSITORY || options.deployment().repository
 
-/** The account the Assignment acts for: the principal component of its caller identity and grant. */
+/**
+ * The account the Assignment acts for: the principal component of its caller identity and its grant. The
+ * grant and the derived caller principal must name the same account, or every request from the container
+ * is a principal mismatch, so both read it here and nowhere else.
+ */
 const principalAccountOf = (environment: Record<string, string>, deployment: Deployment): string =>
   environment.DSH_SUPERAGENT_GITHUB_ACCOUNT || deployment.github.login
 
@@ -350,6 +354,10 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
           const capability = broker.issueCapability({ ticketId: generation.ticketId, assignmentId: generation.assignmentId,
             generation: generation.generation, containerId, grant: { grantId: grant.grantId, grantGeneration: grant.grantGeneration },
             expiresAt: grant.expiresAt })
+          // The host records which grant this one capability was issued for; it is the only grant the
+          // container's long-lived credential may act under, and the binding is forgotten with the Assignment.
+          const claims = readCapability(capability, secret, Date.now())
+          this.grants.bindCapability(claims.nonce, grant)
           return `${capability}\n${bindingLine(grant, environment)}`
         },
         path: CAPABILITY_PATH,
@@ -400,9 +408,10 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       this.report(`keeping broker data of ${assignmentId}: ${pending.length} operation record(s) still need it`)
       return
     }
-    // The Assignment is retired with its container: its grant cannot be used again, so the nonces
-    // recorded for its generations are dropped with the rest of its broker state.
+    // The Assignment is retired with its container: its grant and the capability issued for it cannot be
+    // used again, so the nonces recorded for its generations and the capability binding are dropped too.
     this.replay.forgetAssignment(assignmentId)
+    this.grants.forgetAssignmentCapabilities(assignmentId)
     this.removeBrokerRoot(assignmentId)
   }
 
@@ -469,7 +478,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       // gh may address the deployment repository and write only the head its own Git grant pushes.
       ghRefHeads: pushRefsOf(grant),
       connectorDestinations: this.options.deployment().feishu ? ['im', 'api'] : [],
-      principal: { kind: 'worker', instanceId: this.instanceId, accountId: environment.DSH_SUPERAGENT_GITHUB_ACCOUNT || 'deployment' },
+      principal: { kind: 'worker', instanceId: this.instanceId, accountId: principalAccountOf(environment, this.options.deployment()) },
       ttlSeconds: (this.options.machine.sandbox.capabilityTtlSeconds ?? DEFAULT_CAPABILITY_TTL_SECONDS),
       // The Policy generation the grant derives from, so an audit row can reconstruct why it existed.
       basis: { policyVersion: ticket.mandate.policyVersion },

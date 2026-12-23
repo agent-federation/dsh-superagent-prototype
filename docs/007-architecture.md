@@ -623,7 +623,7 @@ The envelope, the grant record and the refusal codes render as follows:
 | Current Ticket and Assignment generations | `binding_stale` |
 | Grant identity, revocation, expiry, principal | `grant_unknown`, `grant_revoked`, `grant_expired` |
 | Role, operation and derived scope (a declared value that contradicts the payload is refused) | `grant_scope` |
-| Per-request and per-capability nonce | `replay_detected`, `replay_cache_exhausted` |
+| Per-request nonce, and the capability the host issued for the grant | `replay_detected`, `replay_cache_exhausted`, `capability_mismatch` |
 | Dispatch and audit | none: the operation runs |
 
 #### The grant record
@@ -644,9 +644,13 @@ For every request the broker performs these steps in order and refuses with a st
 skipped because an earlier one passed.
 
 
-Both nonces are recorded together and only after every other check passed, so a refused request never
-consumes a nonce it was not entitled to. The **capability nonce** is single-use as well: a captured frame
-replayed under a fresh request nonce still carries the capability it was signed with, and is refused.
+The **request nonce** is the replay key, recorded only after every other check passed, so a refused
+request never consumes a nonce it was not entitled to. The **capability** is not a per-request key: the
+container holds one credential file for its whole Assignment and re-reads it for every command, so a
+capability whose nonce were spent would allow exactly one request per Assignment. What binds the
+capability to its authority instead is the host record of the one grant it was issued for: a capability
+obtained for one grant can never be presented to act under another (`capability_mismatch`), and that
+record is dropped when the Assignment is retired.
 
 The replay cache is host-owned, lives in the `workerSandbox` runtime and is shared by every Assignment
 broker. It **never forgets an accepted nonce while the credentials that could replay it are alive**: a
@@ -660,14 +664,26 @@ of a fetch) and checked against the grant. The `scope` the caller echoes must ag
 derivation; it is never the source of truth. A `gh` payload whose repository or `git/refs/heads/<head>`
 the grant does not name is refused as an out-of-scope request even if it would pass the allowlist.
 
+**Repository-scoped reads name their repository.** `gh search` must pass `--repo`, because it is not
+bound to the commit repository the way other commands are, and an `api users/<login>` endpoint is
+refused: neither can be attributed to the grant's repository, and a grant authorizes operations in its
+repository, never account-wide reads.
+
+**One account for the principal and its grant.** The runtime derives the container's caller principal
+and its grant's principal from one helper, so a deployment without the account variable does not end up
+with a grant for one account and requests from another (which would be a principal mismatch on every
+request).
+
 **Identity is transport, grant is authority.** A valid `SO_PEERCRED` peer with a valid capability and
 no matching grant is refused as an unknown grant: this is the confused-deputy case (S-16). A missing
 grant is never replaced by a default for the Assignment.
 
 **Review-thread resolves are target-scoped.** The `gh api graphql` allowlist admits exactly one
 review-thread mutation, `resolveConversationFromComment`, and only in its **reply-bound** form: its
-`threadId` and `replyId` are the same reply id, in a repository the request declares with `--repo`. The
-host then establishes the target from data it reads itself, never from what the query declares: it
+`threadId` and `replyId` are the same **literal** reply id (a variable-bound id names no reply the host
+can read, so it is refused), in a repository the request declares with `--repo`. The mediator re-checks
+that admission on the payload that reaches it and refuses any review-thread mutation whose target it
+cannot establish, so none runs unscoped. The host then establishes the target from data it reads itself, never from what the query declares: it
 reads the reply with the deployment's `gh`, takes the pull request the reply belongs to, and, when the
 request declares a head, requires that pull request's head to be the granted one. A mutation that
 answers another repository's reply, another pull request's, or another head's is refused before it
