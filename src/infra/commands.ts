@@ -14,6 +14,20 @@ const TIMEOUT_MS = 90_000
 export class CliError extends Error {
   constructor(message: string, readonly code?: number, readonly exitCode?: number) { super(message) }
 }
+/** Why a GitHub repository was refused: a well-formed repository outside the deployment's watched scope, or something that
+ * is not a repository identifier at all. */
+export type ScopeReason = 'outsideScope' | 'notRepositoryIdentifier'
+/**
+ * Error thrown by Commands when it refuses a repository or an API path outside the deployment's scope. Callers distinguish a
+ * foreign but well-formed repository (`outsideScope`) from malformed or traversal-like input (`notRepositoryIdentifier`) by
+ * its reason instead of parsing the message, which stays the one such refusals have always carried.
+ */
+export class ScopeError extends Error {
+  constructor(readonly reason: ScopeReason, message: string) {
+    super(message)
+    this.name = 'ScopeError'
+  }
+}
 /** Extracts a sanitized error from a failed subprocess without echoing argv, which may contain message text. */
 export function commandError(error: unknown, program = 'command'): Error {
   if (error instanceof Error && error.name === 'AbortError') return error
@@ -90,8 +104,8 @@ export class Commands {
     // The identifier is validated here, before any scope is created: the boundary does not rely on upstream parsers.
     const match = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(repository)
     if (!match || match[1] === '.' || match[1] === '..' || match[2] === '.' || match[2] === '..')
-      throw new Error(`"${repository}" is not a repository identifier (owner/name)`)
-    if (!this.watched(repository)) throw new Error(`GitHub ${repository} is outside this deployment's scope`)
+      throw new ScopeError('notRepositoryIdentifier', `"${repository}" is not a repository identifier (owner/name)`)
+    if (!this.watched(repository)) throw new ScopeError('outsideScope', `GitHub ${repository} is outside this deployment's scope`)
     if (!this.scope && !this.deployment.organization) return this
     if (this.scope?.toLowerCase() === repository.toLowerCase()) return this
     return new Commands(this.resolved, this.environment, this.signal, repository, this.resolveCredential)
@@ -127,7 +141,7 @@ export class Commands {
   }
   private path(path: string): string {
     const outside = /^\/|^[a-z]+:|(^|\/)\.\.?(\/|\?|$)/i.test(path)
-    if (outside) throw new Error('GitHub calls are restricted to the deployment\'s scope')
+    if (outside) throw new ScopeError('outsideScope', 'GitHub calls are restricted to the deployment\'s scope')
     const target = this.scope ?? this.deployment.repository
     if (!target) throw new Error('GitHub calls are scoped per repository in organization mode; name the repository with at()')
     return path ? `repos/${target}/${path}` : `repos/${target}`
