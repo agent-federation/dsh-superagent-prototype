@@ -1,6 +1,6 @@
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -18,6 +18,8 @@ const GIT_ENV = {
   GIT_COMMITTER_NAME: 'Worker', GIT_COMMITTER_EMAIL: 'worker@example.com', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
 }
 const git = (cwd: string, args: string[]): string => execFileSync(GIT, args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim()
+/** True when \`git <args>\` succeeds; a refusal inside a test is an expected outcome, not an error. */
+const gitSucceeds = (cwd: string, args: string[]): boolean => spawnSync(GIT, args, { cwd, env: GIT_ENV }).status === 0
 const tempDirs: string[] = []
 afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
@@ -29,10 +31,19 @@ class DirectGate implements GitGate {
     return new Promise((resolve, reject) => {
       // When configured, run Git under a real RLIMIT_FSIZE (512-byte blocks) to exercise the OS
       // SIGXFSZ/EFBIG path the C gate sets with setrlimit.
-      const child = this.options.fileSizeBlocks !== undefined
-        ? spawn('/bin/sh', ['-c', 'trap \'\' XFSZ; ulimit -f "$1"; shift; exec "$@"', 'sh', String(this.options.fileSizeBlocks), input.gitPath, ...input.gitArgs],
-          { cwd: input.cwd, env: input.env })
-        : spawn(input.gitPath, input.gitArgs, { cwd: input.cwd, env: input.env })
+      // Like the real spawner: a stdin file becomes the child's stdin and its descriptor 7.
+      const stdin = input.stdinFile === undefined ? 'ignore' : openSync(input.stdinFile, 'r')
+      const stdio: ('ignore' | 'pipe' | number)[] = [stdin, 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', stdin]
+      let child: ChildProcess
+      try {
+        child = this.options.fileSizeBlocks !== undefined
+          ? spawn('/bin/sh', ['-c', 'trap \'\' XFSZ; ulimit -f "$1"; shift; exec "$@"', 'sh', String(this.options.fileSizeBlocks), input.gitPath, ...input.gitArgs],
+            { cwd: input.cwd, env: input.env, stdio })
+          : spawn(input.gitPath, input.gitArgs, { cwd: input.cwd, env: input.env, stdio })
+        if (!child.stdout || !child.stderr) throw new Error('the test gate needs piped output')
+      } finally {
+        if (typeof stdin === 'number') closeSync(stdin)
+      }
       let stdout = '', stderr = '', stdoutAborted = false, stdoutBytes = 0
       child.stdout.on('data', (chunk: Buffer) => {
         stdoutBytes += chunk.length
@@ -465,6 +476,90 @@ describe('sandbox git fetch and push', () => {
     expect(refs).not.toContain('secret-branch')
     // No staging or temp mirrors remain.
     expect(readdirSync(f.layout.tmp)).toEqual([])
+  })
+
+  it('accepts a thin bundle when only the bundle carries the missing prerequisite', async () => {
+    const f = fixture()
+    const sandbox = f.make()
+    // The mirror is not refreshed, so it holds nothing, and the parent exists only inside the bundle: the
+    // pack carries it even though it is named as a prerequisite. The import accepts it without reading the
+    // prerequisite from the mirror, which is what `index-pack` on the bundle proves.
+    expect(sandbox.hasMirror()).toBe(false)
+    const bundle = fullBundle(f, join(f.root, 'carried.bundle'), ['refs/heads/agent/fix-1'])
+    const result = await pushBundle(sandbox, 'push-carried', bundle)
+    expect(result.code).toBe(0)
+    expect(git(f.remote, ['rev-parse', 'refs/heads/agent/fix-1'])).toBe(f.head)
+  })
+
+  it('pushes the boundary of a shallow prepare clone once the mirror supplies it, as after a broker restart', async () => {
+    const f = fixture()
+    const sandbox = f.make()
+    // A restarted broker has no mirror yet, and the Worker's push refreshes it before bundling, exactly as
+    // the CLI does; the executor's prepare command clones shallow, so its bundle names the boundary commit.
+    expect(sandbox.hasMirror()).toBe(false)
+    await sandbox.fetch()
+    const shallow = join(f.root, 'shallow')
+    git(f.root, ['clone', '-q', '--depth=1', '--single-branch', '--branch', 'main', `file://${f.remote}`, shallow])
+    expect(readFileSync(join(shallow, '.git', 'shallow'), 'utf8').trim()).toBe(f.base)
+    git(shallow, ['checkout', '-qb', 'agent/fix-1'])
+    writeFileSync(join(shallow, 'fix.txt'), 'fix\n')
+    git(shallow, ['add', '.'])
+    git(shallow, ['commit', '-qm', 'fix'])
+    const head = git(shallow, ['rev-parse', 'HEAD'])
+    const bundle = join(f.root, 'shallow.bundle')
+    git(shallow, ['bundle', 'create', bundle, 'refs/heads/agent/fix-1'])
+    // The push is accepted, the Worker's own new commit lands on the remote, and the mirror keeps only the
+    // granted, fully fetched refs.
+    const result = await pushBundle(sandbox, 'push-shallow', bundle)
+    expect(result.code).toBe(0)
+    expect(git(f.remote, ['rev-parse', 'refs/heads/agent/fix-1'])).toBe(head)
+    const refs = git(f.layout.mirror, ['show-ref'])
+    expect(refs).toContain(`${f.base} refs/heads/main`)
+    expect(refs).not.toContain('secret-branch')
+    expect(readdirSync(f.layout.tmp)).toEqual([])
+    expect(f.records.scan().records).toEqual([])
+  })
+
+  it('refuses a bundle whose shallow boundary the broker cannot read', async () => {
+    const f = fixture()
+    const sandbox = f.make()
+    await sandbox.fetch()
+    const bundle = join(f.root, 'forged.bundle')
+    git(f.work, ['bundle', 'create', bundle, 'refs/heads/agent/fix-1'])
+    // A boundary line naming a commit no repository holds, as a forged or stale shallow file writes one: Git
+    // would walk into that parent inside the host repository, so the broker must refuse it.
+    const tampered = join(f.root, 'tampered.bundle')
+    writeFileSync(tampered, `${readFileSync(bundle, 'latin1')}${'1'.repeat(40)}\n`, 'latin1')
+    await expectRefusal(pushBundle(sandbox, 'push-forged', tampered), 'bundle_invalid')
+    expect(gitSucceeds(f.remote, ['rev-parse', '--verify', '--quiet', 'refs/heads/agent/fix-1'])).toBe(false)
+  })
+
+  it('reads the shallow boundary of a bundle larger than the header window', async () => {
+    const f = fixture()
+    const sandbox = f.make()
+    await sandbox.fetch()
+    // A shallow clone whose push carries enough data for the pack to exceed the 64 KiB header read. The
+    // boundary is the bundle's trailing list, so it must be found and validated at any bundle size.
+    const shallow = join(f.root, 'shallow-large')
+    git(f.root, ['clone', '-q', '--depth=1', '--single-branch', '--branch', 'main', `file://${f.remote}`, shallow])
+    git(shallow, ['checkout', '-qb', 'agent/fix-1'])
+    // Incompressible bytes, so the pack (and the bundle) really grows past the header window.
+    const bytes = randomBytes(200 * 1024)
+    writeFileSync(join(shallow, 'payload.bin'), bytes)
+    git(shallow, ['add', '.'])
+    git(shallow, ['commit', '-qm', 'large'])
+    const head = git(shallow, ['rev-parse', 'HEAD'])
+    const bundle = join(f.root, 'large.bundle')
+    git(shallow, ['bundle', 'create', bundle, 'refs/heads/agent/fix-1'])
+    expect(statSync(bundle).size).toBeGreaterThan(64 * 1024)
+    const result = await pushBundle(sandbox, 'push-large', bundle)
+    expect(result.code).toBe(0)
+    expect(git(f.remote, ['rev-parse', 'refs/heads/agent/fix-1'])).toBe(head)
+    // The same large bundle with a boundary line naming a commit nobody holds is still refused, which proves
+    // the list was read rather than skipped for being past the header window.
+    const forged = join(f.root, 'large-forged.bundle')
+    writeFileSync(forged, `${readFileSync(bundle, 'latin1')}${'3'.repeat(40)}\n`, 'latin1')
+    await expectRefusal(pushBundle(sandbox, 'push-large-forged', forged), 'bundle_invalid')
   })
 })
 

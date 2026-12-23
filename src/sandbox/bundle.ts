@@ -7,6 +7,7 @@
  * and only granted `refs/heads/<branch>` refs may be imported. Tag refs, notes, remotes and
  * malformed headers are refused.
  */
+import { readSync } from 'node:fs'
 
 /** Largest bundle the broker accepts over the socket. */
 export const MAX_BUNDLE_BYTES = 64 * 1024 * 1024
@@ -37,10 +38,22 @@ export interface BundleHeader {
   refs: BundleRef[]
   packVersion: number
   objectCount: number
+  /**
+   * The shallow-boundary commits `git bundle create` appends after the pack (one 40-hex OID per line,
+   * Git's own `shallow` file format), copied from the sending repository. Empty when the bundle has none.
+   * They are carried so the receiving repository knows where the sender's history ends; the broker
+   * validates them before Git sees the file.
+   */
+  shallow: string
 }
+
+/** Most shallow-boundary commits a bundle may carry. */
+export const MAX_BUNDLE_SHALLOW = 1024
 
 export interface BundleLimits {
   maxHeaderBytes?: number
+  /** Most shallow-boundary commits the trailing list may carry. */
+  maxShallow?: number
   maxPrerequisites?: number
   maxObjects?: number
   maxRefs?: number
@@ -67,6 +80,9 @@ export function isValidBranchName(name: string): boolean {
 /**
  * Parses the textual bundle header and the following pack header. The caller supplies at most the first
  * `maxHeaderBytes` bytes; a header that does not end within them is refused.
+ *
+ * The shallow-boundary list `git bundle create` appends after the pack is a trailing field and is read
+ * from the end of the file by {@link readTrailingShallow}; this function reports an empty one.
  */
 export function parseBundleHeader(bytes: Uint8Array, limits: BundleLimits = {}): BundleHeader {
   const maxHeaderBytes = limits.maxHeaderBytes ?? MAX_BUNDLE_HEADER_BYTES
@@ -121,7 +137,40 @@ export function parseBundleHeader(bytes: Uint8Array, limits: BundleLimits = {}):
   if (packVersion !== 2 && packVersion !== 3) throw new BundleRefusal('bundle_invalid', `Unsupported pack version ${packVersion}`)
   const objectCount = view.readUInt32BE(position + 8)
   if (objectCount > maxObjects) throw new BundleRefusal('bundle_too_many_objects', `The bundle pack holds ${objectCount} objects, more than the limit of ${maxObjects}`)
-  return { version, prerequisites, refs, packVersion, objectCount }
+  return { version, prerequisites, refs, packVersion, objectCount, shallow: '' }
+}
+
+/** Bytes of a boundary entry: a 40-hex commit and the newline Git writes after it. */
+const SHALLOW_LINE_BYTES = 41
+
+/**
+ * Reads the shallow-boundary list `git bundle create` appends after the pack and its checksum: one 40-hex
+ * commit per line, written for a sending repository that is itself shallow. The list is a trailing field,
+ * so it is read from the end of the file and never from the header window: a bundle larger than that
+ * window still carries one. Bytes that are not part of a boundary entry end the list, so a bundle whose
+ * end is pack data reports no boundaries and its import alone decides.
+ *
+ * @param fd An open descriptor for the bundle, with the file's real size in `size`.
+ * @returns the boundary commits in the order Git wrote them; empty when the bundle ends in pack data.
+ */
+export function readTrailingShallow(fd: number, size: number, limits: BundleLimits = {}): string {
+  const maxEntries = limits.maxShallow ?? MAX_BUNDLE_SHALLOW
+  // One window holds the whole list plus one byte, so a bundle is never scanned twice.
+  const window = Math.min(size, maxEntries * SHALLOW_LINE_BYTES + SHALLOW_LINE_BYTES)
+  if (window < SHALLOW_LINE_BYTES) return ''
+  const tail = Buffer.alloc(window)
+  const read = readSync(fd, tail, 0, window, size - window)
+  let end = read
+  if (end > 0 && tail[end - 1] === 0x0a) end--
+  const boundaries: string[] = []
+  while (end - SHALLOW_LINE_BYTES + 1 >= 0 && boundaries.length < maxEntries) {
+    const start = end - SHALLOW_LINE_BYTES + 1
+    const oid = tail.subarray(start, start + 40).toString('latin1')
+    if (tail[start + 40] !== 0x0a || !OID.test(oid)) break
+    boundaries.push(oid)
+    end = start - 1
+  }
+  return boundaries.reverse().join('\n')
 }
 
 export interface RefGrant {

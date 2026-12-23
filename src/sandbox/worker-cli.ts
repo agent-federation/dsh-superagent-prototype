@@ -6,10 +6,17 @@
  * runs locally and intercepts only `fetch` and `push`:
  * - `git fetch` asks the broker to refresh the Assignment mirror, then fetches
  *   from the read-only mirror mount;
- * - `git push` creates a bundle of the current ticket branch (excluding mirror
- *   tips that exist locally), sends the bundle bytes over the broker socket, and
- *   reports the broker's push result.
+ * - `git push` asks the broker to refresh the mirror, creates a bundle of the
+ *   current ticket branch (excluding mirror tips the clone holds), sends the
+ *   bundle bytes over the broker socket, and reports the broker's push result.
+ *   A `bundle_invalid` refusal is retried once against a refreshed mirror.
  * Every other git command runs the real image Git unchanged.
+ *
+ * A shallow prepare clone, or a broker restarted with an empty mirror, must still
+ * produce a push the broker can import. The bundle therefore excludes only the
+ * mirror's tips (never the clone's own unpublished commits), and `git bundle
+ * create` copies the checkout's shallow boundary into the bundle so the broker
+ * knows where the sent history ends.
  */
 import { spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
@@ -19,6 +26,7 @@ import { pathToFileURL } from 'node:url'
 import { brokerRequest } from './client.ts'
 import { MAX_BUNDLE_BYTES, MAX_BUNDLE_PREREQUISITES } from './bundle.ts'
 import { CAPABILITY_PATH } from './layout.ts'
+import type { BrokerResponse } from './protocol.ts'
 
 export const DEFAULT_BROKER_SOCKET = '/run/dsh-broker/broker.sock'
 export const DEFAULT_CAPABILITY_PATH = CAPABILITY_PATH
@@ -125,6 +133,12 @@ export function readWorkerCapability(capabilityPath: string): string {
 const capabilityOf = (cli: ResolvedCli, options: WorkerCliOptions): string =>
   options.readCapability ? options.readCapability() : readWorkerCapability(cli.capabilityPath)
 
+/** Writes a broker or Git result's output to the Worker's stdout and stderr, when it has any. */
+function emit(cli: ResolvedCli, result: { stdout?: string | null; stderr?: string | null }): void {
+  if (result.stdout) cli.writeStdout(result.stdout)
+  if (result.stderr) cli.writeStderr(result.stderr)
+}
+
 function reportBrokerFailure(cli: ResolvedCli, response: { error?: { code: string; message: string } }): number {
   cli.writeStderr(`dsh-broker: ${response.error?.code ?? 'broker_error'}: ${response.error?.message ?? 'the broker refused the operation'}\n`)
   return 1
@@ -132,24 +146,19 @@ function reportBrokerFailure(cli: ResolvedCli, response: { error?: { code: strin
 
 /** Runs one `gh` command through the broker allowlist. */
 export async function runWorkerGh(argv: string[], options: WorkerCliOptions = {}): Promise<number> {
-  const cli = resolveOptions(options)
-  const capability = capabilityOf(cli, options)
-  const stdin = cli.readStdin()
-  if (stdin.length > cli.maxStdinBytes) {
-    cli.writeStderr(`dsh-broker: the input is ${stdin.length} bytes, above the ${cli.maxStdinBytes} byte limit\n`)
-    return 1
-  }
-  const response = await cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs },
-    { v: 1, capability, op: 'gh', argv, ...stdin.length > 0 ? { stdinBytes: stdin.length } : {} },
-    stdin.length > 0 ? stdin : undefined)
-  if (!response.ok) return reportBrokerFailure(cli, response)
-  if (response.stdout) cli.writeStdout(response.stdout)
-  if (response.stderr) cli.writeStderr(response.stderr)
-  return response.exitCode ?? 0
+  return runWorkerCli('gh', argv, options)
 }
 
 /** Runs one `lark-cli` command through the broker allowlist. */
 export async function runWorkerLark(argv: string[], options: WorkerCliOptions = {}): Promise<number> {
+  return runWorkerCli('lark', argv, options)
+}
+
+/**
+ * Sends one allowlisted `gh` or `lark` command to the broker with its stdin, and prints what it answered.
+ * The Worker's input is bounded here, before any bytes cross the socket.
+ */
+async function runWorkerCli(op: 'gh' | 'lark', argv: string[], options: WorkerCliOptions): Promise<number> {
   const cli = resolveOptions(options)
   const capability = capabilityOf(cli, options)
   const stdin = cli.readStdin()
@@ -158,11 +167,10 @@ export async function runWorkerLark(argv: string[], options: WorkerCliOptions = 
     return 1
   }
   const response = await cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs },
-    { v: 1, capability, op: 'lark', argv, ...stdin.length > 0 ? { stdinBytes: stdin.length } : {} },
+    { v: 1, capability, op, argv, ...stdin.length > 0 ? { stdinBytes: stdin.length } : {} },
     stdin.length > 0 ? stdin : undefined)
   if (!response.ok) return reportBrokerFailure(cli, response)
-  if (response.stdout) cli.writeStdout(response.stdout)
-  if (response.stderr) cli.writeStderr(response.stderr)
+  emit(cli, response)
   return response.exitCode ?? 0
 }
 
@@ -206,8 +214,7 @@ export async function runWorkerGit(argv: string[], options: WorkerCliOptions = {
   if (subcommand === 'fetch') return runWorkerGitFetch(cli, rest, options)
   if (subcommand === 'push') return runWorkerGitPush(cli, rest, options)
   const result = await cli.runGit(argv, cli.realGit)
-  if (result.stdout) cli.writeStdout(result.stdout)
-  if (result.stderr) cli.writeStderr(result.stderr)
+  emit(cli, result)
   return result.code
 }
 
@@ -220,9 +227,30 @@ async function runWorkerGitFetch(cli: ResolvedCli, rest: string[], options: Work
   const fetchArgs = ['fetch', '--no-tags', ...rest.filter(arg => arg.startsWith('-') && arg !== '--tags'), cli.mirrorPath,
     ...refspecs.length > 0 ? refspecs : ['+refs/heads/*:refs/remotes/origin/*']]
   const result = await cli.runGit(fetchArgs, cli.realGit)
-  if (result.stdout) cli.writeStdout(result.stdout)
-  if (result.stderr) cli.writeStderr(result.stderr)
+  emit(cli, result)
   return result.code
+}
+
+/** How often a push sends a bundle, retrying once after the broker refuses it as `bundle_invalid`. */
+export const PUSH_ATTEMPTS = 2
+
+/** One push attempt's bundle file, written into the client's temporary directory. */
+export interface PushBundle { path: string }
+
+/**
+ * Tips are taken from refs the repository actually publishes. Local-only refs (backups, notes, stashes,
+ * bisect and replace refs) are skipped: excluding one of them could drop commits the push must carry.
+ */
+export function publishedTips(showRef: string): string[] {
+  const tips: string[] = []
+  for (const line of showRef.split('\n')) {
+    const [oid = '', ref = ''] = line.split(' ')
+    if (!/^[0-9a-f]{40}$/.test(oid) || ref === '') continue
+    if (ref.startsWith('refs/original/') || ref.startsWith('refs/rewritten/')) continue
+    if (ref.startsWith('refs/notes/') || ref.startsWith('refs/stash') || ref.startsWith('refs/bisect/') || ref.startsWith('refs/replace/')) continue
+    if (!tips.includes(oid)) tips.push(oid)
+  }
+  return tips
 }
 
 async function runWorkerGitPush(cli: ResolvedCli, rest: string[], options: WorkerCliOptions): Promise<number> {
@@ -260,45 +288,82 @@ async function runWorkerGitPush(cli: ResolvedCli, rest: string[], options: Worke
   const capability = capabilityOf(cli, options)
   const temp = mkdtempSync(join(cli.tempRoot, 'dsh-push-'))
   try {
-    const bundlePath = join(temp, 'push.bundle')
-    // Thin bundle: exclude objects already in the read-only mirror (prerequisites) that exist locally.
-    // One `rev-list --ignore-missing --no-walk` resolves which mirror tips are present instead of one
-    // `cat-file -e` spawn per tip.
-    const mirrorList = await cli.runGit(['--git-dir', cli.mirrorPath, 'show-ref'], cli.realGit)
-    const tips: string[] = []
-    if (mirrorList.code === 0) {
-      const candidates = [...new Set(mirrorList.stdout.split('\n').map(line => line.split(' ')[0] ?? '')
-        .filter(oid => /^[0-9a-f]{40}$/.test(oid)))].slice(0, MAX_BUNDLE_PREREQUISITES)
-      if (candidates.length > 0) {
-        const present = await cli.runGit(['rev-list', '--ignore-missing', '--no-walk', ...candidates], cli.realGit)
-        if (present.code === 0) {
-          for (const line of present.stdout.split('\n')) {
-            const oid = line.trim()
-            if (/^[0-9a-f]{40}$/.test(oid) && !tips.includes(oid)) tips.push(oid)
-          }
-        }
+    // A bundle can be thin only against commits the broker already holds, which are the mirror's tips.
+    // A restarted broker may still have an empty or absent mirror, so the mirror is refreshed before every
+    // attempt, including the retry after a refusal; the request is served from the broker's own data.
+    const refresh = () => cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs }, { v: 1, capability, op: 'git.fetch' })
+    const first = await refresh()
+    if (!first.ok) return reportBrokerFailure(cli, first)
+    for (let attempt = 1; attempt <= PUSH_ATTEMPTS; attempt++) {
+      const bundle = await bundleForPush(cli, temp, ref, attempt)
+      if ('problem' in bundle) {
+        cli.writeStderr(`dsh-broker: ${bundle.problem}\n`)
+        return 1
       }
+      const response = await sendBundle(cli, bundle, { capability, refspecs: [{ src: ref, dst: ref }], ...lease ? { lease } : {} })
+      if (response.ok) {
+        emit(cli, response)
+        return response.exitCode ?? 0
+      }
+      // `bundle_invalid` means the broker could not build on the bundle's prerequisites, which includes a
+      // mirror that changed between this clone's refresh and the push. The next attempt refreshes the mirror
+      // again and rebuilds the bundle from it; every other refusal is reported as it is.
+      if (attempt < PUSH_ATTEMPTS && response.error?.code === 'bundle_invalid') {
+        const again = await refresh()
+        if (!again.ok) return reportBrokerFailure(cli, again)
+        cli.writeStderr(`dsh-broker: the broker refused the push bundle (${response.error.message}); retrying after refreshing the mirror\n`)
+        continue
+      }
+      return reportBrokerFailure(cli, response)
     }
-    const bundle = await cli.runGit(['bundle', 'create', bundlePath, ref, ...tips.map(oid => `^${oid}`)], cli.realGit)
-    if (bundle.code !== 0) {
-      cli.writeStderr(`dsh-broker: cannot create the push bundle\n${bundle.stderr}`)
-      return bundle.code
-    }
-    const stats = statSync(bundlePath)
-    if (stats.size > MAX_BUNDLE_BYTES) {
-      cli.writeStderr(`dsh-broker: the push bundle is ${stats.size} bytes, above the ${MAX_BUNDLE_BYTES} byte limit\n`)
-      return 1
-    }
-    const bytes = readFileSync(bundlePath)
-    const response = await cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs },
-      { v: 1, capability, op: 'git.push', refspecs: [{ src: ref, dst: ref }], ...lease ? { lease } : {}, bundleBytes: bytes.length }, bytes)
-    if (!response.ok) return reportBrokerFailure(cli, response)
-    if (response.stdout) cli.writeStdout(response.stdout)
-    if (response.stderr) cli.writeStderr(response.stderr)
-    return response.exitCode ?? 0
+    return 1
   } finally {
     rmSync(temp, { recursive: true, force: true })
   }
+}
+
+/** Sends one built bundle to the broker, refusing it here when it exceeds the broker's byte limit. */
+async function sendBundle(cli: ResolvedCli, bundle: PushBundle,
+  request: { capability: string; refspecs: { src: string; dst: string }[]; lease?: { ref: string; expected: string } }): Promise<BrokerResponse> {
+  const stats = statSync(bundle.path)
+  if (stats.size > MAX_BUNDLE_BYTES)
+    return { ok: false, error: { code: 'bundle_too_large', message: `The push bundle is ${stats.size} bytes, above the ${MAX_BUNDLE_BYTES} byte limit` } }
+  const bytes = readFileSync(bundle.path)
+  return cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs },
+    { v: 1, capability: request.capability, op: 'git.push', refspecs: request.refspecs, ...request.lease ? { lease: request.lease } : {}, bundleBytes: bytes.length }, bytes)
+}
+
+/**
+ * Builds one push attempt's bundle for `ref`.
+ *
+ * Thin only against what the broker holds: the mirror's tips. The commits this checkout publishes are
+ * excluded too, unless that makes the bundle unbuildable, which happens when a local-only commit or a
+ * rewrite makes published history part of what must be sent; that case keeps it and lets the broker's
+ * object limit decide. `git bundle create` also copies this checkout's own shallow boundary into the
+ * bundle, so the broker knows where the sent history ends; a shallow clone's boundary commit becomes a
+ * prerequisite the broker's mirror supplies, which is why the push refreshes the mirror first.
+ */
+async function bundleForPush(cli: ResolvedCli, temp: string, ref: string, attempt: number): Promise<PushBundle | { problem: string }> {
+  const mirror = await cli.runGit(['--git-dir', cli.mirrorPath, 'show-ref'], cli.realGit)
+  const mirrorTips = mirror.code === 0 ? publishedTips(mirror.stdout).slice(0, MAX_BUNDLE_PREREQUISITES) : []
+  const publishes = await cli.runGit(['for-each-ref', '--format=%(objectname) %(refname)'], cli.realGit)
+  const published = publishes.code === 0 ? publishedTips(publishes.stdout).slice(0, MAX_BUNDLE_PREREQUISITES) : []
+  const create = (file: string, tips: readonly string[]) =>
+    cli.runGit(['bundle', 'create', file, ...[...new Set(tips)].map(oid => `^${oid}`), ref], cli.realGit)
+  const path = join(temp, `push-${attempt}.bundle`)
+  let result = await create(path, [...mirrorTips, ...published])
+  if (result.code !== 0 && published.some(oid => !mirrorTips.includes(oid))) {
+    const whole = join(temp, `push-${attempt}-whole.bundle`)
+    const second = await create(whole, mirrorTips)
+    if (second.code === 0) return { path: whole }
+    result = second
+  }
+  if (result.code !== 0) {
+    if (/Refusing to create empty bundle/i.test(`${result.stderr}\n${result.stdout}`))
+      return { problem: `nothing to push: the broker already holds everything ${ref} adds` }
+    return { problem: `cannot create the push bundle\n${result.stderr.trim()}` }
+  }
+  return { path }
 }
 
 /** CLI entry: `node worker-cli.js <gh|lark|git> [args...]`. */
