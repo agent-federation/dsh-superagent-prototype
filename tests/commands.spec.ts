@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
-import { CliError, Commands, commandError } from '../src/infra/commands.ts'
+import { CliError, Commands, commandError, ScopeError } from '../src/infra/commands.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { githubKind } from '../src/sources/github.ts'
@@ -139,6 +139,8 @@ describe('GitHub calls', () => {
     await expect(value.api(z.looseObject({ number: z.string() }), 'issues/12')).rejects.toThrow()
     for (const path of ['../other/repo/issues', 'issues/../../x', '/repos/x/y', 'https://api.github.com/x']) {
       await expect(value.api(z.unknown(), path)).rejects.toThrow('restricted to the deployment')
+      // A path that leaves the repository is a refusal with the same scope reason as a foreign repository.
+      await expect(value.api(z.unknown(), path)).rejects.toMatchObject({ reason: 'outsideScope' })
     }
     expect(run).toHaveBeenCalledTimes(2)
     // An empty path targets the repository root.
@@ -222,6 +224,8 @@ describe('scoped views', () => {
     const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
     expect(commands.at('acme/widgets')).toBe(commands)
     expect(() => commands.at('elsewhere/widgets')).toThrow(/outside this deployment's scope/)
+    // The typed reason distinguishes a well-formed foreign repository from malformed input.
+    expect(() => commands.at('elsewhere/widgets')).toThrow(expect.objectContaining({ name: 'Error', reason: 'outsideScope' }))
   })
   it('scopes organization-mode calls per repository and fails closed on an unscoped relative call', async () => {
     const commands = new Commands(() => orgDeployment, {}, new AbortController().signal)
@@ -234,9 +238,23 @@ describe('scoped views', () => {
       // The format rejection is distinct from the scope rejection: a malformed identifier never reaches the scope check.
       expect(() => commands.at(bad), bad).toThrow(/is not a repository identifier/)
       expect(() => commands.at(bad), bad).not.toThrow(/outside this deployment's scope/)
+      // Callers can tell malformed input from a foreign repository without parsing the message.
+      expect(() => commands.at(bad), bad).toThrow(expect.objectContaining({ reason: 'notRepositoryIdentifier' }))
     }
     expect(() => commands.at('elsewhere/widgets')).toThrow(/outside this deployment's scope/)
+    expect(() => commands.at('elsewhere/widgets')).toThrow(expect.objectContaining({ reason: 'outsideScope' }))
     await expect(commands.at('acme/widgets').api('issues/9')).rejects.toThrow()
+  })
+  it('reports a typed ScopeError reason for every refusal, keeping each message', async () => {
+    const commands = new Commands(() => orgDeployment, {}, new AbortController().signal)
+    // Outside scope: a well-formed foreign repository, and an API path that leaves the repository.
+    expect(() => commands.at('elsewhere/widgets')).toThrow(new ScopeError('outsideScope', `GitHub elsewhere/widgets is outside this deployment's scope`))
+    await expect(commands.at('acme/widgets').api('issues/../../x')).rejects.toThrow(new ScopeError('outsideScope', 'GitHub calls are restricted to the deployment\'s scope'))
+    // Not a repository: malformed and traversal-like identifiers, which never read as outsideScope.
+    expect(() => commands.at('acme/..')).toThrow(new ScopeError('notRepositoryIdentifier', '"acme/.." is not a repository identifier (owner/name)'))
+    expect(() => commands.at('../../other')).toThrow(expect.objectContaining({ reason: 'notRepositoryIdentifier' }))
+    // The unscoped organization-mode refusal is not a scope reason at all.
+    await expect(commands.api('issues/9')).rejects.not.toBeInstanceOf(ScopeError)
   })
   it('keeps the scope across withSignal', async () => {
     const commands = new Commands(() => orgDeployment, {}, new AbortController().signal)
