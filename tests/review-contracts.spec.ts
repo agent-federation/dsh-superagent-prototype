@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  parseGuardianResult, parseReviewJob, parseReviewResult, publishable, reviewEngineFingerprint, reviewJobCanonical, reviewJobId, reviewJobKey, reviewJobKeyText,
+  GuardianResultSchema, parseGuardianResult, parseReviewJob, parseReviewResult, publishable, readGuardianResult, reviewEngineFingerprint, reviewJobCanonical, reviewJobId, reviewJobKey, reviewJobKeyText,
   reviewJobText, reviewResultText, REVIEW_LIMITS, ReviewContractError, ReviewJobContract, ReviewResultContract, supersedes,
   type ReviewJob, type ReviewResult,
 } from '../src/review/contracts.ts'
@@ -190,12 +190,19 @@ describe('ReviewJob idempotency', () => {
     expect(publishable(parsed, ok, { headSha: HEAD, baseSequence: 1 })).toBe(false)
     expect(publishable(head, ok, { headSha: HEAD })).toBe(false)
     expect(publishable(parseReviewJob(job()), ok, { headSha: HEAD })).toBe(false)
+    // A salvaged parse stays available for display but never passes the publish gate.
+    const salvaged = parseGuardianResult(guardianResult({ parse_failed: true, skeptic_judged: 0, skeptic_total: 1 }))
+    expect(salvaged.status).toBe('findings')
+    expect(publishable(head, salvaged, { headSha: HEAD, baseSequence: 1 })).toBe(false)
+    const failedParse = parseReviewResult(result({ status: 'parse_failed', findings: [], parseFailed: true, parse_failed: undefined }))
+    expect(publishable(head, failedParse, { headSha: HEAD, baseSequence: 1 })).toBe(false)
   })
 
   it('serializes one job to one canonical text', () => {
     expect(reviewJobText(parsed)).toBe(reviewJobText(parseReviewJob(job())))
-    // A stale caller id never reaches the canonical text: the id follows the key.
-    expect(reviewJobText(parseReviewJob(job({ jobId: 'review-stale' })))).toBe(reviewJobText(parsed))
+    // A stale caller id is refused rather than silently rewritten; the derived id is accepted.
+    expect(() => parseReviewJob(job({ jobId: 'review-stale' }))).toThrow(/jobId must be the id the key derives/)
+    expect(reviewJobText(parseReviewJob(job({ jobId: parsed.jobId })))).toBe(reviewJobText(parsed))
     expect(JSON.parse(reviewJobText(reviewJobCanonical(parsed)))).toMatchObject({ jobId: parsed.jobId, graph: { mode: 'artifact', path: 'graph/review.db' } })
     const built = parseReviewJob(job({ graph: { mode: 'build', sourceRoot: 'checkout' } }))
     expect(Object.keys(reviewJobCanonical(built).graph)).toEqual(['mode', 'sourceRoot'])
@@ -344,23 +351,35 @@ const guardianFinding = (overrides: Record<string, unknown> = {}): Record<string
 })
 /** A Guardian result in the shape `codegraph-brain` emits. */
 const guardianResult = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+  // The engine's own result: findings, the skeptic counters and the fingerprint, and no model or usage metadata.
   findings: [guardianFinding()], summary: 'One security problem.', parse_failed: false, skeptic_status: 'ok',
-  checked_aspects: ['graph', 'diff'], not_checked: ['runtime'], model: { finder: 'deepseek-v4.1', skeptic: 'deepseek-v4.1' },
-  usage: { prompt_tokens: 900, completion_tokens: 100, total_tokens: 1_000 }, duration_ms: 12_000, review_fingerprint: 'sha256:abc',
-  engine: 'guardian', reasoning_effort: 'high', ...overrides,
+  skeptic_judged: 1, skeptic_total: 1, checked_aspects: ['graph', 'diff'], not_checked: ['runtime'],
+  duration_ms: 12_000, review_fingerprint: 'sha256:abc', engine: 'guardian', reasoning_effort: 'high', ...overrides,
 })
+/** What the adapter records beside the engine's result. */
+const guardianMetadata = { model: { finder: 'deepseek-v4.1', skeptic: 'deepseek-v4.1' },
+  usage: { prompt_tokens: 900, completion_tokens: 100, total_tokens: 1_000 } }
 
 describe('Guardian adapter boundary', () => {
+  it('accepts the result the engine actually emits', () => {
+    // No model, no usage, and the skeptic counters: the raw result parses.
+    expect(GuardianResultSchema.safeParse(guardianResult()).success).toBe(true)
+    expect(readGuardianResult(guardianResult()).errors).toEqual([])
+    const parsed = parseGuardianResult(guardianResult(), guardianMetadata)
+    expect(parsed.model).toEqual({ finder: 'deepseek-v4.1', skeptic: 'deepseek-v4.1' })
+    expect(parsed.usage).toEqual({ promptTokens: 900, completionTokens: 100, totalTokens: 1_000 })
+  })
+
   it('maps the Guardian vocabulary onto the contract', () => {
-    const parsed = parseGuardianResult(guardianResult())
+    const parsed = parseGuardianResult(guardianResult(), guardianMetadata)
     expect(parsed.status).toBe('findings')
     expect(parsed.parseFailed).toBe(false)
     expect(parsed.findings[0]).toMatchObject({ severity: 'blocker', verdict: 'unclear', line: 88, impactScore: 8, confidence: 91 })
     expect(parsed.findings[0]?.problem).toBe('A path from the diff reaches an open() call.')
     expect(parsed.skepticStatus).toBe('ok')
     expect(parsed.checkedAspects).toEqual(['diff', 'graph'])
-    expect(parsed.usage).toEqual({ promptTokens: 900, completionTokens: 100, totalTokens: 1_000 })
     expect(parsed.reasoningEffort).toBe('high')
+    expect(parsed.model.finder).toBe('deepseek-v4.1')
   })
 
   it('maps every Guardian severity and verdict', () => {
@@ -379,13 +398,14 @@ describe('Guardian adapter boundary', () => {
   })
 
   it('keeps findings salvaged from a truncated response', () => {
-    const salvaged = parseGuardianResult(guardianResult({ parse_failed: true, salvaged: true }))
+    const salvaged = parseGuardianResult(guardianResult({ parse_failed: true, skeptic_judged: 0, skeptic_total: 1 }))
     expect(salvaged.parseFailed).toBe(true)
     expect(salvaged.status).toBe('findings')
     expect(salvaged.findings).toHaveLength(1)
     expect(salvaged.summary).toMatch(/salvaged/)
+    expect(salvaged.salvaged).toBe(true)
     // A parse failure that salvaged nothing is still its own outcome.
-    const empty = parseGuardianResult(guardianResult({ findings: [], parse_failed: true, salvaged: true }))
+    const empty = parseGuardianResult(guardianResult({ findings: [], parse_failed: true, skeptic_judged: 0, skeptic_total: 0 }))
     expect(empty).toMatchObject({ status: 'parse_failed', parseFailed: true })
     expect(empty.findings).toEqual([])
     expect(parseGuardianResult(guardianResult({ findings: [], parse_failed: true }))).toMatchObject({ status: 'parse_failed', parseFailed: true })
@@ -393,13 +413,15 @@ describe('Guardian adapter boundary', () => {
   })
 
   it('fills what Guardian leaves out and refuses what it gets wrong', () => {
-    const bare = parseGuardianResult(guardianResult({ findings: [{ file: 'a/b.ts', severity: 'major', line: 3 }], usage: undefined }))
+    const bare = parseGuardianResult(guardianResult({ findings: [{ file: 'a/b.ts', severity: 'major', line: 3 }] }))
     expect(bare.findings[0]).toMatchObject({ category: 'general', confidence: 0, problem: 'Guardian reported no problem text' })
     expect(bare.usage).toBeUndefined()
     const refuse = (value: unknown): string[] => { try { parseGuardianResult(value); return [] } catch (error) { return error instanceof ReviewContractError ? error.errors.map(field => field.path) : ['unexpected'] } }
     expect(refuse(guardianResult({ findings: [guardianFinding({ severity: 'fatal' })] }))).toContain('findings.0.severity')
     expect(refuse(guardianResult({ findings: [guardianFinding({ verdict: 'maybe' })] }))).toContain('findings.0.verdict')
     expect(refuse(guardianResult({ salvaged: true, parse_failed: false }))).toContain('salvaged')
+    // The adapter's own salvaged mark is checked the same way.
+    expect(() => parseGuardianResult(guardianResult(), { salvaged: true })).toThrow(/salvaged/)
   })
 
   it('does not accept raw Guardian JSON as a contract result', () => {

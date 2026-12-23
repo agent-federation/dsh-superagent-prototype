@@ -98,6 +98,8 @@ export interface ReviewResult {
   summary?: string
   status: ReviewStatus
   parseFailed: boolean
+  /** Findings recovered from a truncated engine response; available for display, never publishable. */
+  salvaged?: boolean
   skepticStatus: SkepticStatus
   checkedAspects: string[]
   notChecked: string[]
@@ -344,6 +346,7 @@ export const ReviewResultSchema = z.strictObject({
   summary: z.string().optional(),
   status: z.enum(REVIEW_OUTCOMES),
   parseFailed: z.boolean(),
+  salvaged: z.boolean().optional(),
   skepticStatus: z.enum(SKEPTIC_STATUSES),
   checkedAspects: z.array(z.string()),
   notChecked: z.array(z.string()),
@@ -450,6 +453,7 @@ export const reviewJobText = (job: ReviewJob): string => JSON.stringify(reviewJo
 /** Serializes a result as canonical JSON: fixed key order, sorted aspect lists and findings. */
 export function reviewResultText(result: ReviewResult): string {
   const ordered = { findings: orderedFindings(result.findings), summary: result.summary, status: result.status, parseFailed: result.parseFailed,
+    salvaged: result.salvaged,
     skepticStatus: result.skepticStatus, checkedAspects: sorted(result.checkedAspects), notChecked: sorted(result.notChecked),
     model: { finder: result.model.finder ?? null, skeptic: result.model.skeptic ?? null }, usage: result.usage,
     durationMs: result.durationMs, reviewFingerprint: result.reviewFingerprint, engine: result.engine, reasoningEffort: result.reasoningEffort,
@@ -571,13 +575,15 @@ export function supersedes(candidate: ReviewJob, current: ReviewJob): boolean {
 }
 
 /**
- * Whether a result for the job may still be published as the review of its head: only an `ok` or `findings` outcome,
- * for the head the job pinned, while that head is still the generation the caller vouches for. The check fails closed:
- * a job or a current state without a `baseSequence` is never publishable, so a stale job finishing after a newer head
- * cannot post for the pull request.
+ * Whether a result for the job may still be published as the review of its head: only an `ok` or `findings` outcome
+ * whose parse completed, for the head the job pinned, while that head is still the generation the caller vouches for.
+ * The check fails closed: a salvaged or failed parse and a job or current state without a `baseSequence` are never
+ * publishable, so a partial or stale review cannot post for the pull request.
  */
 export function publishable(job: ReviewJob, result: ReviewResult, current: { headSha: string; baseSequence?: number }): boolean {
   if (result.status !== 'ok' && result.status !== 'findings') return false
+  // A salvaged or failed parse may post at most for display, never as the review of the head.
+  if (result.parseFailed || result.salvaged === true) return false
   if (job.headSha !== current.headSha) return false
   // Fail closed: without the generation on both sides there is no evidence the job is still current.
   return job.baseSequence !== undefined && current.baseSequence !== undefined && job.baseSequence === current.baseSequence
@@ -592,7 +598,7 @@ export const GUARDIAN_VERDICTS = ['confirmed', 'refuted', 'uncertain'] as const
  * The finding shape `codegraph-brain` emits (`guardian/findings.py`): `line` is null for a file-level finding, the
  * problem is reported as `title`, and the severity and verdict use Guardian's own words.
  */
-export const GuardianFindingSchema = z.strictObject({
+export const GuardianFindingSchema = z.looseObject({
   file: z.string(),
   line: z.number().int().nullish(),
   severity: z.enum(GUARDIAN_SEVERITIES),
@@ -612,20 +618,19 @@ export const GuardianFindingSchema = z.strictObject({
 })
 
 /**
- * The result `codegraph-brain` emits. `parse_failed: true` may still carry findings salvaged from a truncated finder
- * response, which `salvaged` marks at the boundary.
+ * The result `codegraph-brain` emits (`guardian/findings.py`). It carries no `model` or `usage` — those are runner
+ * metadata the adapter records separately — and it counts the findings the skeptic judged. A `parse_failed: true`
+ * result may still carry findings salvaged from a truncated finder response.
  */
-export const GuardianResultSchema = z.strictObject({
+export const GuardianResultSchema = z.looseObject({
   findings: z.array(GuardianFindingSchema),
   summary: z.string().optional(),
   parse_failed: z.boolean().optional(),
-  salvaged: z.boolean().optional(),
-  status: z.string().optional(),
   skeptic_status: z.enum(SKEPTIC_STATUSES).optional(),
+  skeptic_judged: z.number().int().min(0).optional(),
+  skeptic_total: z.number().int().min(0).optional(),
   checked_aspects: z.array(z.string()).optional(),
   not_checked: z.array(z.string()).optional(),
-  model: z.strictObject({ finder: z.string().nullish(), skeptic: z.string().nullish() }),
-  usage: z.strictObject({ prompt_tokens: z.number().optional(), completion_tokens: z.number().optional(), total_tokens: z.number().optional() }).optional(),
   duration_ms: z.number().optional(),
   review_fingerprint: z.string().optional(),
   engine: z.string().optional(),
@@ -635,6 +640,16 @@ export const GuardianResultSchema = z.strictObject({
 export type GuardianFinding = z.infer<typeof GuardianFindingSchema>
 /** A result as Guardian emitted it. */
 export type GuardianResult = z.infer<typeof GuardianResultSchema>
+
+/**
+ * What the adapter records beside Guardian's result, because the result itself does not carry it: the finder and
+ * skeptic models, the token usage, and whether a parse failure was partly salvaged.
+ */
+export interface GuardianMetadata {
+  model?: { finder?: string | null; skeptic?: string | null }
+  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number }
+  salvaged?: boolean
+}
 
 /** Guardian's severity and verdict in the contract's words. */
 export const GUARDIAN_SEVERITY_MAP: Record<(typeof GUARDIAN_SEVERITIES)[number], ReviewSeverity> =
@@ -647,7 +662,6 @@ export interface GuardianReport {
   findings: GuardianFinding[]
   parseFailed: boolean
   salvaged: boolean
-  status?: string
   result: GuardianResult
   errors: ReviewFieldError[]
 }
@@ -658,9 +672,11 @@ export interface GuardianReport {
  */
 export function readGuardianResult(value: unknown): GuardianReport {
   const parsed = GuardianResultSchema.safeParse(value)
-  const result = parsed.success ? parsed.data : { findings: [], model: { finder: null, skeptic: null } }
-  return { findings: result.findings, parseFailed: result.parse_failed === true, salvaged: result.salvaged === true, status: result.status,
-    errors: parsed.success ? [] : issuesOf(parsed.error), result }
+  const result = parsed.success ? parsed.data : { findings: [] }
+  const parseFailed = result.parse_failed === true
+  // Guardian's own mark that a truncated response was partly recovered: only when the adapter reports no counter.
+  const salvaged = (result.skeptic_judged ?? 0) < (result.skeptic_total ?? 0)
+  return { findings: result.findings, parseFailed, salvaged: parseFailed && salvaged, errors: parsed.success ? [] : issuesOf(parsed.error), result }
 }
 
 const guardianFinding = (finding: GuardianFinding): ReviewFinding => ({
@@ -697,23 +713,26 @@ const effortOf = (effort: string | undefined): ReasoningEffort | undefined =>
  * when none did, and `summary` names the parse failure, so nothing recovered is discarded.
  * @throws a {@link ReviewContractError} listing every field that could not be mapped.
  */
-export function parseGuardianResult(value: unknown): ReviewResult {
+export function parseGuardianResult(value: unknown, metadata: GuardianMetadata = {}): ReviewResult {
   const report = readGuardianResult(value)
   if (report.errors.length) throw new ReviewContractError('Invalid Guardian result', report.errors)
-  if (report.salvaged && !report.parseFailed) throw new ReviewContractError('Invalid Guardian result', [{ path: 'salvaged', message: 'a salvaged result reports parse_failed: true' }])
+  if (metadata.salvaged && !report.parseFailed) throw new ReviewContractError('Invalid Guardian result', [{ path: 'salvaged', message: 'a salvaged result reports parse_failed: true' }])
+  const salvaged = report.salvaged || metadata.salvaged === true
   const result = report.result
-  const usage = result.usage
+  const usage = metadata.usage
   // The mapping is validated as the contract's own normalized result: the raw-report invariants do not apply here,
   // because a salvaged parse failure is the one outcome that legitimately carries both a flag and findings.
   const mapped: ReviewResult = {
     findings: report.findings.map(guardianFinding),
-    summary: report.salvaged ? 'The guardian response was truncated; the findings below were salvaged from it' : result.summary,
+    summary: salvaged ? 'The guardian response was truncated; the findings below were salvaged from it' : result.summary,
     status: report.parseFailed ? (report.findings.length ? 'findings' : 'parse_failed') : (report.findings.length ? 'findings' : 'ok'),
     parseFailed: report.parseFailed,
+    // Salvaged findings stay available for display, but the result records that its parse did not finish.
+    salvaged,
     skepticStatus: result.skeptic_status ?? 'off',
     checkedAspects: sorted(result.checked_aspects),
     notChecked: sorted(result.not_checked),
-    model: { finder: result.model.finder ?? null, skeptic: result.model.skeptic ?? null },
+    model: { finder: metadata.model?.finder ?? null, skeptic: metadata.model?.skeptic ?? null },
   }
   const summary = mapped.summary
   if (summary === undefined) delete mapped.summary
