@@ -394,11 +394,11 @@ describe('the job a review runs', () => {
   })
 
   it('reads the changed files out of the diff alone: the pull request text names no file to copy', () => {
-    const diff = ['diff --git a/src/app/x.ts b/src/app/x.ts', '--- a/src/app/x.ts', '+++ b/src/app/x.ts', '+++ b/docs/015-reviewer-workflow.md'].join('\n')
-    expect(changedPaths(diff)).toEqual(['src/app/x.ts', 'docs/015-reviewer-workflow.md'])
+    const diff = ['diff --git a/src/app/x.ts b/src/app/x.ts', '--- a/src/app/x.ts', '+++ b/src/app/x.ts', '+++ b/docs/016-reviewer-workflow.md'].join('\n')
+    expect(changedPaths(diff)).toEqual(['src/app/x.ts', 'docs/016-reviewer-workflow.md'])
     // A body naming other tracked files does not expand the set: those paths are only ever data for the engine.
     const body = 'See `src/app/token.ts` and docs/006-deployment.md.'
-    expect(changedPaths(diff)).toEqual(['src/app/x.ts', 'docs/015-reviewer-workflow.md'])
+    expect(changedPaths(diff)).toEqual(['src/app/x.ts', 'docs/016-reviewer-workflow.md'])
     expect(reviewJobOf({ repository: REPOSITORY, prNumber: 42, headSha: HEAD, baseSha: BASE, issue: body, diff, engine: ENGINE }).issue).toContain('src/app/token.ts')
   })
 

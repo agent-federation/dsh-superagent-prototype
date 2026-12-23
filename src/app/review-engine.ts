@@ -1,5 +1,5 @@
 /**
- * The host's review engine seam: how a review job of `docs/015-reviewer-workflow.md` is actually run.
+ * The host's review engine seam: how a review job of `docs/016-reviewer-workflow.md` is actually run.
  *
  * The engine that produces findings (the Guardian adapter of #109) is wired behind this interface. Until it is
  * configured, the seam refuses every job rather than inventing a review, so a request is answered with a closed reason

@@ -100,7 +100,7 @@ export class Runtime extends Service implements SourceHost {
   /**
    * The host-side review path: an independent review of a pull request, requested here rather than by the author's
    * Worker. It runs only once a review engine and a repository checkout are configured, which this build does not do;
-   * until then every request is refused with a closed reason and nothing is stored (docs/015-reviewer-workflow.md).
+   * until then every request is refused with a closed reason and nothing is stored (docs/016-reviewer-workflow.md).
    */
   readonly reviews: ReviewService
   /** The review engine and repository checkout, when a deployment configures them; undefined otherwise. */

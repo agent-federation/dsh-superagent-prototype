@@ -1,4 +1,4 @@
-# 015 Reviewer workflow
+# 016 Reviewer workflow
 
 How dsh-superagent requests an independent review of a pull request, refuses an author reviewing its
 own work, anchors findings to the reviewed head, reports only the delta on a re-review, and keeps the

@@ -46,7 +46,7 @@ export const KV = {
   /**
    * Reviews: one record per (repository, pull request, reviewed head, engine), keyed by the canonical review job key
    * (`<repository>#<pr>@<headSha>:<engineFingerprint>`, the repository lowercased), written once and read back by the
-   * same key. See docs/015-reviewer-workflow.md.
+   * same key. See docs/016-reviewer-workflow.md.
    */
   review: { record: family<ReviewRecord, [key: string]>('review-record:'),
     /** The heads one pull request was seen at, with the host's monotonic generation of each; see docs/015. */
