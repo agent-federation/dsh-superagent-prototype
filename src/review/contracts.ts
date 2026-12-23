@@ -139,15 +139,27 @@ const graphPath = (name: 'path' | 'sourceRoot') => pathText(`${name} must be a p
   .refine(value => !value.startsWith('/') && !/^[A-Za-z]:/.test(value), { message: `${name} must be relative, not absolute` })
   .refine(value => !value.split('/').includes('..'), { message: `${name} must not escape its root with '..'` })
 
+/** The graph object before its mode rule: an artifact path, or a source root to build from. */
+const ReviewGraphObject = z.strictObject({
+  mode: z.enum(REVIEW_GRAPH_MODES),
+  path: graphPath('path').optional(),
+  sourceRoot: graphPath('sourceRoot').optional(),
+})
+
 /** Layout of the symbol graph the engine reads: an artifact path, or a source root the runtime builds the graph from. */
 export const ReviewGraphSchema = z.strictObject({
   mode: z.enum(REVIEW_GRAPH_MODES).describe('artifact reads a prebuilt graph database; build produces one from sourceRoot'),
   path: graphPath('path').optional().describe('Graph artifact location, relative to the review runtime'),
   sourceRoot: graphPath('sourceRoot').optional().describe('Source tree to build the graph from, relative to the review runtime'),
-}).refine(graph => graph.mode === 'artifact' ? graph.path !== undefined : graph.sourceRoot !== undefined,
-  graph => ({ message: graph.mode === 'artifact' ? 'graph.mode=artifact requires path' : 'graph.mode=build requires sourceRoot' }))
-  .refine(graph => graph.mode === 'artifact' ? graph.sourceRoot === undefined : graph.path === undefined,
-    graph => ({ message: graph.mode === 'artifact' ? 'graph.mode=artifact must not take sourceRoot' : 'graph.mode=build must not take path' }))
+}).superRefine((graph: z.infer<typeof ReviewGraphObject>, ctx: z.RefinementCtx) => {
+  const artifact = graph.mode === 'artifact'
+  if (artifact ? graph.path === undefined : graph.sourceRoot === undefined) {
+    ctx.addIssue({ code: 'custom', path: [artifact ? 'path' : 'sourceRoot'], message: artifact ? 'graph.mode=artifact requires path' : 'graph.mode=build requires sourceRoot' })
+  }
+  if (artifact ? graph.sourceRoot !== undefined : graph.path !== undefined) {
+    ctx.addIssue({ code: 'custom', path: [artifact ? 'sourceRoot' : 'path'], message: artifact ? 'graph.mode=artifact must not take sourceRoot' : 'graph.mode=build must not take path' })
+  }
+})
 
 /** Engine and model selection; the finder and skeptic passes share one reasoning effort. */
 export const ReviewEngineSchema = z.strictObject({
