@@ -681,7 +681,10 @@ grant is never replaced by a default for the Assignment.
 **Review-thread resolves are target-scoped.** The `gh api graphql` allowlist admits exactly one
 review-thread mutation, `resolveConversationFromComment`, and only in its **reply-bound** form: its
 `threadId` and `replyId` are the same **literal** reply id (a variable-bound id names no reply the host
-can read, so it is refused), in a repository the request declares with `--repo`. The mediator re-checks
+can read, so it is refused), in a repository the request declares with `--repo`. Every reader of a
+document reads one tokenization that drops line and block comments and keeps string literals as data
+(`readGraphqlDocument`), so a comment can neither supply an id nor make the host read one reply while
+the mutation names another, and a document with an unterminated string is refused. The mediator re-checks
 that admission on the payload that reaches it and refuses any review-thread mutation whose target it
 cannot establish, so none runs unscoped. The host then establishes the target from data it reads itself, never from what the query declares: it
 reads the reply with the deployment's `gh`, takes the pull request the reply belongs to, and, when the

@@ -93,61 +93,95 @@ function graphqlQuery(args: readonly string[]): string | undefined {
  * Lists the field names called as `name(` in a GraphQL document, ignoring
  * parentheses inside string literals (ordinary and triple-quoted block strings).
  */
-export function graphqlCalledFields(query: string): string[] {
-  const called: string[] = []
-  let index = 0
-  while (index < query.length) {
-    const char = query[index]
-    if (char === '"') {
-      if (query.startsWith('"""', index)) {
-        const end = query.indexOf('"""', index + 3)
-        if (end === -1) break
-        index = end + 3
-        continue
-      }
-      index++
-      while (index < query.length) {
-        if (query[index] === '\\') { index += 2; continue }
-        if (query[index] === '"') { index++; break }
-        index++
-      }
+/**
+ * One GraphQL document as the readers below need it: its code with every line comment (`# ...`) and block
+ * comment removed, and its string literals removed from the code while their decoded values are kept.
+ *
+ * Everything the broker decides about a document reads this form, never the raw text: a comment is not
+ * code (a `threadId` in a comment must not be read as one), a string is data (a field name or an
+ * argument inside a literal is not code either), and both are single-sourced here so no reader can be
+ * fooled by a decoy in one that another skips.
+ */
+export interface GraphqlDocument {
+  /** The document with comments removed and each string literal replaced by `""` (or `""""""` for a block string). */
+  code: string
+  /** The decoded value of each string literal, in document order. */
+  strings: string[]
+  /** True when the document has an unterminated string or block comment; such a document is refused. */
+  malformed: boolean
+}
+
+/** Reads one GraphQL document once, removing comments and string literals so no other reader sees them. */
+export function readGraphqlDocument(source: string): GraphqlDocument {
+  const strings: string[] = []
+  let code = ''
+  let malformed = false
+  for (let index = 0; index < source.length;) {
+    const char = source[index]!
+    if (char === '#') {
+      // A comment runs to the end of the line and is not part of the code.
+      while (index < source.length && source[index] !== '\n') index++
       continue
     }
+    if (source.startsWith('"""', index)) {
+      const end = source.indexOf('"""', index + 3)
+      if (end === -1) { malformed = true; break }
+      strings.push(source.slice(index + 3, end))
+      code += '""""""'
+      index = end + 3
+      continue
+    }
+    if (char === '"') {
+      let value = ''
+      let closed = false
+      index++
+      while (index < source.length) {
+        const current = source[index]!
+        if (current === '\\' && index + 1 < source.length) {
+          const escaped = source[index + 1]!
+          value += escaped === 'n' ? '\n' : escaped === 't' ? '\t' : escaped
+          index += 2
+          continue
+        }
+        if (current === '"') { closed = true; index++; break }
+        value += current
+        index++
+      }
+      if (!closed) { malformed = true; break }
+      strings.push(value)
+      code += '""'
+      continue
+    }
+    code += char
     index++
-    if (char !== '(') continue
-    let end = index - 1
-    while (end > 0 && /\s/.test(query[end - 1]!)) end--
-    let start = end
-    while (start > 0 && /[A-Za-z0-9_]/.test(query[start - 1]!)) start--
-    if (start < end) called.push(query.slice(start, end))
+  }
+  return { code, strings, malformed }
+}
+
+/** The fields a document calls (a name directly before an argument list), in document order. */
+export function graphqlCalledFields(query: string): string[] {
+  const { code } = readGraphqlDocument(query)
+  const called: string[] = []
+  for (let index = 0; index < code.length; index++) {
+    if (code[index] !== '(') continue
+    let end = index
+    while (end > 0 && /\s/.test(code[end - 1]!)) end--
+    let nameStart = end
+    while (nameStart > 0 && /[A-Za-z0-9_]/.test(code[nameStart - 1]!)) nameStart--
+    if (nameStart < end) called.push(code.slice(nameStart, end))
   }
   return called
 }
 
-/** Allows only mutations that resolve one review thread. */
-/**
- * The mutation a query may be: it starts with `mutation` (an anonymous or named one) and its operation
- * calls exactly one field, which is one of `allowed`. A GraphQL document must be a mutation to reach
- * this path, so the starting keyword is not a field name and is not counted among the called fields.
- */
-/**
- * The root fields of a GraphQL operation's selection set: the names that sit directly in the outermost
- * set, outside every argument and every nested selection. A document's other calls are those fields'
- * arguments and selections, and never fields of their own.
- */
+/** The root fields of a GraphQL operation: the names directly in its outermost selection set. */
 export function rootFieldsOf(query: string): string[] {
+  // Comments and string literals are already gone from `code`, so only braces and names remain to read.
+  const { code } = readGraphqlDocument(query)
   const fields: string[] = []
   let depth = 0
   let expectField = false
-  for (let index = 0; index < query.length; index++) {
-    const char = query[index]!
-    if (char === '"') {
-      // A string literal (or a block string) may contain braces and names; skip it whole.
-      if (query.startsWith('"""', index)) { const end = query.indexOf('"""', index + 3); index = end === -1 ? query.length : end + 2; continue }
-      index++
-      while (index < query.length) { if (query[index] === '\\') { index += 2; continue } if (query[index] === '"') break; index++ }
-      continue
-    }
+  for (let index = 0; index < code.length; index++) {
+    const char = code[index]!
     if (char === '(') { depth++; expectField = false; continue }
     if (char === ')') { depth--; continue }
     if (char === '{') { depth++; expectField = depth === 1; continue }
@@ -156,26 +190,19 @@ export function rootFieldsOf(query: string): string[] {
     if (/\s/.test(char) || char === ',') { expectField = true; continue }
     if (!expectField || !/[A-Za-z_]/.test(char)) { expectField = false; continue }
     let end = index
-    while (end < query.length && /[A-Za-z0-9_]/.test(query[end]!)) end++
-    if (query.startsWith('on ', end)) { expectField = false; index = end - 1; continue }
-    fields.push(query.slice(index, end))
+    while (end < code.length && /[A-Za-z0-9_]/.test(code[end]!)) end++
+    if (code.startsWith('on ', end)) { expectField = false; index = end - 1; continue }
+    fields.push(code.slice(index, end))
     expectField = false
     index = end - 1
   }
   return fields
 }
 
-/**
- * Whether a GraphQL document is exactly one reply-bound review-thread resolve that the host can scope.
- *
- * The allowlist admits this one mutation and no other review-thread form: resolving a thread by its own id
- * (the old `resolveReviewThread` form) would need a read of that thread that this allowlist does not have,
- * so its target could not be established before the mutation ran. The document must name the reply it
- * answers with literal, equal `threadId` and `replyId` ids; a document that binds either through a
- * variable names no reply the host can read, so it is refused rather than run unscoped.
- */
 export function isReviewThreadMutation(query: string): boolean {
-  if (!query.trimStart().startsWith('mutation')) return false
+  const document = readGraphqlDocument(query)
+  if (document.malformed) return false
+  if (!document.code.trimStart().startsWith('mutation')) return false
   // A GraphQL operation names its fields directly in its outermost selection set; arguments and nested
   // selections are other calls. The document must be that one mutation and ask for no other field beside it.
   const roots = rootFieldsOf(query)
@@ -368,16 +395,14 @@ function repositoryFlagOf(argv: readonly string[]): string | undefined | 'invali
 export function resolveConversationArguments(argv: readonly string[]): { threadId: string; replyId: string; replyBound: boolean } | undefined {
   // Called both with the full argv (`api graphql ...`) and with the arguments after `api`.
   const query = graphqlQuery(argv[0] === 'api' ? argv.slice(2) : argv.slice(1))
-  if (query === undefined || !/\bresolveConversationFromComment\s*\(/.test(query)) return undefined
-  // A variable-bound id (\`threadId: $id\`) names no reply this host can read, so it cannot be scoped.
-  if (/\b(?:threadId|replyId)\s*:\s*\$/.test(query)) return undefined
-  const value = (name: string): string | undefined => {
-    const match = new RegExp(`\\b${name}\\s*:\\s*"([^"\\\\]+)"`).exec(query)
-    return match?.[1]
-  }
-  const threadId = value('threadId'), replyId = value('replyId')
-  if (threadId === undefined || replyId === undefined) return undefined
-  // A GitHub node id or REST comment id: letters, digits and _ - + / =, with no space or quote.
+  if (query === undefined) return undefined
+  const document = readGraphqlDocument(query)
+  if (document.malformed || !/\bresolveConversationFromComment\s*\(/.test(document.code)) return undefined
+  // Both ids must be literal strings of the `input` object itself: a variable (`threadId: $id`) names no
+  // reply this host can read, and a comment is not code at all, so neither can supply an id.
+  const ids = /\(\s*input\s*:\s*\{\s*threadId\s*:\s*""\s*,\s*replyId\s*:\s*""\s*\}\s*\)/.exec(document.code)
+  if (ids === null || document.strings.length !== 2) return undefined
+  const [threadId, replyId] = document.strings as [string, string]
   if (!/^[A-Za-z0-9_+/().=-]{1,256}$/.test(threadId) || !/^[A-Za-z0-9_+/().=-]{1,256}$/.test(replyId)) return undefined
   return { threadId, replyId, replyBound: threadId === replyId }
 }
