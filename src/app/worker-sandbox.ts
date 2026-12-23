@@ -19,14 +19,15 @@ import type { Store } from './store.ts'
 import { SandboxLedger, sandboxId, type SandboxGeneration } from './sandbox.ts'
 import { DockerSandbox, NodeRunner, within, type SandboxRunner, type SandboxSpec } from './sandbox-docker.ts'
 import { CAPABILITY_PATH, BrokerLayout, safeSegment, type AssignmentLayout } from '../sandbox/layout.ts'
-import { SandboxBroker, type AssignmentServices } from '../sandbox/broker.ts'
+import { DEFAULT_CAPABILITY_TTL_SECONDS, SandboxBroker, type AssignmentServices } from '../sandbox/broker.ts'
 import { SandboxCapacity, CAPACITY } from '../sandbox/capacity.ts'
 import { BrokerAudit, OperationRecords, sweepOperations } from '../sandbox/records.ts'
 import { readProcessState, ScopeRunner, systemdUserScopeAvailable, type TerminationVerdict } from '../sandbox/gate.ts'
-import { SandboxGit, directoryBytes, type SandboxGitGrant } from '../sandbox/git.ts'
+import { SandboxGit, directoryBytes, fetchRefsOf, pushRefsOf, type SandboxGitGrant } from '../sandbox/git.ts'
 import { SandboxClis } from '../sandbox/commands.ts'
 import { allowlistedWorkerEnvironment, sandboxGeneration, type ShellTarget, type WorkerSandboxShellHost } from '../sandbox/worker.ts'
-import { randomToken } from '../sandbox/protocol.ts'
+import { randomToken, readCapability } from '../sandbox/protocol.ts'
+import { GrantAuthorityStore, GrantReplayCache, grantRecordFor, type AssignmentGrantPolicy, type GrantRecord } from '../sandbox/grant.ts'
 import type { SandboxConfig } from '../sandbox/config.ts'
 import type { HostCredentials } from '../sandbox/environment.ts'
 
@@ -67,6 +68,36 @@ interface ActiveAssignment {
   services?: AssignmentServices
 }
 
+/** The deployment repository a Ticket's broker services are pinned to (grant policy input). */
+const deploymentRepositoryOf = (options: WorkerSandboxesOptions, ticket: Ticket): string =>
+  allowlistedWorkerEnvironment(options.environment(ticket)).DSH_SUPERAGENT_GITHUB_REPOSITORY || options.deployment().repository
+
+/**
+ * The account the Assignment acts for: the principal component of its caller identity and its grant. The
+ * grant and the derived caller principal must name the same account, or every request from the container
+ * is a principal mismatch, so both read it here and nowhere else.
+ */
+const principalAccountOf = (environment: Record<string, string>, deployment: Deployment): string =>
+  environment.DSH_SUPERAGENT_GITHUB_ACCOUNT || deployment.github.login
+
+/**
+ * The binding line delivered with the capability (\n-separated second line of the credential file):
+ * the non-secret claim the container's CLI sends with every request.
+ */
+const bindingLine = (grant: GrantRecord, environment: Record<string, string>): string => JSON.stringify({
+  v: 1,
+  instanceId: grant.instanceId,
+  ticketId: grant.ticketId, ticketGeneration: grant.ticketGeneration,
+  assignmentId: grant.assignmentId, assignmentGeneration: grant.assignmentGeneration,
+  accountId: grant.principal.accountId,
+  grantId: grant.grantId, grantGeneration: grant.grantGeneration,
+  fetchRefs: grant.scopes.fetchRefs,
+  ghRefHeads: grant.scopes.ghRefHeads,
+  destinations: grant.scopes.connectorDestinations,
+  repository: grant.scopes.repository,
+  environmentRepository: environment.DSH_SUPERAGENT_GITHUB_REPOSITORY ?? null,
+})
+
 const ticketIdOfSession = (sessionId: string): string | undefined =>
   sessionId.startsWith('worker-') ? sessionId.slice('worker-'.length) : undefined
 
@@ -78,6 +109,10 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
   private readonly instanceId: string
   private readonly records: OperationRecords
   private readonly audit: BrokerAudit
+  /** The host grant authority (K-11.1) the broker consults at the point of use. */
+  private readonly grants: GrantAuthorityStore
+  /** The host-owned replay cache of request nonces, shared by every Assignment broker. */
+  private readonly replay = new GrantReplayCache()
   private readonly capacity: SandboxCapacity
   private readonly defaultReport: (message: string) => void
   private readonly active = new Map<string, ActiveAssignment>()
@@ -97,6 +132,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       try { this.ctx.logger.warn('dsh-superagent sandbox: %s', message) } catch { /* logger unavailable in tests */ }
     })
     this.audit = new BrokerAudit(this.layout.operations, error => this.report(`audit write failed: ${String(error)}`))
+    this.grants = new GrantAuthorityStore(options.store)
     this.capacity = new SandboxCapacity(SandboxCapacity.hostProbes(this.layout.brokerFs, () => this.mirrorFuture()))
   }
 
@@ -276,11 +312,20 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       if (!existsSync(path)) mkdirSync(path, { recursive: true, mode: 0o700 })
     }
     const secret = randomBytes(32)
+    const environment = allowlistedWorkerEnvironment(this.options.environment(ticket))
+    // The Ticket/Assignment grant of this container (K-11.1): derived from the same facts that bound the
+    // Assignment's Git pipeline, its gh repository pin and its lark connector. It is issued before the
+    // capability that names it and stored by the host grant authority, never in the container.
+    const grant = grantRecordFor(this.grantPolicyOf(ticket, generation, environment, config.branchPrefix, deploymentRepositoryOf(this.options, ticket)),
+      Date.now(), { instanceId: this.instanceId, capabilityExpiresAt: Date.now() + (config.capabilityTtlSeconds ?? DEFAULT_CAPABILITY_TTL_SECONDS) * 1000 })
+    this.grants.issue(grant)
     const broker = new SandboxBroker({
       layout, instanceId: this.instanceId, secret, helperPath: config.helperPath,
       host: {
         assignment: id => this.servicesFor(id),
         audit: this.audit,
+        grants: this.grants,
+        replay: this.replay,
         report: message => this.report(message),
       },
     })
@@ -291,7 +336,6 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       this.removeBrokerRoot(generation.assignmentId)
       throw error
     }
-    const environment = allowlistedWorkerEnvironment(this.options.environment(ticket))
     const sandboxOptions = {
       ledger: this.ledger, runner: this.runner, dockerBinary: config.dockerBinary, dockerHost: config.dockerHost,
       spec: {
@@ -304,8 +348,18 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       },
       generationOf: (ticketId: string) => this.currentGeneration(ticketId),
       capability: {
-        token: (containerId: string) => broker.issueCapability({ ticketId: generation.ticketId, assignmentId: generation.assignmentId,
-          generation: generation.generation, containerId }),
+        token: (containerId: string) => {
+          // Both files are written into the container's tmpfs; the capability names its grant and the
+          // binding names the same one, so the broker can compare them with its own record.
+          const capability = broker.issueCapability({ ticketId: generation.ticketId, assignmentId: generation.assignmentId,
+            generation: generation.generation, containerId, grant: { grantId: grant.grantId, grantGeneration: grant.grantGeneration },
+            expiresAt: grant.expiresAt })
+          // The host records which grant this one capability was issued for; it is the only grant the
+          // container's long-lived credential may act under, and the binding is forgotten with the Assignment.
+          const claims = readCapability(capability, secret, Date.now())
+          this.grants.bindCapability(claims.nonce, grant)
+          return `${capability}\n${bindingLine(grant, environment)}`
+        },
         path: CAPABILITY_PATH,
       },
     }
@@ -354,6 +408,10 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       this.report(`keeping broker data of ${assignmentId}: ${pending.length} operation record(s) still need it`)
       return
     }
+    // The Assignment is retired with its container: its grant and the capability issued for it cannot be
+    // used again, so the nonces recorded for its generations and the capability binding are dropped too.
+    this.replay.forgetAssignment(assignmentId)
+    this.grants.forgetAssignmentCapabilities(assignmentId)
     this.removeBrokerRoot(assignmentId)
   }
 
@@ -394,13 +452,37 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       hostHome: hostCredentials.hostHome, ...hostCredentials.ghConfigDir ? { ghConfigDir: hostCredentials.ghConfigDir } : {}, cwd,
     })
     const services: AssignmentServices = {
-      assignmentId, ticketId: ticket.id, generation: active.generation.generation, containerId: active.containerId,
+      assignmentId, ticketId: ticket.id, generation: active.generation.generation,
+      ticketGeneration: active.generation.generation, containerId: active.containerId,
+      accountId: principalAccountOf(active.environment, deployment),
       git,
-      runGh: (argv, stdin) => clis.runGh(argv, stdin),
+      runGh: (argv, stdin, scope) => clis.runGh(argv, stdin, scope),
       runLark: (argv, stdin) => clis.runLark(argv, stdin),
     }
     active.services = services
     return services
+  }
+
+  /** The Ticket/Assignment grant policy of a container, derived from the same facts its broker services use. */
+  private grantPolicyOf(ticket: Ticket, generation: SandboxGeneration, environment: Record<string, string>,
+    branchPrefix: string, repository: string): AssignmentGrantPolicy {
+    const headBranch = ticket.execution?.name ? `${branchPrefix}${ticket.execution.name}` : undefined
+    const grant: SandboxGitGrant = { ticketId: ticket.id, generation: generation.generation, repository, baseBranch: this.options.machine.sandbox.baseBranch,
+      ...headBranch ? { headBranch } : {} }
+    return {
+      ticketId: ticket.id, ticketGeneration: generation.generation,
+      assignmentId: generation.assignmentId, assignmentGeneration: generation.generation,
+      repository,
+      fetchRefs: fetchRefsOf(grant),
+      pushRefs: pushRefsOf(grant),
+      // gh may address the deployment repository and write only the head its own Git grant pushes.
+      ghRefHeads: pushRefsOf(grant),
+      connectorDestinations: this.options.deployment().feishu ? ['im', 'api'] : [],
+      principal: { kind: 'worker', instanceId: this.instanceId, accountId: principalAccountOf(environment, this.options.deployment()) },
+      ttlSeconds: (this.options.machine.sandbox.capabilityTtlSeconds ?? DEFAULT_CAPABILITY_TTL_SECONDS),
+      // The Policy generation the grant derives from, so an audit row can reconstruct why it existed.
+      basis: { policyVersion: ticket.mandate.policyVersion },
+    }
   }
 
   /** Resolves the execution target of a shell call from the Session id or the working directory. */

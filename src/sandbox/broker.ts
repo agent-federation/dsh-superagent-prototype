@@ -4,10 +4,18 @@
  * The broker listens on a host-only internal Unix socket; the host-only
  * peer-identity helper daemon accepts the container-facing socket, captures
  * SO_PEERCRED, and forwards each connection with a fixed header naming the
- * kernel peer credentials. The broker verifies the helper secret, the
- * per-Assignment capability, the Assignment ledger record, and that the peer
- * process is inside the attested container's cgroup before dispatching an
- * allowlisted operation. Every request is audited.
+ * kernel peer credentials. Before dispatching any operation the broker performs
+ * the ordered point-of-use validation of ADR §6.2.1 for that request: the helper
+ * secret, the derived caller principal (peer uid + cgroup, compared with the
+ * claimed principal), the per-Assignment capability, the current Ticket/Assignment
+ * generations, the grant (identity, generation, revocation, expiry, principal,
+ * audience role, operation and scope), the request nonce against the host-owned
+ * replay cache, and the payload's derived scope against the grant. The K-11.2
+ * operation allowlist still checks every gh/lark argv afterwards. Every request is
+ * audited with its caller, binding and grant identity.
+ *
+ * This is protocol-level authority in trusted code: not an OS or UID boundary (K-1/K-2
+ * remain absent), and not a narrowed credential (K-11.3).
  *
  * One request per connection: the broker sends one response frame and closes.
  */
@@ -15,11 +23,13 @@ import { spawn } from 'node:child_process'
 import { chmodSync, createWriteStream, existsSync, readFileSync, renameSync, rmSync, writeFileSync, type WriteStream } from 'node:fs'
 import net from 'node:net'
 import { timingSafeEqual } from 'node:crypto'
-import { CapabilityError, encodeBrokerResponse, issueCapability, randomToken, readBrokerRequest, readCapability, verifyCapability,
-  type BrokerRequestHeader, type BrokerResponse, type CapabilityClaims } from './protocol.ts'
+import { CapabilityError, encodeBrokerResponse, issueCapability, readBrokerRequest, readCapability, requestNonce, requestBindingOf,
+  randomToken, verifyCapability, type BrokerRequestHeader, type BrokerResponse, type CapabilityClaims } from './protocol.ts'
+import { bindGrant, grantScopeRefusal, principalRefusal, type CallerPrincipal, type GrantAcceptance, type GrantAuthority,
+  type GrantReplayCache, type GrantScopeInput } from './grant.ts'
+import { ghRequestScope, type HostCommandResult } from './commands.ts'
 import type { AssignmentLayout } from './layout.ts'
 import { BrokerAudit, ensurePrivateDirectory } from './records.ts'
-import type { HostCommandResult } from './commands.ts'
 import type { SandboxGit } from './git.ts'
 import { HOST_PATH } from './environment.ts'
 
@@ -114,16 +124,32 @@ export interface AssignmentServices {
   assignmentId: string
   ticketId: string
   generation: number
+  /** The Ticket generation the Assignment belongs to (the sandbox generation fence). */
+  ticketGeneration: number
   containerId: string
+  /** The account the Assignment acts for; part of the caller principal and of the grant. */
+  accountId: string
   expectedHostUid?: number
   git: SandboxGit
-  runGh(argv: readonly string[], stdin: string): Promise<HostCommandResult>
+  /** Runs one allowlisted gh command; `scope` carries the head the request declared, for target checks. */
+  runGh(argv: readonly string[], stdin: string, scope?: { head?: string }): Promise<HostCommandResult>
   runLark(argv: readonly string[], stdin: string): Promise<HostCommandResult>
 }
 
 export interface BrokerHost {
   assignment(assignmentId: string): AssignmentServices | undefined
   audit: BrokerAudit
+  /** The host grant authority (K-11.1): current grant records, Ticket/Assignment state, and the grant each capability was issued for. */
+  grants: GrantAuthority & { capabilityGrant?(capabilityNonce: string): { grantId: string; grantGeneration: number } | undefined }
+  /** The host-owned replay cache of request nonces. */
+  replay: GrantReplayCache
+  /**
+   * How this broker derives the caller principal from the transport. The Worker mode verifies
+   * the helper-reported peer against the attested container (SO_PEERCRED + cgroup); the host
+   * (control-plane) mode verifies that the request came from the broker's own process and
+   * accepts only a `coordinator` principal. Defaults to `worker`.
+   */
+  mode?: 'worker' | 'control-plane'
   report?: (message: string) => void
   now?: () => number
   capabilityTtlSeconds?: number
@@ -223,6 +249,10 @@ export class SandboxBroker {
   }
 
   private get layout(): AssignmentLayout { return this.options.layout }
+
+  /** The capability nonce of a capability this broker issued, which the host binds to its grant. */
+  capabilityNonce(capability: string): string { return readCapability(capability, this.options.secret, this.now()).nonce }
+
   private now(): number { return this.options.host.now?.() ?? Date.now() }
 
   /** Starts the internal socket and spawns the peer-identity helper. */
@@ -293,20 +323,106 @@ export class SandboxBroker {
     }
   }
 
-  /** Issues a signed capability for one Assignment generation. */
-  issueCapability(input: { ticketId: string; assignmentId: string; generation: number; containerId: string; expiresAt?: number }): string {
+  /**
+   * Issues a signed capability for one Assignment generation, at most for the lifetime of the
+   * grant it carries: the capability is the transport credential, the grant is the authority,
+   * and an operation is authorized by the grant, never by the capability alone.
+   */
+  issueCapability(input: { ticketId: string; assignmentId: string; generation: number; containerId: string; expiresAt?: number
+    grant: { grantId: string; grantGeneration: number } }): string {
     const ttl = this.options.host.capabilityTtlSeconds ?? DEFAULT_CAPABILITY_TTL_SECONDS
     const claims: CapabilityClaims = {
       v: 1, instanceId: this.options.instanceId, ticketId: input.ticketId, assignmentId: input.assignmentId,
       generation: input.generation, containerId: input.containerId, nonce: randomToken(16),
       expiresAt: input.expiresAt ?? this.now() + ttl * 1000,
+      grant: { grantId: input.grant.grantId, grantGeneration: input.grant.grantGeneration },
     }
     return issueCapability(claims, this.options.secret)
+  }
+
+  /**
+   * The scope a request's payload derives, which the grant must cover. The declared `scope` the
+   * caller echoed is checked too, but it is never the source of truth: the repository, refs, head
+   * and destination are derived here from the payload itself.
+   */
+  private derivedScope(header: BrokerRequestHeader, assignment: AssignmentServices): { scope: GrantScopeInput; refusal?: string } {
+    switch (header.op) {
+      case 'git.fetch': {
+        const refs = header.refs && header.refs.length > 0 ? header.refs : assignment.git.fetchRefs()
+        const outside = refs.find(ref => !header.scope.refs?.includes(ref))
+        if (outside !== undefined) return { scope: {}, refusal: `the request scope does not declare the fetched ref ${outside}` }
+        return { scope: { refs } }
+      }
+      case 'git.push': {
+        const refs = header.refspecs.map(refspec => refspec.dst)
+        const outside = refs.find(ref => !header.scope.refs?.includes(ref))
+        if (outside !== undefined) return { scope: {}, refusal: `the request scope does not declare the pushed ref ${outside}` }
+        return { scope: { refs } }
+      }
+      case 'gh': {
+        const derived = ghRequestScope(header.argv)
+        if (!derived.ok) return { scope: {}, refusal: derived.message }
+        // The caller's echoed declaration is compared with the derived head in either spelling
+        // (`fix` or `refs/heads/fix`); the derived, normalized head is what the grant is checked against.
+        if (derived.scope.head !== undefined && header.scope.head !== undefined
+          && header.scope.head.replace(/^refs\/heads\//, '') !== derived.scope.head.replace(/^refs\/heads\//, ''))
+          return { scope: {}, refusal: 'the declared scope head differs from the head the payload names' }
+        if (derived.scope.repository !== undefined && header.scope.repository !== undefined
+          && header.scope.repository.toLowerCase() !== derived.scope.repository.toLowerCase())
+          return { scope: {}, refusal: 'the declared scope repository differs from the repository the payload names' }
+        return { scope: derived.scope }
+      }
+      case 'lark': {
+        const destination = header.argv[0]
+        if (destination === undefined || header.scope.destination !== destination)
+          return { scope: {}, refusal: 'the declared scope destination does not match the connector operation' }
+        return { scope: { destination } }
+      }
+    }
+  }
+
+  /**
+   * Derives the authenticated caller principal from the transport and returns it with the bound
+   * Assignment. In Worker mode the peer must be inside the attested container; in the
+   * control-plane mode the request comes from the broker's own host process.
+   */
+  private authenticate(helper: HelperHeader, header: BrokerRequestHeader, now: number):
+  { ok: true; assignment: AssignmentServices; principal: CallerPrincipal; claims: CapabilityClaims } | { ok: false; code: string; message: string } {
+    const claims = readCapability(header.capability, this.options.secret, now)
+    if (claims.instanceId !== this.options.instanceId)
+      throw new CapabilityError('capability_mismatch', 'The capability belongs to another broker instance')
+    const assignment = this.options.host.assignment(claims.assignmentId)
+    if (!assignment) throw new CapabilityError('capability_mismatch', 'No active Assignment for the request')
+    verifyCapability(header.capability, this.options.secret, {
+      instanceId: this.options.instanceId, ticketId: assignment.ticketId, assignmentId: assignment.assignmentId,
+      generation: assignment.generation, containerId: assignment.containerId,
+    }, now)
+    // The capability names the grant it was issued for; a capability without one authorizes nothing.
+    if (!claims.grant || claims.grant.grantId !== header.grant.grantId || claims.grant.grantGeneration !== header.grant.grantGeneration)
+      throw new CapabilityError('capability_mismatch', 'The capability was not issued for this grant')
+    if ((this.options.host.mode ?? 'worker') === 'control-plane') {
+      // The host-plane broker is reached in process: its helper reports the calling peer, and a caller
+      // inside the broker process reports the broker's pid. The helper's pid is the container-side pid
+      // of a Worker peer, so this mode is a host-plane invariant only: a container socket is always a
+      // different process (and in production a different broker instance in Worker mode).
+      if (helper.pid !== process.pid) return { ok: false, code: 'principal_unknown', message: 'The host plane caller is not the broker process' }
+      return { ok: true, assignment, claims, principal: { kind: 'coordinator', instanceId: this.options.instanceId, accountId: assignment.accountId } }
+    }
+    const peer = verifyPeerIdentity({
+      pid: helper.pid, uid: helper.uid, gid: helper.gid,
+      expectedHostUid: assignment.expectedHostUid ?? (process.getuid?.() ?? 0),
+      containerId: assignment.containerId,
+      ...this.options.host.readFile ? { readFile: this.options.host.readFile } : {},
+    })
+    if (!peer.ok) return { ok: false, code: peer.code, message: peer.message }
+    return { ok: true, assignment, claims, principal: { kind: 'worker', instanceId: this.options.instanceId, accountId: assignment.accountId } }
   }
 
   private async handleConnection(socket: net.Socket): Promise<void> {
     let header: BrokerRequestHeader | undefined
     let assignment: AssignmentServices | undefined
+    let acceptance: GrantAcceptance | undefined
+    let principal: CallerPrincipal | undefined
     let opId: string | undefined
     let pushPrepared = false
     let pushInvoked = false
@@ -322,6 +438,10 @@ export class SandboxBroker {
         await this.options.host.audit.append({
           at: new Date(this.now()).toISOString(), op: header?.op ?? 'unknown', result,
           ...assignment ? { assignmentId: assignment.assignmentId, ticketId: assignment.ticketId, generation: assignment.generation } : {},
+          ...principal ? { principal: { kind: principal.kind, accountId: principal.accountId } } : {},
+          ...header ? { ticketGeneration: header.ticket.ticketGeneration, assignmentGeneration: header.assignment.assignmentGeneration,
+            grantId: header.grant.grantId, grantGeneration: header.grant.grantGeneration, role: header.grant.role } : {},
+          ...acceptance ? { grantRevision: acceptance.grant.revision } : {},
           ...code !== undefined ? { code } : {}, ...exitCode !== undefined ? { exitCode } : {}, bytes: writtenBytes,
         })
       } catch { /* audit failure never changes the decision */ }
@@ -358,22 +478,37 @@ export class SandboxBroker {
         onHeader: async (value) => {
           header = value
           const now = this.now()
-          const claims = readCapability(value.capability, this.options.secret, now)
-          if (claims.instanceId !== this.options.instanceId)
-            throw new CapabilityError('capability_mismatch', 'The capability belongs to another broker instance')
-          assignment = this.options.host.assignment(claims.assignmentId)
-          if (!assignment) throw new CapabilityError('capability_mismatch', `No active Assignment ${claims.assignmentId}`)
-          verifyCapability(value.capability, this.options.secret, {
-            instanceId: this.options.instanceId, ticketId: assignment.ticketId, assignmentId: assignment.assignmentId,
-            generation: assignment.generation, containerId: assignment.containerId,
-          }, now)
-          const peer = verifyPeerIdentity({
-            pid: helper.pid, uid: helper.uid, gid: helper.gid,
-            expectedHostUid: assignment.expectedHostUid ?? (process.getuid?.() ?? 0),
-            containerId: assignment.containerId,
-            ...this.options.host.readFile ? { readFile: this.options.host.readFile } : {},
-          })
-          if (!peer.ok) throw new BrokerRefusal(peer.code, peer.message)
+          // Steps 1–3: helper transport, the derived peer identity and the capability.
+          const auth = this.authenticate(helper, value, now)
+          if (!auth.ok) throw new BrokerRefusal(auth.code, auth.message)
+          const claims = auth.claims
+          assignment = auth.assignment
+          principal = auth.principal
+          const mismatch = principalRefusal(value.peer, auth.principal)
+          if (mismatch) throw new BrokerRefusal(mismatch.code, mismatch.message)
+          if (value.ticket.ticketId !== assignment.ticketId || value.assignment.assignmentId !== assignment.assignmentId)
+            throw new BrokerRefusal('binding_stale', 'The request names another Ticket or Assignment than its capability')
+          // Step 7's derivation runs before the grant is looked at, so the grant is always checked
+          // against the scope the payload really has and never against the caller's declaration alone.
+          const derived = this.derivedScope(value, assignment)
+          if (derived.refusal !== undefined) throw new BrokerRefusal('grant_scope', derived.refusal)
+          // Steps 4–8: claimed principal, current generations, the grant, role/operation/scope and the
+          // nonce recorded last, so a refused request never consumes a nonce it was not entitled to.
+          const capabilityGrant = this.options.host.grants.capabilityGrant?.(claims.nonce)
+          const decision = bindGrant({
+            instanceId: this.options.instanceId,
+            principal: auth.principal,
+            binding: { grantId: value.grant.grantId, grantGeneration: value.grant.grantGeneration, role: value.grant.role },
+            ...requestBindingOf(value),
+            nonce: value.nonce,
+            capabilityNonce: claims.nonce,
+            op: value.op,
+            scope: derived.scope,
+          }, { instanceId: this.options.instanceId, authenticated: auth.principal, now,
+            authority: this.options.host.grants, replay: this.options.host.replay, scope: derived.scope,
+            ...capabilityGrant !== undefined ? { capabilityGrant } : {} })
+          if (!decision.ok) throw new BrokerRefusal(decision.code, decision.message)
+          acceptance = decision
           opId = `${value.op === 'git.push' ? 'push' : value.op === 'git.fetch' ? 'fetch' : value.op}-${randomToken(8)}`
           if (value.op === 'git.push') {
             const prepared = assignment.git.preparePush(opId)
@@ -414,6 +549,8 @@ export class SandboxBroker {
         },
       })
       await closeBundle()
+      // The binding was accepted at the point of use above; nothing the caller sent since can
+      // change which Assignment, Ticket or grant this dispatch runs under.
       switch (header!.op) {
         case 'git.push': {
           pushInvoked = true
@@ -429,7 +566,8 @@ export class SandboxBroker {
           break
         }
         case 'gh': {
-          const result = await assignment!.runGh(header!.argv, Buffer.concat(chunks).toString('utf8'))
+          const result = await assignment!.runGh(header!.argv, Buffer.concat(chunks).toString('utf8'),
+            header!.scope.head !== undefined ? { head: header!.scope.head } : undefined)
           response = { ok: true, exitCode: result.code, stdout: result.stdout, stderr: result.stderr }
           await audit('allow', undefined, result.code)
           break

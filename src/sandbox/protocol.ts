@@ -4,15 +4,20 @@
  * Request framing (Worker container -> broker, through the host peer-identity helper):
  *   4 bytes  magic `DSHB`
  *   4 bytes  big-endian header length (at most 64 KiB)
- *   N bytes  UTF-8 JSON header ({ v, capability, op, ... })
+ *   N bytes  UTF-8 JSON header ({ v, capability, peer, ticket, assignment, grant, nonce, scope, op, ... })
  *   P bytes  optional raw payload (git bundle for `git.push`, stdin for `gh`/`lark`),
  *             streamed straight to a host-owned temp file by the broker
+ *
+ * Protocol version 2 (ADR section 6.2.1, #119): every request carries the authenticated caller
+ * principal, the Ticket/Assignment identity and generation, the grant binding, a fresh request
+ * nonce and the operation scope, and the broker checks that binding at the point of use.
  *
  * One request per connection: a second request on the same connection is refused.
  * Responses are 4 bytes big-endian JSON length followed by UTF-8 JSON.
  */
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { MAX_BUNDLE_BYTES } from './bundle.ts'
+import type { GrantRole, PrincipalKind } from './grant.ts'
 
 export const REQUEST_MAGIC = Buffer.from('DSHB', 'latin1')
 export const MAX_HEADER_BYTES = 64 * 1024
@@ -21,16 +26,58 @@ export const MAX_RESPONSE_STREAM_BYTES = 1024 * 1024
 export const MAX_ARGS = 256
 export const MAX_ARG_BYTES = 8192
 export const MAX_CAPABILITY_BYTES = 4096
-export const PROTOCOL_VERSION = 1 as const
+/** The protocol version this build emits and accepts; version 1 requests are refused. */
+export const PROTOCOL_VERSION = 2 as const
 
 export interface GitPushRefspec { src: string; dst: string }
 export interface GitPushLease { ref: string; expected: string }
 
+/** The caller principal a request claims; the broker compares it with the derived peer identity. */
+export interface ClaimedPrincipal { kind: PrincipalKind; instanceId: string; accountId: string }
+
+/** The Ticket/Assignment identity and generation a request is bound to. */
+export interface RequestBinding {
+  ticketId: string
+  ticketGeneration: number
+  assignmentId: string
+  assignmentGeneration: number
+}
+
+/** The grant a request names and the role it asks to act in. */
+export interface RequestGrant { grantId: string; grantGeneration: number; role: GrantRole }
+
+/** The scope a request declares; the broker evaluates it, and the payload's derived scope, against the grant. */
+export interface RequestScope { repository?: string; refs?: string[]; head?: string; destination?: string }
+
+/** Fields every broker request carries (ADR §6.2.1 normative envelope). */
+export interface BrokerRequestEnvelope {
+  v: typeof PROTOCOL_VERSION
+  /** The per-Assignment capability (C-2). */
+  capability: string
+  /** The claimed caller principal. */
+  peer: ClaimedPrincipal
+  /** The Ticket and Assignment identity and generations. */
+  ticket: { ticketId: string; ticketGeneration: number }
+  assignment: { assignmentId: string; assignmentGeneration: number }
+  /** The grant named by the caller and the role it asks for. */
+  grant: RequestGrant
+  /** A fresh per-request nonce; a reuse within the Assignment generation is a replay. */
+  nonce: string
+  /** The declared operation scope, echoed with the request. */
+  scope: RequestScope
+}
+
 export type BrokerRequestHeader =
-  | { v: 1; capability: string; op: 'git.fetch'; refs?: string[] }
-  | { v: 1; capability: string; op: 'git.push'; refspecs: GitPushRefspec[]; lease?: GitPushLease; bundleBytes: number }
-  | { v: 1; capability: string; op: 'gh'; argv: string[]; stdinBytes?: number }
-  | { v: 1; capability: string; op: 'lark'; argv: string[]; stdinBytes?: number }
+  | (BrokerRequestEnvelope & { op: 'git.fetch'; refs?: string[] })
+  | (BrokerRequestEnvelope & { op: 'git.push'; refspecs: GitPushRefspec[]; lease?: GitPushLease; bundleBytes: number })
+  | (BrokerRequestEnvelope & { op: 'gh'; argv: string[]; stdinBytes?: number })
+  | (BrokerRequestEnvelope & { op: 'lark'; argv: string[]; stdinBytes?: number })
+
+/** The binding fields of a parsed header, in the form the grant check consumes. */
+export function requestBindingOf(header: BrokerRequestHeader): RequestBinding {
+  return { ticketId: header.ticket.ticketId, ticketGeneration: header.ticket.ticketGeneration,
+    assignmentId: header.assignment.assignmentId, assignmentGeneration: header.assignment.assignmentGeneration }
+}
 
 /** A malformed or refused request frame. */
 export class ProtocolError extends Error {
@@ -52,17 +99,76 @@ function stringArray(value: unknown, name: string, min = 0): string[] {
   return value as string[]
 }
 
-/** Validates a parsed header and returns the exact number of payload bytes it declares. */
-export function parseBrokerRequestHeader(value: unknown): { header: BrokerRequestHeader; payloadBytes: number } {
-  if (!isRecord(value)) throw new ProtocolError('invalid_request', 'The request header must be an object')
+const MAX_NONCE_BYTES = 128
+
+const ID_PATTERN = /^[A-Za-z0-9_.:@-]{1,128}$/
+const NONCE_PATTERN = /^[A-Za-z0-9_.:-]{8,128}$/
+const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+
+function idField(value: unknown, name: string): string {
+  if (typeof value !== 'string' || !ID_PATTERN.test(value)) throw new ProtocolError('invalid_request', `The request ${name} is missing or invalid`)
+  return value
+}
+
+function generationField(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 1_000_000)
+    throw new ProtocolError('invalid_request', `The request ${name} is missing or invalid`)
+  return value
+}
+
+function objectField(value: unknown, name: string): Record<string, unknown> {
+  if (!isRecord(value)) throw new ProtocolError('invalid_request', `The request ${name} is missing or invalid`)
+  return value
+}
+
+/** Parses the caller principal, the Ticket/Assignment binding, the grant and the nonce of a v2 request. */
+function parseEnvelope(value: Record<string, unknown>): BrokerRequestEnvelope {
   if (value.v !== PROTOCOL_VERSION) throw new ProtocolError('invalid_request', 'Unsupported protocol version')
   if (typeof value.capability !== 'string' || value.capability.length === 0 || value.capability.length > MAX_CAPABILITY_BYTES)
     throw new ProtocolError('invalid_request', 'The request capability is missing or invalid')
+  const peer = objectField(value.peer, 'peer')
+  if (peer.kind !== 'worker' && peer.kind !== 'coordinator') throw new ProtocolError('invalid_request', 'The request peer kind is missing or invalid')
+  const ticket = objectField(value.ticket, 'ticket')
+  const assignment = objectField(value.assignment, 'assignment')
+  const grant = objectField(value.grant, 'grant')
+  if (grant.role !== 'worker-tool' && grant.role !== 'control-plane') throw new ProtocolError('invalid_request', 'The request grant role is missing or invalid')
+  if (typeof value.nonce !== 'string' || value.nonce.length > MAX_NONCE_BYTES || !NONCE_PATTERN.test(value.nonce))
+    throw new ProtocolError('invalid_request', 'The request nonce is missing or invalid')
+  const scope = value.scope === undefined ? {} : objectField(value.scope, 'scope')
+  if (scope.repository !== undefined && (typeof scope.repository !== 'string' || !REPOSITORY.test(scope.repository)))
+    throw new ProtocolError('invalid_request', 'The request scope repository is invalid')
+  if (scope.head !== undefined && (typeof scope.head !== 'string' || scope.head.length === 0 || scope.head.length > MAX_ARG_BYTES))
+    throw new ProtocolError('invalid_request', 'The request scope head is invalid')
+  if (scope.destination !== undefined && (typeof scope.destination !== 'string' || scope.destination.length === 0 || scope.destination.length > MAX_ARG_BYTES))
+    throw new ProtocolError('invalid_request', 'The request scope destination is invalid')
+  const refs = scope.refs === undefined ? undefined : stringArray(scope.refs, 'scope.refs')
+  return {
+    v: PROTOCOL_VERSION,
+    capability: value.capability,
+    peer: { kind: peer.kind, instanceId: idField(peer.instanceId, 'peer.instanceId'), accountId: idField(peer.accountId, 'peer.accountId') },
+    ticket: { ticketId: idField(ticket.ticketId, 'ticket.ticketId'), ticketGeneration: generationField(ticket.ticketGeneration, 'ticket.ticketGeneration') },
+    assignment: { assignmentId: idField(assignment.assignmentId, 'assignment.assignmentId'),
+      assignmentGeneration: generationField(assignment.assignmentGeneration, 'assignment.assignmentGeneration') },
+    grant: { grantId: idField(grant.grantId, 'grant.grantId'), grantGeneration: generationField(grant.grantGeneration, 'grant.grantGeneration'), role: grant.role },
+    nonce: value.nonce,
+    scope: {
+      ...scope.repository !== undefined ? { repository: scope.repository } : {},
+      ...refs !== undefined ? { refs } : {},
+      ...scope.head !== undefined ? { head: scope.head } : {},
+      ...scope.destination !== undefined ? { destination: scope.destination } : {},
+    },
+  }
+}
+
+/** Validates a parsed header and returns the exact number of payload bytes it declares. */
+export function parseBrokerRequestHeader(value: unknown): { header: BrokerRequestHeader; payloadBytes: number } {
+  if (!isRecord(value)) throw new ProtocolError('invalid_request', 'The request header must be an object')
+  const envelope = parseEnvelope(value)
   switch (value.op) {
     case 'git.fetch': {
       if (value.refs !== undefined && stringArray(value.refs, 'refs').length > 32) throw new ProtocolError('invalid_request', 'Too many refs')
       const refs = value.refs === undefined ? undefined : stringArray(value.refs, 'refs')
-      return { header: { v: 1, capability: value.capability, op: 'git.fetch', ...refs ? { refs } : {} }, payloadBytes: 0 }
+      return { header: { ...envelope, op: 'git.fetch', ...refs ? { refs } : {} }, payloadBytes: 0 }
     }
     case 'git.push': {
       if (!Array.isArray(value.refspecs) || value.refspecs.length === 0 || value.refspecs.length > 32)
@@ -83,7 +189,7 @@ export function parseBrokerRequestHeader(value: unknown): { header: BrokerReques
       if (typeof value.bundleBytes !== 'number' || !Number.isInteger(value.bundleBytes) || value.bundleBytes < 1)
         throw new ProtocolError('invalid_request', 'bundleBytes must be a positive integer')
       if (value.bundleBytes > MAX_BUNDLE_BYTES) throw new ProtocolError('bundle_too_large', `The bundle exceeds ${MAX_BUNDLE_BYTES} bytes`)
-      return { header: { v: 1, capability: value.capability, op: 'git.push', refspecs, ...lease ? { lease } : {}, bundleBytes: value.bundleBytes }, payloadBytes: value.bundleBytes }
+      return { header: { ...envelope, op: 'git.push', refspecs, ...lease ? { lease } : {}, bundleBytes: value.bundleBytes }, payloadBytes: value.bundleBytes }
     }
     case 'gh':
     case 'lark': {
@@ -91,7 +197,7 @@ export function parseBrokerRequestHeader(value: unknown): { header: BrokerReques
       const stdinBytes = value.stdinBytes
       if (stdinBytes !== undefined && (typeof stdinBytes !== 'number' || !Number.isInteger(stdinBytes) || stdinBytes < 0 || stdinBytes > MAX_STDIN_BYTES))
         throw new ProtocolError('invalid_request', 'stdinBytes is invalid')
-      return { header: { v: 1, capability: value.capability, op: value.op, argv, ...stdinBytes !== undefined ? { stdinBytes } : {} }, payloadBytes: stdinBytes ?? 0 }
+      return { header: { ...envelope, op: value.op, argv, ...stdinBytes !== undefined ? { stdinBytes } : {} }, payloadBytes: stdinBytes ?? 0 }
     }
     default:
       throw new ProtocolError('invalid_request', `Unknown broker operation: ${String(value.op)}`)
@@ -204,6 +310,8 @@ export interface CapabilityClaims {
   containerId: string
   nonce: string
   expiresAt: number
+  /** The grant the capability was issued for (K-11.1); a capability without one authorizes nothing. */
+  grant?: { grantId: string; grantGeneration: number }
 }
 
 export type CapabilityErrorCode = 'capability_malformed' | 'capability_signature' | 'capability_expired' | 'capability_mismatch'
@@ -261,6 +369,9 @@ export function readCapability(token: string, secret: Buffer, now: number): Capa
     || typeof claims.assignmentId !== 'string' || typeof claims.containerId !== 'string' || typeof claims.nonce !== 'string'
     || typeof claims.generation !== 'number' || typeof claims.expiresAt !== 'number')
     throw new CapabilityError('capability_malformed', 'The capability claims are incomplete')
+  const rawGrant = (claims as Record<string, unknown>).grant
+  if (rawGrant !== undefined && (!isRecord(rawGrant) || typeof rawGrant.grantId !== 'string' || typeof rawGrant.grantGeneration !== 'number'))
+    throw new CapabilityError('capability_malformed', 'The capability grant claim is malformed')
   const parsed = claims as unknown as CapabilityClaims
   if (parsed.expiresAt <= now) throw new CapabilityError('capability_expired', 'The capability has expired')
   return parsed
@@ -278,3 +389,6 @@ export function verifyCapability(token: string, secret: Buffer, expected: Capabi
 
 /** A fresh random token string (hex) for nonces, secrets and operation ids. */
 export const randomToken = (bytes = 16): string => randomBytes(bytes).toString('hex')
+
+/** A fresh per-request nonce (the replay-cache key alongside the Assignment generation). */
+export const requestNonce = (): string => randomToken(18)

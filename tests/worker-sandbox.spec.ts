@@ -86,7 +86,8 @@ describe('WorkerSandboxes enabled', () => {
   })
   afterAll(() => rmSync(binaryDirectory, { recursive: true, force: true }))
 
-  function create(root: string, options: { configOverrides?: Record<string, unknown>; tickets?: Ticket[] } = {}) {
+  function create(root: string, options: { configOverrides?: Record<string, unknown>; tickets?: Ticket[]; environment?: () => { key: string; value: string;
+    description: { zh: string; en: string }; owner: string }[] } = {}) {
     const config = sandboxConfig(root, options.configOverrides ?? {})
     mkdirSync(config.brokerFs, { recursive: true, mode: 0o700 })
     for (const path of [config.bootstrapPath, config.gatePath, config.gitPath, config.dockerBinary]) writeFileSync(path, 'x')
@@ -99,20 +100,23 @@ describe('WorkerSandboxes enabled', () => {
     const tickets = options.tickets ?? [ticket(ticketDirectory)]
     const ledgerRecords: string[] = []
     const capturedOptions: unknown[] = []
+    const capturedCredentials: string[] = []
     const service = new WorkerSandboxes(new Context(), {
       machine: machine(config), store: memoryStore(tickets) as never,
-      environment: () => [
+      environment: options.environment ?? (() => [
         { key: 'DSH_SUPERAGENT_TICKET', value: 'ticket-1', description: { zh: '', en: '' }, owner: 'executor' },
         { key: 'DSH_SUPERAGENT_NAME', value: 'fix-it', description: { zh: '', en: '' }, owner: 'executor' },
         { key: 'DSH_SUPERAGENT_DIR', value: ticketDirectory, description: { zh: '', en: '' }, owner: 'executor' },
         { key: 'DSH_HOME', value: '/home/agent/.dsh-superagent', description: { zh: '', en: '' }, owner: 'dsh' },
-      ],
+      ]),
       deployment: () => testDeployment({ repository: 'owner/name' }),
       verifyBrokerFs: () => undefined,
       systemdAvailable: () => true,
       createSandbox: sandboxOptions => ({
         start: async (generation) => {
           capturedOptions.push(sandboxOptions)
+          const credential = sandboxOptions.capability?.token
+          capturedCredentials.push(typeof credential === 'function' ? credential('container-1') : credential ?? '')
           let record = sandboxOptions.ledger.begin(generation, 'spec', 'nonce', 'dsh-sandbox-test', '/tmp/release')
           record = sandboxOptions.ledger.advance(record.id, 'created', { containerId: 'container-1' })
           record = sandboxOptions.ledger.advance(record.id, 'attested', { attestationDigest: 'digest' })
@@ -127,7 +131,7 @@ describe('WorkerSandboxes enabled', () => {
         },
       }),
     })
-    return { service, config, ticketDirectory, ledgerRecords, capturedOptions }
+    return { service, config, ticketDirectory, ledgerRecords, capturedOptions, capturedCredentials }
   }
 
   it('starts reconciliation with no records and reports unavailable targets before any Assignment starts', async () => {
@@ -162,6 +166,26 @@ describe('WorkerSandboxes enabled', () => {
     await service.stop({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 }, 'test done')
     expect(service.targetFor({ workdir: ticketDirectory })).toMatchObject({ mode: 'unavailable' })
     expect(existsSync(join(config.brokerFs, 'assignment-1'))).toBe(false)
+  })
+
+  it('names the same account in the container\'s principal and its grant, with or without the account variable', async () => {
+    // With the account variable the container acts as that account; without it, as the deployment's login.
+    // Either way the caller principal and the grant name one account, so requests are not principal mismatches.
+    for (const [label, account, expected] of [['explicit', 'it-start', 'it-start'], ['absent', undefined, 'agent-bot']] as const) {
+      const root = mkdtempSync(join(tmpdir(), `worker-sandbox-account-${label}-`)); tempDirs.push(root)
+      const environment = () => [
+        { key: 'DSH_SUPERAGENT_TICKET', value: 'ticket-1', description: { zh: '', en: '' }, owner: 'executor' },
+        { key: 'DSH_SUPERAGENT_DIR', value: join(root, 'state', 'work', 'ticket-1'), description: { zh: '', en: '' }, owner: 'executor' },
+        ...account === undefined ? [] : [{ key: 'DSH_SUPERAGENT_GITHUB_ACCOUNT', value: account, description: { zh: '', en: '' }, owner: 'source' }],
+      ]
+      const { service, capturedCredentials } = create(root, { environment })
+      await service.start()
+      await service.ensure({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 })
+      // The credential file carries the capability, then the binding whose accountId the broker compares.
+      const [, binding = ''] = (capturedCredentials[0] ?? '').split('\n')
+      expect(JSON.parse(binding), label).toMatchObject({ accountId: expected, assignmentId: 'assignment-1', ticketId: 'ticket-1' })
+      await service.stop({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 }, 'done')
+    }
   })
 
   it('fails closed when a sandbox prerequisite is missing', async () => {
