@@ -119,9 +119,12 @@ export class Runtime extends Service implements SourceHost {
     if (machine.bootstrap.credential !== '') {
       const { operator, scopes, credential } = machine.bootstrap
       this.principals.adopt({ operatorId: operator, scopes: scopes as ManagementScope[], credential })
+      // The record names the credential by its digest like every other lifecycle record, so an adoption is distinguishable
+      // from an applied record that names nothing; the secret itself never enters the trail.
       this.audit.durable({ operatorId: operator, credentialId: `bootstrap-${operator}`, scopes: scopes as ManagementScope[] },
         { action: 'credential.issue', actor: 'deployment', scope: 'credentials:write', target: { kind: 'credential', id: `bootstrap-${operator}` },
-          result: 'applied', error: 'adopted the deployment-provisioned bootstrap credential' })
+          newDigest: this.principals.digests.digest(credential), result: 'applied',
+          error: 'adopted the deployment-provisioned bootstrap credential' })
     }
     const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
     const release = lockSync(machine.stateDir, { stale: 30_000, onCompromised: compromised })

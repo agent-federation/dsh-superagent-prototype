@@ -60,7 +60,7 @@ export interface OperatorGrant {
 export class ManagementTokenError extends Error {}
 
 /** Whether `text` is the canonical base64url text of a 32-byte secret, the secret every management credential carries. */
-function validSecret(text: string): boolean {
+export function validSecret(text: string): boolean {
   return Buffer.from(text, 'base64url').length === TOKEN_BYTES && Buffer.from(text, 'base64url').toString('base64url') === text
 }
 
@@ -379,8 +379,9 @@ export class ManagementPrincipals {
    * @throws Error when the grant is not a valid credential, which fails startup instead of running unadministered.
    */
   adopt(grant: OperatorGrant & { readonly credential: string }, now = Date.now()): string {
-    if (!grant.credential.startsWith(BOOTSTRAP_CREDENTIAL_PREFIX) || !grant.credential.slice(BOOTSTRAP_CREDENTIAL_PREFIX.length).match(/^[A-Za-z0-9_-]{43}$/)) {
-      throw new Error('The bootstrap credential must be management-bootstrap-<43 base64url characters>')
+    // The same predicate that authenticates a presented credential, so a secret this accepts is one that can present.
+    if (!validBootstrapCredential(grant.credential)) {
+      throw new Error('The bootstrap credential must be management-bootstrap-<43 canonical base64url characters>')
     }
     if (!OPERATOR_NAME.test(grant.operatorId)) throw new Error('A bootstrap operator name must be 1-64 characters of letters, digits and . _ @ + -')
     const scopes = [...grant.scopes]

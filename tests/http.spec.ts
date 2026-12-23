@@ -848,6 +848,13 @@ it('records a mutation whose delivery failed after it committed as applied with 
   expect(answer).toMatchObject({ status: 200, body: { removed: true, applied: true, deliveryError: 'main session unreachable' } })
   expect(audit.list()[0]).toMatchObject({ action: 'mutation', result: 'appliedWithErrors', error: 'main session unreachable',
     target: { kind: 'route', id: 'POST threads/github:1/unsubscribe' } })
+  // It is recorded through the durable path like any applied mutation: a trail that cannot store it yields the degraded marker
+  // beside the committed change, never an applied-with-errors answer that reads as recorded.
+  const blocked = host({ engine: { unsubscribe: () => true }, sessions: { delivery: async () => { throw new Error('main session unreachable') } },
+    audit: { record: () => ({}) as never, durable: () => { throw new Error('the trail is unwritable') }, list: () => [] } as never })
+  const unstored = await serve(blocked.runtime)('POST', 'threads/github%3A1/unsubscribe', undefined,
+    { authorization: `Bearer ${blocked.operator}`, ...OPERATOR })
+  expect(unstored).toMatchObject({ status: 200, body: { removed: true, applied: true, audit: 'degraded' } })
 })
 
 /** The lifecycle owns its routes' audit: one refusal record for a refused issuance, and no generic mutation record beside it. */

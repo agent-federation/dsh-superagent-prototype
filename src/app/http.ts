@@ -619,8 +619,15 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         if (mutation && (!LIFE_CYCLED.has(route.key) || beforeLifecycle)) {
           const after = snapshot(runtime, route.key, route.params)
           const digests = before === undefined ? undefined : attributed(before, after)
-          const partial = error instanceof PartialEffect
-          mutationRecord(runtime, actor, declared, after.target, digests, partial ? 'appliedWithErrors' : 'refused', errorMessage(error))
+          if (error instanceof PartialEffect) {
+            // A committed change whose follow-up delivery failed is an applied record, so it is recorded durably like any
+            // other applied mutation; one that cannot be stored is reported to the caller as degraded, not hidden.
+            const stored = durableMutation(runtime, actor, declared, after.target, digests, 'appliedWithErrors', errorMessage(error))
+            const [status, body] = failure(error)
+            json(res, status, stored ? body : { ...body, audit: 'degraded' })
+            return
+          }
+          mutationRecord(runtime, actor, declared, after.target, digests, 'refused', errorMessage(error))
         }
         json(res, ...failure(error))
       }

@@ -40,6 +40,9 @@ it('reads the bootstrap credential with the private-file discipline the service 
   expect(() => bootstrapGrant({ operator: 'zaebee', scopes: [...READ_SCOPES], credentialFile: credentialFile(SECRET, 0o644) }))
     .toThrow(/0600/)
   expect(() => bootstrapGrant({ operator: 'zaebee', scopes: [...READ_SCOPES], credentialFile: credentialFile('too-short') })).toThrow(/malformed/)
+  // A 43-character secret that is not canonical base64url would never authenticate, so the file is refused at startup.
+  expect(() => bootstrapGrant({ operator: 'zaebee', scopes: [...READ_SCOPES], credentialFile: credentialFile('B'.repeat(43)) }))
+    .toThrow(/canonical base64url/)
 })
 
 it('admits the adopted bootstrap credential as an operator with its scopes and lifetime', () => {
@@ -56,8 +59,9 @@ it('admits the adopted bootstrap credential as an operator with its scopes and l
   expect(bounded.operator(grant.credential, 5_000)).toBeUndefined()
   expect(principals.revoke('bootstrap-zaebee', { operatorId: 'zaebee', credentialId: 'bootstrap-zaebee' })).toMatchObject({ state: 'revoked' })
   expect(principals.operator(grant.credential)).toBeUndefined()
-  // A malformed bootstrap credential fails startup instead of being adopted.
+  // A malformed or non-canonical bootstrap credential fails startup instead of being adopted, as the classifier would refuse it.
   expect(() => principals.adopt({ ...grant, credential: 'management-bootstrap-short' })).toThrow(/management-bootstrap-/)
+  expect(() => principals.adopt({ ...grant, credential: `management-bootstrap-${'B'.repeat(43)}` })).toThrow(/management-bootstrap-/)
 })
 
 /** A fresh instance with the deployment setting obtains an operator credential from it, and its service token stays read-only. */
@@ -83,7 +87,11 @@ it('lets a fresh instance obtain its first operator credential from the deployme
     const service = `management-token-${readFileSync(join(host.directory, 'management-token'), 'utf8')}`
     expect((await host.api('GET', 'state', undefined, service)).status).toBe(200)
     expect(await host.api('POST', 'executor/pause', { paused: true }, service)).toMatchObject({ status: 403 })
-    expect(host.runtime.audit.list().some(record => record.actor === 'deployment' && record.target.id === 'bootstrap-zaebee')).toBe(true)
+    // The adoption is one record by the deployment, carrying the credential's digest so the trail distinguishes it.
+    const adoption = host.runtime.audit.list().find(record => record.actor === 'deployment')!
+    expect(adoption).toMatchObject({ action: 'credential.issue', target: { kind: 'credential', id: 'bootstrap-zaebee' }, result: 'applied' })
+    expect(adoption.newDigest).toMatch(/^[0-9a-f]{64}$/)
+    expect(JSON.stringify(adoption)).not.toContain(bootstrap)
   } finally {
     await host.stop()
   }

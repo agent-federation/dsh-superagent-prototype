@@ -10,7 +10,7 @@ import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra
 import { SetupError } from './setup.ts'
 import { resolveSandboxConfig, SandboxConfigSchema, validateSandboxConfig, type SandboxConfig } from './sandbox/config.ts'
 import type { TelegramBot } from './sources/telegram-config.ts'
-import { BOOTSTRAP_CREDENTIAL_PREFIX } from './app/token.ts'
+import { BOOTSTRAP_CREDENTIAL_PREFIX, validSecret } from './app/token.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
 const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
@@ -67,8 +67,7 @@ export interface BootstrapGrant {
   /** The bootstrap credential as presented, or empty when the deployment provisions none. */
   readonly credential: string
 }
-/** The bootstrap secret's canonical form: 32 bytes as base64url, the same secret form every management credential carries. */
-const BOOTSTRAP_SECRET = /^[A-Za-z0-9_-]{43}$/
+
 /**
  * Read the deployment-provisioned bootstrap credential. The secret comes from a file the deployment owns and reads like the
  * service token: a regular file of the same user, `0600`, never a symlink and never logged. An incomplete or unreadable
@@ -89,7 +88,8 @@ export function bootstrapGrant(setting: { operator: string; scopes: readonly str
   if (stats.isSymbolicLink() || (stats.mode & 0o077) !== 0) throw new Error(`The bootstrap credential at ${credentialFile} must be a regular file only its owner can read (0600)`)
   if (typeof process.getuid === 'function' && stats.uid !== process.getuid()) throw new Error(`The bootstrap credential at ${credentialFile} is not owned by this user`)
   const secret = readFileSync(credentialFile, 'utf8').trim()
-  if (!BOOTSTRAP_SECRET.test(secret)) throw new Error(`The bootstrap credential at ${credentialFile} is malformed: expected 43 base64url characters`)
+  // The canonical form the authenticating classifier requires, so a file this accepts is one that can actually present.
+  if (!validSecret(secret)) throw new Error(`The bootstrap credential at ${credentialFile} is malformed: expected 43 canonical base64url characters`)
   return { operator, scopes: [...scopes], credential: `${BOOTSTRAP_CREDENTIAL_PREFIX}${secret}` }
 }
 
