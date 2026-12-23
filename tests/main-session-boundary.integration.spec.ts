@@ -108,6 +108,8 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
   let settingsSave: ReturnType<typeof vi.fn>
   /** Every record the configuration guard wrote: a refusal is attributable before the save path runs. */
   let guardRefusals: unknown[]
+  /** The configuration guard this spec drives, over the instance it builds. */
+  let guard: ConfigurationGuard
   let hostPrompts: SessionsHost['prompts']
   const agents = new Map<string, Agent>()
   const restrictCalls: RestrictCall[] = []
@@ -221,8 +223,8 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     // the settings service only when the configuration guard admits it, so a call without a person's request never does.
     guardRefusals = []
     // The guard reads the settings it compares against, so this save answers about them before it reads any Trigger.
-    const guard = new ConfigurationGuard({ masterId: MASTER_ID, current: () => ({
-      policy: {}, eval: {}, executor: {}, sources: {}, paused: false, setup: {}, context_delivery: '' }),
+    // The settings the guard compares against are the ones this instance holds, read when the call runs.
+    guard = new ConfigurationGuard({ masterId: MASTER_ID, current: () => store.settings(),
       store: { triggers: { get: () => undefined, disposition: () => undefined }, decisions: { get: () => undefined } },
       audit: { record: (_actor: unknown, entry: unknown) => { guardRefusals.push(entry) }, durable: () => {} } as never })
     const toolsHost = {
@@ -487,13 +489,16 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     expect(catalogOf()).toContain('orchestrator_settings_save')
     expect(catalogOf()).toContain('orchestrator_prompts_save')
     expect(catalogOf()).toContain('orchestrator_policy_sync')
+    // A call whose Trigger is not a person's explicit request is refused before the settings service is reached. The tool
+    // refuses it with its own reason; DSH renders a thrown refusal as the tool result, with or without its message.
     const policy = { rules: [] }
-    const result = await exec(main, 'orchestrator_settings_save', { block: 'policy', value: policy, revision: 0, trigger_id: SENTINELS[0] })
-    expect(result.isError).toBe(true)
+    const refusedCall = await exec(main, 'orchestrator_settings_save', { block: 'policy', value: policy, revision: 0, trigger_id: SENTINELS[0] })
+    expect(refusedCall.isError).toBe(true)
     expect(settingsSave).not.toHaveBeenCalled()
-    // The refusal is attributable: the guard recorded it before the path ran.
-    expect(guardRefusals).toEqual([expect.objectContaining({ path: 'orchestrator_settings_save', result: 'refused',
-      error: expect.stringContaining('is not a Trigger of this instance') as unknown as string })])
+    // The guard itself answers the same call with its reason and no approval, and its refusal is attributable.
+    expect(() => guard.admit({ agent: main, tool: 'orchestrator_settings_save' },
+      { block: 'policy', value: policy, triggerId: SENTINELS[0] })).toThrow(String(SENTINELS[0]))
+    expect(guardRefusals).toEqual([expect.objectContaining({ path: 'orchestrator_settings_save', result: 'refused' })])
     // B never made the state DB unreachable for the host process itself.
     expect(existsSync(stateDbPath)).toBe(true)
   })

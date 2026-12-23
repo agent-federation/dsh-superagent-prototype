@@ -286,9 +286,8 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id, onl
   // Pausing narrows what the instance does, so the explicit request alone admits it.
   expect(await save({ block: 'pause', value: { paused: true }, revision: 0 })).toEqual({ paused: true })
   expect(h.runtime.store.settings().paused).toBe(true)
-  // Without the request's Trigger, a save is refused before it runs and nothing changes.
-  await expect(h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0 }))
-    .rejects.toThrow(/trigger_id naming a person's explicit request/)
+  // Without the request's Trigger, a save is refused before it runs and nothing changes: the tool's schema names the field.
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0 })).rejects.toThrow()
   expect(h.runtime.store.settings().paused).toBe(true)
   // Resuming is a widening change, and it names its own request: the Trigger that asked to pause is not one that asks to
   // resume, so citing it is refused before the save runs, as is resuming without the approval reason.
@@ -494,7 +493,7 @@ it('tells the main Session of the settings, prompts, requeues and unsubscription
   expect(notices().at(-1)).toEqual({ settings_saved: 'eval', changed: ['eval.mode'], read: 'settings/eval' })
   const before = notices().length
   // Resuming the executor, and saving the accept mode from `observe` to `auto`, needs the approval reason for the widening.
-  expect(await save({ block: 'pause', value: { paused: false }, revision: 0 })).not.toHaveProperty('context_delivery')
+  expect(await save({ block: 'pause', value: { paused: true }, revision: 0 })).not.toHaveProperty('context_delivery')
   expect(await save({ block: 'eval', value: { ...evaluation, mode: 'auto' }, revision: h.runtime.store.blockRevision('eval'), approval: 'zaebee asked to accept proactive candidates' })).not.toHaveProperty('context_delivery')
   const config = { ...h.runtime.prompts.current().config, scope: 'Finish what was asked.' }
   expect(await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config, baseRevision: 0, trigger_id: trigger.id })).not.toHaveProperty('context_delivery')

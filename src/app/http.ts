@@ -15,7 +15,7 @@ import { PartialEffect, UndurableAuditError, type AuditActor, type IssueRequest,
   from './audit.ts'
 import { NOT_APPLICABLE, attributed, mutationSnapshot, type Attribution, type AttributionHost, type MutationTarget, type Snapshot }
   from './attribution.ts'
-import { ConfigurationRefusal, INVENTORY_ROUTES, approvalDigest, approvalOrigin, blockScopes, mutationPath, needsApproval,
+import { ConfigurationRefusal, INVENTORY_ROUTES, approvalDigest, approvalOrigin, blockScopes, executorLimitsChanged, mutationPath, needsApproval,
   type GuardEntry } from './mutation-guard.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
@@ -530,7 +530,12 @@ function routes(runtime: HttpHost, panelOrigin: () => string): Routes {
       const approved = request.approval ?? (approval === undefined || approval === '' ? undefined : approval)
       // A capability-expanding or security-weakening change is admitted only with the reason the operator records, and the
       // save stores that reason in its origin so the panel shows what was approved without the audit trail holding free text.
-      if (needsApproval(block, request.value) && approved === undefined) throw new ApprovalRequiredError(block)
+      // A widening change needs the reason: the Policy, the accept mode, an enabled Source's configuration, and executor settings
+      // that move where a Worker runs or what it may run. A narrowing save — a disabled Source — needs none.
+      const widening = block === 'executor'
+        ? executorLimitsChanged(request.value, runtime.store.settings().executor)
+        : needsApproval(block, request.value)
+      if (widening && approved === undefined) throw new ApprovalRequiredError(block)
       const origin = approved === undefined ? 'panel' : approvalOrigin(approved) as SettingsOrigin
       // One change, one record: the request guard below records this save with the principal, scope and approval it admitted, so
       // the settings service hands that record over rather than writing a second one under the route's default origin.

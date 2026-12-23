@@ -138,7 +138,9 @@ function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
 it('answers each kind of failure with its own status', async () => {
   const saves: unknown[] = []
   const { runtime, operator } = host({
-    store: { tickets: { get: () => undefined }, blockRevision: () => 0 },
+    store: { tickets: { get: () => undefined }, blockRevision: () => 0,
+      // The executor sends these values, which the instance already holds: a parameter change inside authority needs no reason.
+      settings: () => SettingsSchema.parse({ executor: { directory: '', prepare: '', blockedCommands: [] } }) },
     sources: { instances: () => [{ id: 'github' }] },
     settings: { save: async (...args: unknown[]) => {
       saves.push(args)
@@ -147,7 +149,7 @@ it('answers each kind of failure with its own status', async () => {
       if (args[1] === 'refused') throw new SetupError('agentCliUnset')
       if (args[1] === 'broken') throw new Error('disk full')
       return { saved: true, revision: 1, restarting: false }
-    } },
+    }, recordsItself: () => false, handRecordsTo: () => {} },
   })
   // Every mutation below is presented by an operator holding settings, tickets and executor scopes.
   const call = serve(runtime)

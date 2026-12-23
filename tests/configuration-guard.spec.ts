@@ -281,7 +281,8 @@ it('applies a mutation whose attribution cannot be read, recording the route it 
  */
 function toolGuard(options: { master?: string; trigger?: Record<string, unknown> | undefined; decision?: Record<string, unknown> | undefined
   dispositions?: (id: string) => { decisionId?: string } | undefined
-  audit?: { record: (actor: unknown, entry: unknown) => unknown; durable: (actor: unknown, entry: unknown) => unknown } } = {}) {
+  audit?: { record: (actor: unknown, entry: unknown) => unknown; durable: (actor: unknown, entry: unknown) => unknown }
+  current?: Record<string, unknown> } = {}) {
   const recorded: { entry: Record<string, unknown>; durable: boolean }[] = []
   const audit = options.audit ?? {
     record: (_actor: unknown, entry: unknown) => { recorded.push({ entry: entry as Record<string, unknown>, durable: false }) },
@@ -297,7 +298,9 @@ function toolGuard(options: { master?: string; trigger?: Record<string, unknown>
     decisions: { get: (id: string) => options.decision !== undefined && 'absent' in options.decision ? undefined
       : id === 'd1' ? (options.decision ?? { kind: 'accept', strength: 'explicit', triggerIds: ['t1'] }) as never : undefined },
   }
-  const guard = new ConfigurationGuard({ store, masterId: options.master ?? 'master', audit, current: () => ({}) })
+  const guard = new ConfigurationGuard({ store, masterId: options.master ?? 'master', audit,
+    // The settings a call is compared against; a case that saves no executor block needs none of them.
+    current: () => (options.current ?? {}) as never })
   // A refused call is answered by its error; an admitted one answers nothing.
   const refused = (run: () => unknown): ConfigurationRefusal | undefined => { try { run(); return undefined } catch (error) {
     if (!(error instanceof ConfigurationRefusal)) throw error
@@ -336,7 +339,7 @@ it('refuses a Trigger whose disposition names no Decision, and one whose batch d
     expect(refused(() => guard.admit({ agent: master, tool: 'orchestrator_settings_save' }, { block: 'executor', value: {}, triggerId: 't1' }))?.code, item.detail).toBe('explicit-request')
   }
   const noDisposition = new ConfigurationGuard({ store: { triggers: { get: () => ({ id: 't1', human: true, threads: [], actor: {} }) as never,
-    disposition: () => undefined }, decisions: { get: () => undefined } }, masterId: 'master', current: () => ({}) })
+    disposition: () => undefined }, decisions: { get: () => undefined } }, masterId: 'master', current: () => ({}) as never })
   expect(() => noDisposition.admit({ agent: master, tool: 'orchestrator_settings_save' }, { block: 'eval', value: {}, triggerId: 't1', approval: undefined }))
     .toThrow(ConfigurationRefusal)
   // A disposition naming a Decision the store cannot find is no authority either.
@@ -365,6 +368,20 @@ it('refuses a widening save without its approval reason, and admits a narrowing 
   for (const [block, value] of [['pause', { paused: true }], ['source', { enabled: false }], ['executor', {}]] as const) {
     expect(call(block, value), block).toBe('admitted')
   }
+  // The executor block is within authority while it changes parameters, and widening once it moves where a Worker runs or what
+  // it may run: those saves need the reason, and the same values saved over the same settings do not.
+  const executorGuard = toolGuard({ current: { executor: { model: null, maxWorkers: 3, directory: '', prepare: '', blockedCommands: [] } } })
+  const executorSave = (value: unknown, approval?: string) => { try {
+    executorGuard.guard.admit({ agent: master, tool: 'orchestrator_settings_save' },
+      { block: 'executor', value, triggerId: 't1', ...approval === undefined ? {} : { approval } })
+    return 'admitted'
+  } catch (error) { return error instanceof ConfigurationRefusal ? error.code : String(error) } }
+  // A parameter change inside authority, sent as the panel sends it, is admitted without a reason.
+  expect(executorSave({ model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [] })).toBe('admitted')
+  expect(executorSave({ prepare: 'pnpm install' })).toBe('approval-required')
+  expect(executorSave({ prepare: 'pnpm install' }, 'zaebee approved the prepare step')).toBe('admitted')
+  expect(executorSave({ directory: '/srv/work' })).toBe('approval-required')
+  expect(executorSave({ blockedCommands: ['curl'] })).toBe('approval-required')
   // A block the tool does not save, and a tool the inventory does not guard, are refused rather than passed on.
   expect(refused(() => guard.admit({ agent: master, tool: 'orchestrator_settings_save' }, request({ block: 'deployment' })))?.code).toBe('unknown-path')
   expect(refused(() => guard.admit({ agent: master, tool: 'orchestrator_ticket_retry' }, request()))?.code).toBe('unknown-path')

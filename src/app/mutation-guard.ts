@@ -15,6 +15,7 @@
 import { createHash } from 'node:crypto'
 
 import { threadKey, type Trigger } from '../core/index.ts'
+import type { Settings } from '../policy.ts'
 import type { ManagementScope } from './token.ts'
 import type { AuditActor } from './audit.ts'
 
@@ -117,15 +118,33 @@ export function needsApproval(block: string, value: unknown): boolean {
   if (kind !== 'source') return true
   return (value as { enabled?: unknown } | null)?.enabled !== false
 }
+/** The executor fields that decide where a Worker runs and what it may run: the directory root, the prepare command and the blocked list. */
+const EXECUTOR_LIMITS = ['directory', 'prepare', 'blockedCommands'] as const
+/** A limit's value as a save and the settings it edits carry it: an absent field means the empty list or command. */
+const normalized = (field: (typeof EXECUTOR_LIMITS)[number], value: unknown): unknown => {
+  if (field === 'blockedCommands') return Array.isArray(value) ? value : []
+  return typeof value === 'string' ? value : ''
+}
+/**
+ * Whether a save of the executor block changes what a Worker may run or where it runs, compared with the settings it edits:
+ * a directory root, a prepare command or a blocked-command list that differs from the current one is a control change, not a
+ * parameter such as the model or the concurrency. A save whose current value cannot be read is treated as a change.
+ */
+export function executorLimitsChanged(value: unknown, current: unknown): boolean {
+  const saved = (value ?? {}) as Record<string, unknown>, before = (current ?? {}) as Record<string, unknown>
+  return EXECUTOR_LIMITS.some(field => JSON.stringify(normalized(field, saved[field])) !== JSON.stringify(normalized(field, before[field])))
+}
 /**
  * Whether saving `block` with the tool is capability-expanding or security-weakening, decided by the block's values: the
  * Policy, the accept mode and an enabled Source always are, a Source the save disables is a narrowing change, and the runtime
  * pause is whichever of the two the values make it. The executor block is never one: the panel route is the only path that can
  * change paths and commands, and the rest it changes stays within the authority the Policy already granted.
  */
-export function toolNeedsApproval(block: string, value: unknown): boolean {
+export function toolNeedsApproval(block: string, value: unknown, current?: unknown): boolean {
   // Pausing narrows what the instance does; resuming widens it again, so only resuming needs the reason.
   if (block === 'pause') return (value as { paused?: unknown } | null)?.paused === false
+  // The executor block is within authority unless it moves where a Worker runs or what it may run.
+  if (block === 'executor') return current !== undefined && executorLimitsChanged(value, current)
   return needsApproval(block, value)
 }
 /** The reason a stored settings origin recorded, or `undefined` when the origin records none. */
@@ -230,8 +249,8 @@ export interface GuardHost {
   readonly masterId: string
   /** The attributable audit; absent, the guard refuses exactly as it would and records nothing. */
   readonly audit?: Pick<AuditSink, 'record' | 'durable'>
-  /** The configuration a path names now, read before a call so its record has a digest to compare against. */
-  current(): unknown
+  /** The settings as they stand, read before a call so its record digests what the change started from. */
+  current(): Settings
 }
 /** The two ways the trail takes a record: best effort for a refusal, durable for an applied change. */
 interface AuditSink { record(actor: AuditActor, entry: GuardEntry): unknown; durable(actor: AuditActor, entry: GuardEntry): unknown }
@@ -283,7 +302,9 @@ export class ConfigurationGuard {
       // The settings tool names its blocks by the tool's own names; the prompts tool saves one path and names no block.
       if (call.tool === 'orchestrator_settings_save' && !isToolBlock(request.block)) throw new ConfigurationRefusal('unknown-path', call.tool,
         `${request.block} is not a settings block this tool saves`)
-      if (toolNeedsApproval(isToolBlock(request.block) ? TOOL_BLOCKS[request.block] : '', request.value) && approval === undefined) throw new ConfigurationRefusal('approval-required', call.tool,
+      const block = isToolBlock(request.block) ? TOOL_BLOCKS[request.block] : ''
+      const current = this.host.current()
+      if (toolNeedsApproval(block, request.value, block === 'executor' ? current.executor : undefined) && approval === undefined) throw new ConfigurationRefusal('approval-required', call.tool,
         `${request.block} is a widening change that needs approval: the reason a person gave for it`)
       const sender = `${trigger.actor.source}:${trigger.actor.id}`
       return { trigger, actor: sessionActor(trigger), authorization: { principal: 'main-session',
