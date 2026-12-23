@@ -1,6 +1,6 @@
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -10,12 +10,16 @@ import { SandboxGit, SandboxGitError, directoryBytes, fetchRefsOf, isFileSizeLim
 import { OperationRecords } from '../src/sandbox/records.ts'
 import type { GateRunInput, GateRunResult, TerminationVerdict } from '../src/sandbox/gate.ts'
 
-const GIT = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim() || '/usr/bin/git'
+// The real Git binary, not a `git` wrapper earlier on PATH (a deployment may install the Worker CLI as one).
+const GIT = ['/usr/bin/git', '/bin/git', '/usr/local/bin/git', spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim()]
+  .find(candidate => candidate !== '' && existsSync(candidate)) ?? '/usr/bin/git'
 const GIT_ENV = {
   ...process.env, GIT_AUTHOR_NAME: 'Worker', GIT_AUTHOR_EMAIL: 'worker@example.com',
   GIT_COMMITTER_NAME: 'Worker', GIT_COMMITTER_EMAIL: 'worker@example.com', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
 }
 const git = (cwd: string, args: string[]): string => execFileSync(GIT, args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim()
+/** True when \`git <args>\` succeeds; a refusal inside a test is an expected outcome, not an error. */
+const gitSucceeds = (cwd: string, args: string[]): boolean => spawnSync(GIT, args, { cwd, env: GIT_ENV }).status === 0
 const tempDirs: string[] = []
 afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
@@ -27,10 +31,19 @@ class DirectGate implements GitGate {
     return new Promise((resolve, reject) => {
       // When configured, run Git under a real RLIMIT_FSIZE (512-byte blocks) to exercise the OS
       // SIGXFSZ/EFBIG path the C gate sets with setrlimit.
-      const child = this.options.fileSizeBlocks !== undefined
-        ? spawn('/bin/sh', ['-c', 'trap \'\' XFSZ; ulimit -f "$1"; shift; exec "$@"', 'sh', String(this.options.fileSizeBlocks), input.gitPath, ...input.gitArgs],
-          { cwd: input.cwd, env: input.env })
-        : spawn(input.gitPath, input.gitArgs, { cwd: input.cwd, env: input.env })
+      // Like the real spawner: a stdin file becomes the child's stdin and its descriptor 7.
+      const stdin = input.stdinFile === undefined ? 'ignore' : openSync(input.stdinFile, 'r')
+      const stdio: ('ignore' | 'pipe' | number)[] = [stdin, 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', stdin]
+      let child: ChildProcess
+      try {
+        child = this.options.fileSizeBlocks !== undefined
+          ? spawn('/bin/sh', ['-c', 'trap \'\' XFSZ; ulimit -f "$1"; shift; exec "$@"', 'sh', String(this.options.fileSizeBlocks), input.gitPath, ...input.gitArgs],
+            { cwd: input.cwd, env: input.env, stdio })
+          : spawn(input.gitPath, input.gitArgs, { cwd: input.cwd, env: input.env, stdio })
+        if (!child.stdout || !child.stderr) throw new Error('the test gate needs piped output')
+      } finally {
+        if (typeof stdin === 'number') closeSync(stdin)
+      }
       let stdout = '', stderr = '', stdoutAborted = false, stdoutBytes = 0
       child.stdout.on('data', (chunk: Buffer) => {
         stdoutBytes += chunk.length
@@ -117,7 +130,8 @@ function fixture(): Fixture {
   const grant: SandboxGitGrant = { ticketId: 'ticket-1', generation: 1, repository: 'owner/name', baseBranch: 'main', headBranch: 'agent/fix-1' }
   return { root, remote, work, brokerFs, layout, records, capacity, gate, base, head,
     make: over => new SandboxGit({ layout, brokerFs, grant, gitPath: GIT, gate, capacity, records, instanceId: 'instance-1',
-      brokerPid: process.pid, brokerStarttime: '1', githubCli: '/bin/true', remoteUrl: remote, ...over }) }
+      brokerPid: process.pid, brokerStarttime: '1', githubCli: '/bin/true', remoteUrl: remote,
+...over }) }
 }
 
 function thinBundle(f: Fixture, file: string, ref = 'refs/heads/agent/fix-1'): string {
@@ -463,6 +477,85 @@ describe('sandbox git fetch and push', () => {
     expect(refs).not.toContain('secret-branch')
     // No staging or temp mirrors remain.
     expect(readdirSync(f.layout.tmp)).toEqual([])
+  })
+
+  it('pushes the boundary of a shallow prepare clone once the mirror supplies it, as after a broker restart', async () => {
+    const f = fixture()
+    const sandbox = f.make()
+    // A restarted broker has no mirror yet, and the Worker's push refreshes it before bundling, exactly as
+    // the CLI does; the executor's prepare command clones shallow, so its bundle names the boundary commit.
+    expect(sandbox.hasMirror()).toBe(false)
+    await sandbox.fetch()
+    const shallow = join(f.root, 'shallow')
+    git(f.root, ['clone', '-q', '--depth=1', '--single-branch', '--branch', 'main', `file://${f.remote}`, shallow])
+    expect(readFileSync(join(shallow, '.git', 'shallow'), 'utf8').trim()).toBe(f.base)
+    git(shallow, ['checkout', '-qb', 'agent/fix-1'])
+    writeFileSync(join(shallow, 'fix.txt'), 'fix\n')
+    git(shallow, ['add', '.'])
+    git(shallow, ['commit', '-qm', 'fix'])
+    const head = git(shallow, ['rev-parse', 'HEAD'])
+    const bundle = join(f.root, 'shallow.bundle')
+    git(shallow, ['bundle', 'create', bundle, 'refs/heads/agent/fix-1'])
+    // The push is accepted, the Worker's own new commit lands on the remote, and the mirror keeps only the
+    // granted, fully fetched refs.
+    const result = await pushBundle(sandbox, 'push-shallow', bundle)
+    expect(result.code).toBe(0)
+    expect(git(f.remote, ['rev-parse', 'refs/heads/agent/fix-1'])).toBe(head)
+    const refs = git(f.layout.mirror, ['show-ref'])
+    expect(refs).toContain(`${f.base} refs/heads/main`)
+    expect(refs).not.toContain('secret-branch')
+    expect(readdirSync(f.layout.tmp)).toEqual([])
+    expect(f.records.scan().records).toEqual([])
+  })
+
+  it('refuses a shallow boundary the pinned remote does not hold', async () => {
+    const f = fixture()
+    const sandbox = f.make()
+    await sandbox.fetch()
+    // The checkout records a boundary commit no repository has: a forged or stale shallow file makes Git
+    // walk into parents the pack does not carry, which the broker must not accept.
+    const bundle = join(f.root, 'stale.bundle')
+    git(f.work, ['bundle', 'create', bundle, 'refs/heads/agent/fix-1'])
+    const tampered = join(f.root, 'stale-tampered.bundle')
+    writeFileSync(tampered, `${readFileSync(bundle, 'latin1')}${'2'.repeat(40)}\n`, 'latin1')
+    await expectRefusal(pushBundle(sandbox, 'push-stale', tampered), 'bundle_invalid')
+    expect(gitSucceeds(f.remote, ['rev-parse', '--verify', '--quiet', 'refs/heads/agent/fix-1'])).toBe(false)
+  })
+
+  it('still refuses a bundle whose parent neither the mirror nor the remote holds', async () => {
+    const f = fixture()
+    const sandbox = f.make()
+    await sandbox.fetch()
+    // A bundle of commits this repository and the remote have never seen, cut at an unknown parent.
+    const unrelated = join(f.root, 'unrelated')
+    mkdirSync(unrelated)
+    git(unrelated, ['init', '-q', '-b', 'agent/fix-1'])
+    writeFileSync(join(unrelated, 'a.txt'), 'a\n')
+    git(unrelated, ['add', '.'])
+    git(unrelated, ['commit', '-qm', 'a'])
+    const absent = git(unrelated, ['rev-parse', 'HEAD'])
+    writeFileSync(join(unrelated, 'b.txt'), 'b\n')
+    git(unrelated, ['add', '.'])
+    git(unrelated, ['commit', '-qm', 'b'])
+    const bundle = join(f.root, 'orphan.bundle')
+    git(unrelated, ['bundle', 'create', bundle, 'refs/heads/agent/fix-1', `^${absent}`])
+    // The parent exists nowhere, not even on the pinned remote the refresh reads, so the push is refused as a
+    // missing prerequisite and never reaches the import or the remote.
+    await expectRefusal(pushBundle(sandbox, 'push-orphan', bundle), 'bundle_missing_prerequisite')
+    expect(gitSucceeds(f.remote, ['rev-parse', '--verify', '--quiet', 'refs/heads/agent/fix-1'])).toBe(false)
+  })
+
+  it('refuses a bundle whose shallow boundary the broker cannot read', async () => {
+    const f = fixture()
+    const sandbox = f.make()
+    await sandbox.fetch()
+    const bundle = join(f.root, 'forged.bundle')
+    git(f.work, ['bundle', 'create', bundle, 'refs/heads/agent/fix-1'])
+    // Append a boundary line naming a commit no repository holds, as a forged shallow file would.
+    const tampered = join(f.root, 'tampered.bundle')
+    writeFileSync(tampered, `${readFileSync(bundle, 'latin1')}${'1'.repeat(40)}\n`, 'latin1')
+    await expectRefusal(pushBundle(sandbox, 'push-forged', tampered), 'bundle_invalid')
+    expect(gitSucceeds(f.remote, ['rev-parse', '--verify', '--quiet', 'refs/heads/agent/fix-1'])).toBe(false)
   })
 })
 

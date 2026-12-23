@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { BrokerRequestHeader, BrokerResponse } from '../src/sandbox/protocol.ts'
-import { parseLeaseFlag, pushBranchOf, readWorkerCapability, runRealGit, runWorkerGh, runWorkerGit, runWorkerLark, WorkerCliError, type GitResult } from '../src/sandbox/worker-cli.ts'
+import { parseLeaseFlag, publishedTips, pushBranchOf, readWorkerCapability, runRealGit, runWorkerGh, runWorkerGit, runWorkerLark, WorkerCliError, type GitResult } from '../src/sandbox/worker-cli.ts'
 
 const BASE = 'a'.repeat(40)
 const tempDirs: string[] = []
@@ -137,13 +137,13 @@ describe('worker git client', () => {
     expect(git.calls.at(-1)).toEqual(['fetch', '--no-tags', '/run/dsh-git/origin.git', 'main'])
   })
 
-  it('creates a thin bundle of the current branch, sends it with the exact lease, and prints the push result', async () => {
+  it('refreshes the mirror, then creates a thin bundle of the current branch and sends it with the exact lease', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'worker-cli-git-')); tempDirs.push(dir)
     const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: 'pushed\n', stderr: '' })
     const git = fakeGit(argv => {
       if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
       if (argv[0] === '--git-dir' && argv.includes('show-ref')) return { code: 0, stdout: `${BASE} refs/heads/main\n`, stderr: '' }
-      if (argv[0] === 'rev-list') return { code: 0, stdout: `${BASE}\n`, stderr: '' }
+      if (argv[0] === 'for-each-ref') return { code: 0, stdout: `${BASE} refs/remotes/origin/main\n`, stderr: '' }
       if (argv[0] === 'bundle' && argv[1] === 'create') {
         writeFileSync(argv[2]!, 'BUNDLE-BYTES')
         return { code: 0, stdout: '', stderr: '' }
@@ -157,15 +157,16 @@ describe('worker git client', () => {
     })
     expect(code).toBe(0)
     expect(out.stdout()).toBe('pushed\n')
+    // The mirror is refreshed first, so the bundle's exclusions describe the state the broker holds.
+    expect(requests.map(item => item.header.op)).toEqual(['git.fetch', 'git.push'])
     const bundleCall = git.calls.find(argv => argv[0] === 'bundle')!
     expect(bundleCall.slice(0, 3)).toEqual(['bundle', 'create', bundleCall[2]])
-    expect(bundleCall[3]).toBe('refs/heads/agent/fix-it')
-    expect(bundleCall[4]).toBe(`^${BASE}`)
-    expect(requests).toHaveLength(1)
-    expect(requests[0]!.header).toEqual({ v: 1, capability: 'cap', op: 'git.push',
+    expect(bundleCall[3]).toBe(`^${BASE}`)
+    expect(bundleCall[4]).toBe('refs/heads/agent/fix-it')
+    expect(requests[1]!.header).toEqual({ v: 1, capability: 'cap', op: 'git.push',
       refspecs: [{ src: 'refs/heads/agent/fix-it', dst: 'refs/heads/agent/fix-it' }],
       lease: { ref: 'refs/heads/agent/fix-it', expected: BASE }, bundleBytes: 'BUNDLE-BYTES'.length })
-    expect(Buffer.from(requests[0]!.payload!).toString()).toBe('BUNDLE-BYTES')
+    expect(Buffer.from(requests[1]!.payload!).toString()).toBe('BUNDLE-BYTES')
     // The temporary bundle directory is cleaned up.
     expect(existsSync(join(dir, 'push.bundle'))).toBe(false)
   })
@@ -187,7 +188,8 @@ describe('worker git client', () => {
       writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(1)
     expect(out.stderr()).toMatch(/above the 67108864 byte limit/)
-    expect(requests).toHaveLength(0)
+    // Only the mirror refresh was sent; the oversized bundle never reached the broker.
+    expect(requests.map(item => item.header.op)).toEqual(['git.fetch'])
   })
 
   it('refuses bare --force and bare --force-with-lease, and surfaces a broker refusal', async () => {
@@ -213,5 +215,77 @@ describe('worker git client', () => {
       writeStdout: refused.writeStdout, writeStderr: refused.writeStderr })
     expect(code).toBe(1)
     expect(refused.stderr()).toContain('lease_mismatch')
+  })
+  it('retries once after a bundle_invalid refusal and succeeds against the refreshed mirror', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-retry-')); tempDirs.push(dir)
+    const requests: { header: BrokerRequestHeader; payload?: Uint8Array }[] = []
+    const request: typeof import('../src/sandbox/client.ts').brokerRequest = async (_options, header, payload) => {
+      requests.push({ header, payload })
+      if (header.op === 'git.fetch') return { ok: true, exitCode: 0, stdout: '', stderr: '' }
+      // The first bundle is refused as if the mirror changed after this clone read it; the second is accepted.
+      return requests.filter(item => item.header.op === 'git.push').length === 1
+        ? { ok: false, error: { code: 'bundle_invalid', message: 'The bundle needs 0000000000000000000000000000000000000000' } }
+        : { ok: true, exitCode: 0, stdout: 'pushed\\n', stderr: '' }
+    }
+    const git = fakeGit(argv => {
+      if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\\n', stderr: '' }
+      if (argv[0] === '--git-dir' && argv.includes('show-ref')) return { code: 0, stdout: '', stderr: '' }
+      if (argv[0] === 'for-each-ref') return { code: 0, stdout: '', stderr: '' }
+      if (argv[0] === 'bundle' && argv[1] === 'create') { writeFileSync(argv[2]!, 'BUNDLE-BYTES'); return { code: 0, stdout: '', stderr: '' } }
+      return { code: 0, stdout: '', stderr: '' }
+    })
+    const out = outputs()
+    const code = await runWorkerGit(['push', 'origin'], { request, mirrorPath: '/run/dsh-git/origin.git', tempRoot: dir, runGit: git.run,
+      readCapability: () => 'cap', writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(0)
+    expect(out.stdout()).toBe('pushed\\n')
+    expect(out.stderr()).toContain('refused the push bundle (The bundle needs 0000000000000000000000000000000000000000); retrying after refreshing the mirror')
+    expect(requests.map(item => item.header.op)).toEqual(['git.fetch', 'git.push', 'git.push'])
+    // Both attempts sent a bundle built for their own attempt.
+    expect(requests.filter(item => item.header.op === 'git.push')).toHaveLength(2)
+  })
+
+  it('does not retry other refusals', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-noretry-')); tempDirs.push(dir)
+    const requests: BrokerRequestHeader[] = []
+    const request: typeof import('../src/sandbox/client.ts').brokerRequest = async (_options, header) => {
+      requests.push(header)
+      return header.op === 'git.fetch' ? { ok: true, exitCode: 0, stdout: '', stderr: '' } : { ok: false, error: { code: 'lease_mismatch', message: 'the remote ref moved' } }
+    }
+    const git = fakeGit(argv => {
+      if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\\n', stderr: '' }
+      if (argv[0] === 'bundle' && argv[1] === 'create') { writeFileSync(argv[2]!, 'B'); return { code: 0, stdout: '', stderr: '' } }
+      return { code: 0, stdout: '', stderr: '' }
+    })
+    const out = outputs()
+    const code = await runWorkerGit(['push', 'origin'], { request, tempRoot: dir, runGit: git.run, readCapability: () => 'cap',
+      writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(1)
+    expect(out.stderr()).toContain('lease_mismatch')
+    expect(requests.map(item => item.op)).toEqual(['git.fetch', 'git.push'])
+  })
+
+  it('refuses to push when the mirror refresh itself is refused', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-refresh-')); tempDirs.push(dir)
+    const { requests, request } = recorder({ ok: false, error: { code: 'mirror_fetch_failed', message: 'ls-remote failed' } })
+    const git = fakeGit(argv => ({ code: 0, stdout: argv[0] === 'symbolic-ref' ? 'agent/fix-it\n' : '', stderr: '' }))
+    const out = outputs()
+    const code = await runWorkerGit(['push', 'origin'], { request, tempRoot: dir, runGit: git.run, readCapability: () => 'cap',
+      writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(1)
+    expect(out.stderr()).toContain('mirror_fetch_failed')
+    expect(requests).toHaveLength(1)
+    expect(git.calls.some(argv => argv[0] === 'bundle')).toBe(false)
+  })
+
+  it('ignores local-only refs when collecting published tips', () => {
+    const MAIN = 'a'.repeat(40)
+    const NOTES = 'b'.repeat(40)
+    const BACKUP = 'c'.repeat(40)
+    const tips = publishedTips([
+      `${MAIN} refs/heads/main`, `${MAIN} refs/remotes/origin/main`, `${NOTES} refs/notes/commits`,
+      `${BACKUP} refs/original/refs/heads/main`, `${'d'.repeat(40)} refs/stash`, 'not-a-tip refs/heads/x',
+    ].join('\n'))
+    expect(tips).toEqual([MAIN])
   })
 })

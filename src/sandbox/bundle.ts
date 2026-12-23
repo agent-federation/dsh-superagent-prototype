@@ -37,13 +37,26 @@ export interface BundleHeader {
   refs: BundleRef[]
   packVersion: number
   objectCount: number
+  /**
+   * The shallow-boundary commits `git bundle create` appends after the pack (one 40-hex OID per line,
+   * Git's own `shallow` file format), copied from the sending repository. Empty when the bundle has none.
+   * They are carried so the receiving repository knows where the sender's history ends; the broker
+   * validates them before Git sees the file.
+   */
+  shallow: string
 }
+
+/** Most shallow-boundary commits a bundle may carry. */
+export const MAX_BUNDLE_SHALLOW = 1024
+const SHALLOW_LINE_BYTES = 41
 
 export interface BundleLimits {
   maxHeaderBytes?: number
   maxPrerequisites?: number
   maxObjects?: number
   maxRefs?: number
+  /** The supplied bytes are the whole bundle, so its trailing checksum and boundary list may be read. */
+  wholeFile?: boolean
 }
 
 const OID = /^[0-9a-f]{40}$/
@@ -67,6 +80,9 @@ export function isValidBranchName(name: string): boolean {
 /**
  * Parses the textual bundle header and the following pack header. The caller supplies at most the first
  * `maxHeaderBytes` bytes; a header that does not end within them is refused.
+ *
+ * With `wholeFile` set, the shallow-boundary list `git bundle create` appends for a sending repository
+ * that is itself shallow is read from the end of the file as well; without it, only the header is read.
  */
 export function parseBundleHeader(bytes: Uint8Array, limits: BundleLimits = {}): BundleHeader {
   const maxHeaderBytes = limits.maxHeaderBytes ?? MAX_BUNDLE_HEADER_BYTES
@@ -121,7 +137,36 @@ export function parseBundleHeader(bytes: Uint8Array, limits: BundleLimits = {}):
   if (packVersion !== 2 && packVersion !== 3) throw new BundleRefusal('bundle_invalid', `Unsupported pack version ${packVersion}`)
   const objectCount = view.readUInt32BE(position + 8)
   if (objectCount > maxObjects) throw new BundleRefusal('bundle_too_many_objects', `The bundle pack holds ${objectCount} objects, more than the limit of ${maxObjects}`)
-  return { version, prerequisites, refs, packVersion, objectCount }
+  return { version, prerequisites, refs, packVersion, objectCount,
+    ...limits.wholeFile ? parseTrailingShallow(view, view.length - (position + PACK_PREFIX_BYTES)) : { shallow: '' } }
+}
+
+/** Bytes of a pack that precede its objects: the magic, the version and the object count. */
+const PACK_PREFIX_BYTES = 12
+
+/**
+ * Splits what follows the pack objects into the pack checksum and the shallow-boundary list
+ * `git bundle create` appends for a sending repository that is itself shallow: one 40-hex commit per
+ * line. Only that list's shape is recognizable, so it is read from the end of the file; bytes beyond the
+ * checksum that are not such a list are accepted as unparsed pack data, which Git validates itself before
+ * the import, and only a bundle too short to hold its checksum and list is refused.
+ *
+ * @param afterPackBytes Bytes from the end of the objects to the end of the file.
+ */
+function parseTrailingShallow(view: Buffer, afterPackBytes: number): { shallow: string } {
+  let end = view.length
+  if (end > 0 && view[end - 1] === 0x0a) end--
+  const boundaries: string[] = []
+  while (end - 41 >= 0 && boundaries.length < MAX_BUNDLE_SHALLOW) {
+    const entry = view.subarray(end - 41, end)
+    const oid = entry.subarray(0, 40).toString('latin1')
+    if (entry[40] !== 0x0a || !/^[0-9a-f]{40}$/.test(oid)) break
+    boundaries.push(oid)
+    end -= 41
+  }
+  if (afterPackBytes < 20 || afterPackBytes - boundaries.length * SHALLOW_LINE_BYTES < 20)
+    throw new BundleRefusal('bundle_invalid', 'The bundle is too short to hold its pack checksum')
+  return { shallow: boundaries.reverse().join('\n') }
 }
 
 export interface RefGrant {

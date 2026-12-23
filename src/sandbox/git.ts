@@ -6,8 +6,14 @@
  * Assignment directory and never reads its config, hooks or remotes. The Worker sends
  * bundle bytes and refspecs over the broker socket; the broker validates them and runs
  * gated Git against host-owned directories only.
+ *
+ * A thin bundle is complete only with its prerequisites, which the mirror must supply. A
+ * Worker's shallow prepare clone knows just its boundary commit, and a broker that restarted may
+ * still have an empty mirror, so a push whose prerequisites are missing refreshes the mirror
+ * from the pinned remote inside the push operation itself. Whatever stays unreadable after that
+ * is a parent nobody holds, and the push is refused.
  */
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { credentialHelper } from '../infra/environment.ts'
 import { BundleRefusal, isGrantedPushRef, isValidBranchRef, MAX_BUNDLE_BYTES, MAX_BUNDLE_HEADER_BYTES, MAX_BUNDLE_OBJECTS, parseBundleHeader, validateBundleRefs,
@@ -24,6 +30,19 @@ export interface GitGate {
   runGit(input: import('./gate.ts').GateRunInput): Promise<GateRunResult>
   confirmTermination(result: Pick<GateRunResult, 'unit' | 'leaderPid' | 'leaderStarttime' | 'cgroupPath'>): Promise<TerminationVerdict>
   killScope(unit: string): Promise<void>
+}
+
+/** An object id no repository holds; it keeps a presence check reading its own input to the end. */
+const PROBE_END_OBJECT = '0000000000000000000000000000000000000000'
+
+/** Optional per-invocation settings of one gated Git child. */
+interface GatedOptions {
+  onStdout?: (chunk: string) => boolean | void
+  maxStdoutBytes?: number
+  /** Extra environment entries for this child only. */
+  env?: Record<string, string>
+  /** A broker-owned file fed to the child's stdin and made available as descriptor 7. */
+  stdinFile?: string
 }
 
 export type SandboxGitErrorCode =
@@ -172,7 +191,7 @@ export class SandboxGit {
   }
 
   /** Runs one host Git invocation through the gate under the operation's record and reservations. */
-  private async gated(opId: string, gitArgs: string[], options: { onStdout?: (chunk: string) => boolean | void; maxStdoutBytes?: number } = {}): Promise<GateRunResult> {
+  private async gated(opId: string, gitArgs: string[], options: GatedOptions = {}): Promise<GateRunResult> {
     const home = join(this.layout.tmp, opId, 'home')
     ensurePrivateDirectory(home, 0o700)
     const env = this.ctx.environment ? this.ctx.environment(home) : hostGitEnvironment({ home, path: HOST_PATH })
@@ -190,6 +209,8 @@ export class SandboxGit {
         cwd: home,
         ...options.onStdout ? { onStdout: options.onStdout } : {},
         ...options.maxStdoutBytes ? { maxStdoutBytes: options.maxStdoutBytes } : {},
+        ...options.env ? { env: { ...env, ...options.env } } : {},
+        ...options.stdinFile ? { stdinFile: options.stdinFile } : {},
         // Persist the full termination identity (unit, leader pid/starttime, cgroup path) BEFORE
         // the gate is unlocked, so a crash after Git starts cannot leave a unit-only record.
         onVerified: (info) => {
@@ -334,6 +355,11 @@ export class SandboxGit {
     for (const ref of bundleRefs) {
       if (!request.refspecs.some(refspec => refspec.dst === ref)) throw new SandboxGitError('ref_not_granted', `The bundle names unrequested ref ${ref}`)
     }
+    // A thin bundle is complete only with its prerequisites, which the mirror must supply: a shallow
+    // prepare clone names its boundary commit, and a restarted broker may have no mirror at all. A
+    // missing prerequisite therefore first refreshes the mirror from the pinned remote inside this very
+    // operation; whatever remains unreadable afterwards is a parent nobody holds, and the push is refused.
+    const refreshed = await this.refreshMirrorForPush(opId, tempDirectory, header.prerequisites, bundlePath)
     const mirrorTips = await this.mirrorTips(opId)
     const repoGit = join(tempDirectory, 'repo.git')
     const template = join(tempDirectory, 'template')
@@ -341,6 +367,10 @@ export class SandboxGit {
     const init = await this.gated(opId, ['init', '--bare', `--template=${template}`, repoGit])
     if (init.code !== 0) throw new SandboxGitError('git_invalid', `git init failed: ${init.stderr.trim()}`)
     if (this.mirrorPresent()) writeFileSync(join(repoGit, 'objects', 'info', 'alternates'), `${join(this.layout.mirror, 'objects')}\n`, { mode: 0o600 })
+    // The checkout's own shallow boundary travels with the bundle. Honouring it stops the import from
+    // walking into parents the pack does not carry; validating it first stops a forged entry from cutting
+    // ancestry short inside the host repository.
+    await this.applyShallow(opId, repoGit, tempDirectory, header.shallow)
     const listed = await this.gated(opId, ['--git-dir', repoGit, 'bundle', 'list-heads', bundlePath])
     if (listed.code !== 0) throw new SandboxGitError('bundle_invalid', `git bundle list-heads failed: ${listed.stderr.trim()}`)
     const listedMap = new Map(listed.stdout.split('\n').filter(Boolean).map(line => {
@@ -373,14 +403,20 @@ export class SandboxGit {
     if (request.lease !== undefined) pushArgs.push(`--force-with-lease=${request.lease.ref}:${request.lease.expected}`)
     pushArgs.push(this.remoteUrl(), ...mappings.map(item => `${item.importRef}:${item.source}`))
     const pushed = await this.gated(opId, pushArgs, { maxStdoutBytes: 1024 * 1024 })
+    // A refresh is part of this push's own operation; noting it keeps the Worker's output explanatory.
+    const note = refreshed.length > 0
+      ? `dsh-broker: refreshed the Assignment mirror first (the bundle needed prerequisites the mirror lacked): ${refreshed.join(' ')}\n` : ''
     return {
       code: pushed.code,
       stdout: scrubHostPaths(pushed.stdout, [this.layout.root, this.ctx.brokerFs]),
-      stderr: scrubHostPaths(pushed.stderr, [this.layout.root, this.ctx.brokerFs]),
+      stderr: note + scrubHostPaths(pushed.stderr, [this.layout.root, this.ctx.brokerFs]),
     }
   }
 
-  /** Parses the bundle header of a received bundle file; reads at most 64 KiB. */
+  /**
+   * Parses the bundle header of a received bundle file, and the shallow boundary that follows its pack
+   * when the whole bundle fits in one bounded read.
+   */
   parseReceivedBundle(bundlePath: string): BundleHeader {
     const size = statSync(bundlePath).size
     if (size > MAX_BUNDLE_BYTES) throw new SandboxGitError('bundle_too_large', `The bundle is ${size} bytes, above the ${MAX_BUNDLE_BYTES} byte limit`)
@@ -389,7 +425,7 @@ export class SandboxGit {
     const fd = openSync(bundlePath, 'r')
     try {
       const read = readSync(fd, buffer, 0, limit, 0)
-      return parseBundleHeader(buffer.subarray(0, read), { maxObjects: this.ctx.maxPackObjects ?? MAX_BUNDLE_OBJECTS })
+      return parseBundleHeader(buffer.subarray(0, read), { maxObjects: this.ctx.maxPackObjects ?? MAX_BUNDLE_OBJECTS, ...read === size ? { wholeFile: true } : {} })
     } finally {
       closeSync(fd)
     }
@@ -478,16 +514,7 @@ export class SandboxGit {
     try {
       mkdirSync(tempDirectory, { mode: 0o700 })
       ensurePrivateDirectory(join(tempDirectory, 'home'), 0o700)
-      const now = new Date().toISOString()
-      try {
-        this.ctx.records.create({
-          version: 1, opId, kind: 'git.fetch', assignmentId: this.layout.assignmentId, ticketId: this.grant.ticketId,
-          generation: this.grant.generation, instanceId: this.ctx.instanceId, brokerPid: this.ctx.brokerPid,
-          brokerStarttime: this.ctx.brokerStarttime, tempDirectory, state: 'running', createdAt: now, updatedAt: now,
-        })
-      } catch (error) {
-        throw new SandboxGitError('record_unwritable', `Cannot record the Git fetch operation: ${String(error)}`)
-      }
+      this.writeFetchRecord(opId, tempDirectory)
       const granted = fetchRefsOf(this.grant)
       const refs = requestedRefs && requestedRefs.length > 0 ? [...requestedRefs] : granted
       for (const ref of refs) {
@@ -497,14 +524,10 @@ export class SandboxGit {
       ensurePrivateDirectory(template, 0o700)
       const init = await this.gated(opId, ['init', '--bare', `--template=${template}`, staging])
       if (init.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `git init failed: ${init.stderr.trim()}`)
-      const url = this.remoteUrl()
       // One ls-remote and one fetch for all granted refs instead of 2*N roundtrips.
-      const listed = await this.gated(opId, ['ls-remote', '--refs', url, ...refs])
-      if (listed.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `ls-remote failed: ${listed.stderr.trim()}`)
-      const existing = new Set(listed.stdout.split('\n').map(line => line.split('\t')[1]).filter((ref): ref is string => ref !== undefined))
-      const fetched = refs.filter(ref => existing.has(ref))
+      const fetched = await this.remoteRefs(opId, refs)
       if (fetched.length > 0) {
-        const fetchedRef = await this.gated(opId, ['--git-dir', staging, 'fetch', '--no-tags', url, ...fetched.map(ref => `+${ref}:${ref}`)])
+        const fetchedRef = await this.gated(opId, ['--git-dir', staging, 'fetch', '--no-tags', this.remoteUrl(), ...fetched.map(ref => `+${ref}:${ref}`)])
         if (fetchedRef.code !== 0) {
           const text = fetchedRef.stderr.trim()
           if (isFileSizeLimitFailure(text))
@@ -520,23 +543,7 @@ export class SandboxGit {
       // The marker lets startup recovery tell a crash between the two renames (staging is complete
       // and must be restored) from a fetch that failed before the swap (staging may be partial).
       // It is fsynced (file and directory) before the renames so a power loss cannot reorder it.
-      const swapFd = openSync(join(tempDirectory, 'swap'), 'wx', 0o600)
-      try {
-        writeSync(swapFd, `${new Date().toISOString()}\n`)
-        fsyncSync(swapFd)
-      } finally { closeSync(swapFd) }
-      try {
-        const directoryFd = openSync(tempDirectory, 'r')
-        try { fsyncSync(directoryFd) } finally { closeSync(directoryFd) }
-      } catch { /* directory fsync is best effort on filesystems that do not support it */ }
-      if (existsSync(this.layout.mirror)) renameSync(this.layout.mirror, backup)
-      try {
-        renameSync(staging, this.layout.mirror)
-      } catch (error) {
-        if (existsSync(backup) && !existsSync(this.layout.mirror)) renameSync(backup, this.layout.mirror)
-        throw error
-      }
-      rmSync(backup, { recursive: true, force: true })
+      await this.swapMirror({ opId, tempDirectory, staging, backup })
       result = { code: 0, stdout: fetched.length ? `fetch: ${fetched.join(' ')}` : 'fetch: no granted ref exists yet', stderr: '' }
     } catch (error) {
       failure = error
@@ -557,6 +564,173 @@ export class SandboxGit {
     try { this.ctx.records.remove(opId) } catch (error) { this.ctx.report?.(`Could not remove operation record ${opId}: ${String(error)}`) }
     if (failure !== undefined) throw mapGitError(failure)
     return result!
+  }
+
+  /**
+   * Answers which of `objects` the host cannot read: through `searchPath` (object directories) or,
+   * when given, from the bundle's own pack.
+   *
+   * The question runs in a throw-away repository whose SHA-1 object directory is empty and whose only
+   * alternates are `searchPath`, and `git cat-file` prints a request only after reading it, so exactly the
+   * objects nobody holds stay unprinted. All requests go in at once on a host-owned file; the answers
+   * either arrive or the check fails closed. Nothing is written.
+   */
+  private async unreadable(opId: string, tempDirectory: string, objects: readonly string[], searchPath: readonly string[], bundlePath?: string): Promise<string[]> {
+    const wanted = [...new Set(objects)]
+    if (wanted.length === 0) return []
+    const probe = join(tempDirectory, `readable-${randomToken(6)}.git`)
+    try {
+      const init = await this.gated(opId, ['init', '--bare', `--template=${join(tempDirectory, 'template')}`, probe])
+      if (init.code !== 0) throw new SandboxGitError('git_invalid', `git init failed: ${init.stderr.trim()}`)
+      // The requests are a broker-owned file: the wanted objects, then one throw-away id no repository
+      // holds, which is what tells `cat-file` where its input ends. A bundle's pack is read after them.
+      const query = join(tempDirectory, `readable-query-${randomToken(6)}.txt`)
+      writeFileSync(query, `${wanted.join('\n')}\n${PROBE_END_OBJECT}\n`)
+      if (bundlePath !== undefined) writeFileSync(query, readFileSync(bundlePath), { flag: 'a' })
+      const pending = new Set(wanted)
+      const read = await this.gated(opId, ['--git-dir', probe, 'cat-file', '--batch-check'], {
+        env: { GIT_OBJECT_DIRECTORY: join(probe, 'objects'), GIT_ALTERNATE_OBJECT_DIRECTORIES: searchPath.join('\n') },
+        stdinFile: query, onStdout: (chunk) => { for (const line of chunk.split('\n')) pending.delete(line.split(' ')[0] ?? '') },
+        maxStdoutBytes: 16 * 1024 * 1024,
+      })
+      if (read.stdoutAborted) throw new SandboxGitError('resource_budget_exhausted', 'The object check was stopped by the resource budget')
+      if (read.code !== 0) throw new SandboxGitError('git_invalid', `The object check failed: ${read.stderr.trim() || `exit ${read.code}`}`)
+      return [...pending]
+    } finally {
+      rmSync(probe, { recursive: true, force: true })
+    }
+  }
+
+  /**
+   * Copies the checkout's shallow boundary into a host temporary repository after proving every listed
+   * commit is readable there. Without the boundary, Git follows a boundary commit into parents the pack
+   * does not carry; with an unverified one, a forged entry could cut ancestry short inside the broker.
+   */
+  private async applyShallow(opId: string, repoGit: string, tempDirectory: string, boundary: string): Promise<void> {
+    if (boundary === '') return
+    const lines = boundary.split('\n').filter(line => line.length > 0)
+    for (const line of lines) {
+      if (!/^[0-9a-f]{40}$/.test(line)) throw new SandboxGitError('bundle_invalid', 'The bundle records a malformed shallow boundary')
+    }
+    const unreadable = await this.unreadable(opId, tempDirectory, lines, [repoGit, this.layout.mirror])
+    if (unreadable.length > 0)
+      throw new SandboxGitError('bundle_invalid', `The bundle records shallow boundaries the broker cannot read: ${unreadable.join(', ')}`)
+    writeFileSync(join(repoGit, 'shallow'), `${lines.join('\n')}\n`, { mode: 0o600 })
+  }
+
+  /**
+   * Refreshes the mirror for a push whose bundle names prerequisites the mirror cannot supply, and returns
+   * the refs it fetched (empty when nothing had to be done).
+   *
+   * A shallow prepare clone names its boundary commit, and a broker that restarted may have no mirror yet,
+   * so the refresh runs inside the push operation: the push already holds the admission and the record, and
+   * the refresh uses its temp directory and reservation instead of a second operation of its own. The new
+   * mirror is a private copy of the previous one with the remote's granted refs fetched at full history, so
+   * it keeps every ref the mirror served, including one the remote does not serve yet (the Ticket's branch
+   * before its first push), and adds the history the bundle needs. It must hold the bundle's prerequisites
+   * before it is allowed to replace the old mirror, and the old mirror stays inside the operation directory
+   * for the rest of the push, where the import reads it through alternates.
+   */
+  private async refreshMirrorForPush(opId: string, tempDirectory: string, prerequisites: readonly string[], bundlePath: string): Promise<string[]> {
+    const before = await this.unreadable(opId, tempDirectory, prerequisites, [this.layout.mirror], bundlePath)
+    if (before.length === 0) return []
+    const granted = fetchRefsOf(this.grant)
+    const served = this.mirrorPresent() ? (await this.mirrorRefs(opId)).filter(entry => granted.includes(entry.ref)) : []
+    const refs = await this.remoteRefs(opId, granted)
+    const staging = join(tempDirectory, `refresh-${randomToken(6)}.git`)
+    if (served.length > 0) {
+      // A private copy of everything the mirror holds. It cannot change under the refresh, and its objects
+      // stay reachable however the mirror mount changes meanwhile. Nothing is hard-linked: a local clone
+      // that leaves out the mirror's last branch still needs the mirror as its proxy alternate.
+      const copied = await this.gated(opId, ['clone', '--bare', '--local', '--no-hardlinks', '--quiet', this.layout.mirror, staging])
+      if (copied.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `Cannot copy the current mirror: ${copied.stderr.trim()}`)
+    } else {
+      const init = await this.gated(opId, ['init', '--bare', `--template=${join(tempDirectory, 'template')}`, staging])
+      if (init.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `git init failed: ${init.stderr.trim()}`)
+    }
+    if (refs.length > 0) {
+      const fetched = await this.gated(opId, ['--git-dir', staging, 'fetch', '--no-tags', this.remoteUrl(), ...refs.map(ref => `+${ref}:${ref}`)])
+      if (fetched.code !== 0) {
+        const text = fetched.stderr.trim()
+        if (isFileSizeLimitFailure(text))
+          throw new SandboxGitError('mirror_too_large', `mirror fetch hit the file size limit (EFBIG/SIGXFSZ): ${text}`)
+        throw new SandboxGitError('mirror_fetch_failed', `fetch failed: ${text}`)
+      }
+    }
+    const size = directoryBytes(staging)
+    const mirrorCap = this.ctx.mirrorCapBytes ?? CAPACITY.mirrorCapBytes
+    if (size > mirrorCap)
+      throw new SandboxGitError('mirror_too_large', `The refreshed mirror is ${size} bytes, above the ${mirrorCap} byte cap`)
+    const unreadableBefore = await this.unreadable(opId, tempDirectory, prerequisites, [staging])
+    if (unreadableBefore.length > 0)
+      throw new SandboxGitError('bundle_missing_prerequisite',
+        `The bundle needs ${unreadableBefore.join(', ')}, which neither the mirror nor the pinned remote holds`)
+    await this.swapMirror({ opId, tempDirectory, staging, backup: join(tempDirectory, `refresh-${randomToken(6)}.old`) })
+    return refs
+  }
+
+  /** Writes a `git.fetch` operation record, refusing the operation when it cannot be persisted. */
+  private writeFetchRecord(opId: string, tempDirectory: string): void {
+    const now = new Date().toISOString()
+    try {
+      this.ctx.records.create({
+        version: 1, opId, kind: 'git.fetch', assignmentId: this.layout.assignmentId, ticketId: this.grant.ticketId,
+        generation: this.grant.generation, instanceId: this.ctx.instanceId, brokerPid: this.ctx.brokerPid,
+        brokerStarttime: this.ctx.brokerStarttime, tempDirectory, state: 'running', createdAt: now, updatedAt: now,
+      })
+    } catch (error) {
+      throw new SandboxGitError('record_unwritable', `Cannot record the Git fetch operation: ${String(error)}`)
+    }
+  }
+
+  /** The refs the pinned remote serves among `refs`, in one bounded `ls-remote`. */
+  private async remoteRefs(opId: string, refs: readonly string[]): Promise<string[]> {
+    if (refs.length === 0) return []
+    const listed = await this.gated(opId, ['ls-remote', '--refs', this.remoteUrl(), ...refs])
+    if (listed.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `ls-remote failed: ${listed.stderr.trim()}`)
+    const present = new Set(listed.stdout.split('\n').map(line => line.split('\t')[1]).filter((ref): ref is string => ref !== undefined))
+    return refs.filter(ref => present.has(ref))
+  }
+
+  /** The refs the current mirror serves, as name and object id. */
+  private async mirrorRefs(opId: string): Promise<{ ref: string; oid: string }[]> {
+    if (!this.mirrorPresent()) return []
+    const listed = await this.gated(opId, ['--git-dir', this.layout.mirror, 'show-ref'])
+    if (listed.code !== 0) throw new SandboxGitError('mirror_invalid', `Cannot read the mirror refs: ${listed.stderr.trim()}`)
+    const refs: { ref: string; oid: string }[] = []
+    for (const line of listed.stdout.split('\n')) {
+      const [oid = '', ref = ''] = line.split(' ')
+      if (ref.startsWith('refs/') && /^[0-9a-f]{40}$/.test(oid)) refs.push({ ref, oid })
+    }
+    return refs
+  }
+
+  /**
+   * Swaps a complete staging mirror into place. The container only ever sees the parent mount, and the
+   * marker lets startup recovery tell a crash between the two renames (staging is complete and must be
+   * restored) from a fetch that failed before the swap (staging may be partial). It is fsynced (file and
+   * directory) before the renames so a power loss cannot reorder it.
+   */
+  private async swapMirror(input: { opId: string; tempDirectory: string; staging: string; backup: string }): Promise<void> {
+    const { opId, tempDirectory, staging, backup } = input
+    const swapFd = openSync(join(tempDirectory, 'swap'), 'wx', 0o600)
+    try {
+      writeSync(swapFd, `${new Date().toISOString()}\n`)
+      fsyncSync(swapFd)
+    } finally { closeSync(swapFd) }
+    try {
+      const directoryFd = openSync(tempDirectory, 'r')
+      try { fsyncSync(directoryFd) } finally { closeSync(directoryFd) }
+    } catch { /* directory fsync is best effort on filesystems that do not support it */ }
+    if (existsSync(this.layout.mirror)) renameSync(this.layout.mirror, backup)
+    try {
+      renameSync(staging, this.layout.mirror)
+    } catch (error) {
+      if (existsSync(backup) && !existsSync(this.layout.mirror)) renameSync(backup, this.layout.mirror)
+      throw error
+    }
+    rmSync(backup, { recursive: true, force: true })
+    void opId
   }
 }
 

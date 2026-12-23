@@ -13,7 +13,7 @@
  */
 import { spawn as spawnChild } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import net from 'node:net'
 import { join } from 'node:path'
 import type { Readable } from 'node:stream'
@@ -64,11 +64,22 @@ export interface GateChild {
   done: Promise<{ code: number | null; signal: NodeJS.Signals | null }>
   terminate(): void
 }
-export type GateSpawner = (argv: string[], options: { env: Record<string, string>; cwd: string }) => GateChild
+export type GateSpawner = (argv: string[], options: { env: Record<string, string>; cwd: string; stdinPath?: string }) => GateChild
 
 /** Spawns a host command for a scope (default: node:child_process). */
 export const spawnGateChild: GateSpawner = (argv, options) => {
-  const child = spawnChild(argv[0]!, argv.slice(1), { env: options.env, cwd: options.cwd, stdio: ['ignore', 'pipe', 'pipe'] })
+  // A broker-owned file, opened read-only, is the child's stdin and its descriptor 7, which Git reads as
+  // its repository; no Worker path or Worker bytes ever reach this channel.
+  const stdin: 'ignore' | number = options.stdinPath === undefined ? 'ignore' : openSync(options.stdinPath, 'r')
+  let child: ReturnType<typeof spawnChild>
+  try {
+    child = spawnChild(argv[0]!, argv.slice(1), { env: options.env, cwd: options.cwd,
+      stdio: [stdin, 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', stdin] })
+  } finally {
+    if (typeof stdin === 'number') closeSync(stdin)
+  }
+  const { stdout, stderr } = child
+  if (!stdout || !stderr) throw new Error('a gated child needs piped output')
   let settled = false
   let grace: NodeJS.Timeout | undefined
   let resolveDone!: (value: { code: number | null; signal: NodeJS.Signals | null }) => void
@@ -77,8 +88,8 @@ export const spawnGateChild: GateSpawner = (argv, options) => {
     if (settled) return
     settled = true
     clearTimeout(grace)
-    child.stdout.destroy()
-    child.stderr.destroy()
+    stdout.destroy()
+    stderr.destroy()
     resolveDone({ code, signal })
   }
   child.on('exit', (code, signal) => {
@@ -89,8 +100,8 @@ export const spawnGateChild: GateSpawner = (argv, options) => {
   child.on('close', (code, signal) => { clearTimeout(grace); finish(code, signal) })
   child.on('error', () => { clearTimeout(grace); finish(null, null) })
   return {
-    stdout: child.stdout,
-    stderr: child.stderr,
+    stdout,
+    stderr,
     done,
     terminate: () => { try { child.kill('SIGKILL') } catch { /* already gone */ } },
   }
@@ -400,6 +411,11 @@ export interface GateRunInput {
   onStdout?: (chunk: string) => boolean | void
   /** In-memory stdout cap, default 1 MiB. */
   maxStdoutBytes?: number
+  /**
+   * A broker-owned regular file fed to the child's stdin and, while it is open, on descriptor 7. Only the
+   * broker creates and names such a file; Worker bytes reach Git as an argv path, never through here.
+   */
+  stdinFile?: string
 }
 
 export interface GateRunResult extends CommandResult {
@@ -545,7 +561,8 @@ export class ScopeRunner {
     const { argv, env } = buildScopeCommand({ systemdRunPath: this.options.systemdRunPath, gatePath: this.options.gatePath,
       unit: input.unit, controlSocket, gitPath: input.gitPath, gitArgs: input.gitArgs, childEnv: input.env,
       limits: this.limits, timeoutSeconds: this.timeoutSeconds })
-    const child = this.spawner(argv, { env: { ...env, ...this.busEnv() }, cwd: input.cwd })
+    const child = this.spawner(argv, { env: { ...env, ...this.busEnv() }, cwd: input.cwd,
+      ...input.stdinFile === undefined ? {} : { stdinPath: input.stdinFile } })
     const maxStdout = input.maxStdoutBytes ?? GATE_LIMITS.outputBytes
     let stdout = '', stderr = '', stdoutAborted = false, stdoutBytes = 0
     child.stdout.setEncoding('utf8')
