@@ -1096,6 +1096,49 @@ describe('replies', () => {
     expect(h.engine.reply({ purpose: 'result', ticketId, text: 'Done' })).toMatchObject({ status: 'pending' })
     expect(h.outbox.at(-1)!.channel).toEqual(trigger('1').channel)
   })
+  it('sends a status for a blocked or failed report that asks nothing, once per report, and never beside its question', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    const source = trigger('1').channel
+    // Progress keeps its progress internal.
+    h.engine.report(ticketId, { state: 'progress', summary: 'started' })
+    expect(() => h.engine.reply({ purpose: 'status', ticketId, text: 'x' })).toThrow(new UserError('notReportedStatus'))
+    h.engine.report(ticketId, { state: 'blocked', summary: 'needs repo access' })
+    // A result is no status: a blocked ticket is not ready for delivery.
+    expect(() => h.engine.reply({ purpose: 'result', ticketId, text: 'Done' })).toThrow(new UserError('notReady'))
+    const first = h.engine.reply({ purpose: 'status', ticketId, text: 'Blocked: needs repo access.' })
+    expect(first).toMatchObject({ status: 'pending', reused: false })
+    // It goes to the conversation the ticket started in, as a result does.
+    expect(h.outbox.at(-1)).toMatchObject({ id: first.id, channel: source, kind: 'reply', text: 'Blocked: needs repo access.', ticketId })
+    // Reading it again, a retry or a repeated call queues no second message.
+    expect(h.engine.reply({ purpose: 'status', ticketId, text: 'Blocked: needs repo access.' })).toEqual({ id: first.id, status: 'pending', reused: true })
+    expect(h.outbox.filter(message => message.kind === 'reply')).toHaveLength(1)
+    // A failed report is another state of the ticket: one more status.
+    h.tick(1)
+    h.engine.report(ticketId, { state: 'failed', summary: 'The prepare command failed' })
+    expect(h.engine.reply({ purpose: 'status', ticketId, text: 'Failed: the prepare command failed.' })).toMatchObject({ status: 'pending', reused: false })
+    expect(h.outbox.at(-1)).toMatchObject({ text: 'Failed: the prepare command failed.', channel: source })
+    // A report that asks something sends that one attention message instead of a status beside it.
+    h.tick(1)
+    h.engine.report(ticketId, { state: 'blocked', summary: 'a decision is needed', question: 'Keep the PR?' })
+    const attention = h.repo.tickets.get(ticketId)!.attention!
+    expect(h.engine.reply({ purpose: 'attention', ticketId, question: 'Keep the PR?', text: 'Keep the PR?' }).id).toBe(key('attention-reply', attention.id))
+    expect(() => h.engine.reply({ purpose: 'status', ticketId, text: 'Blocked.' })).toThrow(new UserError('notReportedStatus'))
+    // A ready report keeps the result path, and a status of it is refused.
+    h.tick(1)
+    h.engine.report(ticketId, { state: 'ready', summary: 'Done' })
+    expect(() => h.engine.reply({ purpose: 'status', ticketId, text: 'Done' })).toThrow(new UserError('notReportedStatus'))
+    expect(h.engine.reply({ purpose: 'result', ticketId, text: 'Done' })).toMatchObject({ status: 'pending' })
+    expect(h.outbox.at(-1)).toMatchObject({ channel: source, text: 'Done' })
+    // An end keeps the blocked report it ended with: its result is the ticket's only delivery then, never a stale status.
+    const ended = accepted(h, '3', 't3').ticketId!
+    h.engine.report(ended, { state: 'blocked', summary: 'still blocked' })
+    h.engine.bindThread(ended, { source: 'gh', id: 'pr-7' }, true)
+    h.engine.threadClosed({ source: 'gh', id: 'pr-7' }, 'merged', '2026-09-23T00:02:00Z')
+    expect([h.repo.tickets.get(ended)!.ended, h.repo.tickets.get(ended)!.attention]).toEqual([expect.objectContaining({ outcome: 'merged' }), undefined])
+    expect(() => h.engine.reply({ purpose: 'status', ticketId: ended, text: 'Still blocked.' })).toThrow(new UserError('notReportedStatus'))
+    expect(h.engine.reply({ purpose: 'result', ticketId: ended, text: 'Merged as #7.' })).toMatchObject({ status: 'pending' })
+  })
 })
 describe('ticket commands', () => {
   it('ends a ticket by the same rule on a close and on a ready report: once no PR it opened is open, as the latest of them ended', () => {

@@ -758,6 +758,7 @@ const TEXT = {
   'userError.ackNotPerson': ['请使用最初那条人发的触发，而不是机器人、CI 或执行器的报告。', USER_ERRORS.ackNotPerson[1]],
   'userError.notReady': ['工单还不能交付。进展只在内部保留，等待经过验证的就绪报告；不要把进展当作回答，也不要通过其他渠道发送。', USER_ERRORS.notReady[1]],
   'userError.notAttention': ['待人工决定的消息需要在 human_action 中写明工单当前待人工决定的问题。日常未完成的工作只在内部保留。', USER_ERRORS.notAttention[1]],
+  'userError.notReportedStatus': ['状态消息在最近一次失败或受阻的报告没有提问时代替待人工决定的消息；没有这样报告的工单只在内部保留进展，已结束或已就绪的工单通过结果路径发送。', USER_ERRORS.notReportedStatus[1]],
   'userError.notQuestion': ['回答必须针对最初由人提出的问题，而不是执行器报告或自动触发。', USER_ERRORS.notQuestion[1]],
   'userError.noAnswer': ['执行器还没有回答这条人发的触发。请等待执行器的报告，或用 orchestrator_ticket_request_status 请求一份（它只对处于等待状态的执行器起作用）；普通进展不能当作回答。', USER_ERRORS.noAnswer[1]],
   'userError.noChannel': ['这个工单或触发没有可以回复的渠道。', USER_ERRORS.noChannel[1]],

@@ -371,6 +371,41 @@ it('records worker reports, binds the task PR, ends the ticket on ready without 
   expect(notice ?? runtime.store.replyStatus(key('pr-terminal', 'acme/widgets', '42', 'feishu', JSON.stringify({ chatId: CHAT, messageId: 'om_1' }), 'merged'))).toBeTruthy()
 })
 
+it('delivers a blocked or failed report that asks nothing once as a status in the source thread, and its question instead when it asks one', async () => {
+  const { trigger, ticket, sessionId } = await acceptedTicket()
+  const written: { text: string; channel: unknown }[] = []
+  vi.spyOn(runtime.sources, 'send').mockImplementation(async message => { written.push({ text: message.text, channel: message.channel }); return 'sent' })
+  const status = async (text: string) => await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'status', text })
+  // A progress report, and a ticket that has not reported, send nothing.
+  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'started' })
+  await expect(status('Started.')).rejects.toThrow('A status replaces the attention message')
+  await runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'The bot cannot read the document' })
+  // Not a result: a blocked ticket is not ready for delivery.
+  await expect(runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'Done' })).rejects.toThrow('not ready')
+  expect(await status('The bot cannot read the document, so the request cannot be confirmed. Please give it read access.')).toEqual({ status: 'sent' })
+  // It goes where the request was written, as a result does.
+  expect(written.at(-1)).toEqual({ text: 'The bot cannot read the document, so the request cannot be confirmed. Please give it read access.', channel: trigger.channel })
+  // Reading the report again sends no second message.
+  expect(await status('x')).toEqual({ status: 'sent' })
+  expect(written).toHaveLength(1)
+  await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'The prepare command failed' })
+  expect(await status('Work stopped before any change: the prepare command failed. Please fix the command or the access it needs.')).toEqual({ status: 'sent' })
+  expect(written).toHaveLength(2)
+  // A blocked report that asks something sends that attention message alone.
+  await runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'needs a decision', human_action: 'Keep the PR and record the reason in a follow-up?' })
+  await expect(status('Blocked.')).rejects.toThrow('A status replaces the attention message')
+  expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'attention', human_action: 'Keep the PR and record the reason in a follow-up?', text: 'Keep the PR and record the reason in a follow-up?' })).toEqual({ status: 'sent' })
+  expect(written).toHaveLength(3)
+  // A ready report still uses the result path.
+  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'reviewed', human_action: null })
+  await expect(status('Done.')).rejects.toThrow('A status replaces the attention message')
+  expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'Done.' })).toEqual({ status: 'sent' })
+  expect(written).toHaveLength(4)
+  // An ended ticket sends no stale status: its stop, a close or a merge is news its result path owns, and a status is refused.
+  runtime.engine.stopTicket(ticket.id, 'no longer needed')
+  await expect(status('Still blocked.')).rejects.toThrow('A status replaces the attention message')
+  expect(written).toHaveLength(4)
+})
 it('lists each ticket with the Threads it subscribes to, as their Sources describe them', async () => {
   const { sessionId, ticket } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 42 })
