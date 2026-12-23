@@ -159,6 +159,7 @@ describe('worker git client', () => {
     expect(out.stdout()).toBe('pushed\n')
     // The mirror is refreshed first, so the bundle's exclusions describe the state the broker holds.
     expect(requests.map(item => item.header.op)).toEqual(['git.fetch', 'git.push'])
+    expect(git.calls.filter(argv => argv[0] === 'bundle' && argv[1] === 'create')).toHaveLength(1)
     const bundleCall = git.calls.find(argv => argv[0] === 'bundle')!
     expect(bundleCall.slice(0, 3)).toEqual(['bundle', 'create', bundleCall[2]])
     expect(bundleCall[3]).toBe(`^${BASE}`)
@@ -188,7 +189,8 @@ describe('worker git client', () => {
       writeStdout: out.writeStdout, writeStderr: out.writeStderr })
     expect(code).toBe(1)
     expect(out.stderr()).toMatch(/above the 67108864 byte limit/)
-    // Only the mirror refresh was sent; the oversized bundle never reached the broker.
+    // Only the mirror refresh was sent; the oversized bundle never reached the broker, and a refusal the
+    // Worker decides itself is not retried.
     expect(requests.map(item => item.header.op)).toEqual(['git.fetch'])
   })
 
@@ -240,9 +242,10 @@ describe('worker git client', () => {
     expect(code).toBe(0)
     expect(out.stdout()).toBe('pushed\\n')
     expect(out.stderr()).toContain('refused the push bundle (The bundle needs 0000000000000000000000000000000000000000); retrying after refreshing the mirror')
-    expect(requests.map(item => item.header.op)).toEqual(['git.fetch', 'git.push', 'git.push'])
-    // Both attempts sent a bundle built for their own attempt.
-    expect(requests.filter(item => item.header.op === 'git.push')).toHaveLength(2)
+    // The mirror is refreshed again before the second attempt, so its bundle is built from the state the
+    // broker really holds, and each attempt sends its own bundle.
+    expect(requests.map(item => item.header.op)).toEqual(['git.fetch', 'git.push', 'git.fetch', 'git.push'])
+    expect(git.calls.filter(argv => argv[0] === 'bundle' && argv[1] === 'create')).toHaveLength(2)
   })
 
   it('does not retry other refusals', async () => {

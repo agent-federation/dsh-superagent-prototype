@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -478,6 +478,19 @@ describe('sandbox git fetch and push', () => {
     expect(readdirSync(f.layout.tmp)).toEqual([])
   })
 
+  it('accepts a thin bundle when only the bundle carries the missing prerequisite', async () => {
+    const f = fixture()
+    const sandbox = f.make()
+    // The mirror is not refreshed, so it holds nothing, and the parent exists only inside the bundle: the
+    // pack carries it even though it is named as a prerequisite. The import accepts it without reading the
+    // prerequisite from the mirror, which is what `index-pack` on the bundle proves.
+    expect(sandbox.hasMirror()).toBe(false)
+    const bundle = fullBundle(f, join(f.root, 'carried.bundle'), ['refs/heads/agent/fix-1'])
+    const result = await pushBundle(sandbox, 'push-carried', bundle)
+    expect(result.code).toBe(0)
+    expect(git(f.remote, ['rev-parse', 'refs/heads/agent/fix-1'])).toBe(f.head)
+  })
+
   it('pushes the boundary of a shallow prepare clone once the mirror supplies it, as after a broker restart', async () => {
     const f = fixture()
     const sandbox = f.make()
@@ -555,6 +568,33 @@ describe('sandbox git fetch and push', () => {
     writeFileSync(tampered, `${readFileSync(bundle, 'latin1')}${'1'.repeat(40)}\n`, 'latin1')
     await expectRefusal(pushBundle(sandbox, 'push-forged', tampered), 'bundle_invalid')
     expect(gitSucceeds(f.remote, ['rev-parse', '--verify', '--quiet', 'refs/heads/agent/fix-1'])).toBe(false)
+  })
+  it('reads the shallow boundary of a bundle larger than the header window', async () => {
+    const f = fixture()
+    const sandbox = f.make()
+    await sandbox.fetch()
+    // A shallow clone whose push carries enough data for the pack to exceed the 64 KiB header read. The
+    // boundary is the bundle's trailing list, so it must be found and validated at any bundle size.
+    const shallow = join(f.root, 'shallow-large')
+    git(f.root, ['clone', '-q', '--depth=1', '--single-branch', '--branch', 'main', `file://${f.remote}`, shallow])
+    git(shallow, ['checkout', '-qb', 'agent/fix-1'])
+    // Incompressible bytes, so the pack (and the bundle) really grows past the header window.
+    const bytes = randomBytes(200 * 1024)
+    writeFileSync(join(shallow, 'payload.bin'), bytes)
+    git(shallow, ['add', '.'])
+    git(shallow, ['commit', '-qm', 'large'])
+    const head = git(shallow, ['rev-parse', 'HEAD'])
+    const bundle = join(f.root, 'large.bundle')
+    git(shallow, ['bundle', 'create', bundle, 'refs/heads/agent/fix-1'])
+    expect(statSync(bundle).size).toBeGreaterThan(64 * 1024)
+    const result = await pushBundle(sandbox, 'push-large', bundle)
+    expect(result.code).toBe(0)
+    expect(git(f.remote, ['rev-parse', 'refs/heads/agent/fix-1'])).toBe(head)
+    // The same large bundle with a boundary line naming a commit nobody holds is still refused, which proves
+    // the list was read rather than skipped for being past the header window.
+    const forged = join(f.root, 'large-forged.bundle')
+    writeFileSync(forged, `${readFileSync(bundle, 'latin1')}${'3'.repeat(40)}\n`, 'latin1')
+    await expectRefusal(pushBundle(sandbox, 'push-large-forged', forged), 'bundle_invalid')
   })
 })
 

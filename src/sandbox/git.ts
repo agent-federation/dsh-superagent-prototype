@@ -17,7 +17,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { credentialHelper } from '../infra/environment.ts'
-import { BundleRefusal, isGrantedPushRef, isValidBranchRef, MAX_BUNDLE_BYTES, MAX_BUNDLE_HEADER_BYTES, MAX_BUNDLE_OBJECTS, parseBundleHeader, validateBundleRefs,
+import { BundleRefusal, isGrantedPushRef, isValidBranchRef, MAX_BUNDLE_BYTES, MAX_BUNDLE_HEADER_BYTES, MAX_BUNDLE_OBJECTS, parseBundleHeader, readTrailingShallow, validateBundleRefs,
   type BundleHeader } from './bundle.ts'
 import { CAPACITY } from './capacity.ts'
 import { hostGhConfigDir, hostGitEnvironment, HOST_GIT_CONFIG_ARGS, HOST_PATH, type HostCredentials } from './environment.ts'
@@ -651,7 +651,7 @@ export class SandboxGit {
     // prepare clone names its boundary commit, and a restarted broker may have no mirror at all. A
     // missing prerequisite therefore first refreshes the mirror from the pinned remote inside this very
     // operation; whatever remains unreadable afterwards is a parent nobody holds, and the push is refused.
-    const refreshed = await this.refreshMirrorForPush(opId, tempDirectory, header.prerequisites, bundlePath)
+    const refreshed = await this.refreshMirrorForPush(opId, tempDirectory, header.prerequisites)
     const mirrorTips = await this.mirrorTips(opId)
     const repoGit = join(tempDirectory, 'repo.git')
     const template = join(tempDirectory, 'template')
@@ -717,7 +717,11 @@ export class SandboxGit {
     const fd = openSync(bundlePath, 'r')
     try {
       const read = readSync(fd, buffer, 0, limit, 0)
-      return parseBundleHeader(buffer.subarray(0, read), { maxObjects: this.ctx.maxPackObjects ?? MAX_BUNDLE_OBJECTS, ...read === size ? { wholeFile: true } : {} })
+      const header = parseBundleHeader(buffer.subarray(0, read), { maxObjects: this.ctx.maxPackObjects ?? MAX_BUNDLE_OBJECTS })
+      // The boundary list is the bundle's trailing bytes, so it is read from the end of the file rather than
+      // from the header window: a bundle larger than that window still carries one, and a shallow clone's
+      // push must have it validated and honoured however large its pack is.
+      return { ...header, shallow: readTrailingShallow(fd, size) }
     } finally {
       closeSync(fd)
     }
@@ -867,16 +871,16 @@ export class SandboxGit {
    * objects nobody holds stay unprinted. All requests go in at once on a host-owned file; the answers
    * either arrive or the check fails closed. Nothing is written.
    */
-  private async unreadable(opId: string, tempDirectory: string, objects: readonly string[], searchPath: readonly string[], bundlePath?: string): Promise<string[]> {
+  private async unreadable(opId: string, tempDirectory: string, objects: readonly string[], searchPath: readonly string[]): Promise<string[]> {
     const wanted = [...new Set(objects)]
     if (wanted.length === 0) return []
     const probe = await this.bareRepository(opId, tempDirectory, 'readable')
     try {
       // The requests are a broker-owned file: the wanted objects, then one throw-away id no repository
-      // holds, which is what tells `cat-file` where its input ends. A bundle's pack is read after them.
+      // holds, which is what tells `cat-file` where its input ends. `cat-file` only reads object names
+      // from its input, never a pack, so what a bundle carries is decided by the import alone.
       const query = join(tempDirectory, `readable-query-${randomToken(6)}.txt`)
       writeFileSync(query, `${wanted.join('\n')}\n${PROBE_END_OBJECT}\n`)
-      if (bundlePath !== undefined) writeFileSync(query, readFileSync(bundlePath), { flag: 'a' })
       const pending = new Set(wanted)
       const read = await this.gated(opId, ['--git-dir', probe, 'cat-file', '--batch-check'], {
         env: { GIT_OBJECT_DIRECTORY: join(probe, 'objects'), GIT_ALTERNATE_OBJECT_DIRECTORIES: searchPath.join('\n') },
@@ -921,8 +925,8 @@ export class SandboxGit {
    * before it is allowed to replace the old mirror, and the old mirror stays inside the operation directory
    * for the rest of the push, where the import reads it through alternates.
    */
-  private async refreshMirrorForPush(opId: string, tempDirectory: string, prerequisites: readonly string[], bundlePath: string): Promise<string[]> {
-    const before = await this.unreadable(opId, tempDirectory, prerequisites, [this.layout.mirror], bundlePath)
+  private async refreshMirrorForPush(opId: string, tempDirectory: string, prerequisites: readonly string[]): Promise<string[]> {
+    const before = await this.unreadable(opId, tempDirectory, prerequisites, [this.layout.mirror])
     if (before.length === 0) return []
     const granted = fetchRefsOf(this.grant)
     const served = this.mirrorPresent() ? (await this.mirrorRefs(opId)).filter(entry => granted.includes(entry.ref)) : []
