@@ -308,9 +308,9 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_policy_sync',
-      description: 'Refresh one Source\'s part of the Policy from that Source, as the Web button does.',
-      schema: z.object({ source: z.string(), trigger_id: RequestTrigger.describe('The trigger_id of the person\'s explicit request.'), approval:
-        ApprovalSchema.optional().describe('Required: a sync widens who the Policy admits.') }).strict(),
+      description: 'Refresh a Source\'s Policy from the Source.',
+      // The base descriptions say what a call cites: a sync widens who the Policy admits, so it needs both as any save does.
+      schema: z.object({ source: z.string(), trigger_id: RequestTrigger, approval: ApprovalSchema.optional() }).strict(),
       execute: async args => {
         // A sync rewrites the sender list the Policy admits, so it is a widening change like any other Policy save: it runs only
         // for a person's explicit request, and its reason is what the record keeps.
