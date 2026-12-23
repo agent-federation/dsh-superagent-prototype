@@ -224,13 +224,14 @@ describe('ReviewResult contract', () => {
     const refuse = (value: unknown) => { const checked = ReviewResultContract.validate(value); return checked.ok ? [] : checked.errors.map(error => error.path) }
     expect(refuse(result({ status: 'ok' }))).toContain('status')
     expect(refuse(result({ status: 'findings', findings: [] }))).toContain('findings')
-    expect(refuse(result({ status: 'parse_failed', findings: [] }))).toEqual([])
+    expect(refuse(result({ status: 'parse_failed', findings: [], parseFailed: true, parse_failed: undefined }))).toEqual([])
     expect(refuse(result({ status: 'parse_failed', findings: [], parseFailed: false }))).toContain('parseFailed')
     expect(refuse(result({ status: 'parse_failed', findings: [], parse_failed: false }))).toContain('parseFailed')
     expect(refuse(result({ status: 'parse_failed', findings: [], parseFailed: false, parse_failed: false }))).toContain('parseFailed')
     expect(refuse(result({ status: 'parse_failed', findings: [], parseFailed: true, parse_failed: true }))).toEqual([])
+    expect(refuse(result({ status: 'parse_failed', findings: [], parseFailed: undefined, parse_failed: undefined }))).toEqual([])
     expect(refuse(result({ status: 'parse_failed', findings: [], parseFailed: true, parse_failed: false }))).toContain('parseFailed')
-    expect(refuse(result({ status: 'timeout', findings: [], parseFailed: true, parse_failed: true }))).toContain('status')
+    expect(refuse(result({ status: 'timeout', findings: [], parseFailed: true, parse_failed: undefined }))).toContain('status')
     expect(refuse(result({ status: 'ok', findings: [finding()], parse_failed: true }))).toEqual(expect.arrayContaining(['status', 'findings']))
     expect(refuse(result({ status: 'parse_failed', findings: [finding()], parse_failed: true }))).toContain('findings')
   })
@@ -268,7 +269,8 @@ describe('ReviewResult contract', () => {
 
   it('supports every outcome', () => {
     for (const status of ['ok', 'findings', 'parse_failed', 'provider_error', 'timeout', 'cancelled', 'graph_missing'] as const) {
-      const parsed = parseReviewResult(result({ status, findings: status === 'findings' ? [finding()] : [] }))
+      const found = status === 'findings' ? [finding()] : []
+      const parsed = parseReviewResult(result({ status, findings: found, ...status === 'parse_failed' ? { parseFailed: true, parse_failed: undefined } : {} }))
       expect(parsed.status).toBe(status)
     }
     // The base fixture sets parse_failed: false, so the derived default is checked on a result without it.
