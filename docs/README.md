@@ -10,12 +10,30 @@ This directory holds the design records, operating guides and evidence for dsh-s
 
 | If you want to... | Start with | Then |
 |---|---|---|
+| Use a capability | [Capability pages](features/README.md) | The design record linked from that page |
 | Understand the idea | [000 Philosophy](000-philosophy.md) | [001 Domain model](001-domain.md), [007 Architecture](007-architecture.md) |
 | Run it | [SETUP.md](../SETUP.md) | [006 Deployment](006-deployment.md) |
 | Operate it | [006 Deployment](006-deployment.md) | [002 Authorization](002-authorization.md), [005 Panel](005-panel.md), [010 Management API](010-management-api.md), [015 Mutation guard](015-configuration-mutation-guard.md), [016 Reviewer workflow](016-reviewer-workflow.md) |
 | Extend it | [008 Cookbook](008-cookbook.md) | [004 Prompts](004-prompts.md), [009 Organization scope](009-organization-scope.md), [011 Telegram Source](011-telegram-source.md) |
 | Read the evidence and limits | [012 Federation boundary](012-federation-boundary.md) | [013 Decision export](013-decision-export-contract.md), [014 Diagnostics](014-s1-readonly-diagnostics.md), [016 Reviewer workflow](016-reviewer-workflow.md), [ADR](design/), [experiments](experiments/), [runbooks](runbooks/), [acceptance](acceptance/) |
 | Place it in the federation | [012 Federation boundary](012-federation-boundary.md) | [federation map](https://github.com/agent-federation/.github/blob/main/docs/federation/README.md), [integration status](https://github.com/agent-federation/.github/blob/main/docs/federation/status.md) |
+
+## Capability pages
+
+The [capability pages](features/README.md) are task-oriented: what a feature does, how to configure it, its limits and its evidence. Start there to use a feature; read the numbered record to understand why it is shaped that way.
+
+| Capability | Page |
+|---|---|
+| Sources (GitHub, Feishu, Telegram) | [features/sources.md](features/sources.md) |
+| Organization scope | [features/organization-scope.md](features/organization-scope.md) |
+| Policy and admission | [features/policy.md](features/policy.md) |
+| Execution and worker sandbox | [features/execution.md](features/execution.md) |
+| Reviewer workflow | [features/review.md](features/review.md) |
+| Panel | [features/panel.md](features/panel.md) |
+| Management API | [features/management-api.md](features/management-api.md) |
+| Decision export | [features/decision-export.md](features/decision-export.md) |
+| Diagnostics | [features/diagnostics.md](features/diagnostics.md) |
+| Federation participant | [features/federation.md](features/federation.md) |
 
 ## Numbered design records
 
@@ -32,7 +50,7 @@ The numbers are stable IDs, not a sequence. A later number can describe an older
 | 006 | [Deployment](006-deployment.md) | Operation | Manual setup, accounts, configuration, upgrades and troubleshooting. |
 | 007 | [Architecture](007-architecture.md) | Reference | Runtime, core classes, module map, dependency rules, tests, persistence and model-facing tools. |
 | 008 | [Cookbook](008-cookbook.md) | Guide | Adding a Source end to end: configuration, triggers, channels and tests. |
-| 009 | [Organization scope](009-organization-scope.md) | Design record | Watching a GitHub organization, Stage 1 notifications, the Stage 2 plan and the migration. |
+| 009 | [Organization scope](009-organization-scope.md) | Design record | Watching a GitHub organization: account-wide notifications, the organization issue stream, label admission and the migration. |
 | 010 | [Management API](010-management-api.md) | Reference | The loopback boundary, principals, scopes, operator credentials and attributable audit. |
 | 011 | [Telegram Source](011-telegram-source.md) | RFC | The Telegram intake design; text-only Slice 1 is implemented, later slices are not. The runtime credential gate is unverified. |
 | 012 | [Federation boundary](012-federation-boundary.md) | Audit | What the agent is and is not for the federation, pinned to `c321145`; the gap list is the point. |
@@ -57,7 +75,7 @@ These files do not need a number, but they are part of the record and are linked
 
 ## Adding or changing a document
 
-1. Choose the type: a guide (how to do something), a reference (what exists), a design record (why, with a stable ID) or evidence (experiment, runbook, acceptance).
+1. Choose the type: a capability page (what a feature does and how to use it), a guide (how to do something), a reference (what exists), a design record (why, with a stable ID) or evidence (experiment, runbook, acceptance).
 2. Link the new file from this index. An unlinked document is invisible; several pages lived outside the README index before this page existed.
 3. Use the status vocabulary, and name what is missing instead of leaving it implicit.
 4. Use relative links inside this repository and absolute `https://github.com/...` links across repositories.

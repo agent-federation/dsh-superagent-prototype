@@ -30,12 +30,19 @@ route's required scope is checked:
 
 | Principal | Credential | Holds | May do |
 | --- | --- | --- | --- |
-| **Service** (the instance) | `management-token-<43 base64url characters>`, the text of `<stateDir>/management-token` behind its prefix | `inspection:read`, `diagnostics:read` | Read-only inspection: every `GET` route. **Never** a mutation. |
+| **Service** (the instance) | `management-token-<43 base64url characters>`, the text of `<stateDir>/management-token` behind its prefix | `inspection:read` | Read-only inspection of the management routes: every management `GET` route. **Never** a mutation, and never the separately mounted diagnostics surface. |
 | **Operator** (a named person or named automation) | `management-operator-<43 base64url characters>`, issued in memory through the lifecycle (`POST operator/credentials`, or `ManagementPrincipals.issueOperator` in code) with an explicit scope set and a bounded lifetime | The scopes its operator was issued with | Reads within `inspection:read`, and the mutations whose `*:write` scope it holds |
 
 The rule is **deny-by-default on principal kind**. The instance token always means the service
 principal, whatever headers accompany it, so holding the token file never yields mutation
 authority. The service principal can never change instance state through the management API.
+
+The service principal's read-scope declaration also names `diagnostics:read`, but that declaration
+is not a grant on the separately mounted diagnostics surface (`docs/014`). That surface admits only
+a #35 M2 `management-operator-…` or `management-bootstrap-…` credential whose whole scope set is
+exactly `diagnostics:read`, presented with `x-orchestrator-principal: operator`; the instance
+management token is refused. A `diagnostics:read` operator credential is rejected at every
+management route, so the two boundaries stay separate.
 
 Only the full prefixed form is a credential. The bare text of `<stateDir>/management-token` is the
 secret but not a credential, so a caller that presents the file's text unchanged — or malformed
@@ -50,7 +57,7 @@ declaration disagree:
 | Scope | Kind | Routes |
 | --- | --- | --- |
 | `inspection:read` | read | `GET state`, `GET overview`, `GET search`, `GET sources`, `GET settings`, `GET threads`, `GET threads/:key`, `GET decisions`, `GET decisions/export`, `GET decisions/aggregate`, `GET tickets`, `GET tickets/:id`, `GET policy/history`, `GET models`, `GET prompts`, `GET audit`, `GET operator/credentials` |
-| `diagnostics:read` | read | the separately mounted diagnostics surface (`docs/014`); never a panel route |
+| `diagnostics:read` | read | the separately mounted diagnostics surface (`docs/014`); never a panel route and never the instance management token |
 | `sources:write` | mutation, operator only | `POST sources/:id/labels` |
 | `threads:write` | mutation, operator only | `POST threads/:key/unsubscribe` |
 | `triggers:write` | mutation, operator only | `POST triggers/:id/requeue` |

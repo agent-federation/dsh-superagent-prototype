@@ -12,6 +12,19 @@ const read = (path: string): string => readFileSync(join(ROOT, path), 'utf8')
 function links(file: string): string[] {
   return [...readFileSync(file, 'utf8').matchAll(/\]\(([^)\s]+)\)/g)].map(match => match[1]!.split('#')[0]!).filter(target => target && !/^[a-z]+:/.test(target))
 }
+/** The capability and status columns of the first two-column table under a heading, in row order. */
+function statusRows(path: string, heading: string): [string, string][] {
+  const lines = read(path).split('\n')
+  const start = lines.indexOf(heading)
+  const end = lines.findIndex((line, index) => index > start && line.startsWith('## '))
+  return lines.slice(start, end < 0 ? undefined : end)
+    .filter(line => /^\| [^|]+ \| [^|]+ \|/.test(line))
+    .slice(2)
+    .map(line => {
+      const cells = line.split('|').slice(1, -1).map(cell => cell.trim())
+      return [cells[0]!, cells[1]!]
+    })
+}
 const files = (directory: string): string[] => readdirSync(join(ROOT, directory), { recursive: true, withFileTypes: true })
   .filter(entry => entry.isFile()).map(entry => relative(ROOT, join(entry.parentPath, entry.name)))
 /**
@@ -51,6 +64,10 @@ describe('documentation', () => {
     const files = [...entries.map(name => join(ROOT, name)), ...numbered.map(name => join(ROOT, 'docs', name))]
     const missing = files.flatMap(file => links(file).filter(target => !existsSync(resolve(dirname(file), target))).map(target => `${file.slice(ROOT.length + 1)} → ${target}`))
     expect(missing).toEqual([])
+  })
+  it('keeps the capability statuses equal in the README and the capability catalog', () => {
+    expect(statusRows('docs/features/README.md', '| Capability | Status | Page |'))
+      .toEqual(statusRows('README.md', '| Capability | Status | What it does | Read |'))
   })
   it('leaves no merge conflict markers in any document', () => {
     expect(documents.filter(path => /^(<{7}|>{7}) /m.test(read(path)))).toEqual([])

@@ -20,26 +20,27 @@ It is also a way of working with an agent: **take as little human attention as p
 
 ## What it does today
 
-This table is the current capability overview. `Implemented` means the behavior exists in host code and has tests here; it does **not** mean a deployment has a verified OS, credential, federation or audit boundary. `Partially implemented` names the boundary that is still missing. `Planned` means there is no implementation. [docs/012](docs/012-federation-boundary.md) is the audit baseline behind these claims, not a live status page.
+This table is the current capability overview. `Implemented` means the behavior exists in host code and has tests here; it does **not** mean a deployment has a verified OS, credential, federation or audit boundary. `Partially implemented` names the boundary that is still missing. `Planned` means there is no implementation. Each row links a capability page with the configuration path, the limits and the evidence; [docs/012](docs/012-federation-boundary.md) is an audit baseline pinned to `c321145`, not a live status page.
 
 | Capability | Status | What it does | Read |
 |---|---|---|---|
-| GitHub Source | Implemented | Polls `gh api` for mentions and subscribed threads; works for one repository or a whole organization (Stage 1 notification mode). | [001](docs/001-domain.md), [006](docs/006-deployment.md), [009](docs/009-organization-scope.md) |
-| Feishu Source | Implemented (optional) | Reads mentions in configured chats and replies in the same topic. | [006](docs/006-deployment.md) |
-| Telegram Source | Partially implemented | Text-only Slice 1, disabled by default; the runtime credential gate is unverified. | [011](docs/011-telegram-source.md) |
-| Policy and admission | Implemented | A deterministic gate and an assessment decide who may ask for work; accept modes are `off`, `observe` and `auto`; the Policy version is recorded on every Mandate. | [002](docs/002-authorization.md) |
-| Execution | Implemented | Each Ticket gets one persistent worker Session and directory, with background jobs, worker slots, retries and a structured end report. | [003](docs/003-execution.md), [007](docs/007-architecture.md) |
-| Reviewer workflow | Implemented (advisory) | Reviews the agent's own pull request from a Session independent of the author Worker; the head is pinned, a re-review reports only the delta, and the result never approves or merges. | [016](docs/016-reviewer-workflow.md) |
-| Panel | Implemented | The web panel answers what needs a person, what is running, and what happened. | [005](docs/005-panel.md) |
-| Management API | Implemented | Loopback API with service and operator principals, per-route scopes, an operator credential lifecycle, a mutation guard and an attributable audit record. | [010](docs/010-management-api.md), [015](docs/015-configuration-mutation-guard.md) |
-| Decision export | Implemented | A JSON Lines decision and disposition export plus a per-rule aggregate; it is not a tamper-evident evidence store. | [013](docs/013-decision-export-contract.md) |
-| Diagnostics | Implemented (S1, opt-in) | A closed read-only query surface for maintenance, with fixed budgets, privacy rules and a cutover procedure. | [014](docs/014-s1-readonly-diagnostics.md) |
-| Worker sandbox | Partially implemented | An optional U16-C rootless-container path with a broker and a guarded filesystem; without it, Workers share the operator's OS user. | [006](docs/006-deployment.md), [007](docs/007-architecture.md), [worker runtime ADR](docs/design/worker-runtime-adr.md) |
-| Federation participant | Planned | No UIA identity, Gateway delegation evaluation, PAP verification or registry client is wired in. | [012](docs/012-federation-boundary.md) |
+| GitHub Source (repository mode) | Implemented | Polls `gh api` for mentions, comments, pull requests and default-branch CI in one repository; replies in the thread. | [Sources](docs/features/sources.md#github) |
+| Organization scope | Implemented | Watches an organization: account-wide notifications plus the organization issue stream, with label admission; pull requests stay notification-only. | [Organization scope](docs/features/organization-scope.md) |
+| Feishu Source | Implemented (optional) | Reads mentions in configured chats and replies in the same topic. | [Sources](docs/features/sources.md#feishu) |
+| Telegram Source | Partially implemented | Text-only Slice 1, disabled by default; the runtime credential gate is unverified. | [Sources](docs/features/sources.md#telegram) |
+| Policy and admission | Implemented | A deterministic gate and an assessment decide who may ask for work; accept modes are `off`, `observe` and `auto`; the Policy version is recorded on every Mandate. | [Policy and admission](docs/features/policy.md) |
+| Execution | Implemented | Each Ticket gets one persistent worker Session and directory, with background jobs, worker slots, retries and a structured end report. | [Execution](docs/features/execution.md) |
+| Worker sandbox | Partially implemented | An optional U16-C rootless-container path with a broker and a guarded filesystem; without it, Workers share the operator's OS user. | [Execution: worker sandbox](docs/features/execution.md#worker-sandbox) |
+| Reviewer workflow | Implemented (advisory) | Reviews the agent's own pull request from a Session independent of the author Worker; the head is pinned, a re-review reports only the delta, and the result never approves or merges. | [Reviewer workflow](docs/features/review.md) |
+| Panel | Implemented | The web panel answers what needs a person, what is running, and what happened. | [Panel](docs/features/panel.md) |
+| Management API | Implemented | Loopback API with service and operator principals, per-route scopes, an operator credential lifecycle, a mutation guard and an attributable audit record. | [Management API](docs/features/management-api.md) |
+| Decision export | Implemented | A JSON Lines decision and disposition export plus a per-rule aggregate; it is not a tamper-evident evidence store. | [Decision export](docs/features/decision-export.md) |
+| Diagnostics | Implemented (S1, opt-in) | A closed read-only query surface for maintenance, with fixed budgets, privacy rules and a cutover procedure. | [Diagnostics](docs/features/diagnostics.md) |
+| Federation participant | Planned | No UIA identity, Gateway delegation evaluation, PAP verification or registry client is wired in. | [Federation participant](docs/features/federation.md) |
 
 ### How it fits the federation
 
-dsh-superagent is the federation's operations agent: it takes shaped issues, dispatches worker runs, reviews pull requests and merges under a written policy. It is not a federation protocol participant today: it has no UIA identity version, no Gateway `evaluate_delegation` call, and no PAP verification path. Those are `Planned`, and [docs/012](docs/012-federation-boundary.md) records the exact gap.
+dsh-superagent is the federation's operations agent: it takes shaped issues, dispatches worker runs, and requests independent reviews of pull requests. It does not hold merge authority: the host has no merge-specific decision logic, and any auto-merge is prompt-level Delivery guidance, performed through an external GitHub account and constrained by branch protection. Autonomous merges are outside the approved operating scope recorded in [docs/012](docs/012-federation-boundary.md). It is not a federation protocol participant today: it has no UIA identity version, no Gateway `evaluate_delegation` call, and no PAP verification path. Those are `Planned`, and [docs/012](docs/012-federation-boundary.md) records the exact gap.
 
 The [federation map](https://github.com/agent-federation/.github/blob/main/docs/federation/README.md) shows where the projects connect, the [integration status](https://github.com/agent-federation/.github/blob/main/docs/federation/status.md) says what is pinned and gated today, and the [join path](https://github.com/agent-federation/.github/blob/main/docs/federation/join.md) explains how a repository or an agent instance becomes a participant.
 
@@ -57,6 +58,7 @@ The numbered documents are design records with stable IDs, not a reading order. 
 
 | If you want to... | Start with | Then |
 |---|---|---|
+| See what a capability does | [Capability pages](docs/features/README.md) | The design record linked from that page |
 | Understand the idea | [000 Philosophy](docs/000-philosophy.md) | [001 Domain model](docs/001-domain.md), [007 Architecture](docs/007-architecture.md) |
 | Run it | [SETUP.md](SETUP.md) | [006 Deployment](docs/006-deployment.md) |
 | Operate it | [002 Authorization](docs/002-authorization.md) | [005 Panel](docs/005-panel.md), [010 Management API](docs/010-management-api.md), [015 Mutation guard](docs/015-configuration-mutation-guard.md), [016 Reviewer workflow](docs/016-reviewer-workflow.md) |
