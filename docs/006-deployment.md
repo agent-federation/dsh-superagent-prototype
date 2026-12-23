@@ -301,7 +301,7 @@ Rollback: point both symlinks back, restore each database from its pre-upgrade b
 
 ### Agent presets
 
-The worker preset moves shell commands to the background after 5 seconds; the router preset has no shell. A Session cannot load without its preset. Keep the `dsh-superagent-worker` and `dsh-superagent-router` rows in `cordis.patch.yml` while their Sessions are in use; otherwise resume fails with `agent-preset/not-found`.
+The worker preset moves shell commands to the background after 5 seconds; the router preset has no shell. The reviewer preset (`dsh-superagent-reviewer`) has file reads/searches but no write, shell, jobs, web, subagents or application tools; a host guard refuses non-review calls. It is a tool-surface guard, not an OS boundary. A Session cannot load without its preset. Keep the `dsh-superagent-worker`, `dsh-superagent-worker-subagent`, `dsh-superagent-reviewer` and `dsh-superagent-router` rows in `cordis.patch.yml` while their Sessions are in use; otherwise resume fails with `agent-preset/not-found`.
 
 ## Troubleshooting
 
