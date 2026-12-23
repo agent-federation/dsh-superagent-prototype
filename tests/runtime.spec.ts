@@ -1044,13 +1044,16 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   // The person's own request, separate from the ticket accepted at the start of this test. DSH renders a Session's tools through
   // the guard and the schema, which this harness registers without; the guard's own spec covers those paths, and this case
   // covers the settings end to end. Pausing narrows what the instance does, so the request alone admits it.
-  const askedTrigger = await acceptedTicket(feishu('9', '@bot 先暂停一下')).then(accepted => accepted.trigger)
+  const paused = feishu('9', '@bot 先暂停一下'), resumed = feishu('10', '@bot 恢复处理')
+  const askedTrigger = (await acceptedTicket(paused)).trigger
+  // Resuming needs its own request: the Trigger that asked to pause is not one that asks to resume.
+  const resumeTrigger = (await acceptedTicket(resumed)).trigger
   // Resuming widens, so it needs the reason as well as the request.
   await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: askedTrigger.id })
   expect(runtime.store.settings().paused).toBe(true)
-  await expect(runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: askedTrigger.id }))
+  await expect(runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: resumeTrigger.id }))
     .rejects.toThrow(/widening change/)
-  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: askedTrigger.id,
+  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0, trigger_id: resumeTrigger.id,
     approval: 'zaebee asked to resume processing' })
   expect(runtime.store.settings().paused).toBe(false)
 })

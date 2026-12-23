@@ -268,7 +268,10 @@ it('checks an acknowledgement against the IM word limit, not a character count',
 
 it('saves a settings block by name, a Source\'s block with the Source\'s id, only for a person\'s explicit request', async () => {
   const { trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  // Resuming cites a request of its own: the Trigger that asked to pause is not one that asks to resume.
+  const { trigger: resumeTrigger } = await h.acceptedTicket(feishu('2', '@bot 恢复处理'))
   const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { trigger_id: trigger.id, ...args })
+  const resume = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { trigger_id: resumeTrigger.id, ...args })
   const github = { config: h.runtime.store.settings().sources.github!.config, revision: h.runtime.store.blockRevision('source:github') }
   const off = { enabled: false, config: github.config }
   await expect(save({ block: 'source', value: off, revision: github.revision })).rejects.toThrow('source names the Source')
@@ -288,8 +291,8 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id, onl
     .rejects.toThrow(/trigger_id naming a person's explicit request/)
   expect(h.runtime.store.settings().paused).toBe(true)
   // Resuming is a widening change: it needs the approval reason as well as the request, and records it.
-  await expect(save({ block: 'pause', value: { paused: false }, revision: 0 })).rejects.toThrow(/widening change that needs approval/)
-  expect(await save({ block: 'pause', value: { paused: false }, revision: 0, approval: 'zaebee asked to resume processing' })).toEqual({ paused: false })
+  await expect(resume({ block: 'pause', value: { paused: false }, revision: 0 })).rejects.toThrow(/widening change that needs approval/)
+  expect(await resume({ block: 'pause', value: { paused: false }, revision: 0, approval: 'zaebee asked to resume processing' })).toEqual({ paused: false })
   const record = h.runtime.audit.list({ after: 0, limit: 500 }).filter(item => item.result === 'applied').at(0)!
   expect(record).toMatchObject({ actor: `main-session:${trigger.id}`, target: { kind: 'settings', id: `pause via orchestrator_settings_save` },
     authorization: { principal: 'main-session', trigger: trigger.id, thread: `feishu:${CHAT}:om_1`, sender: `feishu:${MEMBER}`,
