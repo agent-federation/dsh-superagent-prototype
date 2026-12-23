@@ -72,7 +72,7 @@ base is part of a review's identity because a retargeted pull request reviews di
 | `summary`, `status`, `parseFailed`, `notChecked`, `checkedAspects`, `model` | The advisory outcome, including what was not checked |
 | `limitations` | What the review could not use: an unreadable diff, or check evidence that could not be read |
 | `findingsDigest` | SHA-256 over the canonical serialization, so a re-read provably matches what was stored |
-| `previousHeadSha`, `delta` | The previous review of the same pull request under the same engine, and the delta from it |
+| `previousBaseSha`, `previousHeadSha`, `delta` | The previous review of the same pull request under the same engine, named by both of its commits, and the delta from it; `delta.retargeted` says the base changed |
 
 Severity and verdict use the contract's stable vocabulary (`blocker`/`major`/`minor`/`nit` and
 `confirmed`/`refuted`/`unclear`); an engine's own words are mapped at its adapter boundary, never
@@ -87,7 +87,9 @@ generation, so its records are never treated as newer than one the ledger orders
 
 A re-review at a **new** head is a delta review: the record names the previous reviewed head, and its
 `delta` lists the findings that are new since it, the findings it no longer reports, and those it
-carried over (matched by file, line, severity and problem). A re-review at the **same** head returns
+carried over (matched by file, line, severity and problem). The delta names the previous comparison by **both** its
+commits, and `retargeted` is set when its base differs: a retargeted pull request can be re-reviewed at the same head, and
+a delta identified by head alone would not say which of the previous reviews it started from. A re-review at the **same** head returns
 the stored record instead of producing a fresh one, so a re-read never invents a changed result. A
 review stops being presented as current, and is marked `stale`, as soon as a newer review of the same
 pull request is stored: then only a review of the new head, with its delta, is current.

@@ -44,8 +44,13 @@ export interface ReviewView {
   stale: boolean
   summary?: string
   findings: ReviewFindingView[]
-  /** The findings a re-review added and no longer reports, and how many it carried over; absent for a first review. */
-  delta?: { fromHeadSha: string; added: ReviewFindingView[]; removed: ReviewFindingView[]; unchanged: number; changed: boolean }
+  /**
+   * The findings a re-review added and no longer reports, and how many it carried over; absent for a first review. The
+   * previous comparison is named by both commits, and `retargeted` says the base differs: then this delta spans a
+   * retarget of the pull request rather than only the commits added since.
+   */
+  delta?: { fromBaseSha: string | null; fromHeadSha: string; retargeted: boolean; added: ReviewFindingView[]; removed: ReviewFindingView[];
+    unchanged: number; changed: boolean }
   checkedAspects: string[]
   notChecked: string[]
   /** What the review could not use, such as an unreadable diff or check snapshot. */
@@ -59,7 +64,8 @@ export function reviewView(record: ReviewRecord, newest?: ReviewRecord, intact =
   const result: ReviewView = {
     id: record.jobId, repository: record.repository, prNumber: record.prNumber, headSha: record.headSha, baseSequence: record.baseSequence,
     status: record.status, parseFailed: record.parseFailed, intact, advisory: true, publishable: record.publishable,
-    stale: newest !== undefined && newest.headSha !== record.headSha && newest.baseSequence > record.baseSequence,
+    // A newer comparison of the same pull request supersedes this one, whether or not its head changed.
+    stale: newest !== undefined && newest.key !== record.key && newest.baseSequence > record.baseSequence,
     findings: record.findings.map(view), checkedAspects: [...record.checkedAspects], notChecked: [...record.notChecked],
     limitations: [...record.limitations], model: { finder: record.model.finder ?? null, skeptic: record.model.skeptic ?? null },
     createdAt: record.createdAt,
@@ -67,8 +73,9 @@ export function reviewView(record: ReviewRecord, newest?: ReviewRecord, intact =
   if (record.summary !== undefined) result.summary = record.summary
   if (record.salvaged !== undefined) result.salvaged = record.salvaged
   if (record.previousHeadSha && record.delta) {
-    result.delta = { fromHeadSha: record.previousHeadSha, added: record.delta.added.map(view), removed: record.delta.removed.map(view),
-      unchanged: record.delta.unchanged, changed: record.delta.changed }
+    result.delta = { fromBaseSha: record.previousBaseSha ?? null, fromHeadSha: record.previousHeadSha,
+      retargeted: record.delta.retargeted ?? (record.previousBaseSha != null && record.previousBaseSha !== record.baseRef),
+      added: record.delta.added.map(view), removed: record.delta.removed.map(view), unchanged: record.delta.unchanged, changed: record.delta.changed }
   }
   return result
 }

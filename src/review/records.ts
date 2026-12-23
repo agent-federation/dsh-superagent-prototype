@@ -61,13 +61,19 @@ export const ReviewRecordSchema = z.strictObject({
   error: z.string().optional(),
   /** SHA-256 over the canonical serialization of the result, so a re-read provably matches what was stored. */
   findingsDigest: z.string().regex(/^[0-9a-f]{64}$/),
-  /** The reviewed head of the previous review of this pull request under the same engine, and the delta from it. */
+  /**
+   * The previous review of this pull request under the same engine, named by both of its commits: after a retarget a
+   * delta can compare two reviews of the same head, and the base is what tells them apart.
+   */
   previousHeadSha: z.string().nullish(),
+  previousBaseSha: z.string().nullish(),
   delta: z.strictObject({
     added: z.array(FindingSchema).max(REVIEW_RECORD_LIMITS.findings),
     removed: z.array(FindingSchema).max(REVIEW_RECORD_LIMITS.findings),
     unchanged: z.number().int().min(0),
     changed: z.boolean(),
+    /** Whether the previous review compared another base: then this delta spans a retarget, not only new commits. */
+    retargeted: z.boolean(),
   }).nullish(),
   /** Who asked for the review, and whether a request was made from the author's own Worker tree. */
   requestedBy: z.strictObject({ sessionId: z.string().optional(), ticketId: z.string().optional(), depth: z.number().int().min(0).optional() }),

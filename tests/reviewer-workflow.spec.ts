@@ -83,8 +83,8 @@ describe('the reviewer tool surface stays read-only', () => {
 })
 
 /** A stored review record for the fixtures, written through the same single-write path a request uses. */
-function storedReview(store: ReturnType<typeof memoryStore>, overrides: { headSha?: string; baseSequence?: number; review?: ReviewResult } = {}): ReviewRecord {
-  const job = reviewJobOf({ repository: REPOSITORY, prNumber: 42, headSha: overrides.headSha ?? HEAD, baseSha: BASE, baseSequence: overrides.baseSequence ?? 1,
+function storedReview(store: ReturnType<typeof memoryStore>, overrides: { headSha?: string; baseSha?: string; baseSequence?: number; review?: ReviewResult } = {}): ReviewRecord {
+  const job = reviewJobOf({ repository: REPOSITORY, prNumber: 42, headSha: overrides.headSha ?? HEAD, baseSha: overrides.baseSha ?? BASE, baseSequence: overrides.baseSequence ?? 1,
     diff: 'diff', engine: ENGINE })
   // A stored review holds the normalized result, exactly as a request normalizes what its engine returned.
   const review = normalized(overrides.review ?? result())
@@ -100,8 +100,9 @@ function storedReview(store: ReturnType<typeof memoryStore>, overrides: { headSh
     findings: review.findings, checkedAspects: review.checkedAspects, notChecked: review.notChecked, skepticStatus: review.skepticStatus,
     ...review.reasoningEffort === undefined ? {} : { reasoningEffort: review.reasoningEffort },
     engineName: review.engine ?? 'guardian', findingsDigest: '0'.repeat(64),
-    previousHeadSha: previous?.headSha ?? null,
-    delta: delta ? { added: delta.added, removed: delta.removed, unchanged: delta.unchanged.length, changed: delta.changed } : null,
+    previousHeadSha: previous?.headSha ?? null, previousBaseSha: previous?.baseRef ?? null,
+    delta: delta ? { added: delta.added, removed: delta.removed, unchanged: delta.unchanged.length, changed: delta.changed,
+      retargeted: previous !== undefined && previous.baseRef !== job.baseRef } : null,
     requestedBy: { sessionId: 'orchestrator-1' }, authorship: { authorTicketId: 'ticket-1', authorLogin: 'agent-bot' },
     limitations: [], publishable: publishable(job, review, { headSha: job.headSha, baseSequence: job.baseSequence! }),
     createdAt: '2026-12-23T00:00:00.000Z',
@@ -251,7 +252,7 @@ describe('a re-review is bound to the head SHA and reports only the delta', () =
     const store = memoryStore()
     storedReview(store, { headSha: HEAD, baseSequence: 1 })
     const second = storedReview(store, { headSha: NEXT, baseSequence: 2 })
-    expect(second.delta).toEqual({ added: [], removed: [], unchanged: 1, changed: false })
+    expect(second.delta).toEqual({ added: [], removed: [], unchanged: 1, changed: false, retargeted: false })
     expect(reviewView(second).delta!.changed).toBe(false)
   })
 
@@ -260,6 +261,18 @@ describe('a re-review is bound to the head SHA and reports only the delta', () =
     const after = { ...before, problem: 'The same bug, said differently.' }
     expect(findingKey(before)).not.toBe(findingKey(after))
     expect(reviewDelta(HEAD, [before], NEXT, [after])).toMatchObject({ changed: true, added: [after], removed: [before], unchanged: [] })
+  })
+
+  it('names both commits of the previous review, so a delta across a retarget is not ambiguous', () => {
+    const store = memoryStore()
+    const retargeted = 'e5f60718293a4b5c6d7e8f9012a3b4c5d6e7f809'
+    // The same head reviewed against two bases: an ordinary head delta cannot tell the two previous reviews apart.
+    storedReview(store, { headSha: HEAD, baseSequence: 1 })
+    const moved = reviewView(storedReview(store, { headSha: HEAD, baseSha: retargeted, baseSequence: 2 }))
+    expect(moved.delta).toMatchObject({ fromBaseSha: BASE, fromHeadSha: HEAD, retargeted: true })
+    // A re-review of a new head on the same base is the ordinary case: the delta spans commits, not a retarget.
+    const ordinary = reviewView(storedReview(store, { headSha: NEXT, baseSha: retargeted, baseSequence: 3 }))
+    expect(ordinary.delta).toMatchObject({ fromBaseSha: retargeted, fromHeadSha: HEAD, retargeted: false })
   })
 
   it('is a different review when the pull request base moves, even at the same head', () => {
