@@ -1,0 +1,99 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { dirname, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const DOCS = join(ROOT, 'docs')
+const INDEX = join(DOCS, 'README.md')
+const FEATURES = join(DOCS, 'features')
+const README_TABLE = '| Capability | Status | What it does | Read |'
+const CATALOG_TABLE = '| Capability | Status | Page |'
+const STATUS = /^(Implemented( \([^)]*\))?|Partially implemented|Documented intent|Planned)$/
+
+function markdownFiles(directory: string): string[] {
+  return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    const path = join(directory, entry.name)
+    if (entry.isDirectory()) return markdownFiles(path)
+    return entry.isFile() && entry.name.endsWith('.md') ? [path] : []
+  })
+}
+
+function localLinks(file: string): string[] {
+  return [...readFileSync(file, 'utf8').matchAll(/\]\(([^)\s]+)\)/g)]
+    .map(match => match[1]!.split('#')[0]!)
+    .filter(target => target && !/^[a-z][a-z0-9+.-]*:/i.test(target))
+}
+
+function tableRows(file: string, header: string): string[][] {
+  const lines = readFileSync(file, 'utf8').split('\n')
+  const start = lines.findIndex(line => line.trim() === header)
+  if (start < 0) throw new Error(`table not found in ${relative(ROOT, file)}: ${header}`)
+  const rows: string[][] = []
+  for (const line of lines.slice(start + 1)) {
+    if (!line.trim().startsWith('|')) break
+    const cells = line.trim().replace(/^\||\|$/g, '').split('|').map(cell => cell.trim())
+    if (cells.every(cell => /^:?-{3,}:?$/.test(cell))) continue
+    rows.push(cells)
+  }
+  return rows
+}
+
+function capabilityStatuses(file: string, header: string): Map<string, string> {
+  return new Map(tableRows(file, header).map((cells): [string, string] => [cells[0]!, cells[1]!]))
+}
+
+function reachableDocuments(): Set<string> {
+  const seen = new Set<string>()
+  const queue = [INDEX]
+  while (queue.length > 0) {
+    const file = queue.pop()!
+    if (seen.has(file)) continue
+    seen.add(file)
+    for (const target of localLinks(file)) {
+      const resolved = resolve(dirname(file), target)
+      if (resolved.endsWith('.md') && existsSync(resolved)) queue.push(resolved)
+    }
+  }
+  return seen
+}
+
+describe('documentation entry points', () => {
+  it('links every document from docs/README.md, directly or through a capability page', () => {
+    const seen = reachableDocuments()
+    const missing = markdownFiles(DOCS)
+      .filter(file => file !== INDEX && !seen.has(file))
+      .map(file => relative(ROOT, file))
+    expect(missing).toEqual([])
+  })
+
+  it('resolves every local link in docs/README.md and the capability pages', () => {
+    const missing = [INDEX, ...markdownFiles(FEATURES)].flatMap(file =>
+      localLinks(file)
+        .filter(target => !existsSync(resolve(dirname(file), target)))
+        .map(target => `${relative(ROOT, file)} → ${target}`),
+    )
+    expect(missing).toEqual([])
+  })
+
+  it('keeps the README capability table and the feature catalog in sync', () => {
+    const readme = capabilityStatuses(join(ROOT, 'README.md'), README_TABLE)
+    const catalog = capabilityStatuses(join(FEATURES, 'README.md'), CATALOG_TABLE)
+    expect([...catalog.keys()].sort()).toEqual([...readme.keys()].sort())
+    for (const [capability, status] of readme) expect(catalog.get(capability)).toBe(status)
+  })
+
+  it('uses the closed status vocabulary in both tables', () => {
+    const statuses = [
+      ...capabilityStatuses(join(ROOT, 'README.md'), README_TABLE).values(),
+      ...capabilityStatuses(join(FEATURES, 'README.md'), CATALOG_TABLE).values(),
+    ]
+    expect(statuses.filter(status => !STATUS.test(status))).toEqual([])
+  })
+
+  it('leaves no merge conflict markers in the entry points', () => {
+    const files = [INDEX, join(FEATURES, 'README.md'), ...markdownFiles(FEATURES)]
+    const bad = files.filter(file => /^(<{7}|>{7}) /m.test(readFileSync(file, 'utf8')))
+    expect(bad.map(file => relative(ROOT, file))).toEqual([])
+  })
+})
