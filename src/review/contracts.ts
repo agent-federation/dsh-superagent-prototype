@@ -225,13 +225,15 @@ const FindingInputSchema = z.strictObject({
   evidence_ref: z.string().max(REVIEW_LIMITS.path).nullish(),
   evidenceRef: z.string().max(REVIEW_LIMITS.path).nullish(),
 }).superRefine((finding, ctx) => {
-  if (finding.title === undefined && finding.problem === undefined) ctx.addIssue({ code: 'custom', path: ['problem'], message: 'a finding needs problem or title' })
+  // The body is read as declared: either spelling of a field may be absent or unparsed.
+  const raw = finding as unknown as Record<string, unknown>
+  if (raw.title === undefined && raw.problem === undefined) ctx.addIssue({ code: 'custom', path: ['problem'], message: 'a finding needs problem or title' })
+  // Both spellings of a field may be present only when they agree; neither wins silently.
   for (const [canonical, alias] of [['impactScore', 'impact_score'], ['evidenceKind', 'evidence_kind'], ['reproCommand', 'repro_command'], ['evidenceRef', 'evidence_ref']] as const) {
-    const left = finding[canonical as keyof typeof finding]
-    const right = finding[alias as keyof typeof finding]
-    if (left !== undefined && left !== null && right !== undefined && right !== null && left !== right) {
-      ctx.addIssue({ code: 'custom', path: [canonical], message: `${canonical} and ${alias} disagree` })
-    }
+    const left = raw[canonical]
+    const right = raw[alias]
+    const present = (value: unknown) => value !== undefined && value !== null
+    if (present(left) && present(right) && left !== right) ctx.addIssue({ code: 'custom', path: [canonical], message: `${canonical} and ${alias} disagree` })
   }
 })
 

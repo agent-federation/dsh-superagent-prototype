@@ -220,7 +220,7 @@ describe('ReviewResult contract', () => {
     const refuse = (value: unknown) => { const checked = ReviewResultContract.validate(value); return checked.ok ? [] : checked.errors.map(error => error.path) }
     expect(refuse(result({ status: 'ok' }))).toContain('status')
     expect(refuse(result({ status: 'findings', findings: [] }))).toContain('findings')
-    expect(refuse(result({ status: 'parse_failed', findings: [], parse_failed: false }))).toContain('parseFailed')
+    expect(refuse(result({ status: 'parse_failed', findings: [], parseFailed: false, parse_failed: false }))).toContain('parseFailed')
     expect(refuse(result({ status: 'ok', findings: [finding()], parse_failed: true }))).toEqual(expect.arrayContaining(['status', 'findings']))
     expect(refuse(result({ status: 'parse_failed', findings: [finding()], parse_failed: true }))).toContain('findings')
   })
@@ -255,7 +255,7 @@ describe('ReviewResult contract', () => {
       const parsed = parseReviewResult(result({ status, findings: status === 'findings' ? [finding()] : [] }))
       expect(parsed.status).toBe(status)
     }
-    expect(parseReviewResult(result({ status: 'parse_failed', findings: [] })).parseFailed).toBe(true)
+    expect(parseReviewResult(result({ status: 'parse_failed', findings: [], parseFailed: undefined })).parseFailed).toBe(true)
     expect(parseReviewResult(result({ status: 'timeout', findings: [] })).parseFailed).toBe(false)
     expect(() => parseReviewResult(result({ status: 'bogus' }))).toThrow(ReviewContractError)
   })
@@ -271,7 +271,7 @@ describe('ReviewResult contract', () => {
 
   it('accepts the camelCase form too', () => {
     const parsed = parseReviewResult({
-      findings: [finding({ impactScore: 4, evidenceKind: 'static' })], status: 'findings', parseFailed: false, skepticStatus: 'partial',
+      findings: [{ ...finding({ impactScore: 4, evidenceKind: 'static' }), impact_score: undefined, evidence_kind: undefined }], status: 'findings', parseFailed: false, skepticStatus: 'partial',
       checkedAspects: ['diff'], notChecked: [], model: { finder: 'm', skeptic: null }, usage: { promptTokens: 1, completionTokens: 2 }, durationMs: 5,
       reviewFingerprint: 'fp', reasoningEffort: 'high',
     })
