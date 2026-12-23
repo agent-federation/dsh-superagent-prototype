@@ -34,10 +34,10 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 2. Give it a GitHub CLI that uses only its own credentials:
 
    ```sh
-   mkdir -p ~/.local/bin
+   mkdir -p ~/.local/bin ~/.config/gh-agent
    cat > ~/.local/bin/gh-agent <<'EOF'
    #!/bin/sh
-   GH_CONFIG_DIR="$HOME/.config/gh-agent" exec gh "$@"
+   GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh-agent}" exec gh "$@"
    EOF
    chmod +x ~/.local/bin/gh-agent
    gh-agent auth login
@@ -45,6 +45,8 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
    ```
 
    Sign in as the agent account; the last command prints its login. dsh-superagent reads the login the same way.
+
+   The wrapper uses an explicit `GH_CONFIG_DIR` when one is set and only falls back to `$HOME` otherwise; the fallback is what a person or the host `gh` sees, since host Git runs its children with a temporary `HOME` that holds no credentials. So that a host Git push can still authenticate, dsh-superagent sets `GH_CONFIG_DIR` on every host Git child explicitly: `<host home>/.config/gh-agent` — the directory above — or, when the host process sets `GH_CONFIG_DIR` itself, that directory. It is never `gh`'s default `~/.config/gh`, which belongs to the operator's own account. Keep the agent's credentials in `~/.config/gh-agent` as shown, or set `GH_CONFIG_DIR` for the dsh-superagent process to wherever the wrapper reads them, and restart dsh-superagent after moving them.
 
 ### Feishu bot (optional)
 
@@ -316,6 +318,7 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | `The GitHub Source names no repository.` | Set the repository, `owner/name`, on the GitHub card |
 | A Ticket fails with `The prepare command failed: …` | The output names the cause, such as a wrong clone path, or a clone target that already exists because the command did not guard an empty `DSH_SUPERAGENT_GITHUB_REPOSITORY`; fix the command as in Settings, then retry the Ticket |
 | `git does not read the github.com credential configuration dsh-superagent writes` | Install git 2.32 or later |
+| A Ticket fails with `dsh-broker: host_credential_unresolved: …` | The host Git push could not read the agent CLI's GitHub credential: it is host credential wiring, not a broker refusal. The message names the CLI, the config directory it read and the CLI's own report. Keep the agent's credentials in `~/.config/gh-agent` as Accounts above shows, or set `GH_CONFIG_DIR` for the dsh-superagent process to the directory the wrapper reads; sign the agent CLI in again and restart dsh-superagent |
 | A Ticket fails with `The git configuration of the repository in … sets …` | Remove the named credential or `http.*.extraheader` settings from the clone's `.git/config` |
 | `… was not written by dsh-superagent` | Move the named file out of `<stateDir>/worker-bin` or `<stateDir>/worker-gitconfig`, or choose another `stateDir` |
 | `The bot lark-cli allows user identities` | Point the Feishu Source at a bot-only configuration, as in Feishu bot above |

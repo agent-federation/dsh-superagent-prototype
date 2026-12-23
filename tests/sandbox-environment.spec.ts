@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { describe, expect, it } from 'vitest'
-import { HOST_GIT_CONFIG_ARGS, hostCliEnvironment, hostGitEnvironment, NEVER_INHERITED_HOST_VARIABLES } from '../src/sandbox/environment.ts'
+import { HOST_GIT_CONFIG_ARGS, hostCliEnvironment, hostGhConfigDir, hostGitEnvironment, NEVER_INHERITED_HOST_VARIABLES } from '../src/sandbox/environment.ts'
 
 describe('host broker child environments', () => {
   it('builds a complete Git environment from scratch with no inherited GIT_*, credentials or Docker variables', () => {
@@ -38,6 +38,24 @@ describe('host broker child environments', () => {
     expect(env.GH_TOKEN).toBeUndefined()
     expect(env.GITHUB_TOKEN).toBeUndefined()
     expect(env.DOCKER_HOST).toBeUndefined()
+  })
+
+  it('gives a host Git child the deployment GitHub CLI config instead of its temp HOME', () => {
+    // The temp HOME is broker-owned and empty; the helper must read the host config through GH_CONFIG_DIR.
+    const env = hostGitEnvironment({ home: '/state/broker-fs/ops/home', hostHome: '/home/agent' })
+    expect(env.HOME).toBe('/state/broker-fs/ops/home')
+    expect(env.XDG_CONFIG_HOME).toBe('/state/broker-fs/ops/home/.config')
+    expect(env.GH_CONFIG_DIR).toBe('/home/agent/.config/gh-agent')
+    expect(env.GITHUB_TOKEN).toBeUndefined()
+    expect(env.GH_TOKEN).toBeUndefined()
+    // A configured GH_CONFIG_DIR wins over the host home's default, as it does for host gh children.
+    expect(hostGitEnvironment({ home: '/state/broker-fs/ops/home', hostHome: '/home/agent', ghConfigDir: '/srv/gh-agent' }).GH_CONFIG_DIR).toBe('/srv/gh-agent')
+    // Without a deployment host home the child names no config directory rather than the temp HOME's.
+    expect(hostGitEnvironment({ home: '/state/broker-fs/ops/home' }).GH_CONFIG_DIR).toBeUndefined()
+    expect(hostGhConfigDir({})).toBeUndefined()
+    // Host git isolation is unchanged: the operator's git config is still never read.
+    expect(env.GIT_CONFIG_GLOBAL).toBe('/dev/null')
+    expect(env.GIT_CONFIG_NOSYSTEM).toBe('1')
   })
 
   it('ignores hostile variables of the parent process when a real git child reads its config', () => {
