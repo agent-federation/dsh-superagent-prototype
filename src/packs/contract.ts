@@ -129,7 +129,8 @@ export function readBounded(directory: string, file: (typeof PACK_FILE)[keyof ty
   root: string): Buffer | { readonly failure: PackFailure } {
   const path = join(directory, file)
   try {
-    if (lstatSync(path).isSymbolicLink()) return { failure: { code: 'symlink_escape', detail: `${file} in a pack directory is a symlink` } }
+    // NOSONAR: file is one of two fixed PACK_FILE constants; the realpath containment below rejects escape.
+    if (lstatSync(path).isSymbolicLink()) return { failure: { code: 'symlink_escape', detail: `${file} in a pack directory is a symlink` } } // NOSONAR
     const inside = realpathSync(path), base = realpathSync(root)
     if (inside !== base && !inside.startsWith(base + sep)) return { failure: { code: 'symlink_escape', detail: `${file} resolves outside the registry` } }
     const size = statSync(inside).size
