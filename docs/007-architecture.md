@@ -387,7 +387,6 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
 | `src/app/tools/main.ts` | The main Session's tools |
 | `src/app/tools/executor.ts` | An Executor Session's tools |
-| `src/app/tools/review-threads.ts` | Host-side resolution of one automated review thread by its root review-comment id, with human-thread refusal and idempotence |
 | `src/app/http.ts` | The `/orchestrator/api` routes: same-origin and loopback checks, then the principal gate (service or named operator, classified from the credential) and the scope each route declares (`accessTable`, also exported as `managementRouteAccess` for the per-route tests) before dispatch, one generic 401 for every refused credential, one attributable audit record per mutation with the concrete target and its before/after digests, the operator credential lifecycle routes (issue, list, rotate and revoke by credential id, never by secret), request limits, one status per kind of failure, the streamed JSON Lines decision log export, the per-rule aggregate export with capability-denial counters, the Peer-authenticated `/orchestrator/capability` bootstrap route, and optional host-mounted diagnostics binding plus `managementRouteKeys` for route-table tests |
 | `src/app/diagnostics/types.ts` | Closed S1 diagnostics schema: five query IDs, closed finding/truncation codes, fixed budgets/mode fields, result contract and closed parameter/health-code lists |
 | `src/app/diagnostics/params.ts` | Strict parameter schemas for the five closed diagnostics queries; rejects unknown, malformed, oversized and out-of-window parameters |
@@ -550,7 +549,6 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/prompt-pack-admission.spec.ts` | `runtime/admission` composed by the real `promptParts()` for the orchestrator and never for the worker |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
-| `tests/review-threads.spec.ts` | Automated review-thread resolution: root-comment lookup, human-thread refusal, idempotence and mutation confirmation |
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
 | `tests/preflight.spec.ts` | Engine range comparison, the startup rejection outside the declared DSH and Node ranges, DSH version lookup, and the prototype commit |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh`, including `state-dir`/`profile-port` resolution and reading/sending the management token with retries while it is missing |
@@ -694,22 +692,17 @@ request).
 no matching grant is refused as an unknown grant: this is the confused-deputy case (S-16). A missing
 grant is never replaced by a default for the Assignment.
 
-**Review-thread resolves are target-scoped.** The `gh api graphql` allowlist admits exactly one
-review-thread mutation, `resolveConversationFromComment`, and only in its **reply-bound** form: its
-`threadId` and `replyId` are the same **literal** reply id (a variable-bound id names no reply the host
-can read, so it is refused), in a repository the request declares with `--repo`. Every reader of a
-document reads one tokenization that drops line and block comments and keeps string literals as data
-(`readGraphqlDocument`), so a comment can neither supply an id nor make the host read one reply while
-the mutation names another, and a document with an unterminated string is refused. The mediator re-checks
-that admission on the payload that reaches it and refuses any review-thread mutation whose target it
-cannot establish, so none runs unscoped. The host then establishes the target from data it reads itself, never from what the query declares: it
-reads the reply with the deployment's `gh`, takes the pull request the reply belongs to, and, when the
-request declares a head, requires that pull request's head to be the granted one. A mutation that
-answers another repository's reply, another pull request's, or another head's is refused before it
-runs. The reply-bound form exists because GitHub serves a reply's id as its REST comment id, so the
-reply the host scopes really is the reply the mutation resolves; resolving a thread by its own id would
-need a GraphQL read the K-11.2 allowlist does not admit, and the old `resolveReviewThread` form is
-therefore refused.
+**Review-thread resolves are withdrawn.** The `gh api graphql` allowlist admits no mutation at
+all, and every `gh api graphql` or `gh graphql` request is refused, so the broker exposes no review-thread
+mutation, reply-bound or otherwise. Slice 0 of #153 withdrew the earlier reply-bound
+`resolveConversationFromComment` admission together with the Worker tool that used it: no reviewed
+replacement resolve service existed, and the path could not establish its target end to end. A GraphQL
+mutation can return only with an approved replacement design and its own tests.
+
+The REST reply path is unchanged: a Worker answers a review thread on its root comment with
+`gh api repos/<owner>/<name>/pulls/<number>/comments/<comment>/replies`, which the allowlist still admits and,
+like every reply endpoint, the broker pins to its repository. Human review findings stay open and are
+answered in their thread, never resolved by a Worker.
 
 The same validation, as a list:
 
@@ -877,7 +870,7 @@ Existing main Sessions on `standard` also need explicit timeouts for foreground 
 
 ### Executor tools
 
-Each Executor has seven application tools:
+Each Executor has six application tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -887,7 +880,6 @@ Each Executor has seven application tools:
 | `orchestrator_thread_unrelated` | Drop an unrelated attached Thread, hand back its owned follow-ups and tell the main Session why |
 | `orchestrator_thread_follow` | Subscribe to a related Thread for context and tell the main Session |
 | `orchestrator_trigger_handback` | Hand back a message once, with a reason carried by its candidate |
-| `orchestrator_review_resolve` | Resolve one automated review thread on the ticket's PR after a verified fix or factual decline; human findings stay open |
 
 A hand-back returns `queued: false` if another Ticket still owns the message, or this Ticket never owned it. For example, a bot message went to Eval independently.
 

@@ -9,7 +9,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { BrokerLayout } from '../src/sandbox/layout.ts'
 import { BrokerAudit, OperationRecords } from '../src/sandbox/records.ts'
 import { cgroupNamesContainer, parseHelperHeader, SandboxBroker, verifyPeerIdentity, type AssignmentServices } from '../src/sandbox/broker.ts'
-import { ghRequestScope, graphqlCalledFields, hostReviewThreadResolver, isResolveReviewThreadMutation, isReviewThreadMutation, parsePullRequestView, resolveConversationArguments,
+import { ghRequestScope, parsePullRequestView,
   SandboxClis, validateGhArgv, validateLarkArgv, SandboxCommandError, type HostCommandRunner } from '../src/sandbox/commands.ts'
 import { brokerRequest } from '../src/sandbox/client.ts'
 import { issueCapability, PROTOCOL_VERSION, requestNonce, type BrokerRequestEnvelope, type BrokerRequestHeader, type BrokerResponse } from '../src/sandbox/protocol.ts'
@@ -88,37 +88,6 @@ describe('helper header and peer identity', () => {
 
 describe('gh and lark argument validation', () => {
   const repo = 'owner/name'
-  it('ignores parentheses inside GraphQL string literals', () => {
-    expect(graphqlCalledFields('mutation { resolveReviewThread(input: {threadId: "abc(def)"}) { thread { id isResolved } } }')).toEqual(['resolveReviewThread'])
-    expect(graphqlCalledFields('mutation { deleteIssue(input: {id: "x"}) { clientMutationId } }')).toEqual(['deleteIssue'])
-    expect(graphqlCalledFields('mutation { resolveReviewThread(input: {threadId: "a\\" (evil)"}) { thread { id } } }')).toEqual(['resolveReviewThread'])
-    expect(graphqlCalledFields('mutation { resolveReviewThread(input: {threadId: """x (y)"""}) { thread { id } } }')).toEqual(['resolveReviewThread'])
-    // Only the reply-bound literal form is a review-thread mutation the host can scope. Resolving a thread
-    // by its own id names no reply, so its target cannot be established and it is refused.
-    expect(isReviewThreadMutation('mutation { resolveConversationFromComment(input: {threadId: "a", replyId: "a"}) { thread { id } } }')).toBe(true)
-    expect(isReviewThreadMutation('mutation { resolveReviewThread(input: {threadId: "x"}) { thread { id } } }')).toBe(false)
-    expect(isResolveReviewThreadMutation('mutation { resolveReviewThread(input: {threadId: "x"}) { thread { id } } }')).toBe(false)
-    // A variable-bound pair names no reply the host can read, and unequal ids answer no single reply.
-    expect(isReviewThreadMutation('mutation M($t: ID!, $r: ID!) { resolveConversationFromComment(input: {threadId: $t, replyId: $r}) { thread { id } } }')).toBe(false)
-    expect(isReviewThreadMutation('mutation { resolveConversationFromComment(input: {threadId: "a", replyId: "b"}) { thread { id } } }')).toBe(false)
-    // A second field beside the mutation, a query, or another mutation is refused.
-    expect(isReviewThreadMutation('mutation { ping }')).toBe(false)
-    expect(isReviewThreadMutation('mutation { resolveConversationFromComment(input: {threadId: "a", replyId: "a"}) { thread { id } } resolveReviewThread(input: {threadId: "b"}) { thread { id } } }')).toBe(false)
-    expect(isReviewThreadMutation('query { viewer { login } }')).toBe(false)
-    expect(isReviewThreadMutation('mutation { deleteIssue(input: {issueId: "x"}) { clientMutationId } }')).toBe(false)
-    // A decoy in a comment is not code: the ids are read from the mutation itself, never from what a
-    // comment says, so a comment cannot make the host read one reply while another one runs.
-    const decoy = 'mutation # threadId:"A", replyId:"A"\n{ resolveConversationFromComment(input: {threadId: "B", replyId: "C"}) { thread { id } } }'
-    expect(isReviewThreadMutation(decoy)).toBe(false)
-    expect(resolveConversationArguments(['-f', `query=${decoy}`])).toEqual({ threadId: 'B', replyId: 'C', replyBound: false })
-    expect(isReviewThreadMutation('mutation # threadId:"A", replyId:"A"\n{ resolveConversationFromComment(input: {threadId: "B", replyId: "B"}) { thread { id } } }')).toBe(true)
-    // A block string is data too, and a comment inside the operation changes nothing.
-    expect(isReviewThreadMutation('mutation """ threadId:"A" """ { resolveConversationFromComment(input: {threadId: "B", replyId: "C"}) { thread { id } } }')).toBe(false)
-    expect(isReviewThreadMutation('mutation { # resolveReviewThread(input: {threadId: "D"})\n resolveConversationFromComment(input: {threadId: "C_1", replyId: "C_1"}) { thread { id } } }')).toBe(true)
-    // An unterminated comment marker or string leaves data outside code and is refused rather than guessed at.
-    expect(isReviewThreadMutation('mutation { resolveConversationFromComment(input: {threadId: "C_1", replyId: "C_1"}) { thread { id } } } # open \n # "')).toBe(true)
-    expect(isReviewThreadMutation('mutation { resolveConversationFromComment(input: {threadId: "C_1, replyId: "C_1"}) { thread { id } } }')).toBe(false)
-  })
   it('allows the commands the Worker prompts use', () => {
     const allowed = [
       ['pr', 'view', '1', '--json', 'baseRefName'],
@@ -138,11 +107,8 @@ describe('gh and lark argument validation', () => {
       ['api', `repos/${repo}/pulls/1`],
       ['api', `repos/${repo}/pulls/1/comments/2/replies`, '--method', 'POST', '-f', 'body=hello'],
       ['api', '-X', 'POST', `repos/${repo}/pulls/1/comments/2/replies`, '-f', 'body=hello'],
-      ['api', '-f', 'query=mutation { resolveConversationFromComment(input: {threadId: "C_1", replyId: "C_1"}) { thread { id isResolved } } }', 'graphql'],
-      ['api', '-f', 'query=mutation { resolveConversationFromComment(input: {threadId: "C(1)", replyId: "C(1)"}) { thread { id isResolved } } }', 'graphql'],
       ['api', `repos/${repo}/pulls/1`],
       ['api', `repos/${repo}`],
-      ['api', 'graphql', '-f', 'query=mutation { resolveConversationFromComment(input: {threadId: "C_1", replyId: "C_1"}) { thread { id isResolved } } }'],
     ]
     for (const argv of allowed) expect(() => validateGhArgv(argv, repo), argv.join(' ')).not.toThrow()
   })
@@ -166,10 +132,6 @@ describe('gh and lark argument validation', () => {
       ['api', `repos/${repo}/%2e%2e/other`],
       ['api', 'users/someone', '--method', 'POST'],
       ['api', 'graphql', '-f', 'query=mutation { deleteIssue(input: {issueId: "x"}) { clientMutationId } }'],
-      // A thread resolve by thread id alone cannot be scoped to a reply the host can read.
-      ['api', 'graphql', '-f', 'query=mutation { resolveReviewThread(input: {threadId: "x"}) { thread { id } } }'],
-      // A variable-bound reply names no reply the host can read either.
-      ['api', 'graphql', '-f', 'query=mutation M($t: ID!) { resolveConversationFromComment(input: {threadId: $t, replyId: $t}) { thread { id } } }'],
       ['api', 'orgs/owner'],
       ['api', 'https://evil.example/x'],
       ['pr', 'view', '1', '--hostname=evil.example'],
@@ -234,103 +196,81 @@ describe('gh and lark argument validation', () => {
   })
 })
 
-describe('review-thread mutations are scoped to the grant repository and heads', () => {
-  /** `gh api graphql` reviewing the reply <replyId> of <repository>. */
-  const graphql = (replyId: string, repository = 'owner/name') => ['api', 'graphql', '--repo', repository, '-f',
-    `query=mutation { resolveConversationFromComment(input: {threadId: "${replyId}", replyId: "${replyId}"}) { thread { id } } }`]
-  const reply = (pr: number, comment: number) => ['api', `repos/owner/name/pulls/${pr}/comments/${comment}/replies`, '--method', 'POST', '-f', 'body=x']
-  /** A host runner answering the two reads the resolver makes: the reply's PR and that PR's head. */
-  const hostReads = (calls: string[][], options: { pr?: number; head?: string; crossRepository?: boolean; apiCode?: number } = {}): HostCommandRunner =>
-    async argv => {
-      calls.push(argv)
-      if (argv.includes('graphql') && argv[1] === 'api') return { code: 0, stdout: 'ok', stderr: '' }
-      if (argv[1] === 'api') return options.apiCode !== undefined && options.apiCode !== 0
-        ? { code: options.apiCode, stdout: '', stderr: 'HTTP 502' }
-        : { code: 0, stdout: JSON.stringify({ pull_request_url: `https://api.github.com/repos/owner/name/pulls/${options.pr ?? 7}` }), stderr: '' }
-      if (argv[1] === 'pr') return { code: 0, stdout: JSON.stringify({ number: options.pr ?? 7, headRefName: options.head ?? 'agent/fix-it', isCrossRepository: options.crossRepository ?? false }), stderr: '' }
-      return { code: 0, stdout: 'ok', stderr: '' }
-    }
-  const clis = (run: HostCommandRunner) => new SandboxClis({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp', run })
-
-  it('always establishes a review-thread resolve with the host before running it', async () => {
-    // With no resolver passed, `SandboxClis` installs the host's own; here the host cannot read the reply,
-    // so the mutation is refused and never reaches the CLI.
+describe('GraphQL mutations are withdrawn, while the REST reply path is kept', () => {
+  const repo = 'owner/name'
+  /** The REST reply a Worker still posts on the root comment of a review thread. */
+  const reply = (pr: number, comment: number, repository = repo) => ['api', `repos/${repository}/pulls/${pr}/comments/${comment}/replies`, '--method', 'POST', '-f', 'body=x']
+  /** `gh api graphql` running <query>, with the repository declared and without it. */
+  const graphql = (query: string, repository = repo) => [['api', 'graphql', '--repo', repository, '-f', `query=${query}`], ['api', 'graphql', '-f', `query=${query}`]]
+  const documents = [
+    // The phantom review-thread admission this slice removes: both ids are the same literal reply id.
+    'mutation { resolveConversationFromComment(input: {threadId: "C_1", replyId: "C_1"}) { thread { id isResolved } } }',
+    // A thread resolve by thread id alone, and a variable-bound reply.
+    'mutation { resolveReviewThread(input: {threadId: "PRRT_x"}) { thread { id } } }',
+    'mutation M($t: ID!) { resolveConversationFromComment(input: {threadId: $t, replyId: $t}) { thread { id } } }',
+    // Documents a comment or a string once smuggled through the tokenizer.
+    'mutation # threadId:"A", replyId:"A"\n{ resolveConversationFromComment(input: {threadId: "B", replyId: "B"}) { thread { id } } }',
+    'mutation """ threadId:"A" """ { resolveConversationFromComment(input: {threadId: "B", replyId: "C"}) { thread { id } } }',
+    // Any other mutation and a plain query are refused as well: the admission is gone, not narrowed.
+    'mutation { deleteIssue(input: {issueId: "x"}) { clientMutationId } }',
+    'mutation { ping }',
+    'query { viewer { login } }',
+  ]
+  /** A host runner that records every command and answers with 'ok'. */
+  const recorded = () => {
     const calls: string[][] = []
-    await expect(clis(hostReads(calls, { apiCode: 502 })).runGh(graphql('42'))).rejects.toMatchObject({ code: 'gh_operation_refused' })
-    expect(calls).toHaveLength(1)
-    expect(calls[0]).toContain('repos/owner/name/pulls/comments/42')
+    const run: HostCommandRunner = async argv => { calls.push(argv); return { code: 0, stdout: 'ok', stderr: '' } }
+    return { calls, run }
+  }
+  const clis = (run: HostCommandRunner) => new SandboxClis({ repository: repo, ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp', run })
+
+  it('refuses the phantom resolveConversationFromComment mutation through the allowlist, however a client spells it', () => {
+    for (const query of documents) {
+      for (const argv of graphql(query)) {
+        try {
+          validateGhArgv(argv, repo)
+          throw new Error(`expected a refusal for ${argv.join(' ')}`)
+        } catch (error) {
+          expect(error, argv.join(' ')).toBeInstanceOf(SandboxCommandError)
+          expect((error as SandboxCommandError).code).toBe('gh_operation_refused')
+          expect((error as SandboxCommandError).message).toMatch(/gh api graphql is not allowed/)
+        }
+      }
+    }
+    // `gh graphql` is the same operation and is refused the same way.
+    expect(() => validateGhArgv(['graphql', '-f', 'query=mutation { ping }'], repo)).toThrow(/gh api graphql is not allowed/)
   })
 
-  it('runs a reply and then the resolve of that reply when both are in the grant repository and head', async () => {
-    const calls: string[][] = []
-    const instance = clis(hostReads(calls))
+  it('never reaches the host CLI with a GraphQL request, mutated or not', async () => {
+    const { calls, run } = recorded()
+    const instance = clis(run)
+    // The exact reply-bound form the withdrawn admission once admitted is refused before dispatch.
+    await expect(instance.runGh(['api', 'graphql', '--repo', repo, '-f',
+      'query=mutation { resolveConversationFromComment(input: {threadId: "C_1", replyId: "C_1"}) { thread { id } } }']))
+      .rejects.toMatchObject({ code: 'gh_operation_refused' })
+    for (const query of documents) {
+      await expect(instance.runGh(['api', 'graphql', '-f', `query=${query}`])).rejects.toMatchObject({ code: 'gh_operation_refused' })
+    }
+    expect(calls).toEqual([])
+  })
+
+  it('keeps the REST reply path and its repository pin unchanged', async () => {
+    const { calls, run } = recorded()
+    const instance = clis(run)
+    // A reply on the grant repository's pull request still runs exactly as the Worker wrote it.
     await expect(instance.runGh(reply(7, 42))).resolves.toMatchObject({ code: 0 })
-    await expect(instance.runGh(graphql('42'), '', { head: 'refs/heads/agent/fix-it' })).resolves.toMatchObject({ code: 0, stdout: 'ok' })
-    // The host read the reply, then its pull request, then the mutation itself ran.
-    expect(calls.map(argv => argv[1])).toEqual(['api', 'api', 'pr', 'api'])
+    // The declared head no longer has a resolve to scope; a reply is not refused by it either.
+    await expect(instance.runGh(reply(7, 43), '', { head: 'refs/heads/agent/fix-it' })).resolves.toMatchObject({ code: 0 })
+    expect(calls.map(argv => argv.slice(1))).toEqual([reply(7, 42), reply(7, 43)])
+    // Another repository's review comment is never answered with this grant's credential.
+    await expect(instance.runGh(reply(7, 42, 'other/repo'))).rejects.toMatchObject({ code: 'gh_operation_refused' })
+    expect(calls).toHaveLength(2)
   })
 
-  it('refuses a reply or a resolve whose target is outside the grant repository or heads', async () => {
-    const calls: string[][] = []
-    const instance = new SandboxClis({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp',
-      run: async argv => { calls.push(argv); return { code: 0, stdout: 'ok', stderr: '' } },
-      // The host check is the thing under test here: it refuses the resolve, never the reply.
-      reviewThread: async () => { throw new SandboxCommandError('grant_scope', 'outside the grant heads') } })
-    // A reply endpoint in another repository never reaches the CLI.
-    await expect(instance.runGh(['api', 'repos/other/repo/pulls/7/comments/42/replies', '--method', 'POST', '-f', 'body=x']))
-      .rejects.toMatchObject({ code: 'gh_operation_refused' })
-    expect(calls).toHaveLength(0)
-    // A GraphQL resolve that declares another repository, and one with no repository at all (the API would
-    // default it to this repository, so it cannot be attributed), is refused before the host check.
-    const declared = graphql('42', 'other/repo')
-    await expect(instance.runGh(declared)).rejects.toMatchObject({ code: 'gh_operation_refused' })
-    // A declared head that is not the pull request's head is out of the grant.
-    await expect(instance.runGh(graphql('42'), '', { head: 'refs/heads/feature' })).rejects.toMatchObject({ code: 'grant_scope' })
-    expect(calls.some(argv => argv.includes('graphql'))).toBe(false)
-  })
-
-  it('accepts only the reply-bound mutation, and only when its two ids are the same', async () => {
-    const calls: string[][] = []
-    const instance = new SandboxClis({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp',
-      run: async argv => { calls.push(argv); return { code: 0, stdout: 'ok', stderr: '' } },
-      reviewThread: async () => ({ ok: true, number: 7, headRefName: 'agent/fix-it' }) })
-    // A thread id that differs from the reply id is not the reply-bound form, so it reaches no resolver and
-    // is refused as an unsupported mutation by the allowlist.
-    await expect(instance.runGh(['api', 'graphql', '--repo', 'owner/name', '-f',
-      'query=mutation { resolveConversationFromComment(input: {threadId: "C_thread_other", replyId: "C_reply_1"}) { thread { id } } }']))
-      .rejects.toMatchObject({ code: 'gh_operation_refused' })
-    expect(calls).toHaveLength(0)
-  })
-
-  it('refuses a review-thread mutation whose target it cannot establish, before the CLI runs', async () => {
-    const calls: string[][] = []
-    const instance = new SandboxClis({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp',
-      run: async argv => { calls.push(argv); return { code: 0, stdout: 'ok', stderr: '' } },
-      reviewThread: async () => ({ ok: true, number: 7, headRefName: 'agent/fix-it' }) })
-    // The forms the allowlist cannot scope: a thread resolved by its own id, a variable-bound reply, and a
-    // query whose comment claims one reply while the mutation names another.
-    for (const query of [
-      'query=mutation { resolveReviewThread(input: {threadId: "PRRT_x"}) { thread { id } } }',
-      'query=mutation M($t: ID!) { resolveConversationFromComment(input: {threadId: $t, replyId: $t}) { thread { id } } }',
-      'query=mutation # threadId:"A", replyId:"A"\n{ resolveConversationFromComment(input: {threadId: "B", replyId: "C"}) { thread { id } } }',
-    ]) {
-      await expect(instance.runGh(['api', 'graphql', '--repo', 'owner/name', '-f', query])).rejects.toMatchObject({ code: 'gh_operation_refused' })
-    }
-    expect(calls).toHaveLength(0)
-  })
-
-  it('reads the reply and pull request from the host and refuses a cross-repository head', async () => {
-    const resolver = hostReviewThreadResolver({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp',
-      run: hostReads([], { crossRepository: true }) })
-    await expect(resolver({ repository: 'owner/name', commentId: '42' })).rejects.toMatchObject({ code: 'gh_operation_refused' })
-    // A reply the API places on another pull request than the reply endpoint names is refused too.
-    const elsewhere = hostReviewThreadResolver({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp',
-      run: hostReads([], { pr: 8 }) })
-    await expect(elsewhere({ repository: 'owner/name', pullNumber: 7, commentId: '42' })).rejects.toMatchObject({ code: 'gh_operation_refused' })
-    // The same reply, resolved from its own pull request, is accepted.
-    await expect(resolver({ repository: 'owner/name', commentId: '42' })).rejects.toMatchObject({ code: 'gh_operation_refused' })
-    await expect(hostReviewThreadResolver({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp', run: hostReads([]) })(
-      { repository: 'owner/name', commentId: '42' })).resolves.toEqual({ ok: true, number: 7, headRefName: 'agent/fix-it' })
+  it('removes the host review-thread resolver together with the mutation it served', async () => {
+    const commands = await import('../src/sandbox/commands.ts') as Record<string, unknown>
+    for (const name of ['hostReviewThreadResolver', 'resolveConversationArguments', 'graphqlReplyOf', 'isReviewThreadMutation',
+      'isResolveReviewThreadMutation', 'readGraphqlDocument', 'graphqlCalledFields']) expect(commands, name).not.toHaveProperty(name)
   })
 
   it('parses gh pr view output and refuses a missing or malformed one', () => {
@@ -696,7 +636,7 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
     try {
       const fetch = await h.request({ op: 'git.fetch', refs: ['refs/heads/main', 'refs/heads/agent/fix-1'], scope: { refs: ['refs/heads/main', 'refs/heads/agent/fix-1'] } })
       expect(fetch).toEqual({ ok: true, exitCode: 0, stdout: 'fetched-ok', stderr: '' })
-      // The declared head reaches the gh mediator, so a review-thread resolve can be scoped by it.
+      // The declared head still reaches the gh mediator with the request.
     const scopes: unknown[] = []
     h.assignment.runGh = async (_argv: readonly string[], _stdin: string, scope?: { head?: string }) => { scopes.push(scope); return { code: 0, stdout: 'gh-ok', stderr: '' } }
     const head = 'refs/heads/agent/fix-1'

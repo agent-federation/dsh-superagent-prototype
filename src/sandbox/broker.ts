@@ -131,7 +131,7 @@ export interface AssignmentServices {
   accountId: string
   expectedHostUid?: number
   git: SandboxGit
-  /** Runs one allowlisted gh command; `scope` carries the head the request declared, for target checks. */
+  /** Runs one allowlisted gh command; `scope` carries the head the request declared. */
   runGh(argv: readonly string[], stdin: string, scope?: { head?: string }): Promise<HostCommandResult>
   runLark(argv: readonly string[], stdin: string): Promise<HostCommandResult>
 }
