@@ -346,10 +346,10 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_review',
-      description: 'Review an agent PR read-only; head_sha reads its stored reviews. A new head yields only the delta. Refuses the author\'s Worker.',
+      description: 'Review an agent pull request read-only, or give head_sha to read its stored reviews: a new head yields only its delta. Refuses the author\'s Worker. Advisory only.',
       schema: z.object({
         pr_number: z.number().int(),
-        head_sha: z.string().optional(),
+        head_sha: z.string().describe('Read this head\'s stored reviews.').optional(),
       }).strict(),
       execute: async args => {
         const repository = host.repository()
