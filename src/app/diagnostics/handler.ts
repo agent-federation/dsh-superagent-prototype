@@ -8,7 +8,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { DiagnosticsParamError, isDiagnosticsQueryId } from './params.ts'
 import { DiagnosticsGate } from './gate.ts'
 import type { DiagnosticsService } from './service.ts'
-import type { DiagnosticsCredentialVerifier } from './verifier.ts'
+import { OPERATOR_PRINCIPAL_CLAIM, OPERATOR_PRINCIPAL_CLAIM_HEADER, type DiagnosticsCredentialVerifier } from './verifier.ts'
 import {
   DIAGNOSTICS_IDENTIFIER_POLICY, DIAGNOSTICS_QUERY_IDS, DIAGNOSTICS_QUERY_PATH, DIAGNOSTICS_READ_SCOPE,
   DIAGNOSTICS_SCHEMA_VERSION, type DiagnosticsCatalogResponse,
@@ -18,6 +18,8 @@ export interface DiagnosticsHandlerOptions {
   readonly gate: DiagnosticsGate
   readonly service: DiagnosticsService
   readonly verifier?: DiagnosticsCredentialVerifier
+  /** Whether the verified credential must also carry #35 M2's operator claim (`docs/010-management-api.md`). */
+  readonly requirePrincipalClaim?: boolean
   readonly sameOrigin: (req: Pick<IncomingMessage, 'headers'>, port: number) => boolean
   readonly port: number
   readonly now?: () => Date
@@ -96,6 +98,10 @@ export class DiagnosticsHandler {
     let available = false
     try { available = verifier.available() === true } catch { available = false }
     if (!available) return [503, 'Diagnostics authentication unavailable']
+    // The #35 M2 operator principal is claim-gated: a credential presented without its claim is not classified at all.
+    if (this.options.requirePrincipalClaim === true && req.headers[OPERATOR_PRINCIPAL_CLAIM_HEADER] !== OPERATOR_PRINCIPAL_CLAIM) {
+      return [401, 'Unauthorized']
+    }
     const credential = bearerCredential(req.headers.authorization)
     if (!credential) return [401, 'Unauthorized']
     let decision
@@ -139,6 +145,7 @@ export interface DiagnosticsBindingOptions {
   readonly gate: DiagnosticsGate
   readonly service: DiagnosticsService
   readonly verifier?: DiagnosticsCredentialVerifier
+  readonly requirePrincipalClaim?: boolean
   readonly sameOrigin: (req: Pick<IncomingMessage, 'headers'>, port: number) => boolean
   readonly now?: () => Date
 }
@@ -152,6 +159,7 @@ export function createDiagnosticsBinding(options: DiagnosticsBindingOptions): Di
       const verifier = options.verifier ?? options.gate.credentialVerifier()
       if (!verifier) return []
       const handler = new DiagnosticsHandler({ gate: options.gate, service: options.service, ...(verifier ? { verifier } : {}),
+        ...(options.requirePrincipalClaim === true ? { requirePrincipalClaim: true } : {}),
         sameOrigin: options.sameOrigin, port, ...(options.now ? { now: options.now } : {}) })
       return [webServer.register({
         kind: 'prefix', path: DIAGNOSTICS_QUERY_PATH, auth: 'anonymous',
