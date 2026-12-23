@@ -52,7 +52,7 @@ export interface HttpHost {
   readonly sources: SourceRegistry
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'preview' | 'save' | 'defaultChanged'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'>
-  readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
+  readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels' | 'recordsItself' | 'handRecordsTo'>
   readonly engine: EngineForPeople
   readonly executor: Pick<DshExecutor, 'activeCount'>
   readonly health: Record<string, Health>
@@ -95,6 +95,13 @@ function hasApprovalField(value: unknown): boolean {
 }
 /** A capability-expanding or security-weakening settings save that cited no approval reason; answered `400 approvalRequired`. */
 class ApprovalRequiredError extends Error { constructor(readonly block: string) { super(`${block} is a widening change that needs an approval reason`) } }
+/**
+ * Where the settings route leaves the record it took over from the settings service, so the request guard that admitted the
+ * save writes it with the principal, scope and approval it admitted. One change, one record: the settings service records
+ * nothing for a save whose record the guard owns.
+ */
+interface SaveRecordHandoff { block: string; origin: SettingsOrigin; digests: { previousDigest: string; newDigest: string } }
+const held: { handoff: SaveRecordHandoff | undefined } = { handoff: undefined }
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
@@ -252,8 +259,11 @@ const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), Sou
  * change, `approval` — the reason the operator records, which the audit keeps as a digest and the stored save keeps in its
  * origin so the panel can show what was approved without the trail carrying free text.
  */
-const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative(), approval: z.string().trim().max(500).optional() })
-const PromptsRequest = z.object({ config: z.unknown(), baseRevision: z.number().int().nonnegative(), approval: z.string().trim().max(500).optional() })
+// A reason is the reason it names: an empty or whitespace-only field is no approval at all, so a widening save that sends one
+// is refused exactly as a save that omits the field is, and never recorded as approved with nothing behind it.
+const Approval = z.string().trim().min(1).max(500).optional().catch(undefined)
+const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative(), approval: Approval })
+const PromptsRequest = z.object({ config: z.unknown(), baseRevision: z.number().int().nonnegative(), approval: Approval })
 
 /**
  * What a route requires beyond an admitted principal: the scopes it needs, and for a mutation an operator rather than the
@@ -517,11 +527,14 @@ function routes(runtime: HttpHost, panelOrigin: () => string): Routes {
       // schema rejects, or a value the panel would show as approved when nothing approved it. Only the request's own field
       // (the body's `approval`, or the one the request guard read before the route ran) counts.
       if (hasApprovalField(request.value)) throw new RouteError(400, 'Cite the approval reason in the request\'s approval field, not in the block value')
-      const approved = request.approval ?? approval
+      const approved = request.approval ?? (approval === undefined || approval === '' ? undefined : approval)
       // A capability-expanding or security-weakening change is admitted only with the reason the operator records, and the
       // save stores that reason in its origin so the panel shows what was approved without the audit trail holding free text.
       if (needsApproval(block, request.value) && approved === undefined) throw new ApprovalRequiredError(block)
-      return runtime.settings.save(block, request.value, request.revision, approved === undefined ? 'panel' : approvalOrigin(approved) as SettingsOrigin)
+      const origin = approved === undefined ? 'panel' : approvalOrigin(approved) as SettingsOrigin
+      // One change, one record: the request guard below records this save with the principal, scope and approval it admitted, so
+      // the settings service hands that record over rather than writing a second one under the route's default origin.
+      return runtime.settings.save(block, request.value, request.revision, origin)
     },
     'GET policy/history': () => policyHistory(store, runtime.sources, policyVersion(store.settings())),
     'POST policy-sync/:id': async ({ params }) => ({ policy: await runtime.settings.sync(params.id) }),
@@ -643,7 +656,16 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         if (!declared) { json(res, 401, UNAUTHORIZED); return }
         const mutation = declared.operator === true
         const scopes = routeScopes(route, declared)
-        if (!admits(principal, scopes, declared)) {
+        held.handoff = undefined
+        const admittedRoute = admits(principal, scopes, declared)
+        // A save route's record belongs to this guard, which admitted the principal, the scope and the approval; the settings
+        // service hands it over instead of recording under the route's default origin.
+        // Only a settings route has records to hand over; every other mutation's record is the route's own projection.
+        if (mutation && admittedRoute && (route.key === 'PUT settings/:block' || route.key === 'POST executor/pause')
+          && typeof runtime.settings?.handRecordsTo === 'function') {
+          runtime.settings.handRecordsTo((block, origin, digests) => { held.handoff = { block, origin, digests } })
+        }
+        if (!admittedRoute) {
           // The credential is admitted; only the authority for this mutation is missing, which the panel tells apart. It is
           // recorded, so a valid credential attempting a mutation beyond its scopes is attributable.
           const refused = operatorRequired(route, access)
@@ -694,7 +716,15 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         const result = await route.run({ params: route.params as never, query, body, principal, actor, approval })
         // A mutation that changed state is recorded durably before the answer: the caller learns it succeeded only when the
         // trail holds it, or with an explicit `audit: "degraded"` saying the state changed and the record could not be stored.
-        if (mutation && !LIFE_CYCLED.has(route.key)) {
+        // A settings save handed its record over: it is written once, here, under the principal, scope and approval admitted.
+        if (held.handoff) {
+          const { block, digests } = held.handoff as SaveRecordHandoff
+          if (!durableMutation(runtime, actor, recordedScope, { kind: block.startsWith('source:') ? 'source' : 'settings', id: block },
+            digests, 'applied', undefined, authorization)) {
+            json(res, 200, { ...result as Record<string, unknown>, audit: 'degraded' })
+            return
+          }
+        } else if (mutation && !LIFE_CYCLED.has(route.key)) {
           const after = snapshot(runtime, route.key, route.params)
           const digests = attributable(before, after)
           if (!durableMutation(runtime, actor, recordedScope, after.target, digests, 'applied', undefined, authorization)) {
@@ -724,7 +754,12 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         // route refuses through its own records, and one whose state changed but whose follow-up delivery failed is applied.
         // A lifecycle route's request the lifecycle never saw left no lifecycle record, so its refusal is recorded here.
         const beforeLifecycle = LIFE_CYCLED.has(route.key) && error instanceof RouteError
-        if (mutation && (!LIFE_CYCLED.has(route.key) || beforeLifecycle)) {
+        if (held.handoff) {
+          // The save ran and its record is this guard's to write: a route that then failed is still a change to answer for.
+          const { block, digests } = held.handoff as SaveRecordHandoff
+          mutationRecord(runtime, actor, recordedScope, { kind: block.startsWith('source:') ? 'source' : 'settings', id: block }, digests,
+            'appliedWithErrors', errorMessage(error), authorization)
+        } else if (mutation && (!LIFE_CYCLED.has(route.key) || beforeLifecycle)) {
           const after = snapshot(runtime, route.key, route.params)
           const digests = attributable(before, after)
           if (error instanceof PartialEffect) {
@@ -738,6 +773,10 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
           mutationRecord(runtime, actor, recordedScope, after.target, digests, 'refused', errorMessage(error), authorization)
         }
         json(res, ...failure(error))
+      } finally {
+        // No request outlives its own handoff, and the next request decides its own record ownership again.
+        held.handoff = undefined
+        runtime.settings?.handRecordsTo?.(undefined)
       }
     } })]
   const allDisposers = [...diagnosticsDisposers, ...disposers]

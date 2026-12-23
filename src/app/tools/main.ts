@@ -307,10 +307,14 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     tool({
       name: 'orchestrator_policy_sync',
       description: 'Refresh one Source\'s part of the Policy from where that Source keeps it, such as the Feishu users of its sync chat. Same operation as the Web button.',
-      schema: z.object({ source: z.string() }).strict(),
+      schema: z.object({ source: z.string(), trigger_id: RequestTrigger, approval: ApprovalSchema.optional() }).strict(),
       execute: async args => {
+        // A sync rewrites the sender list the Policy admits, so it is a widening change like any other Policy save: it runs only
+        // for a person's explicit request, and its reason is what the record keeps.
         const before = host.store.settings().policy.sources[args.source]?.allowed ?? []
-        const after = (await host.settings.sync(args.source)).allowed
+        const after = await guardedSave(host, agent, 'orchestrator_policy_sync', `source:${args.source}`,
+          { triggerId: args.trigger_id, approval: args.approval, block: 'policy', value: { source: args.source } },
+          async () => (await host.settings.sync(args.source)).allowed)
         const names = (from: typeof after, without: typeof after) => from.filter(item => !without.some(other => other.id === item.id))
           .map(item => item.name ?? item.id)
         return { source: args.source, allowed: after.length, added: names(after, before), removed: names(before, after) }

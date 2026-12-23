@@ -57,6 +57,9 @@ function defaults(): Partial<Record<keyof HttpHost, unknown>> {
       tickets: { get: () => undefined, open: () => [], list: () => [], count: () => 0 },
       threads: { list: () => [], get: () => undefined }, triggers: { get: () => undefined } }),
     sources: { instances: () => [], environments: () => [], declarations: () => [] },
+    // A save route's record belongs to the request guard, which asks the settings service who owns it and hands it the sink.
+    settings: { save: async () => ({ saved: true, revision: 1, restarting: false }), pause: async (paused: boolean) => ({ paused }),
+      sync: async () => ({ allowed: [] }), refreshLabels: async () => ({}), view: () => ({}), recordsItself: () => false, handRecordsTo: () => {} },
     links: () => () => ({ url: '', label: { zh: '', en: '' } }),
     // Session notice delivery is awaited by the unsubscribe route; a resolved delivery keeps it dispatchable.
     sessions: { delivery: () => Promise.resolve('injected'), status: () => ({}), notify: () => {} },
@@ -589,7 +592,7 @@ it('refuses alternate methods and unknown routes with the authentication answer,
 it('reads with a service credential but refuses every service mutation, whatever the request claims', async () => {
   const pause = vi.fn(async (paused: boolean) => ({ paused }))
   const retry = vi.fn()
-  const { runtime } = host({ settings: { pause }, engine: { retryTicket: retry } })
+  const { runtime } = host({ settings: { ...((host().runtime as { settings?: object }).settings ?? {}), pause }, engine: { retryTicket: retry } })
   const send = mount(runtime)
   expect((await send('GET', 'state')).status).toBe(200)
   // The service principal is refused every mutation, unclaimed or claimed: it can read, never write.

@@ -115,12 +115,30 @@ export class Settings {
   /** Returns the current validated settings from `Store`. */
   current(): SettingsValue { return this.host.store.settings() }
   /**
+   * Hands a save's record to the caller that owns it, when that caller records it itself: the request guard of a management
+   * route stamps the authority it admitted, and the tool guard records its own call, so each of them owns its one record.
+   * A save made anywhere else — a sync, a setup step, code — is recorded here, under the origin it was made for.
+   */
+  private recorder: ((block: SettingsBlock | 'pause', origin: SettingsOrigin, digests: { previousDigest: string; newDigest: string }) => void) | undefined
+  /**
+   * Hand every save's record to `recorder`, which owns it from then on; a route's request guard sets this for its own request so
+   * a save it makes is recorded once, with the authority it admitted rather than the route's default origin.
+   */
+  handRecordsTo(recorder: ((block: SettingsBlock | 'pause', origin: SettingsOrigin, digests: { previousDigest: string; newDigest: string }) => void) | undefined): void {
+    this.recorder = recorder
+  }
+  /** Whether this class records the save, which the request guard of a management route settles before it runs the route. */
+  recordsItself(): boolean { return !this.host.audit || this.recorder !== undefined }
+  /**
    * Record one applied block save with the digests of the whole settings around it, its origin and the approval it recorded.
    * A save a guard already recorded (`origin` is the guard's own tool call) records nothing here: one change, one record.
    */
   private record(block: SettingsBlock | 'pause', origin: SettingsOrigin, digests: { previousDigest: string; newDigest: string }): void {
     const audit = this.host.audit
-    if (!audit || origin === 'tool') return
+    if (!audit) return
+    if (this.recorder) return this.recorder(block, origin, digests)
+    // A tool save is recorded by the tool guard that admitted it, with the Trigger it cited; nothing is recorded here.
+    if (origin === 'tool') return
     const approval = recordedApproval(origin)
     const authorization: GuardEntry['authorization'] = { principal: 'operator', scope: settingsScopes(block).join(' '),
       ...approval === undefined ? {} : { approval: approvalDigest(approval) } }

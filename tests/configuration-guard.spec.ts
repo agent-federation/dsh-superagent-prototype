@@ -354,11 +354,10 @@ it('refuses a widening save without its approval reason, and admits a narrowing 
   } catch (error) { return error instanceof ConfigurationRefusal ? error.code : String(error) } }
   // Each block's own widening values: Policy, the accept mode, an enabled Source and a resumed executor need a reason, and a
   // call that gives one is admitted, so the refusal came from the missing reason alone.
-  for (const block of ['policy', 'eval', 'source', 'pause']) {
-    expect(call(block, block === 'pause' ? { paused: false } : { enabled: true }), block).toBe('admitted')
-  }
+  const widening = [['policy', {}], ['eval', { mode: 'observe' }], ['source', { enabled: true }], ['pause', { paused: false }]] as const
+  for (const [block, value] of widening) expect(call(block, value), block).toBe('admitted')
   // Refusals for the same blocks without the approval.
-  for (const [block, value] of [['policy', {}], ['eval', { mode: 'observe' }], ['source', { enabled: true }], ['pause', { paused: true }]] as const) {
+  for (const [block, value] of widening) {
     expect(refused(() => guard.admit({ agent: master, tool: 'orchestrator_settings_save' }, { block, value, triggerId: 't1' }))?.code, block)
       .toBe('approval-required')
   }
