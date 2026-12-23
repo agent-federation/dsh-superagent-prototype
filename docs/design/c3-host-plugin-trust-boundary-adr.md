@@ -160,8 +160,8 @@ findings. Its enforcement surface is a **host-side tool guard**, not an OS bound
 | Tool surface | The preset mounts read/read_image/glob/grep/skill/todo only; `Sessions.reviewerOnly` additionally installs `tools.restrict({allow: REVIEWER_TOOLS})` and a per-call `tools.guard` running `reviewerCapabilityDenial()` | **Implemented** (tool-surface confinement) |
 | Path scope | The guard refuses reads outside the reviewer workspace root (its Session cwd); a missing root refuses every read | **Implemented** (in-process path check) |
 | Mutation, shell, jobs, web, subagents, application tools | Refused by the guard | **Implemented** (in-process guard) |
-| Read host state, credentials, token or the Docker socket **through a tool** | Not reachable through the surface it exposes; the guard is still a policy check inside the same process | **Absent** as an OS boundary |
-| Read them through the **process**, or bypass the guard by running code as the service UID | Yes: the reviewer runs in the host plane with the same UID (§7.2) | **Absent** (host-plane residual) |
+| Reach host state, credentials, the token or the Docker socket **through its guarded tool surface** | Nothing to exploit: the surface exposes only read/read_image/glob/grep/skill/todo, and its path check confines them to the workspace root | **Implemented** (no such read is exposed) |
+| Reach them as **code in the same-UID host process** (any in-process bug or capability it runs, independent of the tool guard) | Yes: the process can access state, credentials and the Docker socket; the reviewer tool guard provides no process-level isolation (§7.2) | **Absent** (host-plane residual) |
 | Prompt-injected PR text or comments | The reviewer persona says to treat PR text and comments as untrusted data, which is guidance only; the content is **externally sourced** and tainted under §7.1.1 | **Absent** (no taint or confidentiality control inside the reviewer Session) |
 
 The reviewer Session is **T-1r in the actor inventory**: a tool-surface-confined reader whose only
@@ -899,6 +899,12 @@ The single question "do Workers share the host UID?" has one answer for the host
 different answer per Worker mode. This matrix is the qualified form of every same-UID claim in this
 document.
 
+**Two questions per row, kept apart.** For every actor the matrix separates (1) what that actor can
+reach **through its own enforced surface** — its tools, mounts, sockets and env — from (2) what
+**arbitrary code running under the service UID in the same host process** could reach regardless of
+that surface. A tool-surface guard such as the reviewer guard (B-4a) or the Main Session router
+preset answers only (1); it never answers (2).
+
 | Asset | Host plane (always, in every mode) | M-sandboxed Worker (D1/D2) | M-same-uid Worker (D0) |
 | --- | --- | --- | --- |
 | **A1** state directory | Direct read/write | Not mounted; Assignment directory only | Direct read/write |
@@ -910,7 +916,7 @@ document.
 | **A7** connector credentials | Same-UID files; Telegram resolved host-side | No token in container; Feishu/GitHub through broker | Same-UID files and shims |
 | **A8** deployment GitHub authority | In-process `Commands` | Through broker (allowlisted operations, not a grant) | Through shims and broker, unbounded by Ticket |
 | **A9** host env, fds, loopback | Shared | Own namespace; broker request surface | Shared |
-| **Reviewer Session** (T-1r) | Same host plane: reads state, credentials and the socket by construction, and the guard is in-process | n/a (not a Worker) | n/a (not a Worker) |
+| **Reviewer Session** (T-1r) | **Through its guarded tool surface:** nothing on this list — it exposes only read/read_image/glob/grep/skill/todo inside its workspace root. **Through the same-UID host process that hosts it:** state, credentials and the Docker socket are reachable, and the reviewer tool guard provides no process-level isolation | n/a (not a Worker) | n/a (not a Worker) |
 
 Two consequences follow, and both are load-bearing for K-3:
 
@@ -1208,7 +1214,7 @@ review, and K-1, K-2, K-6, K-7.a and K-9 are targets rather than commitments (§
 ## 14. Review notes
 
 This document was prepared as a design draft and is maintained against `main` at `05b6b63`; the
-baseline is restated in the header and advanced with each revision (see §14.5). It changes
+baseline is restated in the header and advanced with each revision (see §14.6). It changes
 documentation only. It does not modify host code, fleet configuration, `BROKER_FS`, credentials
 or the management token. It has not been merged and must not be merged without the owner's decision
 on the open questions in section 11.
@@ -1288,6 +1294,18 @@ which this round accepted.
 
 What revision 6 deliberately did **not** change: the taint model, the D1/D2 profile rule, the
 dispatch ticket and the credential-custody rules, which this round accepted.
+
+### 14.6 Revision 7 — sixth review round
+
+**Revision 7** addresses the P2 item in the follow-up review of Revision 6
+([6472399162](https://github.com/agent-federation/dsh-superagent-prototype/pull/108#pullrequestreview-6472399162)).
+
+| # | Reviewer finding | Where it is resolved |
+| --- | --- | --- |
+| 1 | P2 — the §7.2 reviewer row can be read as claiming the Session itself reads the assets | The row now states both layers explicitly: **through its guarded tool surface** the reviewer reaches nothing on the asset list, and **through the same-UID host process that hosts it** state, credentials and the Docker socket are reachable, with the guard providing **no process-level isolation**. §7.2 gained a preamble that separates those two questions for every actor, and the §3.1a rows were reworded to match (one row for the guarded surface, one for same-UID code) |
+
+This round is wording precision only; it changes no control, status or guarantee, and it keeps
+ratification of the threat model distinct from implementation authorization for #97–#101.
 
 What the revisions together deliberately did **not** change: the architectural direction (K-1, K-2, K-6, K-9 and
 the four roles), the C-2 acceptance evidence itself, and the authority boundary — accepting this ADR
