@@ -291,7 +291,8 @@ const byKey = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
 const sorted = (values: Iterable<string> | undefined): string[] => [...new Set(values ?? [])].sort(byKey)
 
 function issuesOf(error: z.ZodError): ReviewFieldError[] {
-  return error.issues.map(issue => ({ path: issue.path.map(String).join('.') || '(root)', message: issue.message }))
+  // An unrecognized key is reported where it appears, in its container, rather than at the container.
+  return error.issues.map(issue => ({ path: issue.path.map(String).join('.') || (issue.keys ?? []).map(String).join('.'), message: issue.message }))
 }
 
 /** Turns a schema into the validator and canonical serializer of one contract value. */
@@ -372,8 +373,15 @@ export const ReviewJobContract: ReviewContract<z.infer<typeof ReviewJobInputSche
   },
   serialize: reviewJobText,
 }
-/** Review result contract. */
-export const ReviewResultContract = contract(ReviewResultSchema, reviewResultText)
+/** Review result contract; `validate` accepts the engine's report shape and returns the normalized result. */
+export const ReviewResultContract: ReviewContract<z.infer<typeof ReviewResultInputSchema>, ReviewResult> = {
+  schema: ReviewResultInputSchema,
+  validate(value) {
+    const parsed = ReviewResultInputSchema.safeParse(value)
+    return parsed.success ? { ok: true, value: normalizeReviewResult(parsed.data) } : { ok: false, errors: issuesOf(parsed.error) }
+  },
+  serialize: reviewResultText,
+}
 
 const optional = <T>(value: T | null | undefined): T | null => value ?? null
 const normalizedFinding = (finding: z.infer<typeof FindingInputSchema>): ReviewFinding => ({
@@ -388,15 +396,19 @@ const normalizedFinding = (finding: z.infer<typeof FindingInputSchema>): ReviewF
 export function parseReviewResult(value: unknown): ReviewResult {
   const parsed = ReviewResultInputSchema.safeParse(value)
   if (!parsed.success) throw new ReviewContractError('Invalid ReviewResult', issuesOf(parsed.error))
-  const input = parsed.data
+  return normalizeReviewResult(parsed.data)
+}
+
+/** The normalized result of a parsed engine report: one shape whichever spelling the engine used. */
+function normalizeReviewResult(input: z.infer<typeof ReviewResultInputSchema>): ReviewResult {
   const usage = input.usage
   const prompt = usage ? (usage.promptTokens ?? usage.prompt_tokens)! : undefined
   const completion = usage ? (usage.completionTokens ?? usage.completion_tokens)! : undefined
   const result: ReviewResult = {
     findings: input.findings.map(normalizedFinding),
     parseFailed: input.parseFailed ?? input.parse_failed ?? input.status === 'parse_failed',
-    status: oneOf(REVIEW_OUTCOMES, input.status) as ReviewResult['status'],
-    skepticStatus: oneOf(SKEPTIC_STATUSES, input.skepticStatus ?? input.skeptic_status ?? 'off') as ReviewResult['skepticStatus'],
+    status: oneOf(REVIEW_OUTCOMES, input.status) as ReviewStatus,
+    skepticStatus: oneOf(SKEPTIC_STATUSES, input.skepticStatus ?? input.skeptic_status ?? 'off') as SkepticStatus,
     checkedAspects: sorted(input.checkedAspects ?? input.checked_aspects),
     notChecked: sorted(input.notChecked ?? input.not_checked),
     model: { finder: optional(input.model.finder), skeptic: optional(input.model.skeptic) },
