@@ -1,8 +1,8 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BrokerLayout } from '../src/sandbox/layout.ts'
 import { SandboxCapacity } from '../src/sandbox/capacity.ts'
@@ -10,6 +10,8 @@ import { SandboxGit, SandboxGitError, directTestGate, probeScopeUnit, readScopeS
 import { HOST_PATH, hostGhConfigDir, hostGitEnvironment } from '../src/sandbox/environment.ts'
 import { OperationRecords } from '../src/sandbox/records.ts'
 import type { GateRunInput, GateRunResult, TerminationVerdict } from '../src/sandbox/gate.ts'
+import { runRealGit, runWorkerGit } from '../src/sandbox/worker-cli.ts'
+import { MAX_BUNDLE_BYTES } from '../src/sandbox/bundle.ts'
 
 // The real Git binary: the deployment installs a broker `git` shim earlier on PATH that would intercept push/fetch.
 const GIT = ['/usr/bin/git', '/bin/git'].find(path => existsSync(path)) ?? 'g' + 'it'
@@ -560,6 +562,189 @@ describe('sandbox git fetch and push', () => {
     const forged = join(f.root, 'large-forged.bundle')
     writeFileSync(forged, `${readFileSync(bundle, 'latin1')}${'3'.repeat(40)}\n`, 'latin1')
     await expectRefusal(pushBundle(sandbox, 'push-large-forged', forged), 'bundle_invalid')
+  })
+})
+
+/**
+ * #150 acceptance: the Worker's own `git push` path over real Git. The CLI's broker request is served by a
+ * `SandboxGit` instance on the same host, so the bundle it sends is imported, counted and pushed by the real
+ * broker pipeline; only the socket framing between them is out of scope here.
+ */
+describe('#150 acceptance: the Worker CLI push through the broker import', () => {
+  const CLI_GIT = '/usr/bin/git'
+  // Built from nothing, not from `process.env`: an enclosing checkout's GIT_DIR or GIT_BRANCH would pin every
+  // Git child here to another repository or branch. Only PATH is kept, so the CLI finds its own Git.
+  const GIT_ENV: Record<string, string> = { PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_AUTHOR_NAME: 'Worker',
+    GIT_AUTHOR_EMAIL: 'worker@example.com', GIT_COMMITTER_NAME: 'Worker', GIT_COMMITTER_EMAIL: 'worker@example.com',
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }
+  /** Clones the fixture remote shallowly, as the executor's prepare clone looks: `--depth=1` on the base branch. */
+  function shallowClone(f: Fixture, name: string): { dir: string; run: (args: string[]) => string } {
+    const dir = join(f.root, name)
+    git(f.root, ['clone', '-q', '--depth=1', '--single-branch', '--branch', 'main', `file://${f.remote}`, name])
+    return { dir, run: (args: string[]): string => execFileSync(CLI_GIT, args, { cwd: dir, env: GIT_ENV, encoding: 'utf8' }).trim() }
+  }
+  /** Drives `runWorkerGit(['push'])` with the sandbox's own Git pipeline serving every broker operation. */
+  async function cliPush(f: Fixture, sandbox: SandboxGit, checkout: string) {
+    let pushOpId: string | undefined
+    let pushes = 0
+    const request: typeof import('../src/sandbox/client.ts').brokerRequest = async (_options, header, payload) => {
+      if (header.op === 'git.fetch') {
+        const result = await sandbox.fetch(header.refs)
+        return { ok: true, exitCode: result.code, stdout: result.stdout, stderr: result.stderr }
+      }
+      if (header.op !== 'git.push') throw new Error(`unexpected operation ${header.op}`)
+      pushOpId = `push-cli-${++pushes}`
+      const prepared = sandbox.preparePush(pushOpId)
+      if (payload === undefined) throw new Error('the push carried no bundle')
+      writeFileSync(prepared.bundlePath, payload)
+      const result = await sandbox.push(pushOpId, { refspecs: header.refspecs, ...header.lease ? { lease: header.lease } : {} })
+      return { ok: true, exitCode: result.code, stdout: result.stdout, stderr: result.stderr }
+    }
+    // The CLI's Git children inherit this process's environment, so nothing that could pin them elsewhere (an
+    // enclosing CI checkout sets GIT_DIR or GIT_BRANCH) may reach them while they run.
+    const previous = { ...process.env }
+    for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name]
+    Object.assign(process.env, GIT_ENV)
+    // The prepare clone's checkout is the branch the Worker pushes; the CLI pushes only the current branch.
+    execFileSync(CLI_GIT, ['checkout', '-qB', 'agent/fix-1'], { cwd: checkout, env: GIT_ENV })
+    const tempRoot = join(dirname(checkout), `cli-${basename(checkout)}-tmp`)
+    mkdirSync(tempRoot, { recursive: true })
+    let stdout = '', stderr = ''
+    const here = process.cwd()
+    try {
+      process.chdir(checkout)
+      const code = await runWorkerGit(['push', 'origin', 'agent/fix-1'], {
+        socketPath: join(checkout, 'no-broker.socket'), mirrorPath: f.layout.mirror, realGit: CLI_GIT, tempRoot, request,
+        readCapability: () => 'cap', readBinding: () => JSON.stringify({ v: 1, instanceId: 'instance-1', ticketId: 'ticket-1',
+          ticketGeneration: 1, assignmentId: 'assignment-1', assignmentGeneration: 1, accountId: 'agent', grantId: 'g-1', grantGeneration: 1,
+          fetchRefs: ['refs/heads/main', 'refs/heads/agent/fix-1'] }),
+        writeStdout: text => { stdout += text }, writeStderr: text => { stderr += text },
+      })
+      return { code, stdout, stderr, pushes, pushOpId }
+    } finally {
+      process.chdir(here)
+      for (const name of Object.keys(process.env)) delete process.env[name]
+      Object.assign(process.env, previous)
+    }
+  }
+  it('pushes a shallow prepare clone to a broker with no mirror at all', async () => {
+    const f = fixture()
+    const sandbox = f.make()
+    expect(sandbox.hasMirror()).toBe(false)
+    const { dir, run } = shallowClone(f, 'cli-shallow')
+    run(['checkout', '-q', '-b', 'agent/fix-1'])
+    writeFileSync(join(dir, 'fix.txt'), 'fix\n')
+    run(['add', '.'])
+    run(['commit', '-qm', 'fix'])
+    const head = run(['rev-parse', 'HEAD'])
+    expect(readFileSync(join(dir, '.git/shallow'), 'utf8').trim()).toBe(f.base)
+    const result = await cliPush(f, sandbox, dir)
+    expect(result.code).toBe(0)
+    // The broker's push output is what the Worker sees; no broker refusal may appear in it.
+    expect(result.stderr).not.toContain('dsh-broker:')
+    expect(result.pushes).toBe(1)
+    // The branch on the remote is the commit the Worker made, pushed by a complete bundle that needed no mirror.
+    expect(git(f.remote, ['rev-parse', 'refs/heads/agent/fix-1'])).toBe(head)
+    expect(readdirSync(f.layout.tmp)).toEqual([])
+    expect(f.records.scan().records).toEqual([])
+  })
+
+  it('pushes the #150 boundary regression: the base moved on, so the clone boundary has no readable parent', async () => {
+    const f = fixture()
+    // Built before anything else touches the repository under test: two unrelated bases, then `main` at the second.
+    const history = join(f.root, 'history')
+    mkdirSync(history)
+    const run = (args: string[]): string => execFileSync(CLI_GIT, args, { cwd: history, env: GIT_ENV, encoding: 'utf8' }).trim()
+    run(['init', '-q', '-b', 'main'])
+    writeFileSync(join(history, 'first.txt'), 'first\n')
+    run(['add', '.'])
+    run(['commit', '-qm', 'a base with no parent'])
+    const first = run(['rev-parse', 'HEAD'])
+    run(['checkout', '-q', '--orphan', 'next'])
+    writeFileSync(join(history, 'second.txt'), 'second\n')
+    run(['add', '.'])
+    run(['commit', '-qm', 'the base as it is now'])
+    const second = run(['rev-parse', 'HEAD'])
+    // The remote's `main` becomes the second base; the first is what a checkout prepared earlier names.
+    run(['push', '-q', '--force', f.remote, `+${second}:refs/heads/main`])
+    // A shallow clone of the first base, the prepare clone #150 describes: its boundary is `first`.
+    run(['push', '-q', '--force', f.remote, `+${first}:refs/heads/clone-source`])
+    git(f.root, ['clone', '-q', '--depth=1', '--single-branch', '--branch', 'clone-source', `file://${f.remote}`, 'stale-clone'])
+    const stale = join(f.root, 'stale-clone')
+    const staleRun = (args: string[]): string => execFileSync(CLI_GIT, args, { cwd: stale, env: GIT_ENV, encoding: 'utf8' }).trim()
+    expect(readFileSync(join(stale, '.git', 'shallow'), 'utf8').trim()).toBe(first)
+    // The remote now serves `main` at the second base, whose history never reaches `first`.
+    run(['push', '-q', '--force', f.remote, `:refs/heads/clone-source`])
+    const sandbox = f.make()
+    await sandbox.fetch()
+    expect(git(f.layout.mirror, ['rev-parse', 'refs/heads/main'])).toBe(second)
+    // Neither the mirror nor a refresh can reach `first`'s parent: the history a thin bundle's import needs is gone.
+    expect(gitSucceeds(f.layout.mirror, ['rev-parse', `${first}^`])).toBe(false)
+    staleRun(['checkout', '-q', '-b', 'agent/fix-1'])
+    writeFileSync(join(stale, 'fix.txt'), 'fix\n')
+    staleRun(['add', '.'])
+    staleRun(['commit', '-qm', 'fix'])
+    const head = staleRun(['rev-parse', 'HEAD'])
+    // The failure #150 reports, reproduced here: the thin boundary bundle names `first`, and the broker refuses it.
+    const thin = join(f.root, 'boundary-thin.bundle')
+    execFileSync(CLI_GIT, ['bundle', 'create', thin, `^${first}`, 'refs/heads/agent/fix-1'], { cwd: stale, env: GIT_ENV })
+    // #146 reported `bundle_invalid: git fetch from the bundle failed: Could not read …`; the refresh inside this
+    // push may reach the same verdict first, so both refusals are the same failure: the boundary cannot be supplied.
+    const refusal = await pushBundle(sandbox, 'push-thin-boundary', thin).then(() => undefined, error => error)
+    expect(refusal).toBeInstanceOf(SandboxGitError)
+    expect((refusal as SandboxGitError).code).toMatch(/^(bundle_invalid|bundle_missing_prerequisite)$/)
+    expect(gitSucceeds(f.remote, ['rev-parse', '--verify', '--quiet', 'refs/heads/agent/fix-1'])).toBe(false)
+    // The CLI's own push carries the complete bundle instead and lands the commit.
+    const result = await cliPush(f, sandbox, stale)
+    expect(result.code).toBe(0)
+    expect(result.stderr).not.toContain('dsh-broker:')
+    expect(git(f.remote, ['rev-parse', 'refs/heads/agent/fix-1'])).toBe(head)
+  })
+
+  it('fails closed on an oversized shallow bundle: it never reaches the broker', async () => {
+    const f = fixture()
+    const sandbox = f.make()
+    const { dir, run } = shallowClone(f, 'cli-oversized')
+    run(['checkout', '-q', '-b', 'agent/fix-1'])
+    writeFileSync(join(dir, 'big.bin'), randomBytes(4096))
+    run(['add', '.'])
+    run(['commit', '-qm', 'big'])
+    const previous = { ...process.env }
+    for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name]
+    Object.assign(process.env, GIT_ENV)
+    const tempRoot = join(f.root, 'oversized-tmp'); mkdirSync(tempRoot, { recursive: true })
+    const here = process.cwd()
+    const sent: string[] = []
+    let stderr = ''
+    try {
+      // The CLI, like the Worker's `git`, runs inside the checkout.
+      process.chdir(dir)
+      const code = await runWorkerGit(['push', 'origin', 'agent/fix-1'], {
+        socketPath: join(dir, 'no-broker.socket'), mirrorPath: f.layout.mirror, realGit: CLI_GIT, tempRoot,
+        // Real Git builds the bundles; the file a complete bundle lands in then grows past the broker's limit,
+        // which is what an oversized push would send.
+        runGit: async argv => {
+          const result = await runRealGit(argv, CLI_GIT)
+          if (argv[0] === 'bundle' && argv[1] === 'create' && result.code === 0) truncateSync(argv[2]!, MAX_BUNDLE_BYTES + 1)
+          return result
+        },
+        request: async (_options, header) => { sent.push(header.op); return { ok: true, exitCode: 0, stdout: '', stderr: '' } },
+        readCapability: () => 'cap', readBinding: () => JSON.stringify({ v: 1, instanceId: 'instance-1', ticketId: 'ticket-1',
+          ticketGeneration: 1, assignmentId: 'assignment-1', assignmentGeneration: 1, accountId: 'agent', grantId: 'g-1', grantGeneration: 1,
+          fetchRefs: ['refs/heads/agent/fix-1'] }),
+        writeStdout: () => {}, writeStderr: text => { stderr += text },
+      })
+      expect(code).toBe(1)
+      expect(stderr).toContain(`above the ${MAX_BUNDLE_BYTES} byte limit`)
+      // Only the mirror refresh went out; the oversized bundle itself was never sent.
+      expect(sent).toEqual(['git.fetch'])
+      expect(gitSucceeds(f.remote, ['rev-parse', '--verify', '--quiet', 'refs/heads/agent/fix-1'])).toBe(false)
+      expect(sandbox.hasMirror()).toBe(false)
+    } finally {
+      process.chdir(here)
+      for (const name of Object.keys(process.env)) delete process.env[name]
+      Object.assign(process.env, previous)
+    }
   })
 })
 

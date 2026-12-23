@@ -552,18 +552,20 @@ async function sendBundle(cli: ResolvedCli, bundle: PushBundle, credential: Work
 /**
  * The commits a bundle names as prerequisites, or `undefined` when its header cannot be read. `git bundle
  * list-heads` prints only the refs, so the header itself is parsed: it leads the file, and a header larger than
- * the bounded read is one Git would refuse here anyway.
+ * the bounded read is one Git would refuse here anyway. `undefined` means "not established", never "none": a
+ * caller that could not read the header must not treat the bundle as lacking prerequisites.
  */
-function bundlePrerequisites(path: string): string[] | undefined {
-  const fd = openSync(path, 'r')
+export function bundlePrerequisites(path: string): string[] | undefined {
+  let fd: number | undefined
   try {
+    fd = openSync(path, 'r')
     const buffer = Buffer.alloc(MAX_BUNDLE_HEADER_BYTES)
     const read = readSync(fd, buffer, 0, buffer.length, 0)
     return parseBundleHeader(buffer.subarray(0, read)).prerequisites
   } catch {
     return undefined
   } finally {
-    closeSync(fd)
+    if (fd !== undefined) closeSync(fd)
   }
 }
 
@@ -586,7 +588,19 @@ const nothingToPush = (ref: string): { problem: string } => ({ problem: `nothing
 export async function bundleForPush(cli: ResolvedCli, temp: string, ref: string, attempt: number): Promise<PushBundle | { problem: string }> {
   const shallow = await cli.runGit(['rev-parse', '--is-shallow-repository'], cli.realGit)
   const path = join(temp, `push-${attempt}.bundle`)
-  if (shallow.code === 0 && shallow.stdout.trim() === 'true') return completeBundle(cli, path, ref)
+  // Only a checkout Git proves not to be shallow may send a thin bundle. A failed query, or any answer other
+  // than `true` or `false`, leaves the depth unknown, and unknown depth is not read as "not shallow": the
+  // complete bundle needs no prerequisite, so it is correct for either depth and is what such a checkout sends.
+  const depth = shallow.code === 0 ? shallow.stdout.trim() : ''
+  if (depth === 'true') return completeBundle(cli, path, ref)
+  if (depth !== 'false') {
+    // A bundle this checkout has nothing to add to is still the answer here: the failed query only means the
+    // push was not sent as the thin bundle a proven non-shallow checkout may send.
+    const complete = await completeBundle(cli, path, ref)
+    if ('problem' in complete) return complete
+    cli.writeStderr(`dsh-broker: cannot read whether the checkout is shallow (${shallow.code === 0 ? `rev-parse said ${JSON.stringify(depth)}` : shallow.stderr.trim() || 'rev-parse failed'}); sending a complete bundle\n`)
+    return complete
+  }
   const mirror = await cli.runGit(['--git-dir', cli.mirrorPath, 'show-ref'], cli.realGit)
   const mirrorTips = mirror.code === 0 ? publishedTips(mirror.stdout).slice(0, MAX_BUNDLE_PREREQUISITES) : []
   const publishes = await cli.runGit(['for-each-ref', '--format=%(objectname) %(refname)'], cli.realGit)
@@ -606,10 +620,14 @@ export async function bundleForPush(cli: ResolvedCli, temp: string, ref: string,
   }
   // Excluding the mirror's tips only keeps a bundle small. One that still names a prerequisite grew past
   // `bundle.create.maxPrerequisites` (512 unless configured), and the broker refuses it however many of those
-  // commits its mirror holds; the complete bundle is what such a push can send instead.
-  if ((bundlePrerequisites(path)?.length ?? 0) > 0) {
+  // commits its mirror holds; the complete bundle is what such a push can send instead. A header this client
+  // cannot read is not evidence of "no prerequisites" either: the bundle is not sent untested.
+  const prerequisites = bundlePrerequisites(path)
+  if (prerequisites === undefined || prerequisites.length > 0) {
     const complete = await completeBundle(cli, path, ref)
-    if ('path' in complete) cli.writeStderr(`dsh-broker: ${ref} adds history beyond ${MAX_BUNDLE_PREREQUISITES} mirror tips; sending a complete bundle\n`)
+    if ('path' in complete) cli.writeStderr(prerequisites === undefined
+      ? `dsh-broker: cannot read the push bundle's prerequisites, so ${ref} is sent as a complete bundle\n`
+      : `dsh-broker: ${ref} adds history beyond ${MAX_BUNDLE_PREREQUISITES} mirror tips; sending a complete bundle\n`)
     return complete
   }
   return { path }
@@ -620,6 +638,9 @@ export async function bundleForPush(cli: ResolvedCli, temp: string, ref: string,
  * no prerequisite for the broker's mirror to supply.
  */
 async function completeBundle(cli: ResolvedCli, path: string, ref: string): Promise<PushBundle | { problem: string }> {
+  // Whatever a previous attempt left at this path is not the bundle sent: Git removes a failed create's file,
+  // and a file this client cannot read must not become the push input if the complete bundle cannot be built.
+  rmSync(path, { force: true })
   const result = await cli.runGit(['bundle', 'create', path, ref], cli.realGit)
   if (result.code === 0) return { path }
   if (/Refusing to create empty bundle/i.test(`${result.stderr}\n${result.stdout}`)) return nothingToPush(ref)
