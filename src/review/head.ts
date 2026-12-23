@@ -4,16 +4,17 @@
  * files; a path that is absolute, escapes the root, or resolves through a symlink outside it is never copied.
  */
 import { execFile } from 'node:child_process'
-import { copyFile, lstat, mkdir, realpath, rm, stat } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
-import { isRepositoryPath } from './contracts.ts'
+import { REVIEW_LIMITS, isRepositoryPath } from './contracts.ts'
 
 const run = promisify(execFile)
 
 /**
  * The git program the reviewed head is checked out with: the host's, and read-only subcommands only. `rev-list` counts
- * a range's commits and only ever runs with `--count`, so it prints a number and never a revision a caller could use.
+ * a range's commits and only ever runs with `--count`, so it prints a number and never a revision a caller could use;
+ * `worktree prune` forgets a worktree whose directory is gone and changes no repository content.
  */
 export const REVIEW_GIT_COMMANDS = ['worktree', 'rev-parse', 'rev-list'] as const
 
@@ -33,7 +34,9 @@ export async function git(cwd: string, args: string[]): Promise<string> {
     return (await run('git', ['-C', cwd, ...args], { timeout: 120_000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })).stdout
   } catch (error) {
     const code = typeof error === 'object' && error !== null && 'code' in error ? Number((error as { code?: unknown }).code) : undefined
-    throw new ReviewGitError(`git ${command} failed in the review checkout`, Number.isFinite(code) ? code : undefined)
+    // git's own stderr explains the failure; its stdout is repository content and is never kept.
+    const detail = typeof error === 'object' && error !== null && 'stderr' in error ? String((error as { stderr?: unknown }).stderr ?? '').trim().slice(0, REVIEW_LIMITS.path) : ''
+    throw new ReviewGitError(`git ${command} failed${detail ? `: ${detail}` : ' in the review checkout'}`, Number.isFinite(code) ? code : undefined)
   }
 }
 
@@ -110,4 +113,27 @@ export async function releaseHead(worktree: string, repository?: string): Promis
   await rm(worktree, { recursive: true, force: true }).catch(async () => {
     await stat(worktree).catch(() => undefined)
   })
+}
+
+/**
+ * Removes what an interrupted run left under a review root: every entry there is a per-run directory, and no review
+ * survives its own run. A review in progress owns its directory, so a prune runs only at startup, before any request.
+ * Each review root also holds the reviewed worktree's git administrative entry, whose directory went with the prune.
+ */
+export async function pruneReviewWorktrees(root: string, repository?: string): Promise<number> {
+  let names: string[]
+  try {
+    names = await readdir(root)
+  } catch {
+    return 0
+  }
+  let removed = 0
+  for (const name of names) {
+    await rm(join(root, name), { recursive: true, force: true })
+    // The git worktree's administrative entry goes with its directory: prune drops the ones whose tree is gone.
+    removed++
+  }
+  // The worktree's administrative entry under the checkout's git directory has no directory left to describe.
+  if (repository) await git(repository, ['worktree', 'prune']).catch(() => undefined)
+  return removed
 }

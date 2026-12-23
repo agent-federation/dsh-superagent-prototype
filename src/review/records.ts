@@ -140,9 +140,10 @@ export function resultOf(record: ReviewRecord): ReviewResult {
 /** The stored reviews of one pull request under one engine, newest head generation first. */
 export function reviewsOf(store: ReviewRecordStore, family: ReviewKeyFamily, repository: string, prNumber: number, engineFingerprint: string): ReviewRecord[] {
   const prefix = `${repository.toLowerCase()}#${prNumber}@`
-  return store.keys(family.prefix).flatMap(name => {
+  // The store scans only this pull request's keys; the engine suffix then narrows them in memory.
+  return store.keys(`${family.prefix}${prefix}`).flatMap(name => {
     const key = name.slice(family.prefix.length)
-    if (!key.startsWith(prefix) || !key.endsWith(`:${engineFingerprint}`)) return []
+    if (!key.endsWith(`:${engineFingerprint}`)) return []
     const record = readReviewRecord(store, family, key)
     return record ? [record] : []
   }).sort((a, b) => b.baseSequence - a.baseSequence || a.headSha.localeCompare(b.headSha))

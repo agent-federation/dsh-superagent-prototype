@@ -4,7 +4,7 @@
  * advisory (it has no path that approves, merges or changes the reviewed pull request).
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -12,7 +12,7 @@ import { REVIEW_LIMITS, parseGuardianResult, parseReviewResult, publishable, rev
   type ReviewResult } from '../src/review/contracts.ts'
 import { reviewDelta, findingKey } from '../src/review/delta.ts'
 import { REVIEW_READ_COMMANDS, REVIEW_READ_PATHS, ReviewRefusal, authorsOwnRequest, independentReviewer, readPullEvidence } from '../src/review/evidence.ts'
-import { REVIEW_GIT_COMMANDS, checkoutHead, git, releaseHead, reviewPaths } from '../src/review/head.ts'
+import { REVIEW_GIT_COMMANDS, checkoutHead, git, pruneReviewWorktrees, releaseHead, reviewPaths } from '../src/review/head.ts'
 import { KV } from '../src/kv.ts'
 import { REVIEW_RECORD_LIMITS, ReviewRecordSchema, normalized, readReviewRecord, recordIntact, reviewDigest, reviewsOf, writeReview, resultOf,
   type ReviewKeyFamily, type ReviewRecord } from '../src/review/records.ts'
@@ -142,6 +142,9 @@ describe('the author cannot review its own pull request', () => {
     // A Session that names the author's Ticket is on the author's side too, and is refused as self-review.
     expect(await service.requesting({ repository: REPOSITORY, prNumber: 42, requester: { sessionId: 'orchestrator-1', ticketId: 'ticket-1' }, authorTicketId: 'ticket-1' }))
       .toMatchObject({ ok: false, refusal: { reason: 'self_review' } })
+    // An unbound pull request has no known author: a Worker or Ticket Session cannot prove it is not that author.
+    expect(await service.requesting({ repository: REPOSITORY, prNumber: 42, requester: { sessionId: 'worker-other' } }))
+      .toMatchObject({ ok: false, refusal: { reason: 'not_independent' } })
     // A reviewer Session that is the author's own Session is refused as not independent before any evidence is read.
     const independent = await new ReviewService(hostOf(memoryStore(), { agentLogin: () => 'agent-bot' })).requesting({ repository: REPOSITORY, prNumber: 42,
       requester: { sessionId: 'worker-other' }, authorTicketId: 'ticket-1' })
@@ -375,6 +378,35 @@ function commit(repo: string, name: string, content: string): string {
   execFileSync('git', ['-C', repo, 'commit', '-q', '-m', `add ${name}`], { env: gitEnv() })
   return execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { env: gitEnv() }).toString().trim()
 }
+
+describe('a review\'s own housekeeping', () => {
+  it('names the files a body discusses even at the end of a sentence, and never a trailing dot', () => {
+    expect(filesOf('see src/app/runtime.ts.')).toEqual(['src/app/runtime.ts'])
+    expect(filesOf('(docs/015-reviewer-workflow.md), and tests/x.spec.ts!')).toEqual(['docs/015-reviewer-workflow.md', 'tests/x.spec.ts'])
+    expect(filesOf('a bare docs/ path and src/ alone name no file')).toEqual([])
+  })
+
+  it('keeps git\'s own stderr in a failure, so the cause is visible, and never its stdout', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'review-git-')))
+    try {
+      await expect(git(dir, ['rev-parse', '--verify', 'no-such-revision'])).rejects.toMatchObject({ message: expect.stringMatching(/git rev-parse failed: /) })
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+    await expect(git(dir, ['push'])).rejects.toThrow(/not a review command/)
+  })
+
+  it('prunes what an interrupted run left behind, and only under its own root', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'review-prune-')))
+    try {
+      mkdirSync(join(root, 'review-abc', 'head'), { recursive: true })
+      writeFileSync(join(root, 'review-abc', 'head', 'x.txt'), 'x')
+      mkdirSync(join(root, 'review-def'), { recursive: true })
+      expect(await pruneReviewWorktrees(root)).toBe(2)
+      expect(readdirSync(root)).toEqual([])
+      // A root that does not exist yet is nothing to prune, not an error.
+      expect(await pruneReviewWorktrees(join(root, 'absent'))).toBe(0)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+})
 
 describe('the pull request snapshot is read, not written', () => {
   it('pins the head and base commit, and reads the diff at that head', async () => {

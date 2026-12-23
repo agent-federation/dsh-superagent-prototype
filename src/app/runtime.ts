@@ -54,6 +54,7 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { ReviewService, type ReviewEngineConfig } from '../review/service.ts'
+import { pruneReviewWorktrees } from '../review/head.ts'
 import type { ReviewKeyFamily } from '../review/records.ts'
 import type { CheckoutSource } from '../review/head.ts'
 import { pullsOf } from '../sources/github-pull.ts'
@@ -278,6 +279,11 @@ export class Runtime extends Service implements SourceHost {
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
   private closing(): boolean { return this.closingFlag }
+  /** Drops what an interrupted run left under the review worktree root; a review never outlives the process that ran it. */
+  private async pruneReviews(): Promise<void> {
+    await pruneReviewWorktrees(join(this.machine.stateDir, 'review-worktrees'), this.reviewCheckout?.path)
+      .catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent could not prune review worktrees: %s', String(error)) })
+  }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {
@@ -296,6 +302,8 @@ export class Runtime extends Service implements SourceHost {
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
     await this.executor.resume()
+    // A review never outlives the process that ran it: drop worktrees an interrupted run left behind.
+    await this.pruneReviews()
     if (this.closing()) return
     this.passes.start()
     this.effects.start()

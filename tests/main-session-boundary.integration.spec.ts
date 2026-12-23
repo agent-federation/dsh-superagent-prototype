@@ -5,10 +5,10 @@
  * scopes and the real `Sessions.decorate()` path. The preset scope mounts the real `tool-fs`
  * read tool (over the real host `LocalFileSystem`) and the real `tool-skill` plugin, plus
  * recording stand-ins for the tools the old router preset exposed (shell, jobs, extra file
- * tools). Main Session's own tools are the real 14 `orchestrator_*` definitions.
+ * tools). Main Session's own tools are the real 15 `orchestrator_*` definitions.
  *
  * The spec asserts, separately:
- * - the catalog: only the 14 `orchestrator_*` tools plus the runtime `skill` loader;
+ * - the catalog: only the 15 `orchestrator_*` tools plus the runtime `skill` loader;
  * - the installed `restrict`/`guard` calls;
  * - real `ToolsService.execute` results for every removed tool against the management token,
  *   DSH credentials, the state DB and the Docker sockets;
@@ -235,12 +235,12 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
       store: { triggers: { get: () => undefined, disposition: () => undefined } },
     } as unknown as MainToolsHost
     orchestratorNames = mainTools(toolsHost, { id: MASTER_ID } as unknown as Agent).map(tool => tool.name)
-    expect(orchestratorNames).toHaveLength(14)
+    expect(orchestratorNames).toHaveLength(15)
 
     const host = sessionsHost(root, stateDir, MASTER_ID)
     const store = host.store
     hostPrompts = host.host.prompts
-    // Main Session's own tools are the real 14 orchestrator definitions; their host is not exercised
+    // Main Session's own tools are the real 15 orchestrator definitions; their host is not exercised
     // here except for the allowed-mutation check below.
     Object.assign(host.host, { tools: (agent: Agent) => mainTools(toolsHost, agent) })
     const sessions = new Sessions(host.host)
@@ -300,9 +300,9 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     guardCalls.filter(call => call.scope === agent).map(call => call.check)
   const catalogOf = (): string[] => root.tools.getAll(main).map(tool => tool.name).sort()
 
-  it('keeps only the 14 orchestrator tools plus the runtime skill loader in the Main Session catalog', () => {
+  it('keeps only the 15 orchestrator tools plus the runtime skill loader in the Main Session catalog', () => {
     const catalog = catalogOf()
-    expect(orchestratorNames).toHaveLength(14)
+    expect(orchestratorNames).toHaveLength(15)
     expect(catalog).toEqual([...orchestratorNames, 'skill'].sort())
     for (const name of REMOVED_TOOLS) expect(catalog, name).not.toContain(name)
     for (const name of ['web_fetch', 'web_search', 'subagent', 'send_message', 'list_agents', 'interrupt_agent', 'todo_write']) {

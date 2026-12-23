@@ -140,11 +140,21 @@ export class ReviewService {
     const intact = recordIntact(record)
     return { review: record, view: reviewView(record, newest, intact), current: intact && (newest === undefined || newest.headSha === record.headSha) }
   }
-  /** Refuses a request the author's own Worker tree made, before any evidence is read. */
+  /**
+   * Refuses a request made from the author's own side, before any evidence is read.
+   *
+   * When the pull request is bound to no Ticket, the author is unknown, and a Worker Session or a Ticket Session cannot
+   * prove it is not the author: it is refused. The main Session and Sessions outside a Ticket are not an author's tree.
+   */
   private refuse(input: ReviewRequestInput, authorTicketId: string | undefined): void {
+    const sessionId = input.requester.sessionId
+    if (authorTicketId === undefined) {
+      const authorSide = input.requester.ticketId !== undefined || sessionId === undefined || sessionId.startsWith('worker-')
+      if (authorSide) throw new ReviewRefusal('not_independent', 'This pull request is bound to no Ticket, so a Worker or Ticket Session cannot prove it is not its author; the main Session requests the review')
+      return
+    }
     if (authorsOwnRequest(input.requester, authorTicketId))
       throw new ReviewRefusal('self_review', 'The Worker that wrote the pull request cannot request a review of its own work; an independent Session requests it')
-    const sessionId = input.requester.sessionId
     if (sessionId !== undefined && !independentReviewer(sessionId, { authorTicketId }))
       throw new ReviewRefusal('not_independent', "A Session of the author's Ticket is not independent of the change it would review")
   }
@@ -240,7 +250,7 @@ const isPath = (value: string): boolean => value !== '' && !value.startsWith('/'
 export function filesOf(text: string | undefined): string[] {
   if (!text) return []
   const found = new Set<string>()
-  for (const match of text.matchAll(/(?:^|[\s(`'"[<])((?:docs|src|tests|prompts|scripts|skills|locale)\/[A-Za-z0-9_./-]+)/g))
+  for (const match of text.matchAll(/(?:^|[\s(`'"[<])((?:docs|src|tests|prompts|scripts|skills|locale)\/[A-Za-z0-9_./-]*[A-Za-z0-9_/-])/g))
     if (isPath(match[1]!)) found.add(match[1]!)
   return [...found]
 }
