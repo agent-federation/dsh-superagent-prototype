@@ -48,6 +48,8 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 
    The wrapper uses an explicit `GH_CONFIG_DIR` when one is set and only falls back to `$HOME` otherwise; the fallback is what a person or the host `gh` sees, since host Git runs its children with a temporary `HOME` that holds no credentials. So that a host Git push can still authenticate, dsh-superagent sets `GH_CONFIG_DIR` on every host Git child explicitly: `<host home>/.config/gh-agent` — the directory above — or, when the host process sets `GH_CONFIG_DIR` itself, that directory. It is never `gh`'s default `~/.config/gh`, which belongs to the operator's own account. Keep the agent's credentials in `~/.config/gh-agent` as shown, or set `GH_CONFIG_DIR` for the dsh-superagent process to wherever the wrapper reads them, and restart dsh-superagent after moving them.
 
+   Worker `gh` runs through the broker on the host. The Worker CLI reads `--body-file`, `--notes-file` and `--input` inside the Worker and forwards the bytes as stdin; the host refuses a non-`-` file argument rather than resolving a path in the host filesystem. Use `--body-file -`/`--input -` for stdin, or pass `--body`/`--notes` content directly in the command. When editing a PR body, read it back with `gh pr view <number> --json body` before reporting the PR ready.
+
 ### Feishu bot (optional)
 
 1. Create a self-built app with the bot capability. Grant it the permissions to receive message events, read and send chat messages, and read chat members, then publish the app version.
