@@ -452,3 +452,23 @@ on the open questions in section 11.
 
 Every "Implemented" row refers to code in this repository; every "Proposed" row refers to a control
 that is not enforced today. No row in this document asserts that C-3 is satisfied.
+
+## Appendix A. Current implementation anchors
+
+Pointers that a reviewer can use to check the "Implemented" and "Partially implemented" rows
+against code. Line-level claims are deliberately avoided; this ADR is a design record, not an
+audit of a fixed revision beyond `e593cf1`.
+
+| Topic | Where to look |
+| --- | --- |
+| Worker sandbox configuration, `socketRoot`, `dockerHost`, release directory | [`src/sandbox/config.ts`](../../src/sandbox/config.ts) |
+| Rootless Docker backend: attestation, capability delivery, teardown | [`src/app/sandbox-docker.ts`](../../src/app/sandbox-docker.ts) |
+| Per-Assignment broker lifecycle and `BROKER_FS` checks | [`src/app/worker-sandbox.ts`](../../src/app/worker-sandbox.ts) |
+| Broker protocol, host `gh`/`lark-cli` contexts, host Git gate | [`src/sandbox/broker.ts`](../../src/sandbox/broker.ts), [`src/sandbox/commands.ts`](../../src/sandbox/commands.ts), [`src/sandbox/gate.ts`](../../src/sandbox/gate.ts) |
+| Worker container environment allowlist and shell target | [`src/sandbox/worker.ts`](../../src/sandbox/worker.ts), [`src/sandbox/worker-shell.ts`](../../src/sandbox/worker-shell.ts) |
+| Management token creation, permissions and per-request check | [`src/app/token.ts`](../../src/app/token.ts), [`src/app/http.ts`](../../src/app/http.ts) |
+| In-process capability guard and denial counters | [`src/app/capabilities.ts`](../../src/app/capabilities.ts), [`src/app/capability-denials.ts`](../../src/app/capability-denials.ts) |
+| Main/Worker presets and Session tool surfaces | [`src/app/sessions.ts`](../../src/app/sessions.ts), [`cordis.patch.yml`](../../cordis.patch.yml) |
+| Worker PATH shims and credential environment | [`src/infra/environment.ts`](../../src/infra/environment.ts) |
+| Telegram credential reference and redaction | [`src/sources/telegram-config.ts`](../../src/sources/telegram-config.ts), [`src/sources/telegram-api.ts`](../../src/sources/telegram-api.ts) |
+| C-2 acceptance rows and evidence model | [C-2 acceptance harness](../acceptance/issue-35-c2-acceptance-harness.md) |
