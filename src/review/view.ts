@@ -74,9 +74,10 @@ export function reviewView(record: ReviewRecord, newest?: ReviewRecord, intact =
 }
 
 /**
- * Whether a stored review may be presented as the current review of the pull request whose head is `currentHeadSha`:
- * the review must be of that head and still intact. Any other review is stale and is read only as history or a delta.
+ * Whether a stored review may be presented as the current review of the pull request as it stands at `current`: the
+ * review must be of that exact base and head and still intact. A retargeted base or an advanced head makes it stale, and
+ * it is then read only as history or a delta.
  */
-export function currentReview(record: ReviewRecord, currentHeadSha: string, intact: boolean): boolean {
-  return intact && record.headSha === currentHeadSha
+export function currentReview(record: ReviewRecord, current: { baseSha: string; headSha: string }, intact: boolean): boolean {
+  return intact && record.baseRef === current.baseSha && record.headSha === current.headSha
 }

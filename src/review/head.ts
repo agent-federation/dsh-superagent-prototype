@@ -16,7 +16,7 @@ const run = promisify(execFile)
  * a range's commits and only ever runs with `--count`, so it prints a number and never a revision a caller could use;
  * `worktree prune` forgets a worktree whose directory is gone and changes no repository content.
  */
-export const REVIEW_GIT_COMMANDS = ['worktree', 'rev-parse', 'rev-list'] as const
+export const REVIEW_GIT_COMMANDS = ['worktree', 'rev-parse', 'rev-list', 'diff'] as const
 
 /** A git failure with the operation that failed, never the repository's contents. */
 export class ReviewGitError extends Error {
@@ -136,4 +136,16 @@ export async function pruneReviewWorktrees(root: string, repository?: string): P
   // The worktree's administrative entry under the checkout's git directory has no directory left to describe.
   if (repository) await git(repository, ['worktree', 'prune']).catch(() => undefined)
   return removed
+}
+
+/**
+ * The diff between two pinned commits, read from Git objects rather than from the pull request.
+ *
+ * GitHub serves a pull request's diff for whatever its head is at that moment, so a head that moves away and back (an ABA
+ * transition) could hand back a diff of neither captured commit while every pull request read agrees. Commits are
+ * immutable, so this is the only diff that provably belongs to the pair a review is bound to. An abbreviated, zero-padded
+ * tree diff states exactly what the commits change, and is bounded at the caller.
+ */
+export async function commitDiff(repositoryPath: string, baseSha: string, headSha: string): Promise<string> {
+  return await git(repositoryPath, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--find-renames', '--src-prefix=a/', '--dst-prefix=b/', baseSha, headSha])
 }

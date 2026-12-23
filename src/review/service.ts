@@ -8,13 +8,13 @@
  */
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { parseReviewJob, publishable, reviewEngineFingerprint, reviewJobKey, reviewJobKeyText, type ReviewJob, type ReviewResult } from './contracts.ts'
+import { parseReviewJob, publishable, reviewEngineFingerprint, type ReviewJob, type ReviewResult } from './contracts.ts'
 import { reviewDelta } from './delta.ts'
 import {
   ReviewRefusal, authorsOwnRequest, bounded, independentReviewer, readPullEvidence, type Requester, type ReviewCommands, type ReviewOutcome,
 } from './evidence.ts'
-import { ReviewGitError, checkoutHead, releaseHead, type CheckoutSource } from './head.ts'
-import { normalized, readReviewRecord, recordIntact, reviewDigest, reviewsOf, writeReview, type ReviewKeyFamily, type ReviewRecord, type ReviewRecordStore } from './records.ts'
+import { ReviewGitError, checkoutHead, commitDiff, releaseHead, type CheckoutSource } from './head.ts'
+import { normalized, readReviewRecord, recordIntact, reviewDigest, reviewKeyText, reviewsOf, writeReview, type ReviewKeyFamily, type ReviewRecord, type ReviewRecordStore } from './records.ts'
 import { headGeneration } from './heads.ts'
 import { currentReview, reviewView, type ReviewView } from './view.ts'
 
@@ -122,16 +122,23 @@ export class ReviewService {
     return this.host.engine()
   }
   /**
-   * The stored review of one head, when there is one. It is current when no newer review of the same pull request is
-   * stored, and an intact record when its findings still match its digest.
+   * The stored reviews of one head, one per comparison the host has reviewed it in: after a retarget the same head is
+   * reviewed against another base, and that is a second review rather than a replacement of the first.
    */
-  stored(repository: string, prNumber: number, headSha: string, engine: ReviewEngineConfig): ReviewAnswer | undefined {
-    const key = reviewJobKeyText({ repository: repository.toLowerCase(), prNumber, headSha, engineFingerprint: reviewEngineFingerprint(engineOf(engine)) })
-    const record = readReviewRecord(this.host.store, this.host.records, key)
-    if (!record) return undefined
-    const newest = reviewsOf(this.host.store, this.host.records, record.repository, record.prNumber, record.engineFingerprint).at(0)
-    const intact = recordIntact(record)
-    return { review: record, view: reviewView(record, newest, intact), current: intact && (newest === undefined || newest.headSha === record.headSha) }
+  storedOf(repository: string, prNumber: number, headSha: string, engine: ReviewEngineConfig): ReviewAnswer[] {
+    const fingerprint = reviewEngineFingerprint(engineOf(engine))
+    return reviewsOf(this.host.store, this.host.records, repository, prNumber, fingerprint)
+      .filter(record => record.headSha === headSha)
+      .map(record => this.presented(record, { baseSha: record.baseRef, headSha }))
+  }
+  /**
+   * The stored review of one comparison, when there is one. It is current when its commits are the pull request's and no
+   * newer review of the same pull request is stored, and its record still matches its digest.
+   */
+  stored(repository: string, prNumber: number, baseSha: string, headSha: string, engine: ReviewEngineConfig): ReviewAnswer | undefined {
+    const identity = { repository, prNumber, baseSha, headSha, engineFingerprint: reviewEngineFingerprint(engineOf(engine)) }
+    const record = readReviewRecord(this.host.store, this.host.records, reviewKeyText(identity))
+    return record ? this.presented(record, { baseSha, headSha }) : undefined
   }
   /**
    * Refuses a request made from the author's own side, before any evidence is read.
@@ -164,15 +171,26 @@ export class ReviewService {
     if (snapshot.author.toLowerCase() !== this.host.agentLogin().toLowerCase())
       throw new ReviewRefusal('ticket_mismatch', `Pull request ${input.repository}#${input.prNumber} is not authored by ${this.host.agentLogin()}`)
     // The same head under the same engine is the same review: it is read back, never produced again.
-    const stored = this.stored(snapshot.repository, snapshot.prNumber, snapshot.headSha, engine)
+    const stored = this.stored(snapshot.repository, snapshot.prNumber, snapshot.baseSha, snapshot.headSha, engine)
     if (stored) return stored
     // The generation is this host's own count of the pull request's observed heads, never a Git ordering.
     const now = this.host.now ?? (() => new Date().toISOString())
     const generation = headGeneration({ store: this.host.store, ledger: this.host.ledgers, now },  snapshot.repository, snapshot.prNumber,
       snapshot.headSha, snapshot.baseSha)
+    // The diff is read from the two captured commits: it belongs to that pair even if the pull request moved and moved
+    // back while its snapshot was read, and it is the same text GitHub would serve for an unchanged pull request.
+    let diff: string, diffRead: boolean
+    try {
+      diff = bounded(await commitDiff(source.path, snapshot.baseSha, snapshot.headSha)).text
+      diffRead = true
+    } catch {
+      // Without the objects there is no diff of this pair: the review runs without one and records that limitation.
+      diff = ''
+      diffRead = false
+    }
     const job = reviewJobOf({ repository: snapshot.repository, prNumber: snapshot.prNumber, headSha: snapshot.headSha, baseSha: snapshot.baseSha,
-      baseSequence: generation, diff: snapshot.diff, issue: [snapshot.title, snapshot.body].filter(Boolean).join('\n\n'), checks: snapshot.checks, engine })
-    const outcome = await this.run(job, source.path, changedPaths(snapshot.diff))
+      baseSequence: generation, diff, issue: [snapshot.title, snapshot.body].filter(Boolean).join('\n\n'), checks: snapshot.checks, engine })
+    const outcome = await this.run(job, source.path, changedPaths(diff))
     // A refused run produces no review: nothing is stored, so no partial or unbound result can be read back later.
     if (!outcome.ok) throw new ReviewRefusal('evidence_unavailable', outcome.refusal.message)
     const fingerprint = reviewEngineFingerprint(job.engine)
@@ -182,7 +200,7 @@ export class ReviewService {
     const review = normalized(outcome.review)
     const delta = previous ? reviewDelta(previous.headSha, previous.findings, job.headSha, review.findings) : undefined
     const record: ReviewRecord = {
-      jobId: job.jobId!, key: reviewJobKeyText(reviewJobKey(job)), repository: job.repository, prNumber: job.prNumber,
+      jobId: job.jobId!, key: reviewKeyText({ repository: job.repository, prNumber: job.prNumber, baseSha: job.baseRef, headSha: job.headSha, engineFingerprint: fingerprint }), repository: job.repository, prNumber: job.prNumber,
       baseRef: job.baseRef, baseSequence: generation, headSha: job.headSha, engineFingerprint: fingerprint, engine: 'guardian',
       model: { finder: review.model.finder ?? null, skeptic: review.model.skeptic ?? null },
       status: review.status, parseFailed: review.parseFailed,
@@ -203,14 +221,14 @@ export class ReviewService {
         ...input.requester.ticketId === undefined ? {} : { ticketId: input.requester.ticketId },
         ...input.requester.depth === undefined ? {} : { depth: input.requester.depth } },
       authorship: { authorTicketId: input.authorTicketId, authorLogin: this.host.agentLogin() },
-      limitations: [...snapshot.diffRead ? [] : ['The pull request diff could not be read, so the review read the head without it'],
+      limitations: [...diffRead ? [] : ['The diff of the captured commits could not be read, so the review read the head without one'],
         ...snapshot.checksRead ? [] : ['The check evidence of the reviewed head could not be read; no CI result was considered'],
         ...snapshot.diffTruncated ? ['The pull request text was truncated to the review limit'] : []],
       // The contract's own publish gate: a salvaged, failed-parse or unverifiable review is never publishable.
       publishable: publishable(job, review, { headSha: snapshot.headSha, baseSequence: generation }),
       createdAt: now(),
     }
-    return this.presented(writeReview(this.host.store, this.host.records, record), snapshot.headSha)
+    return this.presented(writeReview(this.host.store, this.host.records, record), { baseSha: snapshot.baseSha, headSha: snapshot.headSha })
   }
   /** Checks the reviewed head out beside the request, hands the engine its changed files, and releases the checkout. */
   private async run(job: ReviewJob, source: string, paths: string[]): Promise<ReviewOutcome<ReviewResult>> {
@@ -232,11 +250,15 @@ export class ReviewService {
       await rm(worktree, { recursive: true, force: true }).catch(() => undefined)
     }
   }
-  /** The review as it is read now, with whether it is still the review of the pull request's head. */
-  presented(record: ReviewRecord, currentHeadSha: string): ReviewAnswer {
+  /**
+   * The review as it is read now, with whether it is still current: its record intact, its commit pair still the one the
+   * pull request holds, and no newer review of the same pull request under the same engine stored since.
+   */
+  presented(record: ReviewRecord, current: { baseSha: string; headSha: string }): ReviewAnswer {
     const newest = reviewsOf(this.host.store, this.host.records, record.repository, record.prNumber, record.engineFingerprint).at(0)
     const intact = recordIntact(record)
-    return { review: record, view: reviewView(record, newest, intact), current: currentReview(record, currentHeadSha, intact) }
+    const latest = newest === undefined || newest.headSha === record.headSha && newest.baseSequence <= record.baseSequence
+    return { review: record, view: reviewView(record, newest, intact), current: currentReview(record, current, intact) && latest }
   }
 }
 

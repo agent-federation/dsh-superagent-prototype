@@ -346,7 +346,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_review',
-      description: 'Review an agent pull request read-only, or give head_sha to read its stored review: a new head yields only its delta from the previous review. Refuses the author\'s Worker. Advisory only: it approves and merges nothing.',
+      description: 'Review an agent pull request read-only, or give head_sha to read its stored reviews: a new head yields only its delta. Refuses the author\'s Worker. Advisory only.',
       schema: z.object({
         pr_number: z.number().int().min(1),
         head_sha: z.string().regex(/^[0-9a-f]{40}$/).optional().describe('Read this head\'s stored review.'),
@@ -357,9 +357,10 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         if (args.head_sha) {
           const engine = host.reviews.configuredEngine()
           if (!engine) throw new Error('No review is stored: reviews are not configured on this deployment')
-          const answer = host.reviews.stored(repository, args.pr_number, args.head_sha, engine)
-          if (!answer) throw new Error('No review is stored for that pull request head')
-          return { review: answer.view, current: answer.current }
+          // A head can be reviewed against more than one base after a retarget: each comparison is its own review.
+          const answers = host.reviews.storedOf(repository, args.pr_number, args.head_sha, engine)
+          if (!answers.length) throw new Error('No review is stored for that pull request head')
+          return { reviews: answers.map(answer => ({ review: answer.view, current: answer.current })) }
         }
         const outcome = await host.reviews.requesting({ repository, prNumber: args.pr_number, requester: { sessionId: agent.id },
           authorTicketId: host.pullAuthors.get(args.pr_number) })

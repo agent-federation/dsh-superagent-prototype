@@ -1,5 +1,5 @@
 /**
- * Persisted reviews: one record per (repository, pull request, reviewed head, engine), written once and read back
+ * Persisted reviews: one record per (repository, pull request, base commit, reviewed head, engine), written once and read back
  * through the contract's canonical form. The record carries the reviewed head and its generation, the findings with
  * their file/line anchors in the stable severity and verdict vocabulary, what the engine did and did not check, and
  * for a re-review the previous head and the delta from its findings.
@@ -7,7 +7,19 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { EVIDENCE_KINDS, REVIEW_OUTCOMES, REVIEW_REASONING_EFFORTS, SEVERITIES, SKEPTIC_STATUSES, VERDICTS, parseReviewResult,
-  reviewEngineFingerprint, reviewJobKey, reviewJobKeyText, reviewResultText, type ReviewJob, type ReviewResult } from './contracts.ts'
+  reviewEngineFingerprint, reviewResultText, type ReviewJob, type ReviewResult } from './contracts.ts'
+
+/**
+ * The identity of one review: the pull request, the exact commit pair it compared, and the engine that compared them.
+ *
+ * The base commit is part of it because a retargeted pull request reviews different changes at the same head: reusing a
+ * `B1..H1` result for `B2..H1` would report a review of a comparison that was never made.
+ */
+export interface ReviewIdentity { repository: string; prNumber: number; baseSha: string; headSha: string; engineFingerprint: string }
+
+/** The canonical store key of one review: lowercase repository, then the pull request, base and head commits and engine. */
+export const reviewKeyText = (identity: ReviewIdentity): string =>
+  `${identity.repository.toLowerCase()}#${identity.prNumber}@${identity.baseSha}..${identity.headSha}:${identity.engineFingerprint}`
 
 /** Bounds of a stored review: the text fields are already bounded by the contract, and these bound the lists. */
 export const REVIEW_RECORD_LIMITS = { findings: 500, notChecked: 100, aspects: 100, reviewsPerPull: 1_000 } as const
@@ -155,14 +167,15 @@ export function reviewsOf(store: ReviewRecordStore, family: ReviewKeyFamily, rep
  */
 export function writeReview(store: ReviewRecordStore, family: ReviewKeyFamily, record: ReviewRecord): ReviewRecord {
   const checked = ReviewRecordSchema.parse(record)
-  const key = reviewJobKeyText({ repository: checked.repository, prNumber: checked.prNumber, headSha: checked.headSha, engineFingerprint: checked.engineFingerprint })
+  const key = reviewKeyText({ repository: checked.repository, prNumber: checked.prNumber, baseSha: checked.baseRef, headSha: checked.headSha, engineFingerprint: checked.engineFingerprint })
   const existing = readReviewRecord(store, family, key)
   if (existing) return existing
   store.set(family(key), checked)
   return checked
 }
 
-/** Builds the key of `job`, so a record and its job name the same line. */
-export const recordKey = (job: ReviewJob): string => reviewJobKeyText(reviewJobKey(job))
+/** Builds the key of `job`, so a record and its job name the same line; the job's `baseRef` is its base commit. */
+export const recordKey = (job: ReviewJob): string => reviewKeyText({ repository: job.repository, prNumber: job.prNumber,
+  baseSha: job.baseRef, headSha: job.headSha, engineFingerprint: reviewEngineFingerprint(job.engine) })
 /** The engine fingerprint of `job`. */
 export const recordEngine = (job: ReviewJob): string => reviewEngineFingerprint(job.engine)

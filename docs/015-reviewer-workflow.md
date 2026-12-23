@@ -27,9 +27,14 @@ the repository and pull request number; everything else is read by the host from
 | Checks | `commits/<headSha>/check-runs` and `commits/<headSha>/status` of the pinned head | A snapshot, not a gate: an unreadable snapshot is recorded as not read, never as passing |
 
 GitHub answers the pull request and its diff for the pull request's current head, so neither is addressed by a SHA
-captured before it. The head and base are therefore read, the diff and the checks are read, and the head and base are
-read again: the two must agree, or the attempt is discarded and repeated once, and a head that is still moving is
-refused with `head_moved` rather than reviewed.
+captured before it. The head and base are therefore read, the checks are read, and the head and base are read again: the
+two must agree, or the attempt is discarded and repeated once, and a head that is still moving is refused with
+`head_moved` rather than reviewed.
+
+Agreement of the pull request reads is not enough for the diff. A head that moves away and back (`H1 -> H2 -> H1`) while
+the evidence is read leaves every pull request read naming `H1` while GitHub's diff is `H2`'s. The reviewed diff is
+therefore derived from the captured commits with `git diff <base> <head>`, which is immutable and cannot describe another
+commit; when the checkout does not hold both commits, the review runs without a diff and records that as a limitation.
 
 The request itself never carries a diff, a file path, a command or a Git revision chosen by the
 caller. The reviewed checkout is a `git worktree` at the job's head SHA under the review root
@@ -56,7 +61,9 @@ A refusal is recorded with a closed reason code; it never produces a job, a find
 
 ## Findings, persistence and the delta
 
-A review that runs produces a persisted record per (repository, pull request, head SHA):
+A review that runs produces a persisted record per **(repository, pull request, base commit, head commit, engine)**. The
+base is part of a review's identity because a retargeted pull request reviews different changes at the same head: a
+`B1..H1` review is never returned for a `B2..H1` request.
 
 | Field | Holds |
 | --- | --- |
@@ -93,3 +100,10 @@ auto-merge from a review. A review is recorded and read back by the host and the
 main Session or a person decides what to do with it. A malformed engine result is refused by the
 contract rather than repaired into a partial review; a salvaged parse is kept for display but is marked
 as not publishable by `publishable()`.
+
+## Currentness
+
+The advisory view reports `current: false` and a `stale` note as soon as any of these stops holding: the record is
+intact; its base and head are the commits the pull request holds now; no newer generation of the same pull request under
+the same engine is stored. A stale review is still readable as history and keeps its delta, but it is never presented as
+the review of the pull request as it stands.

@@ -43,15 +43,16 @@ export function readHeadLedger<S>(host: HeadLedgerHost<S>, repository: string, p
 }
 
 /**
- * The generation of `headSha` for its pull request: the one it was first seen at, or the next one if it is new.
+ * The generation of the `baseSha..headSha` comparison of a pull request: the one it was first seen at, or the next one.
  *
- * A generation is handed out only for a head this host has not seen, so repeated reads of one head never advance the
- * pull request, and an older head that reappears keeps its original generation rather than jumping ahead of newer ones.
- * The base is recorded with the generation, so the pair a review is bound to is the pair the host order was taken from.
+ * A generation is handed out only for a commit pair this host has not seen, so repeated reads never advance the pull
+ * request, and an older pair that reappears keeps its original generation rather than jumping ahead of newer ones. The
+ * base is part of the match because a retargeted pull request compares different changes at the same head: it is a new
+ * comparison, not a repeat of the one already seen.
  */
 export function headGeneration<S>(host: HeadLedgerHost<S>, repository: string, prNumber: number, headSha: string, baseSha: string): number {
   const current = readHeadLedger(host, repository, prNumber)
-  const seen = current?.heads.find(head => head.headSha === headSha)
+  const seen = current?.heads.find(head => head.headSha === headSha && head.baseSha === baseSha)
   if (seen && current) return seen.generation
   const generation = current?.next ?? 1
   const heads = [...current?.heads ?? [], { headSha, baseSha, generation }].slice(-REVIEW_HEAD_LEDGER)

@@ -8,13 +8,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { REVIEW_LIMITS, parseGuardianResult, parseReviewResult, publishable, reviewEngineFingerprint, reviewJobKey, reviewJobKeyText,
-  type ReviewResult } from '../src/review/contracts.ts'
+import { REVIEW_LIMITS, parseGuardianResult, parseReviewResult, publishable, reviewEngineFingerprint, type ReviewResult } from '../src/review/contracts.ts'
 import { reviewDelta, findingKey } from '../src/review/delta.ts'
 import { REVIEW_READ_COMMANDS, REVIEW_READ_PATHS, ReviewRefusal, authorsOwnRequest, independentReviewer, readPullEvidence, type ReviewCommands } from '../src/review/evidence.ts'
 import { REVIEW_GIT_COMMANDS, checkoutHead, git, pruneReviewWorktrees, releaseHead, reviewPaths } from '../src/review/head.ts'
 import { KV } from '../src/kv.ts'
-import { REVIEW_RECORD_LIMITS, ReviewRecordSchema, normalized, readReviewRecord, recordIntact, reviewDigest, reviewsOf, writeReview, resultOf,
+import { REVIEW_RECORD_LIMITS, ReviewRecordSchema, normalized, readReviewRecord, recordIntact, reviewDigest, reviewKeyText, reviewsOf, writeReview, resultOf,
   type ReviewKeyFamily, type ReviewRecord } from '../src/review/records.ts'
 import { ReviewService, REVIEW_GRAPH_ROOT, changedPaths, reviewJobOf, type ReviewEngineConfig, type ReviewServiceHost } from '../src/review/service.ts'
 import { REVIEW_HEAD_LEDGER, headGeneration, readHeadLedger } from '../src/review/heads.ts'
@@ -66,13 +65,13 @@ describe('the reviewer tool surface stays read-only', () => {
     for (const command of ['pr', 'issue', 'repo', 'api --method POST', 'api --method PATCH']) expect(REVIEW_READ_COMMANDS, command).not.toContain(command)
     expect([...REVIEW_READ_PATHS]).toEqual(['pulls/<n>', 'pulls/<n> (with the diff accept header)', 'commits/<sha>/check-runs', 'commits/<sha>/status'])
     // The only git commands are the read-only checkout and head resolution; none writes, pushes or resets.
-    expect([...REVIEW_GIT_COMMANDS].sort()).toEqual(['rev-list', 'rev-parse', 'worktree'])
+    expect([...REVIEW_GIT_COMMANDS].sort()).toEqual(['diff', 'rev-list', 'rev-parse', 'worktree'])
     for (const command of ['push', 'commit', 'checkout', 'reset', 'clean', 'merge', 'fetch', 'pull']) expect(REVIEW_GIT_COMMANDS, command).not.toContain(command)
   })
 
   it('exposes no approve, merge, comment or mutation step on a review', () => {
     const names = Object.getOwnPropertyNames(ReviewService.prototype).filter(name => name !== 'constructor')
-    expect(names.sort()).toEqual(['configuredEngine', 'presented', 'refuse', 'request', 'requesting', 'run', 'stored'])
+    expect(names.sort()).toEqual(['configuredEngine', 'presented', 'refuse', 'request', 'requesting', 'run', 'stored', 'storedOf'])
     for (const name of names) expect(name).not.toMatch(/approve|merge|comment|push|post|mutate|label|close/)
     // A review view names no action either.
     const store = memoryStore()
@@ -93,7 +92,8 @@ function storedReview(store: ReturnType<typeof memoryStore>, overrides: { headSh
   const previous = reviewsOf(store, store.family, job.repository, job.prNumber, fingerprint).filter(item => item.baseSequence < (job.baseSequence ?? 0)).at(0)
   const delta = previous ? reviewDelta(previous.headSha, previous.findings, job.headSha, review.findings) : undefined
   const built = ReviewRecordSchema.parse({
-    jobId: job.jobId, key: reviewJobKeyText(reviewJobKey(job)), repository: job.repository, prNumber: job.prNumber, baseRef: job.baseRef,
+    jobId: job.jobId, key: reviewKeyText({ repository: job.repository, prNumber: job.prNumber, baseSha: job.baseRef, headSha: job.headSha,
+      engineFingerprint: fingerprint }), repository: job.repository, prNumber: job.prNumber, baseRef: job.baseRef,
     baseSequence: job.baseSequence, headSha: job.headSha, engineFingerprint: fingerprint, engine: 'guardian',
     model: { finder: 'deepseek-v4.1', skeptic: 'deepseek-v4.1' }, status: review.status, parseFailed: review.parseFailed,
     ...review.salvaged === undefined ? {} : { salvaged: review.salvaged },
@@ -210,7 +210,7 @@ describe('findings are structured and survive a re-read', () => {
     const record = storedReview(store)
     const tampered = { ...record, findings: [{ ...record.findings[0]!, problem: 'Rewritten after the fact' }] }
     expect(recordIntact(tampered as ReviewRecord)).toBe(false)
-    expect(currentReview(tampered as ReviewRecord, HEAD, recordIntact(tampered as ReviewRecord))).toBe(false)
+    expect(currentReview(tampered as ReviewRecord, { baseSha: BASE, headSha: HEAD }, recordIntact(tampered as ReviewRecord))).toBe(false)
   })
 
   it('writes a review once and never overwrites it', () => {
@@ -262,13 +262,27 @@ describe('a re-review is bound to the head SHA and reports only the delta', () =
     expect(reviewDelta(HEAD, [before], NEXT, [after])).toMatchObject({ changed: true, added: [after], removed: [before], unchanged: [] })
   })
 
+  it('is a different review when the pull request base moves, even at the same head', () => {
+    const store = memoryStore()
+    const retargeted = 'e5f60718293a4b5c6d7e8f9012a3b4c5d6e7f809'
+    const original = storedReview(store, { headSha: HEAD, baseSequence: 1 })
+    // A retarget to another base at the same head is a comparison this host has never reviewed: its own record.
+    const moved = writeReview(store, store.family, ReviewRecordSchema.parse({ ...original, baseRef: retargeted, key: reviewKeyText({ repository: REPOSITORY,
+      prNumber: 42, baseSha: retargeted, headSha: HEAD, engineFingerprint: original.engineFingerprint }), baseSequence: 2 }))
+    expect(moved.key).not.toBe(original.key)
+    expect(store.keys(KV.review.record)).toHaveLength(2)
+    // The original is no longer current: its base is not the pull request's any more.
+    expect(currentReview(readReviewRecord(store, store.family, original.key)!, { baseSha: retargeted, headSha: HEAD }, true)).toBe(false)
+    expect(currentReview(moved, { baseSha: retargeted, headSha: HEAD }, true)).toBe(true)
+  })
+
   it('never presents a stale result as current', () => {
     const store = memoryStore()
     const first = readReviewRecord(store, store.family, storedReview(store, { headSha: HEAD, baseSequence: 1 }).key)!
     storedReview(store, { headSha: NEXT, baseSequence: 2 })
-    expect(currentReview(first, HEAD, true)).toBe(true)
+    expect(currentReview(first, { baseSha: BASE, headSha: HEAD }, true)).toBe(true)
     // The pull request's head moved past the reviewed one: the record is history, and its delta, not a current review.
-    expect(currentReview(first, NEXT, true)).toBe(false)
+    expect(currentReview(first, { baseSha: BASE, headSha: NEXT }, true)).toBe(false)
     expect(reviewView(first, reviewsOf(store, store.family, REPOSITORY, 42, first.engineFingerprint).at(0), true).stale).toBe(true)
   })
 
@@ -320,6 +334,17 @@ describe('the job a review runs', () => {
     expect(readHeadLedger(host, REPOSITORY, 42)?.heads.map(head => head.headSha)).toEqual([HEAD, NEXT, 'd4e5f60718293a4b5c6d7e8f9012a3b4c5d6e7f8'])
     expect(readHeadLedger(host, REPOSITORY, 42)?.next).toBe(4)
     expect(REVIEW_HEAD_LEDGER).toBeGreaterThan(1)
+  })
+
+  it('gives a retargeted comparison its own generation: the same head on another base is not a repeat', () => {
+    const store = memoryStore()
+    const host = { store, ledger: KV.review.heads as never, now: () => '2026-12-23T00:00:00.000Z' }
+    const retargeted = 'e5f60718293a4b5c6d7e8f9012a3b4c5d6e7f809'
+    expect(headGeneration(host, REPOSITORY, 42, HEAD, BASE)).toBe(1)
+    // The head did not move; the comparison did, so it is a new observation rather than the pair already ordered.
+    expect(headGeneration(host, REPOSITORY, 42, HEAD, retargeted)).toBe(2)
+    expect(headGeneration(host, REPOSITORY, 42, HEAD, BASE)).toBe(1)
+    expect(headGeneration(host, REPOSITORY, 42, HEAD, retargeted)).toBe(2)
   })
 
   it('keeps ordering a force-pushed, rebased or unrelated head by when the host saw it', () => {
@@ -591,20 +616,19 @@ describe('the host path: a review without the author\'s Worker', () => {
     // The earlier head is still stored, but it is no longer presented as the pull request's current review.
     expect(h.runtime.store.keys(KV.review.record)).toHaveLength(2)
     const old = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, head_sha: first }) as Record<string, never>
-    expect(old.current).toBe(false)
+    expect((old.reviews as unknown as { current: boolean }[]).every(item => !item.current)).toBe(true)
   })
 
-  it('copies only the files the diff changes: a body naming other tracked files copies nothing more', async () => {
-    // The pull request body names a file the diff does not touch; the reviewer must not receive it.
+  it('copies only the files the commit diff changes: a body naming other files copies nothing more', async () => {
+    // The pull request body names files the diff does not change; none of them may reach the reviewer.
     vi.mocked(Commands.prototype.at).mockImplementation(function () { return {
       api: async (...args: unknown[]) => typeof args[0] === 'string'
         ? (String(args[0]).includes('commits/') ? (String(args[0]).endsWith('/check-runs') ? { total_count: 0, check_runs: [] } : { state: 'pending' })
           : 'diff --git a/src/app/x.ts b/src/app/x.ts\n--- a/src/app/x.ts\n+++ b/src/app/x.ts\n')
-        : { number: 42, title: 'Change x', body: 'Also see src/app/secret.ts and docs/006-deployment.md', user: { login: 'agent-bot' }, head: { sha: currentHead() }, base: { sha: base }, state: 'open' },
+        : { number: 42, title: 'Change x', body: 'Also see src/app/secret.ts, docs/006-deployment.md and src/index.ts', user: { login: 'agent-bot' }, head: { sha: currentHead() }, base: { sha: base }, state: 'open' },
     } } as never)
-    commit(repo, 'src/app/secret.ts', 'export const secret = "do not copy"\n')
-    const reviewed = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { env: gitEnv() }).toString().trim()
-    moveTo(reviewed)
+    // The files the body names are tracked and present, but the reviewed commits do not change them.
+    writeFileSync(join(repo, 'src/app/secret.ts'), 'export const secret = "do not copy"\n')
     await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 })
     expect(runs.at(-1)?.paths).toEqual(['src/app/x.ts'])
     expect(runs.at(-1)?.files.join('')).not.toContain('do not copy')
@@ -620,6 +644,48 @@ describe('the host path: a review without the author\'s Worker', () => {
     // The newer head is ordered after the older one by the host's own observation, never by Git history.
     expect(view.headSha).toBe(forcePushed)
     expect(view.delta.fromHeadSha).toBe(first)
+  })
+
+  it('does not reuse a review after the pull request base moves, even at the same head', async () => {
+    const before = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 }) as Record<string, never>
+    expect((before.review as unknown as { headSha: string }).headSha).toBe(first)
+    // The pull request is retargeted at another base; its head is unchanged, so the comparison it reviews is not.
+    const originalBase = base
+    const retargeted = commit(repo, 'docs/base.md', '# new base\n')
+    reported = first
+    base = retargeted
+    const after = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 }) as Record<string, never>
+    // A second review of the retargeted comparison, not the cached `B1..H1` result.
+    expect(runs).toHaveLength(2)
+    expect(h.runtime.store.keys(KV.review.record)).toHaveLength(2)
+    // The review of the earlier comparison is still stored, and it is no longer current: the base it compared is not.
+    const reads = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, head_sha: first }) as Record<string, never>
+    // Both comparisons with this head are stored, and only the one matching the pull request's commits is current.
+    const original = reads.reviews as unknown as { review: { delta?: unknown }; current: boolean }[]
+    expect(original).toHaveLength(2)
+    expect(original.filter(item => item.current)).toHaveLength(1)
+    void originalBase
+    expect(after.current).toBe(true)
+  })
+
+  it('derives the diff from the captured commits, so an ABA head transition cannot supply another commit\'s diff', async () => {
+    // GitHub serves a pull request's diff for its live head: here it always answers with a diff of `second`, even while
+    // the pull request reports `first`, exactly as an H1 -> H2 -> H1 transition under the reads would.
+    vi.mocked(Commands.prototype.at).mockImplementation(function () { return {
+      api: async (...args: unknown[]) => typeof args[0] === 'string'
+        ? (String(args[0]).includes('commits/') ? (String(args[0]).endsWith('/check-runs') ? { total_count: 0, check_runs: [] } : { state: 'pending' })
+          : 'diff --git a/src/app/secret.ts b/src/app/secret.ts\n--- a/src/app/secret.ts\n+++ b/src/app/secret.ts\n')
+        : { number: 42, title: 'Change x', body: '', user: { login: 'agent-bot' }, head: { sha: currentHead() }, base: { sha: base }, state: 'open' },
+    } } as never)
+    await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 })
+    // The review's diff is the one git derives for base..first, which changes only src/app/x.ts.
+    expect(runs.at(-1)?.paths).toEqual(['src/app/x.ts'])
+    expect(runs.at(-1)?.files.join('')).toContain('export const x = 2')
+    // The stored review is of base..first, and its limitation list is empty: git supplied the diff of the captured pair.
+    const keys = h.runtime.store.keys(KV.review.record)
+    expect(keys).toHaveLength(1)
+    const record = h.runtime.store.get(keys[0] as never) as { headSha: string; baseRef: string; limitations: string[] }
+    expect(record).toMatchObject({ headSha: first, baseRef: base, limitations: [] })
   })
 
   it('refuses the author\'s Worker naming the pull request\'s own Ticket', async () => {
