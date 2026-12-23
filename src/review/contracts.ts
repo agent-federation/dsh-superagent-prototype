@@ -665,7 +665,7 @@ export function readGuardianResult(value: unknown): GuardianReport {
 
 const guardianFinding = (finding: GuardianFinding): ReviewFinding => ({
   file: finding.file,
-  ...finding.line == null ? {} : { line: finding.line },
+  line: finding.line ?? null,
   severity: GUARDIAN_SEVERITY_MAP[finding.severity],
   category: finding.category ?? 'general',
   evidence: finding.evidence ?? finding.title ?? finding.problem ?? 'Guardian reported no evidence text',
