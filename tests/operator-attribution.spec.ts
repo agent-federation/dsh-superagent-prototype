@@ -178,7 +178,7 @@ it('refuses a lifetime beyond the documented maximum, records the refusal, and i
   const lifecycle = new OperatorLifecycle(principals, audit, principals.digests, () => clock.now)
   // The caller holds every scope, so the lifetime is the only bound that can refuse this request.
   const administrator = { operatorId: 'zaebee', credentialId: 'issuer', scopes: MANAGEMENT_SCOPES }
-  expect(() => lifecycle.issue(administrator, { target: 'o', credentialId: 'c', scopes: [...READ_SCOPES],
+  expect(() => lifecycle.issue(administrator, { target: 'zaebee', credentialId: 'c', scopes: [...READ_SCOPES],
     expiresAt: clock.now + MAX_OPERATOR_TTL_MS + 1 })).toThrow(/at most/)
   expect(principals.list()).toEqual([])
   expect(audit.list()[0]).toMatchObject({ action: 'credential.issue.refused', actor: 'zaebee', result: 'refused',

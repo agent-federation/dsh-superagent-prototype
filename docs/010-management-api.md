@@ -31,7 +31,7 @@ route's required scope is checked:
 | Principal | Credential | Holds | May do |
 | --- | --- | --- | --- |
 | **Service** (the instance) | `management-token-<43 base64url characters>`, the text of `<stateDir>/management-token` behind its prefix | `inspection:read`, `diagnostics:read` | Read-only inspection: every `GET` route. **Never** a mutation. |
-| **Operator** (a named person or named automation) | `management-operator-<43 base64url characters>`, issued in memory through the lifecycle (`POST operator/credentials`, or `ManagementPrincipals.issue` in code) with an explicit scope set and a bounded lifetime | The scopes its operator was issued with | Reads within `inspection:read`, and the mutations whose `*:write` scope it holds |
+| **Operator** (a named person or named automation) | `management-operator-<43 base64url characters>`, issued in memory through the lifecycle (`POST operator/credentials`, or `ManagementPrincipals.issueOperator` in code) with an explicit scope set and a bounded lifetime | The scopes its operator was issued with | Reads within `inspection:read`, and the mutations whose `*:write` scope it holds |
 
 The rule is **deny-by-default on principal kind**. The instance token always means the service
 principal, whatever headers accompany it, so holding the token file never yields mutation
@@ -156,7 +156,7 @@ without a restart of the host.
 
 | Route | Needs | Does |
 | --- | --- | --- |
-| `POST operator/credentials` | operator + `credentials:write` | issues a credential for `operator_id` under the caller-chosen `credential_id`, with `scopes` and an optional `ttl_ms`; answers the secret **once** and its state |
+| `POST operator/credentials` | operator + `credentials:write` | issues a credential under the caller-chosen `credential_id` with `scopes` and an optional `ttl_ms`; `operator_id` must be the caller's own, so this is self-issuance only. Answers the secret **once** and its state |
 | `GET operator/credentials` | `inspection:read` | lists every held and retired credential's id, operator, scopes, lifetime and state; never a secret or a digest |
 | `POST operator/credentials/:id/rotate` | operator + `credentials:write` | replaces the credential named by the `:id` segment with a new secret under a new `credential_id` and keeps the retired record as `rotated` |
 | `POST operator/credentials/:id/revoke` | operator + `credentials:write` | revokes the credential the segment names; it is refused on the next request |
@@ -182,15 +182,24 @@ The one place a secret appears is the one-time `credential` field of the issue a
 - **Revocation.** A revoked credential is refused on the next request with the same generic `401`
   as an absent credential. Revoking a credential that is no longer active changes nothing and is
   refused as an invalid request (`400`) instead of being recorded twice.
-- **Delegation ceiling.** A caller may grant only the scopes it holds itself: `POST
-  operator/credentials` and the `rotate` body are refused with `403` when they ask for a scope the
-  caller does not hold. `credentials:write` is therefore a credential **administrator over its own
-  authority**, not a root that could mint a wider credential than the one that administers it, and
-  there is no privilege-escalation path through the lifecycle. The first credential administrator is
-  bootstrapped in code by the deployment (`ManagementPrincipals.issueOperator`), with the scopes the
-  deployment grants it; the ceiling constrains the scope set and not the target operator, so a
-  narrower credential may be handed to any operator the caller names, and taking a scope away is a
-  new issuance rather than a rotation each operator must perform.
+- **Delegation is bound to the issuer.** A caller issues only **for its own operator id**
+  (`operator_id` must equal the caller's own name) and only with **scopes it holds itself**; either
+  difference is refused with `403`. `credentials:write` is therefore a credential administrator
+  over its own identity and authority: it cannot mint a wider credential than the one that administers
+  it, and it cannot obtain a credential under another operator's name, so the operator an audit
+  record names is always the operator that holds and used the credential. Reassigning a scope an
+  operator should lose is that operator's own issuance, or a revocation of its credential. The
+  deployment bootstraps a credential in code for any name it chooses
+  (`ManagementPrincipals.issueOperator`): that is the trusted provisioning step outside the HTTP
+  lifecycle, and it is named as the `deployment` actor in the trail.
+- **Credential-asserted identity, not verified identity.** `operator_id` and the audit `actor` name
+  the operator a credential was issued for and used as; they are **asserted by that credential and
+  bound at issuance** to the operator that issued it, but the management API verifies possession of a
+  credential, not that a particular person or organization holds the name. Nothing here establishes
+  personhood or organizational identity, and the audit must not be read as proof of either: per-operator
+  traceability is credential-level. Binding a name to a verified human or organization is a
+  possibility for the trusted operator path and for K-3.b/K-13 custody, not something this slice
+  provides.
 - **Fail closed.** An unknown, malformed, expired, rotated or revoked credential, and a service
   credential presented as an operator, are all refused: the instance never falls back to admitting a
   request because a lifecycle route was unavailable. A lifecycle route that the host does not mount
@@ -241,9 +250,13 @@ stated, never an omitted digest:
 - `absent` — the object did not exist before the mutation that created it.
 - `revoked` — as the `newDigest` of a revocation, which leaves no object for a later reader.
 
-The issue, rotate and revoke routes are audited by the lifecycle alone: the generic mutation
-recorder skips them, so one lifecycle action never produces a second, less concrete record beside
-the lifecycle's own intent and outcome records.
+The issue, rotate and revoke routes are audited by the lifecycle alone once it has seen the request:
+the generic mutation recorder skips those routes so one lifecycle action never produces a second,
+less concrete record beside the lifecycle's own intent and outcome records. A request the lifecycle
+never saw — a body that could not be read, was not JSON, or did not have the lifecycle request
+shape — is refused before the lifecycle runs, so the route records that refusal itself as a
+`mutation` record with a `refused` result and the body problem as its error. Every refused request
+to a lifecycle route is therefore attributable, exactly once.
 
 Every other operator-only route is projected, and `registerHttp` projects each one when it mounts, so
 a new mutation that ships without deciding what its record digests fails startup. The lifecycle
@@ -271,6 +284,17 @@ storage device that acknowledges the sync and loses it, a filesystem that ignore
 tamper evidence of a host-owned store — those are K-13 and remain out of scope. Ordinary management
 mutations stay best effort: their record is kept in memory and appended, and a trail that cannot be
 written is reported by `ManagementAudit.problem` without failing a settings save or a ticket stop.
+
+**Restart and crash.** Records are numbered by a sequence that continues across a restart: a
+reopened trail is read when the instance starts, a torn tail or unparsable line is skipped as not a
+record, and the next record is numbered above everything the file still shows, so numbers are
+strictly increasing and unique across instances rather than restarting from one. A lifecycle change
+writes its durable `intent`, makes the change, and then writes a durable terminal record — `applied`
+or `refused` — that is synchronized before the caller hears back. A crash between the change and its
+terminal record therefore leaves an `intent` with no terminal record, and that state means **pending
+/ indeterminate**: a reader must not infer either success or refusal from it, and reconciliation
+reads the credential state (`GET operator/credentials`) rather than the trail alone. The trail is
+never written to make an `intent` look complete, and nothing durable is rewritten after a crash.
 
 Digests are keyed SHA-256 for credentials and actors — the key is generated per instance and never
 written, so a record identifies a credential without containing it and cannot be replayed — and plain

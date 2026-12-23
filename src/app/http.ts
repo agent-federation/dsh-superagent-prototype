@@ -289,9 +289,10 @@ function mutationRecord(runtime: HttpHost, actor: AuditActor, access: Access, ta
     ...digests ?? {}, result, ...error !== undefined ? { error: error.slice(0, 200) } : {} })
 }
 /**
- * The routes whose lifecycle owns their audit records: issue, rotate and revoke already record an intent, an outcome and, on
- * failure, a refusal with the credential's own digests. The generic mutation recorder skips them on success so one lifecycle
- * action never produces a second, less informative record; a refusal that happened before the lifecycle ran is still recorded.
+ * The routes whose lifecycle owns their audit records: issue, rotate and revoke record an intent, an outcome and, on failure, a
+ * refusal with the credential's own digests, so one lifecycle action never produces a second, less informative record. A
+ * request that failed before the lifecycle ran — a body it could not read or parse — has no lifecycle record, so the route
+ * records that refusal itself, which is why the recorder below answers a `RouteError` even for these routes.
  */
 const LIFE_CYCLED = new Set(['POST operator/credentials', 'POST operator/credentials/:id/rotate', 'POST operator/credentials/:id/revoke'])
 /** Who an attributable record names: the admitted operator (or the instance, or code), the credential and its scopes. */
@@ -348,9 +349,13 @@ const AuditQuery = z.object({ after: count.optional(), limit: limit(100, 500) })
 /**
  * The lifecycle request from its body, with the caller's own identity as the actor: the route records who acted, never the
  * operator a credential is issued for, so rotating somebody else's credential names the caller in its audit record.
+ * @throws RouteError when the body is missing, unreadable or not the lifecycle request shape; the caller refuses it and the
+ * route records that refusal, because no lifecycle record exists for a body the lifecycle never saw.
  */
 function lifecycleRequest(actor: AuditActor, body: unknown): { actor: AuditActor; request: IssueRequest } {
-  const parsed = IssueBody.parse(body), at = Date.now()
+  let parsed: z.infer<typeof IssueBody>
+  try { parsed = IssueBody.parse(body) } catch (error) { throw new RouteError(400, `The lifecycle request body is invalid: ${errorMessage(error)}`) }
+  const at = Date.now()
   // The scopes are checked by the lifecycle itself, which refuses an unknown, repeated or empty scope set as an invalid request.
   return { actor, request: { target: parsed.operator_id, credentialId: parsed.credential_id, scopes: parsed.scopes as ManagementScope[],
     expiresAt: parsed.ttl_ms === undefined ? undefined : at + parsed.ttl_ms } }
@@ -588,7 +593,9 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         if (streaming) { if (!res.destroyed && !res.writableEnded) res.end(); return }
         // A mutation that did not happen is recorded too, so an attempt is attributable as well as its effect; a lifecycle
         // route refuses through its own records, and one whose state changed but whose follow-up delivery failed is applied.
-        if (mutation && !LIFE_CYCLED.has(route.key)) {
+        // A lifecycle route's request the lifecycle never saw left no lifecycle record, so its refusal is recorded here.
+        const beforeLifecycle = LIFE_CYCLED.has(route.key) && error instanceof RouteError
+        if (mutation && (!LIFE_CYCLED.has(route.key) || beforeLifecycle)) {
           const after = snapshot(runtime, route.key, route.params)
           const digests = before === undefined ? undefined : attributed(before, after)
           const partial = error instanceof PartialEffect

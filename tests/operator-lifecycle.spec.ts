@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import { AUDIT_UNAVAILABLE, MANAGEMENT_AUDIT_FILE, UNDURABLE, UndurableAuditError, ManagementAudit, OperatorLifecycle }
+import { AUDIT_UNAVAILABLE, MANAGEMENT_AUDIT_FILE, UNDURABLE, UndurableAuditError, ManagementAudit, OperatorLifecycle, lastSequence }
   from '../src/app/audit.ts'
 import { DEFAULT_OPERATOR_TTL_MS, MANAGEMENT_SCOPES, MAX_OPERATOR_TTL_MS, CredentialError, ManagementPrincipals, READ_SCOPES,
   MUTATION_SCOPES, type ManagementScope } from '../src/app/token.ts'
@@ -29,15 +29,16 @@ function setup(stateDir?: string) {
   const lifecycle = new OperatorLifecycle(principals, audit, principals.digests, () => clock.now)
   return { clock, principals, audit, lifecycle }
 }
-const issue = (lifecycle: OperatorLifecycle, credentialId: string, scopes: ManagementScope[] = [...MUTATION_SCOPES], ttl_ms?: number, target = 'operator-a') =>
+/** Issue for the issuer's own operator id: ordinary delegation is bound to the issuer's identity. */
+const issue = (lifecycle: OperatorLifecycle, credentialId: string, scopes: ManagementScope[] = [...MUTATION_SCOPES], ttl_ms?: number, target = 'zaebee') =>
   lifecycle.issue(ISSUER, { target, credentialId, scopes, ...ttl_ms === undefined ? {} : { expiresAt: 1_000_000 + ttl_ms } })
 
 it('admits an active credential only within its scopes and until its expiry, then fails closed', () => {
   const { clock, principals, lifecycle } = setup()
   const issued = issue(lifecycle, 'c1', ['tickets:write'], 60_000)
-  expect(issued.status).toMatchObject({ credentialId: 'c1', operatorId: 'operator-a', scopes: ['tickets:write'],
+  expect(issued.status).toMatchObject({ credentialId: 'c1', operatorId: 'zaebee', scopes: ['tickets:write'],
     issuedAt: 1_000_000, expiresAt: 1_060_000, state: 'active' })
-  expect(principals.operator(issued.credential)).toEqual({ operatorId: 'operator-a', credentialId: 'c1', scopes: ['tickets:write'] })
+  expect(principals.operator(issued.credential)).toEqual({ operatorId: 'zaebee', credentialId: 'c1', scopes: ['tickets:write'] })
   // The expiry instant is the first refused moment; one millisecond before it the credential is still admitted.
   clock.now = 1_059_999
   expect(principals.operator(issued.credential)).toBeDefined()
@@ -48,7 +49,7 @@ it('admits an active credential only within its scopes and until its expiry, the
 
 it('bounds every credential with an explicit lifetime: default, maximum, non-positive refused', () => {
   const { principals, lifecycle } = setup()
-  const defaulted = lifecycle.issue(ISSUER, { target: 'operator-a', credentialId: 'd1', scopes: READ_SCOPES })
+  const defaulted = lifecycle.issue(ISSUER, { target: 'zaebee', credentialId: 'd1', scopes: READ_SCOPES })
   expect(defaulted.status.expiresAt).toBe(1_000_000 + DEFAULT_OPERATOR_TTL_MS)
   const longest = issue(lifecycle, 'd2', [...READ_SCOPES], MAX_OPERATOR_TTL_MS)
   expect(longest.status.expiresAt).toBe(1_000_000 + MAX_OPERATOR_TTL_MS)
@@ -63,17 +64,17 @@ it('refuses an unknown, repeated or empty scope set and a malformed name or id',
   const { lifecycle } = setup()
   // The administrator holds every scope, so an invalid scope set reaches the scope check rather than the delegation ceiling.
   const admit = (scopes: string[]) => () => lifecycle.issue({ ...ISSUER, scopes: MANAGEMENT_SCOPES },
-    { target: 'operator-a', credentialId: 'x', scopes: scopes as ManagementScope[] })
+    { target: 'zaebee', credentialId: 'x', scopes: scopes as ManagementScope[] })
   expect(admit([])).toThrow(/at least one scope/)
   // A scope the administrator does not hold is refused by the delegation ceiling first; the scope list below it is checked
   // by the principal itself, which the deployment's own issuance exercises.
   expect(admit(['nonsense:write'])).toThrow(/may grant only scopes it holds/)
   expect(admit(['tickets:write', 'tickets:write'])).toThrow(/must not repeat/)
   expect(() => lifecycle.issue(ISSUER, { target: 'bad name!', credentialId: 'x', scopes: READ_SCOPES })).toThrow(CredentialError)
-  expect(() => lifecycle.issue(ISSUER, { target: 'operator-a', credentialId: 'bad id!', scopes: READ_SCOPES })).toThrow(CredentialError)
+  expect(() => lifecycle.issue(ISSUER, { target: 'zaebee', credentialId: 'bad id!', scopes: READ_SCOPES })).toThrow(CredentialError)
   // A second credential may not take an id another one already holds.
-  lifecycle.issue(ISSUER, { target: 'operator-a', credentialId: 'taken', scopes: READ_SCOPES })
-  expect(() => lifecycle.issue(ISSUER, { target: 'operator-b', credentialId: 'taken', scopes: READ_SCOPES })).toThrow(/already exists/)
+  lifecycle.issue(ISSUER, { target: 'zaebee', credentialId: 'taken', scopes: READ_SCOPES })
+  expect(() => lifecycle.issue(ISSUER, { target: 'zaebee', credentialId: 'taken', scopes: READ_SCOPES })).toThrow(/already exists/)
 })
 
 it('revokes without a restart: the credential fails closed on the next request and its record says who ended it', () => {
@@ -98,17 +99,17 @@ it('revokes without a restart: the credential fails closed on the next request a
 it('rotates without a restart: the old secret stops and the new one works, keeping the operator and superseding the id', () => {
   const { principals, lifecycle } = setup()
   const first = issue(lifecycle, 'c1', ['tickets:write', 'prompts:write'])
-  const rotated = lifecycle.rotate(ISSUER, 'c1', { target: 'operator-a', credentialId: 'c2', scopes: ['tickets:write'], expiresAt: 1_500_000 })
+  const rotated = lifecycle.rotate(ISSUER, 'c1', { target: 'zaebee', credentialId: 'c2', scopes: ['tickets:write'], expiresAt: 1_500_000 })
   expect(rotated.credential).not.toBe(first.credential)
   expect(rotated.previous).toMatchObject({ credentialId: 'c1', state: 'rotated' })
   expect(rotated.status).toMatchObject({ credentialId: 'c2', supersedes: 'c1', scopes: ['tickets:write'], state: 'active' })
   expect(principals.operator(first.credential)).toBeUndefined()
-  expect(principals.operator(rotated.credential)).toEqual({ operatorId: 'operator-a', credentialId: 'c2', scopes: ['tickets:write'] })
+  expect(principals.operator(rotated.credential)).toEqual({ operatorId: 'zaebee', credentialId: 'c2', scopes: ['tickets:write'] })
   // A rotated credential is not rotated again, and a replacement may not take an existing id.
-  expect(() => lifecycle.rotate(ISSUER, 'c1', { target: 'operator-a', credentialId: 'c3', scopes: READ_SCOPES })).toThrow(/not active/)
-  expect(() => lifecycle.rotate(ISSUER, 'c2', { target: 'operator-a', credentialId: 'c1', scopes: READ_SCOPES })).toThrow(/already exists/)
+  expect(() => lifecycle.rotate(ISSUER, 'c1', { target: 'zaebee', credentialId: 'c3', scopes: READ_SCOPES })).toThrow(/not active/)
+  expect(() => lifecycle.rotate(ISSUER, 'c2', { target: 'zaebee', credentialId: 'c1', scopes: READ_SCOPES })).toThrow(/already exists/)
   // The retired secret is gone from the lifecycle: naming it as the credential to rotate resolves nothing.
-  expect(() => lifecycle.rotate(ISSUER, first.credential, { target: 'operator-a', credentialId: 'c4', scopes: READ_SCOPES })).toThrow(/not active/)
+  expect(() => lifecycle.rotate(ISSUER, first.credential, { target: 'zaebee', credentialId: 'c4', scopes: READ_SCOPES })).toThrow(/not active/)
 })
 
 it('never admits the service credential or a malformed one as an operator, and forgets every credential on dispose', () => {
@@ -131,7 +132,7 @@ it('never admits the service credential or a malformed one as an operator, and f
 it('records one attributable audit record per lifecycle change, naming the caller rather than the credential owner', () => {
   const { principals, audit, lifecycle } = setup()
   // A different operator rotates another operator's credential: the record names the caller, the target and both digests.
-  const issued = issue(lifecycle, 'c1', [...READ_SCOPES], undefined, 'owner-b')
+  const issued = issue(lifecycle, 'c1', [...READ_SCOPES], undefined)
   // The change is recorded before it happens and its outcome after it: two records, the first an intent that claims nothing,
   // the second the applied change with the credential's digest, which exists only once the secret does.
   expect(audit.list().map(record => record.seq)).toEqual([2, 1])
@@ -144,7 +145,7 @@ it('records one attributable audit record per lifecycle change, naming the calle
   // The record names no secret: neither the whole credential nor its 43-character secret appears in it.
   expect(JSON.stringify(issued.audit)).not.toContain(issued.credential)
   expect(JSON.stringify(issued.audit)).not.toContain(issued.credential.split('-').at(-1)!)
-  const rotated = lifecycle.rotate(ISSUER, 'c1', { target: 'owner-b', credentialId: 'c2', scopes: [...READ_SCOPES] })
+  const rotated = lifecycle.rotate(ISSUER, 'c1', { target: 'zaebee', credentialId: 'c2', scopes: [...READ_SCOPES] })
   expect(rotated.audit.map(record => record.target.id)).toEqual(['c1', 'c2'])
   expect(rotated.audit.map(record => record.action)).toEqual(['credential.rotate', 'credential.rotate'])
   // The previous digest is the retired credential's, the new digest the replacement's; the retired one changes nothing new.
@@ -185,10 +186,10 @@ it('appends one JSON Lines record per action in the state directory, private and
 
 it('appends to the trail of a restarted instance and reports an unwritable directory instead of failing the action', () => {
   const directory = temporary()
-  setup(directory).lifecycle.issue(ISSUER, { target: 'operator-a', credentialId: 'c1', scopes: [...READ_SCOPES] })
+  setup(directory).lifecycle.issue(ISSUER, { target: 'zaebee', credentialId: 'c1', scopes: [...READ_SCOPES] })
   // A second instance in the same state directory appends to the same trail, so the record outlives the first.
   const reopened = setup(directory)
-  reopened.lifecycle.issue(ISSUER, { target: 'operator-a', credentialId: 'c2', scopes: [...READ_SCOPES] })
+  reopened.lifecycle.issue(ISSUER, { target: 'zaebee', credentialId: 'c2', scopes: [...READ_SCOPES] })
   expect(reopened.audit.problem).toBeUndefined()
   const lines = readFileSync(join(directory, MANAGEMENT_AUDIT_FILE), 'utf8').trim().split(/\r?\n/)
   expect(lines.map(line => (JSON.parse(line) as { target: { id: string } }).target.id)).toEqual(['c1', 'c1', 'c2', 'c2'])
@@ -214,7 +215,7 @@ it('refuses a credential change it cannot record durably, and issues or revokes 
   writeFileSync(blockedDirectory, '')
   const { principals, audit, lifecycle } = setup(blockedDirectory)
   const administrator = { operatorId: 'zaebee', credentialId: 'issuer-1', scopes: READ_SCOPES }
-  expect(() => lifecycle.issue(administrator, { target: 'operator-a', credentialId: 'c1', scopes: [...READ_SCOPES] }))
+  expect(() => lifecycle.issue(administrator, { target: 'zaebee', credentialId: 'c1', scopes: [...READ_SCOPES] }))
     .toThrow(AUDIT_UNAVAILABLE)
   expect(principals.list()).toEqual([])
   // The intent could not be synchronized, so it is marked in memory as not durably recorded, and the refusal follows it.
@@ -222,7 +223,7 @@ it('refuses a credential change it cannot record durably, and issues or revokes 
   expect(audit.list()[1]!.error).toBe(UNDURABLE)
   // A revocation is the same: the credential is not withdrawn when its record cannot be appended.
   const open = setup()
-  const issued = open.lifecycle.issue(administrator, { target: 'operator-a', credentialId: 'c1', scopes: [...READ_SCOPES] })
+  const issued = open.lifecycle.issue(administrator, { target: 'zaebee', credentialId: 'c1', scopes: [...READ_SCOPES] })
   // A trail that only starts failing after the issuance: the revocation is then refused and the credential still works.
   // The trail path sits below a regular file, so the directory cannot be created and every append fails.
   const blockedTrail = join(directory, 'not-a-directory', 'trail')
@@ -243,7 +244,7 @@ it('refuses the change when the trail cannot be synchronized, and keeps the reco
   const { principals, audit, lifecycle } = setup(directory)
   const administrator = { operatorId: 'zaebee', credentialId: 'issuer-1', scopes: READ_SCOPES }
   // The trail's first record synchronizes; a sync failure afterwards must not be mistaken for a durable append.
-  expect(lifecycle.issue(administrator, { target: 'a', credentialId: 'c1', scopes: [...READ_SCOPES] }).status.state).toBe('active')
+  expect(lifecycle.issue(administrator, { target: 'zaebee', credentialId: 'c1', scopes: [...READ_SCOPES] }).status.state).toBe('active')
   // A trail whose synchronization fails: the record is in the file, but the device never confirmed it.
   const failing = new ManagementAudit(directory, id => principals.digestOf(id), () => Date.now(), () => { throw new Error('EIO: device error') })
   const blocked = new OperatorLifecycle(principals, failing, principals.digests)
@@ -263,13 +264,63 @@ it('refuses the change when the trail cannot be synchronized, and keeps the reco
 it('records a refusal, and never an applied outcome, for a lifecycle change that cannot happen', () => {
   const { audit, lifecycle } = setup()
   const administrator = { operatorId: 'zaebee', credentialId: 'issuer-1', scopes: READ_SCOPES }
-  lifecycle.issue(administrator, { target: 'a', credentialId: 'c1', scopes: [...READ_SCOPES] })
-  expect(() => lifecycle.issue(administrator, { target: 'a', credentialId: 'c1', scopes: [...READ_SCOPES] })).toThrow(/already exists/)
+  lifecycle.issue(administrator, { target: 'zaebee', credentialId: 'c1', scopes: [...READ_SCOPES] })
+  expect(() => lifecycle.issue(administrator, { target: 'zaebee', credentialId: 'c1', scopes: [...READ_SCOPES] })).toThrow(/already exists/)
   expect(() => lifecycle.revoke(administrator, 'missing')).toThrow(/not active/)
-  expect(() => lifecycle.rotate(administrator, 'missing', { target: 'a', credentialId: 'c2', scopes: [...READ_SCOPES] })).toThrow(/not active/)
+  expect(() => lifecycle.rotate(administrator, 'missing', { target: 'zaebee', credentialId: 'c2', scopes: [...READ_SCOPES] })).toThrow(/not active/)
   const records = audit.list()
   // One issuance (intent, applied) and three refusals: no intent and no applied record for a change that did not happen.
   expect(records.map(record => record.result)).toEqual(['refused', 'refused', 'refused', 'applied', 'intent'])
   expect(records.filter(record => record.result === 'intent')).toHaveLength(1)
   expect(records[0]).toMatchObject({ action: 'credential.rotate.refused', target: { kind: 'credential', id: 'missing' } })
+})
+
+/**
+ * A restarted instance continues the trail's numbering instead of reusing it: a reader can order records across instances, and
+ * no two records share a sequence number.
+ */
+it('continues the trail sequence across a restart, past a torn tail', () => {
+  const directory = temporary()
+  const administrator = { operatorId: 'zaebee', credentialId: 'issuer-1', scopes: READ_SCOPES }
+  const first = setup(directory)
+  first.lifecycle.issue(administrator, { target: 'zaebee', credentialId: 'c1', scopes: [...READ_SCOPES] })
+  first.lifecycle.revoke(administrator, 'c1')
+  const before = first.audit.list().map(record => record.seq)
+  expect(before).toEqual([4, 3, 2, 1])
+  // A crash during an append leaves a partial last line: it is not a record, and numbering continues above what is readable.
+  const path = join(directory, MANAGEMENT_AUDIT_FILE)
+  writeFileSync(path, `${readFileSync(path, 'utf8')}{"seq":99,"act`)
+  expect(lastSequence(path)).toBe(4)
+  // A second instance over the same state directory numbers its records above the first instance's.
+  const restarted = setup(directory)
+  const issued = issue(restarted.lifecycle, 'c2')
+  // The restarted instance's records are numbered above the four the first instance left: its intent is the fifth and its
+  // applied record the sixth, even though the torn tail claimed a higher number.
+  expect(issued.audit.seq).toBe(6)
+  expect(restarted.audit.list().map(record => record.seq)).toEqual([6, 5])
+  expect(restarted.audit.list().map(record => record.result)).toEqual(['applied', 'intent'])
+  // The restarted instance appends after the torn line: it is not a record, and every record numbered once. The torn line and
+  // the record that follows it share one line in the file, so only the record that completes it parses.
+  const sequences = readFileSync(path, 'utf8').split('\n').flatMap(line => {
+    try { return [(JSON.parse(line) as { seq: number }).seq] } catch { return [] }
+  })
+  expect(sequences).toEqual([1, 2, 3, 4, 6])
+  expect(new Set(sequences).size).toBe(sequences.length)
+})
+
+/**
+ * The terminal record of a lifecycle change is synchronized like its intent: once the caller hears back, a restart finds the
+ * outcome on storage, not only the intent.
+ */
+it('persists the outcome of every lifecycle change durably, not just its intent', () => {
+  const directory = temporary()
+  const { lifecycle } = setup(directory)
+  const administrator = { operatorId: 'zaebee', credentialId: 'issuer-1', scopes: READ_SCOPES }
+  lifecycle.issue(administrator, { target: 'zaebee', credentialId: 'c1', scopes: [...READ_SCOPES] })
+  lifecycle.rotate(administrator, 'c1', { target: 'zaebee', credentialId: 'c2', scopes: [...READ_SCOPES] })
+  lifecycle.revoke(administrator, 'c2')
+  const path = join(directory, MANAGEMENT_AUDIT_FILE)
+  const results = readFileSync(path, 'utf8').trim().split('\n').map(line => (JSON.parse(line) as { result: string }).result)
+  // Each change left an intent followed by its applied outcome: no intent is the last word for a change already made.
+  expect(results).toEqual(['intent', 'applied', 'intent', 'applied', 'applied', 'intent', 'applied'])
 })

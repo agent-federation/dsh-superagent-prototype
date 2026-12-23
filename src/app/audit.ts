@@ -5,10 +5,11 @@
  * code-level record written by the same process it describes, and it does not make the action it names atomic with it: it is
  * not the host-owned append-only store of K-13.
  */
-import { closeSync, constants, existsSync, fchmodSync, fdatasyncSync, fsyncSync, lstatSync, mkdirSync, openSync, writeSync } from 'node:fs'
+import { closeSync, constants, existsSync, fchmodSync, fdatasyncSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { CredentialError, DEFAULT_OPERATOR_TTL_MS, MAX_OPERATOR_TTL_MS, type CredentialDigests, type CredentialRotation, type CredentialStatus,
   type ManagementPrincipals, type ManagementScope } from './token.ts'
+import type { MutationTarget } from './attribution.ts'
 
 /**
  * A mutation whose state change committed but whose post-commit step (delivering a notice or a context update) failed. It is
@@ -26,6 +27,26 @@ export const MANAGEMENT_AUDIT_FILE = 'management-audit.jsonl'
 export const AUDIT_MEMORY_LIMIT = 1000
 const LINE_LIMIT = 64 * 1024
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
+/**
+ * The sequence number the last complete record in a trail used, so a reopened instance numbers after it. Only a line the
+ * append wrote in full — one that ends in a newline — is a record: the trailing fragment of a crash and any unparsable line
+ * are skipped, and numbering continues above what the file does show. A trail without a complete record starts at zero.
+ */
+export function lastSequence(path: string): number {
+  let text: string
+  try { text = readFileSync(path, 'utf8') } catch { return 0 }
+  // Everything after the last newline is the torn tail of an interrupted append, not a record.
+  const complete = text.includes('\n') ? text.slice(0, text.lastIndexOf('\n')) : ''
+  let last = 0
+  for (const line of complete.split('\n')) {
+    try {
+      const seq = (JSON.parse(line) as { seq?: unknown }).seq
+      if (typeof seq === 'number' && Number.isInteger(seq) && seq >= last) last = seq
+    } catch { /* An unparsable line names no record, and numbering continues above what the file does show. */ }
+  }
+  return last
+}
+
 /**
  * Hand the trail to stable storage and return only once the device accepted it: `fdatasync` for the file's data, and `fsync`
  * of the directory for a trail this instance created, so an entry that existed only in the page cache survives a crash too.
@@ -98,7 +119,10 @@ export class ManagementAudit {
   private readonly records: AuditRecord[] = []
   private sequence = 0
   private fd: number | undefined
-  /** Whether the open trail was created by this instance, so its directory entry is synchronized on its first durable append. */
+  /**
+   * Whether this instance created the trail, so its directory entry is synchronized on the first durable append. It is
+   * decided once, when the file is first opened, and never by a later append.
+   */
   private created = false
   private unwritable?: string
 
@@ -107,7 +131,11 @@ export class ManagementAudit {
    * @param synchronize the call that hands the trail to storage; a test supplies one that fails, to hold the boundary
    */
   constructor(private readonly stateDir: string | undefined, private readonly credentialDigest: (credentialId: string) => string,
-    private readonly now: () => number = () => Date.now(), private readonly synchronize: (fd: number, directory: string, created: boolean) => void = filesync) {}
+    private readonly now: () => number = () => Date.now(), private readonly synchronize: (fd: number, directory: string, created: boolean) => void = filesync) {
+    // The first record a reopened instance numbers must follow the trail already on storage, so the sequence is taken now,
+    // not when the file is first appended to.
+    if (stateDir !== undefined) this.sequence = lastSequence(join(stateDir, MANAGEMENT_AUDIT_FILE))
+  }
 
   /** Record one action by `actor`, through the credential it presented, numbering it and appending it to the trail. */
   record(actor: AuditActor, entry: AuditEntry): AuditRecord {
@@ -134,6 +162,15 @@ export class ManagementAudit {
    * @throws UndurableAuditError when the trail could not be written or synchronized; the caller must not act on it.
    */
   recordDurably(actor: AuditActor, entry: AuditEntry): AuditRecord {
+    return this.durable(actor, entry)
+  }
+
+  /**
+   * Append a durable record and synchronize the trail, bypassing the routine append's "never fails the action" rule: the
+   * returned record is on storage, and any failure to write or to synchronize throws.
+   * @throws UndurableAuditError when the trail could not be written or synchronized; the caller must not act on it.
+   */
+  durable(actor: AuditActor, entry: AuditEntry): AuditRecord {
     // Unlike `record`, the append here synchronizes the trail: the record returns only from stable storage, and a failed
     // write or sync throws instead of leaving the caller to act on a record that is only in the page cache.
     const record = this.numbered(actor, entry)
@@ -200,8 +237,9 @@ export class ManagementAudit {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
     if ((lstatSync(directory).mode & 0o077) !== 0) throw new Error('the state directory is not private')
     const path = join(directory, MANAGEMENT_AUDIT_FILE)
-    // A file that does not exist yet is created here; its directory entry is synchronized on the first durable append.
-    this.created = !existsSync(path)
+    // A file that does not exist yet is created here; its directory entry is synchronized on the first durable append. A trail
+    // that already exists was written by an earlier instance, and the constructor has already continued its numbering.
+    if (!existsSync(path)) this.created = true
     const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)
     try {
       fchmodSync(fd, 0o600)
@@ -221,12 +259,15 @@ export class ManagementAudit {
  * the instance cannot issue, rotate or revoke anything. A refusal is recorded too, so a failed attempt is attributable like a
  * successful one.
  *
- * **Delegation ceiling.** A caller may grant only the scopes it holds itself, so `credentials:write` makes an operator a
- * credential administrator over its own authority and never a way to escalate: a caller can hand on at most what it has. The
- * rule deliberately constrains the scope set and not the target operator, so reassigning a scope an operator should lose is a
- * new issuance, while a credential narrower than the caller's can be handed to anyone the caller chooses to name. Beyond that,
- * rotation and revocation are delegation-neutral: the caller is named as their actor, so it never needs the retired secret.
- * The first credential administrator is bootstrapped in code by the deployment (`docs/010-management-api.md`).
+ * **Delegation.** A caller may issue only for **its own operator id**, with a scope set it holds itself, so
+ * `credentials:write` administers credentials over the caller's own authority and is neither a route to a wider scope nor a
+ * way to act under another operator's name: the audit names the operator a credential was issued as, and only the operator
+ * that issued a credential can obtain one under that name. Reassigning a scope an operator should lose is therefore a new
+ * issuance by that operator, or a revocation of its current credential, not an issuance in its name by somebody else.
+ * Rotation and revocation are delegation-neutral: the caller is named as their actor, so either one never needs the retired
+ * secret. The deployment bootstraps a credential in code by issuing for any name it chooses
+ * (`ManagementPrincipals.issueOperator`), which is the trusted provisioning step the HTTP lifecycle does not offer
+ * (`docs/010-management-api.md`).
  */
 export class OperatorLifecycle {
   constructor(private readonly principals: ManagementPrincipals, private readonly audit: ManagementAudit,
@@ -256,14 +297,14 @@ export class OperatorLifecycle {
     try {
       const issued = this.principals.issue({ actor: actor.operatorId, operatorId: request.target,
         credentialId: request.credentialId, scopes: request.scopes }, expiresAt)
-      // The applied record completes the intent with the digest of the secret the principal minted.
-      const audit = this.audit.record(actor, { action: 'credential.issue', actor: actor.operatorId, scope: 'credentials:write',
+      // The applied record completes the intent with the digest of the secret the principal minted. It is synchronized too,
+      // so a restart can tell a completed change from one whose intent has no terminal record.
+      const audit = this.audit.durable(actor, { action: 'credential.issue', actor: actor.operatorId, scope: 'credentials:write',
         target: { kind: 'credential', id: request.credentialId }, newDigest: this.digests.digest(issued.credential),
         result: 'applied', error: `issued after intent ${intent.seq}` })
       return { ...issued, audit }
     } catch (error) {
-      this.audit.record(actor, { action: 'credential.issue', actor: actor.operatorId, scope: 'credentials:write',
-        target: { kind: 'credential', id: request.credentialId }, result: 'refused', error: `intent ${intent.seq} did not apply: ${reason(error)}` })
+      this.outcomeFailed(actor, 'credential.issue', { kind: 'credential', id: request.credentialId }, intent, error)
       throw error
     }
   }
@@ -297,15 +338,15 @@ export class OperatorLifecycle {
       const retiredId = rotated.previousCredentialId
       const newDigest = this.digests.digest(rotated.credential)
       // Two applied records complete the intent: the retired credential ending, and the replacement it was superseded by.
-      const retired = this.audit.record(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
+      // Both applied records are synchronized, so the intent they complete has a terminal record on storage.
+      const retired = this.audit.durable(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
         target: { kind: 'credential', id: retiredId }, previousDigest, newDigest, result: 'applied',
         error: `superseded by ${request.credentialId} after intent ${intent.seq}` })
-      const issued = this.audit.record(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
+      const issued = this.audit.durable(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
         target: { kind: 'credential', id: request.credentialId }, previousDigest, newDigest, result: 'applied', error: `supersedes ${retiredId}` })
       return { ...rotated, audit: [retired, issued] }
     } catch (error) {
-      this.audit.record(actor, { action: 'credential.rotate', actor: actor.operatorId, scope: 'credentials:write',
-        target: { kind: 'credential', id: previousId }, previousDigest, result: 'refused', error: `intent ${intent.seq} did not apply: ${reason(error)}` })
+      this.outcomeFailed(actor, 'credential.rotate', { kind: 'credential', id: previousId }, intent, error)
       throw error
     }
   }
@@ -330,14 +371,26 @@ export class OperatorLifecycle {
     }
     try {
       const status = this.principals.revoke(credentialId, actor)
-      const audit = this.audit.record(actor, { action: 'credential.revoke', actor: actor.operatorId, scope: 'credentials:write',
+      const audit = this.audit.durable(actor, { action: 'credential.revoke', actor: actor.operatorId, scope: 'credentials:write',
         target: { kind: 'credential', id: status.credentialId }, previousDigest, newDigest: REVOKED, result: 'applied',
         error: `revoked after intent ${intent.seq}` })
       return { status, audit }
     } catch (error) {
-      this.audit.record(actor, { action: 'credential.revoke', actor: actor.operatorId, scope: 'credentials:write',
-        target: { kind: 'credential', id: credentialId }, previousDigest, result: 'refused', error: `intent ${intent.seq} did not apply: ${reason(error)}` })
+      this.outcomeFailed(actor, 'credential.revoke', { kind: 'credential', id: credentialId }, intent, error)
       throw error
+    }
+  }
+
+  /**
+   * Record that a change's intent did not apply, as durably as the change itself would have been: the terminal record is
+   * synchronized, so a restart never leaves an intent whose outcome is only in memory.
+   */
+  private outcomeFailed(actor: AuditActor, action: AuditAction, target: MutationTarget, intent: AuditRecord, error: unknown): void {
+    try {
+      this.audit.durable(actor, { action, actor: actor.operatorId, scope: 'credentials:write', target, result: 'refused',
+        error: `intent ${intent.seq} did not apply: ${reason(error)}` })
+    } catch {
+      // The original failure is what the caller must act on; the intent itself stays durable and is read as pending.
     }
   }
 
@@ -356,6 +409,9 @@ export class OperatorLifecycle {
    * must not become a path from a narrower credential to a wider one.
    */
   private delegation(actor: AuditActor, request: IssueRequest): void {
+    if (request.target !== actor.operatorId) {
+      throw new CredentialError('forbidden', `A credential is issued only for its issuer's own operator id, not for ${request.target}`)
+    }
     const beyond = request.scopes.filter(scope => !actor.scopes.includes(scope))
     if (beyond.length > 0) {
       throw new CredentialError('forbidden', `An issuer may grant only scopes it holds; it does not hold ${beyond.join(', ')}`)
