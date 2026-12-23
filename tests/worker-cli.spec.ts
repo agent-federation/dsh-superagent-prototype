@@ -66,6 +66,66 @@ describe('worker real git runner', () => {
 })
 
 describe('worker gh and lark clients', () => {
+  it('reads a gh body file in the Worker and sends it as stdin instead of a host path', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-')); tempDirs.push(dir)
+    const body = join(dir, 'pr-body.md')
+    writeFileSync(body, 'correct body\n')
+    const { requests, request } = recorder()
+    const out = outputs()
+    const code = await runWorkerGh(['pr', 'create', '--title', 'x', '--body-file', body], { request, readCapability: () => 'cap',
+      readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(0)
+    expect(requests[0]!.header).toEqual({ v: 1, capability: 'cap', op: 'gh', argv: ['pr', 'create', '--title', 'x', '--body-file', '-'],
+      stdinBytes: 13 })
+    expect(Buffer.from(requests[0]!.payload!).toString()).toBe('correct body\n')
+  })
+
+  it('reads the --body-file=<path> spelling too', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-')); tempDirs.push(dir)
+    const body = join(dir, 'pr-body.md')
+    writeFileSync(body, 'correct body\n')
+    const { requests, request } = recorder()
+    const out = outputs()
+    const code = await runWorkerGh(['pr', 'edit', '1', `--body-file=${body}`], { request, readCapability: () => 'cap',
+      readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(0)
+    expect(requests[0]!.header).toMatchObject({ argv: ['pr', 'edit', '1', '--body-file=-'], stdinBytes: 13 })
+    expect(Buffer.from(requests[0]!.payload!).toString()).toBe('correct body\n')
+  })
+
+  it('refuses a missing body file instead of passing its path to the host', async () => {
+    const { requests, request } = recorder()
+    const out = outputs()
+    const code = await runWorkerGh(['pr', 'create', '--title', 'x', '--body-file', '/tmp/does-not-exist'], { request,
+      readCapability: () => 'cap', readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(1)
+    expect(requests).toHaveLength(0)
+    expect(out.stderr()).toMatch(/cannot read .* in the Worker/)
+  })
+
+  it('refuses a body file combined with piped stdin', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-')); tempDirs.push(dir)
+    const body = join(dir, 'pr-body.md')
+    writeFileSync(body, 'file body\n')
+    const { requests, request } = recorder()
+    const out = outputs()
+    const code = await runWorkerGh(['pr', 'create', '--title', 'x', '--body-file', body], { request, readCapability: () => 'cap',
+      readStdin: () => Buffer.from('stdin body\n'), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(1)
+    expect(requests).toHaveLength(0)
+    expect(out.stderr()).toMatch(/cannot be combined with piped stdin/)
+  })
+
+  it('refuses two file-valued gh arguments even when both name stdin', async () => {
+    const { requests, request } = recorder()
+    const out = outputs()
+    const code = await runWorkerGh(['pr', 'create', '--title', 'x', '--body-file', '-', '--notes-file', '-'], { request,
+      readCapability: () => 'cap', readStdin: () => Buffer.alloc(0), writeStdout: out.writeStdout, writeStderr: out.writeStderr })
+    expect(code).toBe(1)
+    expect(requests).toHaveLength(0)
+    expect(out.stderr()).toMatch(/at most one file-valued gh argument/)
+  })
+
   it('sends an allowlisted gh request with stdin and prints the host result', async () => {
     const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: 'gh-out\n', stderr: 'gh-err\n' })
     const out = outputs()

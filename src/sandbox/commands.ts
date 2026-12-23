@@ -194,9 +194,35 @@ function validateGhApi(args: readonly string[], repository: string): void {
   refused(`gh api endpoint ${endpoint} is not allowed`)
 }
 
+/**
+ * Refuse file-valued `gh` arguments that the host would resolve instead of the Worker.
+ *
+ * The Worker CLI materializes a readable body/notes/input file as stdin before it reaches the broker. Keeping
+ * this host-side check means an older wrapper, or a hand-built broker request, cannot silently read a stale
+ * host file at a path the Worker meant to provide.
+ */
+function validateGhFileArguments(argv: readonly string[]): void {
+  const fileFlags = ['--body-file', '--notes-file', '--input']
+  let hasFileArgument = false
+  for (let index = 0; index < argv.length; index++) {
+    const argument = argv[index]!
+    const flag = fileFlags.find(candidate => argument === candidate || argument.startsWith(`${candidate}=`))
+    if (flag === undefined) continue
+    if (hasFileArgument) refused('pass at most one file-valued gh argument')
+    hasFileArgument = true
+    if (argument === flag) {
+      const value = argv[index + 1]
+      if (value !== '-') refused(`${flag} must use '-' and pipe the file from the Worker; the host resolves paths in its own filesystem`)
+    } else if (argument !== `${flag}=-`) {
+      refused(`${flag} must use '-' and pipe the file from the Worker; the host resolves paths in its own filesystem`)
+    }
+  }
+}
+
 /** Validates a `gh` argv against the broker's allowlist before any host process starts. */
 export function validateGhArgv(argv: readonly string[], repository: string): void {
   assertArgvShape(argv)
+  validateGhFileArguments(argv)
   const [group, sub] = argv
   if (group === 'api') { validateGhApi(argv.slice(1), repository); return }
   if (group === 'pr' || group === 'issue' || group === 'repo' || group === 'search' || group === 'run' || group === 'release' || group === 'label' || group === 'status') {

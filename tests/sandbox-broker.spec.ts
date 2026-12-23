@@ -98,7 +98,9 @@ describe('gh and lark argument validation', () => {
     const allowed = [
       ['pr', 'view', '1', '--json', 'baseRefName'],
       ['pr', 'create', '--title', 'x', '--body', 'y'],
+      ['pr', 'create', '--title', 'x', '--body-file', '-'],
       ['pr', 'edit', '1', '--body', 'y'],
+      ['pr', 'edit', '1', '--body-file', '-'],
       ['pr', 'comment', '1', '--body', 'y'],
       ['pr', 'checks', '1', '--watch'],
       ['pr', 'merge', '1', '--auto', '--merge', '--match-head-commit', 'abc', '--repo', repo],
@@ -144,6 +146,11 @@ describe('gh and lark argument validation', () => {
       ['pr', 'view', '1', '--hostname=evil.example'],
       ['repo', 'view', '--hostname', 'evil.example'],
       ['pr', 'view', '1', '--repo', 'other/repo'],
+      ['pr', 'create', '--title', 'x', '--body-file', '/tmp/pr-body.md'],
+      ['pr', 'edit', '1', '--body-file=/tmp/pr-body.md'],
+      ['pr', 'create', '--title', 'x', '--body-file', '-', '--notes-file', '-'],
+      ['release', 'create', 'v1', '--notes-file', '/tmp/notes.md'],
+      ['api', 'repos/' + repo + '/pulls/1', '--input', '/tmp/input.json'],
     ]
     for (const argv of refused) {
       if (argv.join(' ').includes('--repo other/repo')) continue // --repo is a gh-level flag; host env pins the repo

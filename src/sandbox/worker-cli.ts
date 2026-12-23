@@ -162,16 +162,70 @@ async function runWorkerCli(op: 'gh' | 'lark', argv: string[], options: WorkerCl
   const cli = resolveOptions(options)
   const capability = capabilityOf(cli, options)
   const stdin = cli.readStdin()
-  if (stdin.length > cli.maxStdinBytes) {
-    cli.writeStderr(`dsh-broker: the input is ${stdin.length} bytes, above the ${cli.maxStdinBytes} byte limit\n`)
+  let requestArgv = argv
+  let payload = stdin
+  if (op === 'gh') {
+    try {
+      const materialized = materializeGhFileArgs(argv, stdin)
+      requestArgv = materialized.argv
+      payload = materialized.stdin
+    } catch (error) {
+      cli.writeStderr(`dsh-broker: ${error instanceof Error ? error.message : String(error)}\n`)
+      return 1
+    }
+  }
+  if (payload.length > cli.maxStdinBytes) {
+    cli.writeStderr(`dsh-broker: the input is ${payload.length} bytes, above the ${cli.maxStdinBytes} byte limit\n`)
     return 1
   }
   const response = await cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs },
-    { v: 1, capability, op, argv, ...stdin.length > 0 ? { stdinBytes: stdin.length } : {} },
-    stdin.length > 0 ? stdin : undefined)
+    { v: 1, capability, op, argv: requestArgv, ...payload.length > 0 ? { stdinBytes: payload.length } : {} },
+    payload.length > 0 ? payload : undefined)
   if (!response.ok) return reportBrokerFailure(cli, response)
   emit(cli, response)
   return response.exitCode ?? 0
+}
+
+/** Arguments `gh` resolves against the Worker's filesystem; the broker resolves paths on the host instead. */
+const GH_FILE_ARGUMENTS = ['--body-file', '--notes-file', '--input'] as const
+
+/**
+ * Read every file-valued `gh` argument inside the Worker and send its bytes as stdin with `-`.
+ *
+ * The broker runs `gh` on the host, so a path such as `/tmp/pr-body.md` names a different file there. Reading it
+ * in the Worker keeps a stale host file out of the command and makes the path the caller wrote mean what it says.
+ * A missing file is refused instead of being passed through: passing it on would let the host silently read a
+ * different file at the same path.
+ */
+function materializeGhFileArgs(argv: readonly string[], stdin: Buffer): { argv: string[]; stdin: Buffer } {
+  const result = [...argv]
+  let fileContent: Buffer | undefined
+  let hasFileArgument = false
+  const readFile = (path: string): Buffer => {
+    try {
+      return readFileSync(path)
+    } catch (error) {
+      throw new WorkerCliError('gh_file_unreadable', `cannot read ${path} in the Worker: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  for (let index = 0; index < result.length; index++) {
+    const argument = result[index]!
+    const flag = GH_FILE_ARGUMENTS.find(candidate => argument === candidate || argument.startsWith(`${candidate}=`))
+    if (flag === undefined) continue
+    const isEqualsForm = argument.startsWith(`${flag}=`)
+    const path = isEqualsForm ? argument.slice(flag.length + 1) : result[index + 1]
+    if (path === undefined) throw new WorkerCliError('gh_file_argument_missing', `${flag} needs a file path or -`)
+    if (hasFileArgument) throw new WorkerCliError('gh_file_argument_ambiguous', 'pass at most one file-valued gh argument')
+    hasFileArgument = true
+    if (path === '-') continue
+    if (isEqualsForm) result[index] = `${flag}=-`
+    else result[index + 1] = '-'
+    fileContent = readFile(path)
+  }
+  if (fileContent !== undefined && stdin.length > 0) {
+    throw new WorkerCliError('gh_file_argument_ambiguous', 'a file-valued gh argument cannot be combined with piped stdin')
+  }
+  return { argv: result, stdin: fileContent ?? stdin }
 }
 
 /** Parses `--force-with-lease=<ref>:<expected>` into a normalized lease. */
