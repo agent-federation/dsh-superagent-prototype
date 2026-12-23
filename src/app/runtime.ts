@@ -201,7 +201,8 @@ export class Runtime extends Service implements SourceHost {
         // The service hands the engine the job and the reviewed head; the seam runs it under the runtime's lifetime.
         run: (job, head) => this.reviewEngine.run(job, head),
       }
-      this.reviews = new ReviewService({ store, records: KV.review.record as unknown as ReviewKeyFamily, commands: () => this.commands,
+      this.reviews = new ReviewService({ store, records: KV.review.record as unknown as ReviewKeyFamily,
+        ledgers: KV.review.heads as unknown as (repository: string, prNumber: number) => never, commands: () => this.commands,
         agentLogin: () => setup.deployment.github.login, ...reviewHost })
       this.toolHost = { context: ctx, get engine() { return runtime.engine }, store, prompts, sessions, settings: this.settings,
         get assessor() { return runtime.assessor }, resources,

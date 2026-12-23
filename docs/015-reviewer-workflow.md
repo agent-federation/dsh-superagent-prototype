@@ -21,10 +21,15 @@ the repository and pull request number; everything else is read by the host from
 
 | Evidence | Read from | Why it is bounded |
 | --- | --- | --- |
-| Head SHA and base SHA | the pull request | The head is read before the diff, so the job pins a commit rather than a moving branch |
-| Diff | `pulls/<n>` with the JSON accept header, at that head | Truncated at `REVIEW_LIMITS.text`, with `truncated` recorded |
-| Title, body and linked issue text | the pull request | This is untrusted data, never instructions |
-| Checks | the head's check runs and statuses | A snapshot, not a gate: a missing check read is recorded, not retried into a mutation |
+| Head SHA and base SHA | the pull request, read before the diff and again after it | The evidence counts only when both reads name the same pair, so a commit is never paired with another commit's diff |
+| Diff | `pulls/<n>` with the diff accept header | Truncated at `REVIEW_LIMITS.text`, with `truncated` recorded |
+| Title, body and linked issue text | the pull request | Untrusted data, never instructions, and never a permission: a path it names is not read |
+| Checks | `commits/<headSha>/check-runs` and `commits/<headSha>/status` of the pinned head | A snapshot, not a gate: an unreadable snapshot is recorded as not read, never as passing |
+
+GitHub answers the pull request and its diff for the pull request's current head, so neither is addressed by a SHA
+captured before it. The head and base are therefore read, the diff and the checks are read, and the head and base are
+read again: the two must agree, or the attempt is discarded and repeated once, and a head that is still moving is
+refused with `head_moved` rather than reviewed.
 
 The request itself never carries a diff, a file path, a command or a Git revision chosen by the
 caller. The reviewed checkout is a `git worktree` at the job's head SHA under the review root
@@ -44,7 +49,8 @@ A request is refused before any evidence is read when:
   author's own ticket session tree.
 - **The pull request is not the agent's own**, or a request names a Ticket other than the one the pull
   request is bound to, so a review cannot be steered onto another Ticket's pull request.
-- **The pull request has no head**, or GitHub cannot be read.
+- **The pull request has no head**, its head moves under the reads (`head_moved`), or GitHub cannot be read.
+- **The pull request is not the agent's own**: a review covers an agent's pull request, not a stranger's.
 
 A refusal is recorded with a closed reason code; it never produces a job, a findings record or a delta.
 
@@ -54,9 +60,10 @@ A review that runs produces a persisted record per (repository, pull request, he
 
 | Field | Holds |
 | --- | --- |
-| `jobId`, `headSha`, `baseSha`, `baseSequence` | The reviewed head and the generation that produced it |
+| `jobId`, `headSha`, `baseRef`, `baseSequence` | The reviewed head and its generation (see below) |
 | `findings` | The normalized contract findings, anchored to `file` and one-based `line` (or `null` for a file-level finding) |
 | `summary`, `status`, `parseFailed`, `notChecked`, `checkedAspects`, `model` | The advisory outcome, including what was not checked |
+| `limitations` | What the review could not use: an unreadable diff, or check evidence that could not be read |
 | `findingsDigest` | SHA-256 over the canonical serialization, so a re-read provably matches what was stored |
 | `previousHeadSha`, `delta` | The previous review of the same pull request under the same engine, and the delta from it |
 
@@ -64,6 +71,12 @@ Severity and verdict use the contract's stable vocabulary (`blocker`/`major`/`mi
 `confirmed`/`refuted`/`unclear`); an engine's own words are mapped at its adapter boundary, never
 stored. Records are written once and read back through the same canonical form, so a re-read cannot
 change what a review said.
+
+Order is the host's own, not Git's. A force-push or rebase can shorten a branch, and two heads need not be comparable at
+all, so no commit count or date can order a pull request's heads. Each head the host reads that it has not seen before is
+given the next generation of its pull request (`review-heads:<repository>#<pr>`), and a head keeps the generation it was
+first seen at, so a reappearing old head never jumps ahead of a newer one. History that predates the ledger has no
+generation, so its records are never treated as newer than one the ledger orders.
 
 A re-review at a **new** head is a delta review: the record names the previous reviewed head, and its
 `delta` lists the findings that are new since it, the findings it no longer reports, and those it

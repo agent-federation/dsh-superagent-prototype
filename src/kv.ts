@@ -10,6 +10,7 @@ import type { Retry } from './sources/github.ts'
 import type { CiCache } from './sources/github-read.ts'
 import type { CapabilityDeniedAggregate, CapabilityDeniedCounter } from './app/capability-denials.ts'
 import type { ReviewRecord } from './review/records.ts'
+import type { ReviewHeadLedger } from './review/heads.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
@@ -47,7 +48,9 @@ export const KV = {
    * (`<repository>#<pr>@<headSha>:<engineFingerprint>`, the repository lowercased), written once and read back by the
    * same key. See docs/015-reviewer-workflow.md.
    */
-  review: { record: family<ReviewRecord, [key: string]>('review-record:') },
+  review: { record: family<ReviewRecord, [key: string]>('review-record:'),
+    /** The heads one pull request was seen at, with the host's monotonic generation of each; see docs/015. */
+    heads: family<ReviewHeadLedger, [repository: string, prNumber: number]>('review-heads:', (repository: string, prNumber: number) => `${repository.toLowerCase()}#${prNumber}`) },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */

@@ -13,8 +13,9 @@ import { reviewDelta } from './delta.ts'
 import {
   ReviewRefusal, authorsOwnRequest, bounded, independentReviewer, readPullEvidence, type Requester, type ReviewCommands, type ReviewOutcome,
 } from './evidence.ts'
-import { ReviewGitError, checkoutHead, git, releaseHead, type CheckoutSource } from './head.ts'
+import { ReviewGitError, checkoutHead, releaseHead, type CheckoutSource } from './head.ts'
 import { normalized, readReviewRecord, recordIntact, reviewDigest, reviewsOf, writeReview, type ReviewKeyFamily, type ReviewRecord, type ReviewRecordStore } from './records.ts'
+import { headGeneration } from './heads.ts'
 import { currentReview, reviewView, type ReviewView } from './view.ts'
 
 /** The budget every review runs with. */
@@ -43,6 +44,9 @@ export type ReviewEngineConfig = Pick<ReviewJob['engine'], 'name'> & Omit<Review
 export interface ReviewServiceHost {
   readonly store: ReviewRecordStore & { keys(prefix: string | { prefix: string }): string[] }
   readonly records: ReviewKeyFamily
+  /** The host's own observation of pull request heads, which orders a pull request's heads without trusting Git. */
+  readonly ledgers: (repository: string, prNumber: number) => never
+  /** Reviews use no git command to infer order: the ledger is the only record of a pull request's head history. */
   /** The read-only GitHub command layer a request's evidence is read through. */
   commands(): ReviewCommands
   /** The deployment's GitHub login, the account an agent pull request is authored by. */
@@ -92,22 +96,6 @@ export function reviewJobOf(input: { repository: string; prNumber: number; headS
     engine: engineOf(input.engine),
     budget: { timeoutMs: REVIEW_BUDGET.timeoutMs, maxTokens: REVIEW_BUDGET.maxTokens },
   })
-}
-
-/**
- * The pull request's generation: how many commits its head carries beyond its base, as `rev-list --count` reports it.
- *
- * The command stays inside the review's read-only git set and prints only a count. A base git does not hold, or a range it
- * cannot walk, yields undefined rather than a guessed number, because an unproven generation cannot bind a review.
- */
-export async function baseSequenceOf(repositoryPath: string, headSha: string, baseSha: string): Promise<number | undefined> {
-  try {
-    const count = Number((await git(repositoryPath, ['rev-list', '--count', `${baseSha}..${headSha}`])).trim())
-    return Number.isInteger(count) && count >= 0 ? count : undefined
-  } catch (error) {
-    if (error instanceof ReviewGitError) return undefined
-    throw error
-  }
 }
 
 /**
@@ -178,23 +166,24 @@ export class ReviewService {
     // The same head under the same engine is the same review: it is read back, never produced again.
     const stored = this.stored(snapshot.repository, snapshot.prNumber, snapshot.headSha, engine)
     if (stored) return stored
-    const baseSequence = await baseSequenceOf(source.path, snapshot.headSha, snapshot.baseSha)
-    if (baseSequence === undefined)
-      throw new ReviewRefusal('unknown_head', 'The reviewed head has no known generation, so a review of it could not be bound to one')
+    // The generation is this host's own count of the pull request's observed heads, never a Git ordering.
+    const now = this.host.now ?? (() => new Date().toISOString())
+    const generation = headGeneration({ store: this.host.store, ledger: this.host.ledgers, now },  snapshot.repository, snapshot.prNumber,
+      snapshot.headSha, snapshot.baseSha)
     const job = reviewJobOf({ repository: snapshot.repository, prNumber: snapshot.prNumber, headSha: snapshot.headSha, baseSha: snapshot.baseSha,
-      baseSequence, diff: snapshot.diff, issue: [snapshot.title, snapshot.body].filter(Boolean).join('\n\n'), checks: snapshot.checks, engine })
+      baseSequence: generation, diff: snapshot.diff, issue: [snapshot.title, snapshot.body].filter(Boolean).join('\n\n'), checks: snapshot.checks, engine })
     const outcome = await this.run(job, source.path, changedPaths(snapshot.diff))
     // A refused run produces no review: nothing is stored, so no partial or unbound result can be read back later.
     if (!outcome.ok) throw new ReviewRefusal('evidence_unavailable', outcome.refusal.message)
     const fingerprint = reviewEngineFingerprint(job.engine)
     const previous = reviewsOf(this.host.store, this.host.records, job.repository, job.prNumber, fingerprint)
-      .filter(record => record.baseSequence < baseSequence).at(0)
+      .filter(record => record.baseSequence < generation).at(0)
     // A run's result is normalized to the form a stored review reads back as, so its digest is reproducible.
     const review = normalized(outcome.review)
     const delta = previous ? reviewDelta(previous.headSha, previous.findings, job.headSha, review.findings) : undefined
     const record: ReviewRecord = {
       jobId: job.jobId!, key: reviewJobKeyText(reviewJobKey(job)), repository: job.repository, prNumber: job.prNumber,
-      baseRef: job.baseRef, baseSequence, headSha: job.headSha, engineFingerprint: fingerprint, engine: 'guardian',
+      baseRef: job.baseRef, baseSequence: generation, headSha: job.headSha, engineFingerprint: fingerprint, engine: 'guardian',
       model: { finder: review.model.finder ?? null, skeptic: review.model.skeptic ?? null },
       status: review.status, parseFailed: review.parseFailed,
       // The flag is kept whichever way it reads: it is part of the result's canonical text and of its digest.
@@ -215,10 +204,11 @@ export class ReviewService {
         ...input.requester.depth === undefined ? {} : { depth: input.requester.depth } },
       authorship: { authorTicketId: input.authorTicketId, authorLogin: this.host.agentLogin() },
       limitations: [...snapshot.diffRead ? [] : ['The pull request diff could not be read, so the review read the head without it'],
+        ...snapshot.checksRead ? [] : ['The check evidence of the reviewed head could not be read; no CI result was considered'],
         ...snapshot.diffTruncated ? ['The pull request text was truncated to the review limit'] : []],
       // The contract's own publish gate: a salvaged, failed-parse or unverifiable review is never publishable.
-      publishable: publishable(job, review, { headSha: snapshot.headSha, baseSequence }),
-      createdAt: (this.host.now ?? (() => new Date().toISOString()))(),
+      publishable: publishable(job, review, { headSha: snapshot.headSha, baseSequence: generation }),
+      createdAt: now(),
     }
     return this.presented(writeReview(this.host.store, this.host.records, record), snapshot.headSha)
   }
@@ -230,8 +220,9 @@ export class ReviewService {
     const worktree = await mkdtemp(join(root, 'review-'))
     try {
       const head = await checkoutHead(join(worktree, 'head'), job.headSha, { path: source, headSha: job.headSha })
-      // The reviewer receives copies of the changed files of the head: nothing of the host's working tree is exposed.
-      const copied = await head.copy([...paths, ...filesOf(job.issue)], join(worktree, 'files'))
+      // The reviewer receives copies of the files the diff changes, and only those. The pull request's title and body are
+      // data the author controls: a path they name grants no read, so the copied set cannot be widened by untrusted text.
+      const copied = await head.copy(paths, join(worktree, 'files'))
       return await this.host.run(job, { root: join(worktree, 'files'), paths: copied })
     } catch (error) {
       if (error instanceof ReviewGitError) throw new ReviewRefusal('evidence_unavailable', `The reviewed head could not be checked out: ${error.message}`)
@@ -247,17 +238,6 @@ export class ReviewService {
     const intact = recordIntact(record)
     return { review: record, view: reviewView(record, newest, intact), current: currentReview(record, currentHeadSha, intact) }
   }
-}
-
-/** Whether a value is a repository path a review copies (no absolute path, no traversal). */
-const isPath = (value: string): boolean => value !== '' && !value.startsWith('/') && !value.includes('\\') && !value.split('/').includes('..')
-/** The repository paths an issue or pull request body names, so a reviewer can read the files it discusses. */
-export function filesOf(text: string | undefined): string[] {
-  if (!text) return []
-  const found = new Set<string>()
-  for (const match of text.matchAll(/(?:^|[\s(`'"[<])((?:docs|src|tests|prompts|scripts|skills|locale)\/[A-Za-z0-9_./-]*[A-Za-z0-9_/-])/g))
-    if (isPath(match[1]!)) found.add(match[1]!)
-  return [...found]
 }
 
 /**

@@ -11,12 +11,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { REVIEW_LIMITS, parseGuardianResult, parseReviewResult, publishable, reviewEngineFingerprint, reviewJobKey, reviewJobKeyText,
   type ReviewResult } from '../src/review/contracts.ts'
 import { reviewDelta, findingKey } from '../src/review/delta.ts'
-import { REVIEW_READ_COMMANDS, REVIEW_READ_PATHS, ReviewRefusal, authorsOwnRequest, independentReviewer, readPullEvidence } from '../src/review/evidence.ts'
+import { REVIEW_READ_COMMANDS, REVIEW_READ_PATHS, ReviewRefusal, authorsOwnRequest, independentReviewer, readPullEvidence, type ReviewCommands } from '../src/review/evidence.ts'
 import { REVIEW_GIT_COMMANDS, checkoutHead, git, pruneReviewWorktrees, releaseHead, reviewPaths } from '../src/review/head.ts'
 import { KV } from '../src/kv.ts'
 import { REVIEW_RECORD_LIMITS, ReviewRecordSchema, normalized, readReviewRecord, recordIntact, reviewDigest, reviewsOf, writeReview, resultOf,
   type ReviewKeyFamily, type ReviewRecord } from '../src/review/records.ts'
-import { ReviewService, REVIEW_GRAPH_ROOT, baseSequenceOf, changedPaths, filesOf, reviewJobOf, type ReviewEngineConfig, type ReviewServiceHost } from '../src/review/service.ts'
+import { ReviewService, REVIEW_GRAPH_ROOT, changedPaths, reviewJobOf, type ReviewEngineConfig, type ReviewServiceHost } from '../src/review/service.ts'
+import { REVIEW_HEAD_LEDGER, headGeneration, readHeadLedger } from '../src/review/heads.ts'
 import { currentReview, reviewView } from '../src/review/view.ts'
 import { REVIEWER_TOOLS } from '../src/app/capabilities.ts'
 import { gitEnv } from './fixtures/git.ts'
@@ -63,7 +64,7 @@ describe('the reviewer tool surface stays read-only', () => {
   it('reads GitHub through a closed set of read commands and repository paths', () => {
     expect([...REVIEW_READ_COMMANDS]).toEqual(['api', 'auth'])
     for (const command of ['pr', 'issue', 'repo', 'api --method POST', 'api --method PATCH']) expect(REVIEW_READ_COMMANDS, command).not.toContain(command)
-    expect([...REVIEW_READ_PATHS].every(path => path.startsWith('pulls/<n>'))).toBe(true)
+    expect([...REVIEW_READ_PATHS]).toEqual(['pulls/<n>', 'pulls/<n> (with the diff accept header)', 'commits/<sha>/check-runs', 'commits/<sha>/status'])
     // The only git commands are the read-only checkout and head resolution; none writes, pushes or resets.
     expect([...REVIEW_GIT_COMMANDS].sort()).toEqual(['rev-list', 'rev-parse', 'worktree'])
     for (const command of ['push', 'commit', 'checkout', 'reset', 'clean', 'merge', 'fetch', 'pull']) expect(REVIEW_GIT_COMMANDS, command).not.toContain(command)
@@ -161,7 +162,7 @@ describe('the author cannot review its own pull request', () => {
 /** A service host over `store`, with every seam replaceable and every call recorded. */
 function hostOf(store: ReturnType<typeof memoryStore>, overrides: Partial<ReviewServiceHost> = {}) {
   return {
-    store, records: store.family,
+    store, records: store.family, ledgers: KV.review.heads as never,
     // A default read of the pull request, so a request that gets past the refusals reaches the engine seam.
     commands: () => ({ at: () => ({ api: async (...args: unknown[]) => typeof args[0] === 'string' ? '' :
       { number: 42, title: 'T', body: '', user: { login: 'agent-bot' }, head: { sha: HEAD }, base: { sha: BASE }, state: 'open' } }) as never }),
@@ -294,20 +295,43 @@ describe('the job a review runs', () => {
     expect(reviewJobOf({ repository: REPOSITORY, prNumber: 42, headSha: HEAD, baseSha: BASE, diff: huge, engine: ENGINE }).diff).toHaveLength(REVIEW_LIMITS.text)
   })
 
-  it('reads the changed files out of the diff and the issue text', () => {
+  it('reads the changed files out of the diff alone: the pull request text names no file to copy', () => {
     const diff = ['diff --git a/src/app/x.ts b/src/app/x.ts', '--- a/src/app/x.ts', '+++ b/src/app/x.ts', '+++ b/docs/015-reviewer-workflow.md'].join('\n')
     expect(changedPaths(diff)).toEqual(['src/app/x.ts', 'docs/015-reviewer-workflow.md'])
-    expect(filesOf('See `src/review/service.ts` and docs/015-reviewer-workflow.md, plus ../outside.ts and /etc/passwd')).toEqual(['src/review/service.ts', 'docs/015-reviewer-workflow.md'])
+    // A body naming other tracked files does not expand the set: those paths are only ever data for the engine.
+    const body = 'See `src/app/token.ts` and docs/006-deployment.md.'
+    expect(changedPaths(diff)).toEqual(['src/app/x.ts', 'docs/015-reviewer-workflow.md'])
+    expect(reviewJobOf({ repository: REPOSITORY, prNumber: 42, headSha: HEAD, baseSha: BASE, issue: body, diff, engine: ENGINE }).issue).toContain('src/app/token.ts')
   })
 
-  it('counts the generation of a head as the commits it carries beyond its base', async () => {
-    const repo = gitRepository()
-    const base = commit(repo, 'a.txt', 'one')
-    commit(repo, 'b.txt', 'two')
-    const head = commit(repo, 'c.txt', 'three')
-    expect(await baseSequenceOf(repo, head, base)).toBe(2)
-    // An unknown base has no provable generation: a review of it is refused, never assumed current.
-    expect(await baseSequenceOf(repo, head, 'f'.repeat(40))).toBeUndefined()
+  it('orders a pull request\'s heads by the host\'s own observations, never by Git history', () => {
+    const store = memoryStore()
+    const host = { store, ledger: KV.review.heads as never, now: () => '2026-12-23T00:00:00.000Z' }
+    expect(headGeneration(host, REPOSITORY, 42, HEAD, BASE)).toBe(1)
+    expect(headGeneration(host, REPOSITORY, 42, NEXT, BASE)).toBe(2)
+    // A repeated read of one head never advances the pull request.
+    expect(headGeneration(host, REPOSITORY, 42, HEAD, BASE)).toBe(1)
+    expect(headGeneration(host, REPOSITORY, 42, NEXT, BASE)).toBe(2)
+    // An older head that reappears keeps the generation it was first seen at, so it never jumps ahead of a newer one.
+    expect(headGeneration(host, REPOSITORY, 42, HEAD, BASE)).toBe(1)
+    // Another pull request, and the same one in another case, share one ledger.
+    expect(headGeneration(host, REPOSITORY.toUpperCase(), 42, 'd4e5f60718293a4b5c6d7e8f9012a3b4c5d6e7f8', BASE)).toBe(3)
+    expect(headGeneration(host, REPOSITORY, 43, HEAD, BASE)).toBe(1)
+    expect(readHeadLedger(host, REPOSITORY, 42)?.heads.map(head => head.headSha)).toEqual([HEAD, NEXT, 'd4e5f60718293a4b5c6d7e8f9012a3b4c5d6e7f8'])
+    expect(readHeadLedger(host, REPOSITORY, 42)?.next).toBe(4)
+    expect(REVIEW_HEAD_LEDGER).toBeGreaterThan(1)
+  })
+
+  it('keeps ordering a force-pushed, rebased or unrelated head by when the host saw it', () => {
+    const store = memoryStore()
+    const host = { store, ledger: KV.review.heads as never, now: () => '2026-12-23T00:00:00.000Z' }
+    // A rebase can shorten a branch and an unrelated head shares no history at all: neither changes the host's order.
+    const rebased = 'f0e1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d'
+    const unrelated = '1234567890abcdef1234567890abcdef12345678'
+    expect(headGeneration(host, REPOSITORY, 42, NEXT, BASE)).toBe(1)
+    expect(headGeneration(host, REPOSITORY, 42, rebased, BASE)).toBe(2)
+    expect(headGeneration(host, REPOSITORY, 42, unrelated, BASE)).toBe(3)
+    expect(headGeneration(host, REPOSITORY, 42, NEXT, BASE)).toBe(1)
   })
 })
 
@@ -380,12 +404,6 @@ function commit(repo: string, name: string, content: string): string {
 }
 
 describe('a review\'s own housekeeping', () => {
-  it('names the files a body discusses even at the end of a sentence, and never a trailing dot', () => {
-    expect(filesOf('see src/app/runtime.ts.')).toEqual(['src/app/runtime.ts'])
-    expect(filesOf('(docs/015-reviewer-workflow.md), and tests/x.spec.ts!')).toEqual(['docs/015-reviewer-workflow.md', 'tests/x.spec.ts'])
-    expect(filesOf('a bare docs/ path and src/ alone name no file')).toEqual([])
-  })
-
   it('keeps git\'s own stderr in a failure, so the cause is visible, and never its stdout', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'review-git-')))
     try {
@@ -408,23 +426,90 @@ describe('a review\'s own housekeeping', () => {
   })
 })
 
+
+/**
+ * A command view answering a scripted sequence of pull request reads, diffs and checks.
+ *
+ * A pull request read is one whose first argument is a schema; it takes the next answer of the script, and the last
+ * answer repeats. Every other read is addressed by path: the diff, the pinned head's checks, and its status.
+ */
+function scriptedCommands(script: { pulls: { sha: string; base?: string }[]; diff: string; checks?: boolean }): { commands: ReviewCommands; calls: string[] } {
+  const calls: string[] = []
+  let reads = 0
+  const commands = { at: (repository: string) => ({ api: async (...args: unknown[]) => {
+    const first = args[0]
+    // A schema read carries no path of its own: its first string argument is the pull request path.
+    const path = args.map(part => typeof part === 'string' ? part : '').find(part => part.startsWith('pulls/') || part.startsWith('commits/')) ?? ''
+    calls.push(`${repository} ${path} ${args.filter(part => typeof part === 'string').join(' ')}`)
+    // The path decides what a read is: the pull request, its diff, or the pinned head's checks, whether or not the caller
+    // passed a schema. Only the pull request read advances the script of head answers.
+    if (path.startsWith('commits/')) {
+      if (script.checks === false) throw new Error('checks unreadable')
+      return path.endsWith('/check-runs')
+        ? { total_count: 2, check_runs: [{ name: 'a', status: 'completed', conclusion: 'success' }, { name: 'b', status: 'completed', conclusion: 'failure' }] }
+        : { state: 'success', total_count: 1 }
+    }
+    if (typeof first !== 'string') {
+      const next = script.pulls[Math.min(reads++, script.pulls.length - 1)]!
+      return { number: 42, title: 'T', body: 'Body', user: { login: 'agent-bot' }, head: { sha: next.sha }, base: { sha: next.base ?? BASE }, state: 'open' }
+    }
+    return script.diff
+  } }) }
+  return { commands: commands as unknown as ReviewCommands, calls }
+}
+
 describe('the pull request snapshot is read, not written', () => {
   it('pins the head and base commit, and reads the diff at that head', async () => {
     const calls: unknown[][] = []
     // Commands.api has two call shapes: (path, ...flags) for raw output and (schema, path, ...flags) for JSON.
     const commands = { at: (repository: string) => ({ api: async (...args: unknown[]) => {
       calls.push([repository, ...args])
-      const [first, second] = args
-      if (typeof first === 'string') return (args as string[]).includes('application/vnd.github.diff') ? 'diff --git a/x b/x' : ''
-      return { number: 42, title: 'T', body: 'B', user: { login: 'agent-bot' }, head: { sha: HEAD }, base: { sha: BASE }, state: 'open', ...(second ? {} : {}) }
+      const first = args[0]
+      if (typeof first === 'string') {
+        const path = String(args[0])
+        if (path.includes('check-runs')) return { total_count: 0, check_runs: [] }
+        if (path.includes('status')) return { state: 'pending', total_count: 0 }
+        return 'diff --git a/x b/x'
+      }
+      return { number: 42, title: 'T', body: 'B', user: { login: 'agent-bot' }, head: { sha: HEAD }, base: { sha: BASE }, state: 'open' }
     } }) }
     const snapshot = await readPullEvidence(commands as never, { repository: REPOSITORY, prNumber: 42 })
     expect(snapshot).toMatchObject({ repository: REPOSITORY, prNumber: 42, headSha: HEAD, baseSha: BASE, author: 'agent-bot', diffRead: true })
-    // Only reads of the pull request were made: no method, no comment, no review, no merge.
-    // Every read was of this pull request, and none was a write: no method override, no review, comment or merge call.
-    // The pull request is a validated JSON read; the diff is a raw read of that same head. Nothing else was asked of GitHub.
-    expect(calls.map(call => call.slice(1).filter(part => typeof part === 'string').join(' ')))
-      .toEqual(['pulls/42', 'pulls/42 -H Accept: application/vnd.github.diff'])
+    // Every call is a read of this pull request or of the pinned head: no method override, review, comment or merge.
+    // The pull request is read, then its diff and the pinned head's checks, then the pull request again: the two
+    // pull request reads that bracket the others are what prove they describe one head.
+    expect(calls.map(call => call.slice(1).filter(part => typeof part === 'string').join(' '))).toEqual([
+      'pulls/42', 'pulls/42 -H Accept: application/vnd.github.diff', `commits/${HEAD}/check-runs`, `commits/${HEAD}/status`, 'pulls/42',
+    ])
+  })
+
+
+  it('refuses a diff and checks read that a moving head no longer describes, and never mixes two heads', async () => {
+    // The head moves between the reads that bracket the diff: the second read disagrees, so the attempt is discarded.
+    await expect(readPullEvidence(scriptedCommands({ pulls: [{ sha: HEAD }, { sha: NEXT }], diff: 'diff --git a/x b/x' }).commands,
+      { repository: REPOSITORY, prNumber: 42, attempts: 1 })).rejects.toMatchObject({ reason: 'head_moved' })
+    // It asks again, and once the head has settled the evidence is that one head's, diff included.
+    const settling = scriptedCommands({ pulls: [{ sha: HEAD }, { sha: NEXT }, { sha: NEXT }, { sha: NEXT }, { sha: NEXT }], diff: 'diff --git a/x b/x' })
+    expect(await readPullEvidence(settling.commands, { repository: REPOSITORY, prNumber: 42, attempts: 2 }))
+      .toMatchObject({ headSha: NEXT, diffRead: true, checksRead: true })
+    // By default it asks again rather than refusing a pull request that moved once: the retry reads one settled head.
+    expect(await readPullEvidence(scriptedCommands({ pulls: [{ sha: HEAD }, { sha: NEXT }], diff: 'd' }).commands,
+      { repository: REPOSITORY, prNumber: 42 })).toMatchObject({ headSha: NEXT })
+    // A head that keeps moving is a closed refusal the caller answers with, never a job paired with a stale diff.
+    const refused = await readPullEvidence(scriptedCommands({ pulls: [{ sha: HEAD }, { sha: NEXT }, { sha: HEAD }, { sha: NEXT }], diff: 'd' }).commands,
+      { repository: REPOSITORY, prNumber: 42, attempts: 2 }).then(() => undefined, error => error)
+    expect(refused).toBeInstanceOf(ReviewRefusal)
+    expect(refused).toMatchObject({ reason: 'head_moved' })
+  })
+
+  it('reads the check evidence of the pinned head, and records when it could not be read', async () => {
+    const read = await readPullEvidence(scriptedCommands({ pulls: [{ sha: HEAD }, { sha: HEAD }], diff: 'd' }).commands, { repository: REPOSITORY, prNumber: 42 })
+    expect(read.checksRead).toBe(true)
+    expect(read.checks).toContain(HEAD)
+    expect(read.checks).toMatch(/2 check runs \(failure: 1, success: 1\)/)
+    expect(read.checks).toMatch(/commit status success/)
+    const unread = await readPullEvidence(scriptedCommands({ pulls: [{ sha: HEAD }, { sha: HEAD }], diff: 'd', checks: false }).commands, { repository: REPOSITORY, prNumber: 42 })
+    expect(unread).toMatchObject({ checksRead: false, checks: 'not read' })
   })
 
   it('refuses a closed pull request and one without a head instead of reviewing it', async () => {
@@ -447,6 +532,7 @@ describe('the host path: a review without the author\'s Worker', () => {
     repo = bigRepository()
     base = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { env: gitEnv() }).toString().trim()
     first = commit(repo, 'src/app/x.ts', 'export const x = 2\n')
+    reported = first
     second = commit(repo, 'src/app/x.ts', 'export const x = 3\n')
     runs.length = 0
     finding = (line, severity = 'major') => ({ file: 'src/app/x.ts', line, severity, title: `Finding at ${line}`, evidence: 'e', fix: 'f', confidence: 80 })
@@ -465,9 +551,12 @@ describe('the host path: a review without the author\'s Worker', () => {
     } } as never)
   })
   afterEach(async () => { await h.stop(); rmSync(repo, { recursive: true, force: true }) })
+  /** Points both the pull request and its checkout at `sha`, as a push to the branch would. */
+  const moveTo = (sha: string): void => { reported = sha; h.runtime.reviewCheckout = { path: repo, headSha: sha } as never }
   /** The head the pull request reports; a test moves it to simulate a new push. */
-  const moved = { value: false }
-  const currentHead = () => moved.value ? second : first
+  /** The head the pull request reports; `beforeEach` points it at `first` before any test runs. */
+  let reported: string
+  const currentHead = () => reported
 
   it('reviews a pull request with no author Worker involved, and persists the review once', async () => {
     const result = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 }) as Record<string, never>
@@ -490,7 +579,7 @@ describe('the host path: a review without the author\'s Worker', () => {
 
   it('re-reviews a new head as a delta and marks the older review stale', async () => {
     await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 })
-    moved.value = true
+    reported = second
     // The repository now holds the new head, as a push would leave it.
     h.runtime.reviewCheckout = { path: repo, headSha: second } as never
     const rerun = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 }) as Record<string, never>
@@ -503,6 +592,34 @@ describe('the host path: a review without the author\'s Worker', () => {
     expect(h.runtime.store.keys(KV.review.record)).toHaveLength(2)
     const old = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, head_sha: first }) as Record<string, never>
     expect(old.current).toBe(false)
+  })
+
+  it('copies only the files the diff changes: a body naming other tracked files copies nothing more', async () => {
+    // The pull request body names a file the diff does not touch; the reviewer must not receive it.
+    vi.mocked(Commands.prototype.at).mockImplementation(function () { return {
+      api: async (...args: unknown[]) => typeof args[0] === 'string'
+        ? (String(args[0]).includes('commits/') ? (String(args[0]).endsWith('/check-runs') ? { total_count: 0, check_runs: [] } : { state: 'pending' })
+          : 'diff --git a/src/app/x.ts b/src/app/x.ts\n--- a/src/app/x.ts\n+++ b/src/app/x.ts\n')
+        : { number: 42, title: 'Change x', body: 'Also see src/app/secret.ts and docs/006-deployment.md', user: { login: 'agent-bot' }, head: { sha: currentHead() }, base: { sha: base }, state: 'open' },
+    } } as never)
+    commit(repo, 'src/app/secret.ts', 'export const secret = "do not copy"\n')
+    const reviewed = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { env: gitEnv() }).toString().trim()
+    moveTo(reviewed)
+    await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 })
+    expect(runs.at(-1)?.paths).toEqual(['src/app/x.ts'])
+    expect(runs.at(-1)?.files.join('')).not.toContain('do not copy')
+  })
+
+  it('orders a force-pushed head below the head reviewed before it, even at the same commit count', async () => {
+    await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 })
+    // A force-push replaces the branch with an unrelated history of exactly one commit, as a rebase onto a new base would.
+    const forcePushed = execFileSync('sh', ['-c', `cd '${repo}' && git checkout -q --orphan forced && git rm -rq --cached . && printf 'export const x = 9\\n' > src/app/x.ts && git add -A && git -c user.email=t@example.com -c user.name=T commit -qm forced && git rev-parse HEAD`], { env: gitEnv() }).toString().trim()
+    moveTo(forcePushed)
+    const after = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 }) as Record<string, never>
+    const view = after.review as unknown as { headSha: string; delta: { fromHeadSha: string } }
+    // The newer head is ordered after the older one by the host's own observation, never by Git history.
+    expect(view.headSha).toBe(forcePushed)
+    expect(view.delta.fromHeadSha).toBe(first)
   })
 
   it('refuses the author\'s Worker naming the pull request\'s own Ticket', async () => {
