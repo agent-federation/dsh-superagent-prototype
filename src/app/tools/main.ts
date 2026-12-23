@@ -346,25 +346,24 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_review',
-      description: 'Review an agent pull request read-only, or give head_sha to read its stored reviews: a new head yields only its delta. Refuses the author\'s Worker. Advisory only.',
+      description: 'Review an agent PR read-only; head_sha reads its stored reviews. A new head yields only the delta. Refuses the author\'s Worker.',
       schema: z.object({
-        pr_number: z.number().int().min(1),
-        head_sha: z.string().regex(/^[0-9a-f]{40}$/).optional().describe('Read this head\'s stored review.'),
+        pr_number: z.number().int(),
+        head_sha: z.string().optional(),
       }).strict(),
       execute: async args => {
         const repository = host.repository()
         if (!repository) throw new Error('Name the repository: this deployment has no single repository')
         if (args.head_sha) {
+          if (!/^[0-9a-f]{40}$/.test(args.head_sha)) throw new Error('head_sha must be a 40-character lowercase hex commit')
           const engine = host.reviews.configuredEngine()
           if (!engine) throw new Error('No review is stored: reviews are not configured on this deployment')
-          // A head can be reviewed against more than one base after a retarget: each comparison is its own review.
           const answers = host.reviews.storedOf(repository, args.pr_number, args.head_sha, engine)
-          if (!answers.length) throw new Error('No review is stored for that pull request head')
+          if (!answers.length) throw new Error('No review is stored for that head')
           return { reviews: answers.map(answer => ({ review: answer.view, current: answer.current })) }
         }
-        const outcome = await host.reviews.requesting({ repository, prNumber: args.pr_number, requester: { sessionId: agent.id },
-          authorTicketId: host.pullAuthors.get(args.pr_number) })
-        return reviewAnswer(outcome)
+        return reviewAnswer(await host.reviews.requesting({ repository, prNumber: args.pr_number, requester: { sessionId: agent.id },
+          authorTicketId: host.pullAuthors.get(args.pr_number) }))
       },
     }),
     tool({
