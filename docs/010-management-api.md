@@ -60,7 +60,9 @@ declaration disagree:
 | `settings:write` | mutation, operator only | `PUT settings/:block` |
 | `policy:write` | mutation, operator only | `POST policy-sync/:id` |
 | `setup:write` | mutation, operator only | `POST setup/check` |
-| `prompts:write` | mutation, operator only | `PUT prompts`, `POST prompts/preview` |
+| `prompts:write` | mutation, operator only | `PUT prompts` |
+
+`POST prompts/preview` is a **read**: it composes the prompt of a candidate config and persists nothing, so it needs `inspection:read` like any other read even though it is sent with `POST`.
 
 An operator presents its credential with `Authorization: Bearer management-operator-…` and the
 header `x-orchestrator-principal: operator`; a credential without that claim is not classified as
@@ -81,10 +83,13 @@ follow-up slice (host-side authenticated operator context and a narrow action ca
 than a long-lived bearer in browser code), and `/orchestrator/capability` will not mint operator
 authority for merely presenting the service token.
 
-Until that slice lands, the panel is explicit about it: every mutation control is unavailable once
-the panel learns it may only read, showing the localized reason instead of a failed request, and
-reads are unaffected. The panel raises that state from the first `operatorRequired` answer it
-receives, and a mutation refused that way is never shown as successful. Deployment note: a release
+The panel learns which principal it holds from `GET state`, which reports the admitted
+principal's `kind` and `scopes`, so it gates every mutation control from its first data render
+rather than looking operational until a click fails: the controls are unavailable with the
+localized reason, and reads are unaffected. Before that first answer the panel shows its loading
+state, a state view without a principal keeps it gated, and an `operatorRequired` refusal raises
+the same gate for the rest of the session. A mutation refused that way is never shown as
+successful. Deployment note: a release
 that makes mutations operator-only is therefore released together with this panel behaviour, so no
 deployed panel appears to work while its existing mutations are refused.
 
