@@ -870,10 +870,8 @@ export class SandboxGit {
   private async unreadable(opId: string, tempDirectory: string, objects: readonly string[], searchPath: readonly string[], bundlePath?: string): Promise<string[]> {
     const wanted = [...new Set(objects)]
     if (wanted.length === 0) return []
-    const probe = join(tempDirectory, `readable-${randomToken(6)}.git`)
+    const probe = await this.bareRepository(opId, tempDirectory, 'readable')
     try {
-      const init = await this.gated(opId, ['init', '--bare', `--template=${join(tempDirectory, 'template')}`, probe])
-      if (init.code !== 0) throw new SandboxGitError('git_invalid', `git init failed: ${init.stderr.trim()}`)
       // The requests are a broker-owned file: the wanted objects, then one throw-away id no repository
       // holds, which is what tells `cat-file` where its input ends. A bundle's pack is read after them.
       const query = join(tempDirectory, `readable-query-${randomToken(6)}.txt`)
@@ -929,16 +927,15 @@ export class SandboxGit {
     const granted = fetchRefsOf(this.grant)
     const served = this.mirrorPresent() ? (await this.mirrorRefs(opId)).filter(entry => granted.includes(entry.ref)) : []
     const refs = await this.remoteRefs(opId, granted)
-    const staging = join(tempDirectory, `refresh-${randomToken(6)}.git`)
+    // A private copy of everything the mirror holds when it holds anything. The copy cannot change under
+    // the refresh, and its objects stay reachable however the mirror mount changes meanwhile. Nothing is
+    // hard-linked: a local clone that leaves out the mirror's last branch still needs it as proxy alternate.
+    const staging = served.length > 0
+      ? join(tempDirectory, `refresh-${randomToken(6)}.git`)
+      : await this.bareRepository(opId, tempDirectory, 'refresh')
     if (served.length > 0) {
-      // A private copy of everything the mirror holds. It cannot change under the refresh, and its objects
-      // stay reachable however the mirror mount changes meanwhile. Nothing is hard-linked: a local clone
-      // that leaves out the mirror's last branch still needs the mirror as its proxy alternate.
       const copied = await this.gated(opId, ['clone', '--bare', '--local', '--no-hardlinks', '--quiet', this.layout.mirror, staging])
       if (copied.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `Cannot copy the current mirror: ${copied.stderr.trim()}`)
-    } else {
-      const init = await this.gated(opId, ['init', '--bare', `--template=${join(tempDirectory, 'template')}`, staging])
-      if (init.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `git init failed: ${init.stderr.trim()}`)
     }
     if (refs.length > 0) {
       const fetched = await this.remote(opId, ['--git-dir', staging, 'fetch', '--no-tags', this.remoteUrl(), ...refs.map(ref => `+${ref}:${ref}`)])
@@ -973,6 +970,14 @@ export class SandboxGit {
     } catch (error) {
       throw new SandboxGitError('record_unwritable', `Cannot record the Git fetch operation: ${String(error)}`)
     }
+  }
+
+  /** A bare repository for a throw-away query, created with the operation's template and no refs. */
+  private async bareRepository(opId: string, tempDirectory: string, name: string): Promise<string> {
+    const repository = join(tempDirectory, `${name}-${randomToken(6)}.git`)
+    const init = await this.gated(opId, ['init', '--bare', `--template=${join(tempDirectory, 'template')}`, repository])
+    if (init.code !== 0) throw new SandboxGitError('git_invalid', `git init failed: ${init.stderr.trim()}`)
+    return repository
   }
 
   /** The refs the pinned remote serves among `refs`, in one bounded `ls-remote`. */
