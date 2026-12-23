@@ -117,8 +117,15 @@ export interface IssueRequest {
   /** Epoch milliseconds; omitted means `DEFAULT_OPERATOR_TTL_MS` after the issue instant. */
   readonly expiresAt?: number
 }
-/** What to record for one action, before or after it succeeds. */
-export type AuditEntry = Omit<AuditRecord, 'seq' | 'at' | 'via'>
+/**
+ * What to record for one action, before or after it succeeds. A configuration mutation adds how it was authorized — the
+ * principal, the Trigger it cited and the digest of its approval reason (`mutation-guard.ts`) — so a reader of the trail
+ * tells a panel save from a tool save, and an approved widening change from a routine one.
+ */
+export type AuditEntry = Omit<AuditRecord, 'seq' | 'at' | 'via'> & { readonly authorization?: MutationAuthorization }
+/** How a mutation was authorized, as the trail keeps it: the principal, what it acted on, and the approval's digest. */
+export interface MutationAuthorization { readonly principal: 'main-session' | 'operator' | 'deployment'; readonly scope: string
+  readonly trigger?: string; readonly thread?: string; readonly sender?: string; readonly approval?: string }
 
 /**
  * Owns the management audit trail of one instance. The host supplies the digest of a credential id and the digest of the

@@ -10,15 +10,18 @@ import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type JsonLines, type RouteParams } from './api.ts'
 import { CredentialError, READ_SCOPES, bearerToken, validCredential, type CredentialStatus, type ManagementPrincipals,
-  type ManagementScope, type ManagementToken, type MutationScope, type Principal } from './token.ts'
+  type ManagementScope, type ManagementToken, type Principal } from './token.ts'
 import { PartialEffect, UndurableAuditError, type AuditActor, type IssueRequest, type ManagementAudit, type OperatorLifecycle }
   from './audit.ts'
-import { attributed, mutationSnapshot, type Attribution, type AttributionHost, type MutationTarget } from './attribution.ts'
+import { NOT_APPLICABLE, attributed, mutationSnapshot, type Attribution, type AttributionHost, type MutationTarget, type Snapshot }
+  from './attribution.ts'
+import { ConfigurationRefusal, INVENTORY_ROUTES, approvalDigest, approvalOrigin, blockScopes, mutationPath, needsApproval,
+  type GuardEntry } from './mutation-guard.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
-import { policyVersion } from '../policy.ts'
+import { policyVersion, type SettingsOrigin } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
@@ -86,6 +89,12 @@ export interface HttpHost {
  * Route handlers throw it when request bodies are malformed or target records are missing, and registerHttp serializes its status and message in the HTTP response.
  */
 class RouteError extends Error { constructor(readonly status: 400 | 404, message: string) { super(message) } }
+/** Whether a settings value carries an `approval` field, which is the request's to record and never the block's to hold. */
+function hasApprovalField(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && Object.hasOwn(value, 'approval')
+}
+/** A capability-expanding or security-weakening settings save that cited no approval reason; answered `400 approvalRequired`. */
+class ApprovalRequiredError extends Error { constructor(readonly block: string) { super(`${block} is capability-expanding or security-weakening and needs an approval reason`) } }
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
@@ -115,6 +124,20 @@ const UNAUTHORIZED = { error: 'Unauthorized' } as const
  * panel gates its mutation controls on it. It still names no route and grants nothing.
  */
 const OPERATOR_REQUIRED = { error: 'Operator credential required', code: 'operatorRequired' } as const
+/**
+ * The answer to an operator credential that holds part of a mutation's authority: a settings save of a Source's block needs
+ * `settings:write` and `sources:write`, so a credential holding one is admitted and still refused, with the scopes the path
+ * requires named. It names no route and grants nothing, as `OPERATOR_REQUIRED` does.
+ */
+const scopesRequiredResponse = (scopes: readonly ManagementScope[]) => ({ error: 'Operator credential lacks the scopes this operation requires',
+  code: 'scopesRequired', scopes }) as { error: string; code: string; scopes?: readonly ManagementScope[] }
+const SCOPES_REQUIRED: typeof scopesRequiredResponse = scopesRequiredResponse
+/**
+ * The answer to a capability-expanding or security-weakening change that cited no approval reason: the credential holds the
+ * authority, so the request is admitted and the change is refused until the reason is recorded. The answer names the field.
+ */
+const APPROVAL_REQUIRED = { error: 'This change expands capability or weakens a control: cite the approval reason in approval',
+  code: 'approvalRequired' } as const
 /** The header and value by which a caller presents itself as a named operator; see `classify`. */
 const CLAIMED_PRINCIPAL_HEADER = 'x-orchestrator-principal'
 const CLAIM_OPERATOR = 'operator'
@@ -143,6 +166,10 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   // A lifecycle change that cannot be recorded durably was refused rather than applied: the instance cannot honour the
   // attributable-audit contract, so the caller is told that, and the change did not happen.
   if (error instanceof UndurableAuditError) return [500, { error: error.message }]
+  // A guarded tool call refused before its path ran: the reason is the host's, not a request parse, so it answers 400.
+  if (error instanceof ConfigurationRefusal) return [400, { error: error.message, code: error.code }]
+  // A reviewed change that cited no approval reason is refused for that reason alone, with the field the caller must fill.
+  if (error instanceof ApprovalRequiredError) return [400, { ...APPROVAL_REQUIRED, block: error.block }]
   return [500, { error: error instanceof Error ? error.message : String(error) }]
 }
 
@@ -197,6 +224,8 @@ interface Input<K extends keyof Api> {
   principal: Principal
   /** Who makes an attributable change: the principal's operator id and the credential id it presented, recorded in the audit. */
   actor: AuditActor
+  /** The approval reason a settings or prompts save cited, read once by the request's guard; never the audit's copy. */
+  approval?: string | undefined
 }
 type Routes = { [K in keyof Api]: (input: Input<K>) => ApiResponse<K> | Promise<ApiResponse<K>> }
 const offset = z.coerce.number().int().nonnegative().catch(0)
@@ -218,13 +247,24 @@ function timeBound(value: string | undefined, name: string): string | undefined 
 const PromptsQuery = z.object({ revision: count.optional(), offset: count.default(0) })
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
-const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
+/**
+ * The save request: the block's whole value, the revision it edits, and, for a capability-expanding or security-weakening
+ * change, `approval` — the reason the operator records, which the audit keeps as a digest and the stored save keeps in its
+ * origin so the panel can show what was approved without the trail carrying free text.
+ */
+const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative(), approval: z.string().trim().max(500).optional() })
+const PromptsRequest = z.object({ config: z.unknown(), baseRevision: z.number().int().nonnegative(), approval: z.string().trim().max(500).optional() })
 
-/** What a route requires beyond an admitted principal: a scope, and for a mutation an operator rather than the service. */
-interface Access { readonly scope?: ManagementScope; readonly operator?: true }
+/**
+ * What a route requires beyond an admitted principal: the scopes it needs, and for a mutation an operator rather than the
+ * service principal. A mutation's scopes come from `MUTATION_INVENTORY` (`mutation-guard.ts`), so a route's authority is
+ * decided in one place and a route the inventory does not name refuses to mount; the settings-save entry there lists both
+ * scopes a Source's block needs, because the route admits either block and the scope is checked per block below.
+ */
+interface Access { readonly scopes?: readonly ManagementScope[]; readonly operator?: true }
 
-const READ = { scope: 'inspection:read' } as const satisfies Access
-const WRITE = (scope: MutationScope) => ({ scope, operator: true }) as const satisfies Access
+const READ = { scopes: ['inspection:read'] } as const satisfies Access
+const WRITE = (path: string) => ({ scopes: mutationPath(path)?.scopes, operator: true }) as const satisfies Access
 
 /**
  * The access each management route requires, keyed exactly like the route table: reads need `inspection:read`, mutations
@@ -237,18 +277,18 @@ function accessTable(): Record<string, Access> {
     'GET threads': READ, 'GET threads/:key': READ, 'GET decisions': READ, 'GET decisions/export': READ,
     'GET decisions/aggregate': READ, 'GET tickets': READ, 'GET tickets/:id': READ, 'GET policy/history': READ,
     'GET models': READ, 'GET prompts': READ,
-    'POST sources/:id/labels': WRITE('sources:write'), 'POST threads/:key/unsubscribe': WRITE('threads:write'),
-    'POST triggers/:id/requeue': WRITE('triggers:write'), 'POST decisions/:id/dismiss': WRITE('decisions:write'),
-    'POST tickets/:id/retry': WRITE('tickets:write'), 'POST tickets/:id/stop': WRITE('tickets:write'),
-    'POST executor/pause': WRITE('executor:write'), 'PUT settings/:block': WRITE('settings:write'),
-    'POST policy-sync/:id': WRITE('policy:write'), 'POST setup/check': WRITE('setup:write'),
     // Preview composes the prompt of a candidate config and persists nothing, so the read-only service credential may use it.
-    'POST prompts/preview': READ, 'PUT prompts': WRITE('prompts:write'),
-    // The lifecycle: an operator may read the credential list and needs `credentials:write` to issue, rotate or revoke.
+    'POST prompts/preview': READ,
     'GET audit': READ, 'GET operator/credentials': READ,
-    'POST operator/credentials': WRITE('credentials:write'),
-    'POST operator/credentials/:id/rotate': WRITE('credentials:write'),
-    'POST operator/credentials/:id/revoke': WRITE('credentials:write'),
+    'POST sources/:id/labels': WRITE('POST sources/:id/labels'), 'POST threads/:key/unsubscribe': WRITE('POST threads/:key/unsubscribe'),
+    'POST triggers/:id/requeue': WRITE('POST triggers/:id/requeue'), 'POST decisions/:id/dismiss': WRITE('POST decisions/:id/dismiss'),
+    'POST tickets/:id/retry': WRITE('POST tickets/:id/retry'), 'POST tickets/:id/stop': WRITE('POST tickets/:id/stop'),
+    'POST executor/pause': WRITE('POST executor/pause'), 'PUT settings/:block': WRITE('PUT settings/:block'),
+    'POST policy-sync/:id': WRITE('POST policy-sync/:id'), 'POST setup/check': WRITE('POST setup/check'), 'PUT prompts': WRITE('PUT prompts'),
+    // The lifecycle: an operator may read the credential list and needs `credentials:write` to issue, rotate or revoke.
+    'POST operator/credentials': WRITE('POST operator/credentials'),
+    'POST operator/credentials/:id/rotate': WRITE('POST operator/credentials/:id/rotate'),
+    'POST operator/credentials/:id/revoke': WRITE('POST operator/credentials/:id/revoke'),
   }
   return table
 }
@@ -260,17 +300,30 @@ function accessTable(): Record<string, Access> {
  * Unusable token state throws, and the caller refuses the request.
  */
 function classify(runtime: HttpHost, req: Pick<IncomingMessage, 'headers'>, credential: string): Principal | undefined {
-  if (runtime.managementToken.verify(credential)) return { kind: 'service', scopes: READ_SCOPES, credentialId: 'service' }
+  // The instance token always means the service principal, and a caller that presents it has no principal to claim: with the
+  // operator claim it is refused like any other unusable credential rather than admitted as an operator or as service.
+  if (runtime.managementToken.verify(credential)) {
+    return req.headers[CLAIMED_PRINCIPAL_HEADER] === undefined ? { kind: 'service', scopes: READ_SCOPES, credentialId: 'service' } : undefined
+  }
   if (req.headers[CLAIMED_PRINCIPAL_HEADER] !== CLAIM_OPERATOR) return undefined
   const grant = runtime.principals?.operator(credential)
   if (!grant) return undefined
   return { kind: 'operator', operatorId: grant.operatorId, scopes: grant.scopes, credentialId: grant.credentialId }
 }
 
-/** Whether an admitted principal may use a route: reads within its scopes, mutations only as an operator holding that scope. */
-function admits(principal: Principal, access: Access): boolean {
-  if (access.scope === undefined) return true
-  if (!principal.scopes.includes(access.scope)) return false
+/**
+ * The scopes a route needs of this request: the route's declared scopes, or, for a settings save, the scopes the block it
+ * names requires — a Source's block is connector configuration and needs `sources:write` beside `settings:write`. A block the
+ * request cannot parse is read as an ordinary block, so an unparsable request is refused for authority before its body says
+ * anything else.
+ */
+function routeScopes(route: { key: string; params: Record<string, string> }, access: Access): readonly ManagementScope[] {
+  const declared = access.scopes ?? []
+  return route.key === 'PUT settings/:block' ? blockScopes(declared, route.params.block ?? '') : declared
+}
+/** Whether an admitted principal holds every scope of a route: mutations only as an operator holding all of them. */
+function admits(principal: Principal, scopes: readonly ManagementScope[], access: Access): boolean {
+  if (!scopes.every(scope => principal.scopes.includes(scope))) return false
   return access.operator !== true || principal.kind === 'operator'
 }
 /** The message of an error without a stack, for a bounded audit record. */
@@ -283,26 +336,31 @@ function errorMessage(error: unknown): string {
  * mutation refused for want of authority records the target its path names without digests: nothing was read, and the
  * attempt is still attributable.
  */
-function mutationRecord(runtime: HttpHost, actor: AuditActor, access: Access, target: MutationTarget, digests: Pick<Attribution, 'previousDigest' | 'newDigest'> | undefined,
-  result: 'applied' | 'appliedWithErrors' | 'refused', error?: string): void {
-  runtime.audit?.record(actor, { action: 'mutation', actor: actor.operatorId, scope: access.scope ?? 'inspection:read', target,
-    ...digests ?? {}, result, ...error !== undefined ? { error: error.slice(0, 200) } : {} })
+function mutationRecord(runtime: HttpHost, actor: AuditActor, scope: string, target: MutationTarget, digests: Pick<Attribution, 'previousDigest' | 'newDigest'> | undefined,
+  result: 'applied' | 'appliedWithErrors' | 'refused', error?: string, authorization?: GuardEntry['authorization']): void {
+  if (!runtime.audit) return
+  const record = { action: 'mutation' as const, actor: actor.operatorId, scope: scope as ManagementScope, target,
+    ...digests ?? {}, result, ...error !== undefined ? { error: error.slice(0, 200) } : {},
+    ...authorization === undefined ? {} : { authorization } }
+  // A record that cannot be written (memory only) answers the request it describes all the same: the trail reports its own
+  // problem through `ManagementAudit.problem`, and a refusal is never turned into a server error by its own record.
+  try { runtime.audit.record(actor, record) } catch { /* Nothing more a refusal can do; the request is answered as refused. */ }
 }
 /**
  * Record an applied mutation durably before its answer goes out: the change stands, so its record is on storage before the
  * caller learns it succeeded. The record names no secret; when it cannot be written the answer carries `audit: "degraded"`,
  * which says the state changed and the trail did not.
  */
-function durableMutation(runtime: HttpHost, actor: AuditActor, access: Access, target: MutationTarget,
-  digests: Pick<Attribution, 'previousDigest' | 'newDigest'> | undefined, result: 'applied' | 'appliedWithErrors', error?: string): boolean {
+function durableMutation(runtime: HttpHost, actor: AuditActor, scope: ManagementScope, target: MutationTarget,
+  digests: Pick<Attribution, 'previousDigest' | 'newDigest'> | undefined, result: 'applied' | 'appliedWithErrors', error?: string,
+  authorization?: GuardEntry['authorization']): boolean {
   if (runtime.audit === undefined) return true
   try {
-    runtime.audit.durable(actor, { action: 'mutation', actor: actor.operatorId, scope: access.scope ?? 'inspection:read', target,
-      ...digests ?? {}, result, ...error !== undefined ? { error: error.slice(0, 200) } : {} })
+    runtime.audit.durable(actor, { action: 'mutation', actor: actor.operatorId, scope, target,
+      ...digests ?? {}, result, ...error !== undefined ? { error: error.slice(0, 200) } : {},
+      ...authorization === undefined ? {} : { authorization } })
     return true
-  } catch {
-    return false
-  }
+  } catch { return false }
 }
 /**
  * The routes whose lifecycle owns their audit records: issue, rotate and revoke record an intent, an outcome and, on failure, a
@@ -316,10 +374,21 @@ function actorOf(principal: Principal): AuditActor {
   return { operatorId: principal.operatorId ?? 'service', credentialId: principal.credentialId ?? 'service', scopes: principal.scopes }
 }
 /** The target and state projection of a mutation's route, or a route-only projection when the host mounts no attribution. */
-function snapshot(runtime: HttpHost, route: string, params: Record<string, string>) {
-  return runtime.attribution === undefined
-    ? { target: routeTarget(route, params), state: null }
-    : mutationSnapshot(runtime.attribution, route, params)
+function snapshot(runtime: HttpHost, route: string, params: Record<string, string>): Snapshot {
+  // Without an attribution host, or for a route its projection does not know, the record names the route alone: a projection
+  // that cannot be read must not fail a mutation that already ran, and the route-only target still identifies the attempt.
+  if (runtime.attribution === undefined) return { target: routeTarget(route, params), state: null }
+  try { return mutationSnapshot(runtime.attribution, route, params) }
+  catch { return { target: routeTarget(route, params), state: null } }
+}
+/**
+ * The digests of a mutation's snapshots, or the not-applicable markers for one whose state was never read: an unreadable
+ * snapshot records the markers instead of failing a request whose change already happened.
+ */
+function attributable(before: Snapshot | undefined, after: Snapshot): Pick<Attribution, 'previousDigest' | 'newDigest'> {
+  if (before === undefined) return { previousDigest: NOT_APPLICABLE, newDigest: NOT_APPLICABLE }
+  try { return attributed(before, after) }
+  catch { return { previousDigest: NOT_APPLICABLE, newDigest: NOT_APPLICABLE } }
 }
 /**
  * The host a mount-time attribution check reads: the store and derived values answer as an instance that has stored nothing,
@@ -439,12 +508,20 @@ function routes(runtime: HttpHost, panelOrigin: () => string): Routes {
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
-    'PUT settings/:block': async ({ params, body }) => {
+    'PUT settings/:block': async ({ params, body, approval }) => {
       const block = SettingsBlockSchema.parse(params.block)
       const known = !block.startsWith('source:') || runtime.sources.instances().some(instance => `source:${instance.id}` === block)
       if (!known) throw new RouteError(404, 'Source not found')
       const request = SaveRequest.parse(await body())
-      return runtime.settings.save(block, request.value, request.revision, 'panel')
+      // An approval a caller records inside the block's value is never read as authority: it would leave the settings the
+      // schema rejects, or a value the panel would show as approved when nothing approved it. Only the request's own field
+      // (the body's `approval`, or the one the request guard read before the route ran) counts.
+      if (hasApprovalField(request.value)) throw new RouteError(400, 'Cite the approval reason in the request\'s approval field, not in the block value')
+      const approved = request.approval ?? approval
+      // A capability-expanding or security-weakening change is admitted only with the reason the operator records, and the
+      // save stores that reason in its origin so the panel shows what was approved without the audit trail holding free text.
+      if (needsApproval(block, request.value) && approved === undefined) throw new ApprovalRequiredError(block)
+      return runtime.settings.save(block, request.value, request.revision, approved === undefined ? 'panel' : approvalOrigin(approved) as SettingsOrigin)
     },
     'GET policy/history': () => policyHistory(store, runtime.sources, policyVersion(store.settings())),
     'POST policy-sync/:id': async ({ params }) => ({ policy: await runtime.settings.sync(params.id) }),
@@ -479,8 +556,9 @@ function routes(runtime: HttpHost, panelOrigin: () => string): Routes {
     },
     'GET prompts': ({ query }) => { const { revision, offset } = PromptsQuery.parse(query); return promptsView(runtime, revision, offset) },
     'PUT prompts': async input => {
-      const request = z.object({ config: z.unknown(), baseRevision: z.number().int().nonnegative() }).parse(await promptBody(input))
-      return savePrompts(runtime, request.config, request.baseRevision, 'panel')
+      const request = PromptsRequest.parse(await promptBody(input))
+      // A prompt configuration is the models' instructions; an approval reason a caller gives is stored with the version.
+      return savePrompts(runtime, request.config, request.baseRevision, request.approval === undefined ? 'panel' : approvalOrigin(request.approval) as SettingsOrigin)
     },
     'POST prompts/preview': async input => runtime.prompts.preview(await promptBody(input)),
   }
@@ -521,6 +599,12 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   for (const key of Object.keys(table)) {
     if (access[key]?.operator === true) mutationSnapshot(snapshotHost(), key, sampleParams(key))
   }
+  // A mutation's authority is decided once, in the inventory: every operator-only route is an inventory path and every
+  // inventory route is operator-only, so a route added to one list and not the other fails startup instead of diverging.
+  const inventoryRoutes = new Set(INVENTORY_ROUTES)
+  for (const key of Object.keys(access)) {
+    if ((access[key]?.operator === true) !== inventoryRoutes.has(key)) throw new Error(`Management route ${key} and MUTATION_INVENTORY disagree about its authority`)
+  }
   const diagnosticsDisposers = runtime.diagnostics ? runtime.diagnostics.mount(ctx.webServer, port) : []
   const disposers = [
     ctx.webServer.register({ kind: 'exact', path: '/orchestrator/capability', auth: 'required', handler: async (req, res) => {
@@ -537,9 +621,10 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
       let route: ReturnType<typeof match>
-      // The admitted request: its principal, the access its route declares and whether that route is a mutation. All three are
-      // set before any route runs, so dispatch below works from one value instead of three that must agree.
-      let admitted: { principal: Principal; access: Access; mutation: boolean } | undefined
+      // The admitted request: its principal, the scopes this request needs, the scope its audit record names (the route's
+      // first) and whether that route is a mutation. All four are set before any route runs, so dispatch below works from one
+      // value instead of four that must agree.
+      let admitted: { principal: Principal; scopes: readonly ManagementScope[]; scope: ManagementScope; mutation: boolean } | undefined
       try {
         const credential = bearerToken(req.headers.authorization)
         // An absent or malformed credential is classified like any other failed one and never reaches route dispatch.
@@ -557,39 +642,62 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         // A route without a declaration was refused at registration; refusing it here too keeps this path fail-closed.
         if (!declared) { json(res, 401, UNAUTHORIZED); return }
         const mutation = declared.operator === true
-        if (!admits(principal, declared)) {
+        const scopes = routeScopes(route, declared)
+        if (!admits(principal, scopes, declared)) {
           // The credential is admitted; only the authority for this mutation is missing, which the panel tells apart. It is
           // recorded, so a valid credential attempting a mutation beyond its scopes is attributable.
           const refused = operatorRequired(route, access)
           const target = routeTarget(route.key, route.params)
-          if (mutation) mutationRecord(runtime, actorOf(principal), declared, target, undefined, 'refused', refused ? 'Operator credential required' : 'Unauthorized')
-          if (refused) { json(res, 403, OPERATOR_REQUIRED); return }
+          if (mutation) mutationRecord(runtime, actorOf(principal), scopes[0] ?? 'inspection:read', target, undefined, 'refused',
+            refused ? 'Operator credential required' : 'Unauthorized')
+          if (refused) {
+            // An operator holding some of the scopes is told which ones the path needs; one holding none is told it needs an
+            // operator credential at all, so a scope it does not hold is never named to it.
+            const held = principal.kind === 'operator' && scopes.some(scope => principal.scopes.includes(scope))
+            json(res, 403, held ? SCOPES_REQUIRED(scopes) : OPERATOR_REQUIRED)
+            return
+          }
           json(res, 401, UNAUTHORIZED)
           return
         }
-        admitted = { principal, access: declared, mutation }
+        admitted = { principal, scopes, scope: scopes[0] ?? 'inspection:read', mutation }
       } catch {
         json(res, 500, { error: 'Management authentication unavailable' })
         return
       }
       // Who an attributable record names: the admitted operator, the credential id it presented and its scopes.
-      const { principal, access: declared, mutation } = admitted
+      const { principal, scopes, scope: recordedScope, mutation } = admitted
       const actor = actorOf(principal)
+      // How a mutation was authorized, as its record keeps it: the operator principal and the scopes the path required; a
+      // settings or prompts save adds the digest of the approval reason it cited, never the reason's text.
+      let authorization: GuardEntry['authorization'] | undefined = mutation ? { principal: 'operator', scope: scopes.join(' ') } : undefined
       let streaming = false
-      // A mutation is attributed by the target its path names and the digests of that target's state around the route.
-      let before: ReturnType<typeof mutationSnapshot> | undefined
+      // A mutation is attributed by the target its path names and the digests of that target's state around the route: a
+      // projection that cannot be read names the route alone, so an attribution problem never fails a mutation that ran.
+      let before: Snapshot | undefined
       try {
         await runtime.ready
+        // A mutation's state is read before its route runs, so its record digests what the change started from.
         if (mutation) before = snapshot(runtime, route.key, route.params)
+        // The approval a settings or prompts save cites is read from the body before the route parses it, so the record can
+        // keep its digest; the route then reads that body again, and every other route reads its own body once.
+        let approval: string | undefined
+        let bodyText = ''
+        if (route.key === 'PUT settings/:block' || route.key === 'PUT prompts') {
+          const request = await readBody(req)
+          approval = (route.key === 'PUT settings/:block' ? SaveRequest : PromptsRequest).partial().parse(request).approval
+          bodyText = JSON.stringify(request)
+          if (approval !== undefined) authorization = { ...authorization!, approval: approvalDigest(approval) }
+        }
+        const body = async (maxBytes?: number) => bodyText === '' ? readBody(req, maxBytes) : JSON.parse(bodyText) as unknown
         const query = Object.fromEntries(url.searchParams)
-        const result = await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes),
-          principal, actor })
+        const result = await route.run({ params: route.params as never, query, body, principal, actor, approval })
         // A mutation that changed state is recorded durably before the answer: the caller learns it succeeded only when the
         // trail holds it, or with an explicit `audit: "degraded"` saying the state changed and the record could not be stored.
         if (mutation && !LIFE_CYCLED.has(route.key)) {
           const after = snapshot(runtime, route.key, route.params)
-          const digests = before === undefined ? undefined : attributed(before, after)
-          if (!durableMutation(runtime, actor, declared, after.target, digests, 'applied')) {
+          const digests = attributable(before, after)
+          if (!durableMutation(runtime, actor, recordedScope, after.target, digests, 'applied', undefined, authorization)) {
             json(res, 200, { ...result as Record<string, unknown>, audit: 'degraded' })
             return
           }
@@ -618,16 +726,16 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         const beforeLifecycle = LIFE_CYCLED.has(route.key) && error instanceof RouteError
         if (mutation && (!LIFE_CYCLED.has(route.key) || beforeLifecycle)) {
           const after = snapshot(runtime, route.key, route.params)
-          const digests = before === undefined ? undefined : attributed(before, after)
+          const digests = attributable(before, after)
           if (error instanceof PartialEffect) {
             // A committed change whose follow-up delivery failed is an applied record, so it is recorded durably like any
             // other applied mutation; one that cannot be stored is reported to the caller as degraded, not hidden.
-            const stored = durableMutation(runtime, actor, declared, after.target, digests, 'appliedWithErrors', errorMessage(error))
+            const stored = durableMutation(runtime, actor, recordedScope, after.target, digests, 'appliedWithErrors', errorMessage(error), authorization)
             const [status, body] = failure(error)
             json(res, status, stored ? body : { ...body, audit: 'degraded' })
             return
           }
-          mutationRecord(runtime, actor, declared, after.target, digests, 'refused', errorMessage(error))
+          mutationRecord(runtime, actor, recordedScope, after.target, digests, 'refused', errorMessage(error), authorization)
         }
         json(res, ...failure(error))
       }
@@ -646,6 +754,10 @@ export function managementRouteKeys(): string[] {
  * must cover every route. Service principals hold `READ_SCOPES` only, so `operator` entries are unreachable for them.
  */
 export function managementRouteAccess(): Record<string, { scope: ManagementScope; operator: boolean }> {
-  return Object.fromEntries(Object.entries(accessTable()).map(([key, entry]) =>
-    [key, { scope: entry.scope ?? 'inspection:read', operator: entry.operator === true }]))
+  return Object.fromEntries(Object.entries(accessTable()).map(([key, entry]) => {
+    const scopes = entry.scopes ?? ['inspection:read' as const]
+    // `scope` is the path's first scope — the one its audit record names — and every path still needs all of them. The extra
+    // scopes a Source's settings block requires are decided per block by `routeScopes`, beside the scope returned here.
+    return [key, { scope: scopes[0] ?? 'inspection:read', operator: entry.operator === true }]
+  }))
 }

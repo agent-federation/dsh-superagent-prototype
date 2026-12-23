@@ -117,6 +117,12 @@ function mount(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
   }
   return Object.assign(call, { routes })
 }
+/**
+ * The answer to a credential that presents the instance token while claiming to be an operator. The token always means the
+ * service principal, which has no other identity to claim, so the claim makes the credential unusable and it is refused like
+ * an unknown one instead of being admitted as the service principal.
+ */
+const MISCLAIMED = { error: 'Unauthorized' }
 /** Return a request helper that also parses the JSON response body for ordinary routes. */
 function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1', panelOrigin?: () => string) {
   const send = mount(runtime, host, panelOrigin)
@@ -145,11 +151,15 @@ it('answers each kind of failure with its own status', async () => {
   const mutate = (method: string, path: string, body?: unknown) => call(method, path, body, { authorization: `Bearer ${operator}`, ...OPERATOR })
   expect(await mutate('PUT', 'settings/executor', { value: 'stale', revision: 0 })).toMatchObject({ status: 409 })
   expect(await mutate('PUT', 'settings/executor', { value: 'invalid', revision: 0 })).toMatchObject({ status: 400, body: { issues: [{ path: 'maxWorkers' }] } })
-  expect(await mutate('PUT', 'settings/source:github', { value: 'refused', revision: 0 })).toMatchObject({ status: 400, body: { setup: { code: 'agentCliUnset', place: 'github' } } })
+  // A Source's block is connector configuration: an enabled Source needs the approval reason before the setup check runs.
+  expect(await mutate('PUT', 'settings/source:github', { value: 'refused', revision: 0 })).toMatchObject({ status: 400, body: { code: 'approvalRequired' } })
+  expect(await mutate('PUT', 'settings/source:github', { value: 'refused', revision: 0, approval: 'keep the connector as it is' }))
+    .toMatchObject({ status: 400, body: { setup: { code: 'agentCliUnset', place: 'github' } } })
   expect(await mutate('PUT', 'settings/executor', { value: 'broken', revision: 0 })).toEqual({ status: 500, body: { error: 'disk full' } })
   // Block names are validated before calling settings.save: reject unknown blocks or non-existent Sources.
   expect(await mutate('PUT', 'settings/pause', { value: {}, revision: 0 })).toMatchObject({ status: 400 })
   expect(await mutate('PUT', 'settings/source:feishu', { value: {}, revision: 0 })).toEqual({ status: 404, body: { error: 'Source not found' } })
+  // The four saves that reached the settings service: the stale, invalid and broken executor saves and the approved Source one.
   expect(saves).toHaveLength(4)
   expect(await mutate('POST', 'tickets/t9/retry')).toEqual({ status: 404, body: { error: 'Ticket not found' } })
   // An unknown route is refused like any failed credential, before the route table would answer it.
@@ -501,7 +511,10 @@ it('admits both principal kinds on every read route and only an operator on ever
   const send = mount(runtime)
   // Operator credentials are presented with the operator claim; any other claim arrives as an operator header value.
   // A claim of `undefined` omits the header, so the credential is presented without the operator claim.
-  const as = (credential: string, claim: string | undefined = 'operator') => ({ authorization: `Bearer ${credential}`, 'x-orchestrator-principal': claim })
+  // The operator claim is presented unless a case passes `null`, which sends the credential without it, as the panel and the
+  // launcher present the service token.
+  const as = (credential: string, claim: string | null = 'operator') => ({ authorization: `Bearer ${credential}`,
+    ...claim === null ? {} : { 'x-orchestrator-principal': claim } })
   const refused = (text: string) => JSON.parse(text) as Record<string, unknown>
   // Credentials that are already unusable (expired at issue instant, revoked after issue) and one that cannot lapse during
   // the run: all three must answer like an absent credential.
@@ -524,11 +537,14 @@ it('admits both principal kinds on every read route and only an operator on ever
     expect(admitted, key).not.toBe(401)
     // The service principal may read with its own credential and must never mutate, claim or not.
     if (entry.operator) {
-      const serviceMutation = await send(method, path, body, as(SERVICE))
+      // Presented plainly, the service credential is admitted and refused for want of an operator; presented with the
+      // operator claim, it is no usable credential at all.
+      const serviceMutation = await send(method, path, body, as(SERVICE, null))
       expect(serviceMutation.status, key).toBe(403)
       expect(refused(serviceMutation.text), key).toEqual(OPERATOR_REQUIRED)
       const serviceClaim = await send(method, path, body, as(SERVICE))
-      expect(serviceClaim.status, key).toBe(403)
+      expect(serviceClaim.status, key).toBe(401)
+      expect(refused(serviceClaim.text), key).toEqual(MISCLAIMED)
     }
     // Negative: an operator without the route's scope fails closed with the same generic body as an absent credential.
     // A scope name contains a colon, which an operator name may not, so the name is derived from the prefix only.
@@ -541,7 +557,7 @@ it('admits both principal kinds on every read route and only an operator on ever
     expect((await send(method, path, body, as(operator, 'service'))).status, key).toBe(401)
     // Negative: missing, malformed, unknown, expired and revoked credentials all answer the same generic 401.
     for (const headers of [{ authorization: undefined }, { authorization: 'Bearer' }, { authorization: 'Bearer not-a-credential' },
-      { authorization: `Bearer management-operator-${'A'.repeat(43)}`, ...OPERATOR }, as(lapsed, undefined), as(revoked),
+      { authorization: `Bearer management-operator-${'A'.repeat(43)}`, ...OPERATOR }, as(lapsed, null), as(revoked),
       { authorization: `Bearer management-token-${'B'.repeat(43)}` }, { authorization: `Bearer ${TEST_TOKEN}` }]) {
       const denied = await send(method, path, body, { ...headers, authorization: headers.authorization })
       expect(denied.status, `${key} ${JSON.stringify(headers)}`).toBe(401)
@@ -576,10 +592,14 @@ it('reads with a service credential but refuses every service mutation, whatever
   const { runtime } = host({ settings: { pause }, engine: { retryTicket: retry } })
   const send = mount(runtime)
   expect((await send('GET', 'state')).status).toBe(200)
-  for (const claim of [undefined, { 'x-orchestrator-principal': 'operator' }, { 'x-orchestrator-principal': 'service' }]) {
-    expect(await send('POST', 'executor/pause', { paused: true }, claim)).toMatchObject({ status: 403,
-      text: JSON.stringify(OPERATOR_REQUIRED) })
-    expect(await send('POST', 'tickets/t1/retry', undefined, claim)).toMatchObject({ status: 403 })
+  // The service principal is refused every mutation, unclaimed or claimed: it can read, never write.
+  expect(await send('POST', 'executor/pause', { paused: true })).toMatchObject({ status: 403, text: JSON.stringify(OPERATOR_REQUIRED) })
+  expect(await send('POST', 'tickets/t1/retry')).toMatchObject({ status: 403, text: JSON.stringify(OPERATOR_REQUIRED) })
+  // A caller that presents the instance token while claiming to be an operator is refused as an unusable credential: the
+  // token never acquires an operator's identity, whatever it claims.
+  for (const claim of [{ 'x-orchestrator-principal': 'operator' }, { 'x-orchestrator-principal': 'service' }]) {
+    expect(await send('POST', 'executor/pause', { paused: true }, claim)).toMatchObject({ status: 401, text: JSON.stringify(MISCLAIMED) })
+    expect(await send('POST', 'tickets/t1/retry', undefined, claim)).toMatchObject({ status: 401 })
   }
   expect(pause).not.toHaveBeenCalled()
   expect(retry).not.toHaveBeenCalled()

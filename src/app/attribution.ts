@@ -27,7 +27,7 @@ export interface AttributionHost {
   setupProblem(): unknown
 }
 /** One route's projection: what the route is about and the state a mutation of it can change. */
-interface Snapshot { readonly target: MutationTarget; readonly state: unknown }
+export interface Snapshot { readonly target: MutationTarget; readonly state: unknown }
 /** The value a digest takes where a route has no state to digest, instead of an omitted digest. */
 export const NOT_APPLICABLE = 'not-applicable'
 /** The `previousDigest` of an object that did not exist before the mutation, such as a credential being issued. */

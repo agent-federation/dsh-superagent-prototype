@@ -9,7 +9,7 @@ import { KV } from '../src/kv.ts'
 import { RESOURCES } from '../src/app/resources.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
-import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { CHAT, MEMBER, feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -265,19 +265,36 @@ it('checks an acknowledgement against the IM word limit, not a character count',
   expect(await accept(words(IM_WORDS))).toMatchObject({ decision: 'accept', ticket: { title: 'Fix' } })
 })
 
-it('saves a settings block by name, a Source\'s block with the Source\'s id', async () => {
-  const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', args)
+it('saves a settings block by name, a Source\'s block with the Source\'s id, only for a person\'s explicit request', async () => {
+  const { trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { trigger_id: trigger.id, ...args })
   const github = { config: h.runtime.store.settings().sources.github!.config, revision: h.runtime.store.blockRevision('source:github') }
   const off = { enabled: false, config: github.config }
   await expect(save({ block: 'source', value: off, revision: github.revision })).rejects.toThrow('source names the Source')
   await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow()
   expect(await save({ block: 'source', source: 'github', value: off, revision: github.revision })).toMatchObject({ saved: true })
   expect(h.runtime.store.settings().sources.github?.enabled).toBe(false)
+  // Pausing narrows what the instance does, so the explicit request alone admits it.
   expect(await save({ block: 'pause', value: { paused: true }, revision: 0 })).toEqual({ paused: true })
+  expect(h.runtime.store.settings().paused).toBe(true)
+  // Without the request's Trigger, a save is refused before it runs and nothing changes.
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0 }))
+    .rejects.toThrow(/trigger_id naming a person's explicit request/)
+  expect(h.runtime.store.settings().paused).toBe(true)
+  // Resuming is a widening change: it needs the approval reason as well as the request, and records it.
+  await expect(save({ block: 'pause', value: { paused: false }, revision: 0 })).rejects.toThrow(/capability-expanding or security-weakening/)
+  expect(await save({ block: 'pause', value: { paused: false }, revision: 0, approval: 'zaebee asked to resume processing' })).toEqual({ paused: false })
+  const record = h.runtime.audit.list({ after: 0, limit: 500 }).filter(item => item.result === 'applied').at(0)!
+  expect(record).toMatchObject({ actor: `main-session:${trigger.id}`, target: { kind: 'settings', id: `pause via orchestrator_settings_save` },
+    authorization: { principal: 'main-session', trigger: trigger.id, thread: `feishu:${CHAT}:om_1`, sender: `feishu:${MEMBER}`,
+      approval: expect.stringMatching(/^[0-9a-f]{64}$/) }, previousDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+    newDigest: expect.stringMatching(/^[0-9a-f]{64}$/) })
+  expect(record.previousDigest).not.toBe(record.newDigest)
 })
 
 it('previews a prompt configuration without saving it, and saves one only against the revision it edits', async () => {
-  const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', args)
+  const { trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { trigger_id: trigger.id, ...args })
   const config = { ...h.runtime.prompts.current().config, scope: 'Finish what was asked.' }
   const preview = await save({ config, preview: true }) as { previews: { role: string; read: string }[] }
   expect(preview.previews.map(item => item.role)).toEqual(['orchestrator', 'worker'])
@@ -289,6 +306,9 @@ it('previews a prompt configuration without saving it, and saves one only agains
   expect(text).toContain('## Ticket scope\nFinish what was asked.')
   expect(h.runtime.prompts.current().revision).toBe(0)
   await expect(save({ config })).rejects.toThrow('baseRevision')
+  // A save needs the person's explicit request, named by its Trigger; a preview needs none.
+  await expect(save({ config, baseRevision: 0 })).rejects.toThrow(/trigger_id naming a person's explicit request/)
+  expect(h.runtime.prompts.current().revision).toBe(0)
   expect(await save({ config, baseRevision: 0 })).toMatchObject({ revision: 1 })
 })
 
@@ -453,16 +473,18 @@ it('relays a worker\'s report with its ticket card and the start of its summary,
 })
 
 it('tells the main Session of the settings, prompts, requeues and unsubscriptions others made, never of its own', async () => {
-  const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', args)
+  const { trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { trigger_id: trigger.id, ...args })
   const evaluation = h.runtime.store.settings().eval
   await h.runtime.settings.save('eval', { ...evaluation, mode: 'observe' }, h.runtime.store.blockRevision('eval'), 'panel')
   await h.runtime.idle()
   expect(notices().at(-1)).toEqual({ settings_saved: 'eval', changed: ['eval.mode'], read: 'settings/eval' })
   const before = notices().length
-  expect(await save({ block: 'eval', value: { ...evaluation, mode: 'auto' }, revision: h.runtime.store.blockRevision('eval') })).not.toHaveProperty('context_delivery')
+  // Resuming the executor, and saving the accept mode from `observe` to `auto`, needs the approval reason for the widening.
+  expect(await save({ block: 'pause', value: { paused: false }, revision: 0 })).not.toHaveProperty('context_delivery')
+  expect(await save({ block: 'eval', value: { ...evaluation, mode: 'auto' }, revision: h.runtime.store.blockRevision('eval'), approval: 'zaebee asked to accept proactive candidates' })).not.toHaveProperty('context_delivery')
   const config = { ...h.runtime.prompts.current().config, scope: 'Finish what was asked.' }
-  expect(await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config, baseRevision: 0 })).not.toHaveProperty('context_delivery')
-  await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config, baseRevision: 0, trigger_id: trigger.id })).not.toHaveProperty('context_delivery')
   const thanks = feishu('5', '@bot 谢谢')
   h.runtime.receive(thanks); await h.runtime.idle()
   await h.route({ kind: 'ignore', trigger_id: thanks.id, reason: 'thanks' })
