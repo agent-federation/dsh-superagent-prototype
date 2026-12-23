@@ -169,14 +169,16 @@ function RowsField({ field, value, saved, onChange, labels, refreshLabels }: {
     string>
   refreshLabels: (() => Promise<string[]>) | undefined
 }) {
-  const { t, notify } = usePanel()
+  const { t, notify, operatorRequired } = usePanel()
   const [open, setOpen] = useState(false)
+  // Refreshing the labels is a mutation: disabled with the reason while this panel may only read.
+  const gated = operatorRequired()
   const refresh = useAction(async () => {
     try {
       const added = await refreshLabels!()
       notify(added.length ? t('labelsAdded', { names: added.join(t('listSeparator')) }) : t('labelsCurrent'))
     } catch (failure) { notify(t('labelsFailed', { error: errorText(failure) })) }
-  })
+  }, { mutation: true })
   const label = localized(t, field.label), hint = localized(t, field.hint)
   const rows = Array.isArray(value) ? value as Row[] : []
   const set = (index: number, row: Row) => onChange(rows.map((item, position) => position === index ? row : item))
@@ -219,7 +221,8 @@ function RowsField({ field, value, saved, onChange, labels, refreshLabels }: {
       <span className="dt-subhead-actions">
         {key.type === 'text' && key.refresh && refreshLabels && <Button variant="ghost" size="sm" className={refresh.busy ? 'dt-btn-busy'
           : undefined} icon={<Icon name="refresh" />}
-          disabled={refresh.busy} aria-busy={refresh.busy} onClick={() => { void refresh.run() }}>{localized(t, key.refresh)}</Button>}
+          disabled={refresh.busy || gated} title={gated ? t('operatorRequired') : undefined} aria-busy={refresh.busy}
+          onClick={() => { void refresh.run() }}>{localized(t, key.refresh)}</Button>}
         <Button variant="ghost" size="sm" icon={<Icon name="plus" />} onClick={() => { setOpen(true); onChange([...rows,
           blank]) }}>{t('addRow')}</Button>
       </span>

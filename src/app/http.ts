@@ -139,11 +139,14 @@ function setupView(runtime: HttpHost) {
   }
 }
 /** Build the `/orchestrator/api/state` response consumed by the management panel and `scripts/dsh-superagent status` (`docs/006-deployment.md`). */
-export function stateView(runtime: HttpHost) {
+export function stateView(runtime: HttpHost, principal: Principal = { kind: 'service', scopes: READ_SCOPES }) {
   const settings = runtime.store.settings()
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
     masterId: runtime.masterId, paused: settings.paused, health: runtime.health, versions: runtime.versions,
+    // The principal this request was admitted as: the panel holds only the read-only service credential, so it learns
+    // before rendering that a mutation needs an operator credential it does not have (docs/010).
+    principal: { kind: principal.kind, scopes: principal.scopes },
     capabilityDenied: readCapabilityDeniedState(runtime.store) }
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links() })
@@ -171,6 +174,8 @@ export type PromptsView = ReturnType<typeof promptsView>
 
 interface Input<K extends keyof Api> {
   params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
+  /** The principal the request was admitted as, for routes that report or check it rather than act. */
+  principal: Principal
 }
 type Routes = { [K in keyof Api]: (input: Input<K>) => ApiResponse<K> | Promise<ApiResponse<K>> }
 const offset = z.coerce.number().int().nonnegative().catch(0)
@@ -216,7 +221,8 @@ function accessTable(): Record<string, Access> {
     'POST tickets/:id/retry': WRITE('tickets:write'), 'POST tickets/:id/stop': WRITE('tickets:write'),
     'POST executor/pause': WRITE('executor:write'), 'PUT settings/:block': WRITE('settings:write'),
     'POST policy-sync/:id': WRITE('policy:write'), 'POST setup/check': WRITE('setup:write'),
-    'PUT prompts': WRITE('prompts:write'), 'POST prompts/preview': WRITE('prompts:write'),
+    // Preview composes the prompt of a candidate config and persists nothing, so the read-only service credential may use it.
+    'POST prompts/preview': READ, 'PUT prompts': WRITE('prompts:write'),
   }
   return table
 }
@@ -255,7 +261,7 @@ function routes(runtime: HttpHost, panelOrigin: () => string): Routes {
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
   return {
-    'GET state': () => stateView(runtime),
+    'GET state': ({ principal }) => stateView(runtime, principal),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),
     'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),
@@ -367,11 +373,14 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
       let route: ReturnType<typeof match>
+      // The admitted principal, passed to routes that report it; it is set before any route runs.
+      let admitted: Principal | undefined
       try {
         const credential = bearerToken(req.headers.authorization)
         // An absent or malformed credential is classified like any other failed one and never reaches route dispatch.
         const principal = credential === undefined ? undefined
           : validCredential(credential) ? classify(runtime, req, credential) : undefined
+        admitted = principal
         if (!principal) {
           // Every refused credential receives the same generic answer without route details (docs/010-management-api.md).
           json(res, 401, UNAUTHORIZED)
@@ -397,7 +406,8 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       try {
         await runtime.ready
         const query = Object.fromEntries(url.searchParams)
-        const result = await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) })
+        const result = await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes),
+          principal: admitted! })
         if (isJsonLines(result)) {
           streaming = true
           res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })

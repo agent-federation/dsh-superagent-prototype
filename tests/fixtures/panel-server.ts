@@ -15,6 +15,7 @@ import type { DroppedReply, HistoryView, Problem, PromptsView, SetupView, Source
 import { SETUP_FIELDS } from '../../src/deployment.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema } from '../../src/policy.ts'
 import { SetupError, type SetupCode } from '../../src/setup.ts'
+import type { Principal } from '../../src/app/token.ts'
 import { feishuChannel } from '../../src/sources/feishu-trigger.ts'
 import { githubChannel } from '../../src/sources/github-trigger.ts'
 
@@ -121,6 +122,11 @@ export interface PanelServer {
    * switches this to `'accepted'`, the state the host-side operator path will produce.
    */
   mutations: 'refused' | 'accepted'
+  /**
+   * The principal the fake state view reports in the accepted mode, when the write policy stands in for a host-side operator
+   * path; `mutations: 'refused'` reports the read-only service principal the panel actually presents.
+   */
+  operator: Principal['scopes']
   form?: ConfigForm<Record<string, unknown>> | undefined
   opened: string[]
   dropped: DroppedReply[]
@@ -179,6 +185,10 @@ function sourceStatuses(): SourceStatusRow[] {
 const stateView = (): StateView => ({
   setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
   masterId: 'master', paused: server.settings.paused, versions: server.versions,
+  // The panel presents the read-only service credential. The principal this view reports follows `mutations`: an accepted
+  // write stands in for the host-side operator path, and a refused one is the read-only service principal (docs/010).
+  principal: server.mutations === 'accepted' ? { kind: 'operator' as const, scopes: server.operator }
+    : { kind: 'service' as const, scopes: ['inspection:read', 'diagnostics:read'] },
   // The panel does not read health; the service script does.
   health: {}, capabilityDenied: { total: 0, tools: [] },
 })
@@ -268,6 +278,7 @@ function initial(): PanelServer {
   return {
     health: {}, down: false, pending: 0, capabilityToken: CAPABILITY_TOKEN, capabilityRequests: 0, apiAuthorizations: [],
     mutations: 'refused',
+    operator: ['inspection:read', 'executor:write', 'settings:write', 'prompts:write'],
     panelUrl: 'http://127.0.0.1:3082',
     opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
@@ -471,8 +482,10 @@ export function usePanelServer(cleanup: () => void) {
       server.apiAuthorizations.push(authorization)
       // The bootstrap hands the panel the token file's secret; the panel presents it as the service credential.
       if (authorization !== `Bearer management-token-${server.capabilityToken}`) return new Reply({ error: 'Unauthorized' }, 401)
-      // The panel holds only the service credential, which may read and never write: a write is answered as the API does.
-      if (server.mutations === 'refused' && method !== 'GET') {
+      // The panel's credential may read and may never write, unless the fixture stands in for a host-side operator path
+      // (`mutations: 'accepted'`) to test what a page does once an authorized action happened.
+      const accepted = server.mutations === 'accepted'
+      if (!accepted && method !== 'GET') {
         return new Reply({ error: 'Operator credential required', code: 'operatorRequired' }, 403)
       }
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined

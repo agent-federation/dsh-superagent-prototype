@@ -8,6 +8,9 @@ import { zh } from '../src/client/locales.ts'
 import { useDraft } from '../src/client/draft.tsx'
 import { useAction, usePanel, usePanelData, needsOperator, PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
+import { click, mount, settle } from './fixtures/panel.tsx'
+import { server } from './fixtures/panel-server.ts'
+import { usePanel as useShortcutPanel } from './fixtures/panel.tsx'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -60,24 +63,24 @@ it('gates every mutation after the first refusal and keeps reads working', async
   const flush = async () => { for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
   await flush()
   const button = (name: string) => [...container!.querySelectorAll('button')].find(item => item.textContent === name)!
-  expect(container.querySelector('[data-testid="gated"]')?.textContent).toBe('false')
   await act(async () => { button('pause').click() })
   await flush()
-  // Refused once: the gate is raised, the reason is the localized sentence, and no second mutation is sent.
+  // The panel starts gated, because this version has no operator flow: the first mutation is never sent, and the reason is
+  // the localized sentence explaining the read-only credential.
   expect(container.querySelector('[data-testid="gated"]')?.textContent).toBe('true')
   expect(container.querySelector('[data-testid="reason"]')?.textContent).toBe(zh.operatorRequired)
   const mutations = () => sent.filter(item => item.startsWith('POST'))
-  expect(mutations()).toEqual(['POST /orchestrator/api/executor/pause'])
+  expect(mutations()).toEqual([])
   await act(async () => { button('pause').click() })
   await flush()
-  expect(mutations()).toEqual(['POST /orchestrator/api/executor/pause'])
+  expect(mutations()).toEqual([])
   // Reads still go out after the gate is raised.
   await act(async () => { button('read').click() })
   await flush()
   expect(sent.some(item => item.startsWith('GET /orchestrator/api/tickets'))).toBe(true)
 })
 
-it('keeps a dirty draft editable when the gate is already active, without saving', async () => {
+it('keeps a dirty draft editable while the gate is active, without saving', async () => {
   // A settings draft with an edit, rendered in the real provider: the mutation control is a form submit, which Enter or
   // any caller can fire even while the Save button is disabled.
   const save = vi.fn(async () => ({ revision: 2, restarting: false }))
@@ -91,10 +94,9 @@ it('keeps a dirty draft editable when the gate is already active, without saving
       problem: null, feishuProblem: null, accounts: null }, masterId: 'master', health: {},
       versions: { dsh: '0', commit: '0', schema: 1, node: '0' }, capabilityDenied: { total: 0, tools: [], tickets: [] } })
   }))
-  /** A page whose own action raises the gate, then submits a draft. */
+  /** A page with a draft of its own; the panel starts gated, so its submit is never sent. */
   function Ready() {
-    const { operatorRequired, needOperator } = usePanel()
-    const mutate = useAction(() => Promise.resolve(), { mutation: true })
+    const { operatorRequired } = usePanel()
     const draft = useDraft<string>({ key: 'gate/draft', saved: 'saved', revision: 1, save: (value: string) => {
       void value
       return save()
@@ -102,7 +104,6 @@ it('keeps a dirty draft editable when the gate is already active, without saving
     gateOpen = operatorRequired()
     seen.push({ phase: draft.state.phase, busy: draft.busy })
     return <div>
-      <button type="button" onClick={() => { needOperator(); void mutate.run() }}>gate</button>
       <button type="button" onClick={() => { draft.edit('mine') }}>edit</button>
       <button type="button" onClick={() => { void draft.submit() }}>submit</button>
       <span data-testid="phase">{draft.state.phase}</span>
@@ -122,8 +123,7 @@ it('keeps a dirty draft editable when the gate is already active, without saving
   await act(async () => { button('edit').click() })
   await flush()
   expect(container.querySelector('[data-testid="dirty"]')?.textContent).toBe('true')
-  await act(async () => { button('gate').click() })
-  await flush()
+  // The panel is gated from its first render: it holds only the read-only credential and has no operator flow.
   expect(gateOpen).toBe(true)
   // Submitting through a gated panel calls no save and leaves the draft editable, never `saving`.
   await act(async () => { button('submit').click() })
@@ -133,3 +133,24 @@ it('keeps a dirty draft editable when the gate is already active, without saving
   expect(container.querySelector('[data-testid="dirty"]')?.textContent).toBe('true')
   expect(seen.some(item => item.phase === 'saving')).toBe(false)
 })
+
+// The page tests below mount the real panel against the fake host; it starts gated because it holds only the service credential.
+useShortcutPanel()
+it('disables the Source label refresh with the reason, so a gated panel sends no mutation from it', async () => {
+  await mount()
+  await click(allButtons(zh['tab.source'])[0]!)
+  await settle()
+  // Expand the Feishu Source's settings, where its chat list and its refresh live.
+  await click(allButtons(zh['tab.settings'])[0]!)
+  const refresh = allButtons('刷新群列表')[0]!
+  // The refresh is a mutation: with the panel gated it is disabled, carries the reason, and sends nothing.
+  expect(refresh.disabled).toBe(true)
+  expect(refresh.getAttribute('title')).toBe(zh.operatorRequired)
+  await click(refresh)
+  expect(server.requests.some(request => request.method === 'POST' && request.path.endsWith('/labels'))).toBe(false)
+})
+
+/** Buttons of the mounted panel whose text is `name`. */
+function allButtons(name: string): HTMLButtonElement[] {
+  return [...document.querySelectorAll<HTMLButtonElement>('button')].filter(button => button.textContent?.trim() === name)
+}

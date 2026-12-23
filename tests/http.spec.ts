@@ -476,10 +476,12 @@ it('classifies every management route by principal kind and scope', async () => 
   const access = managementRouteAccess()
   // Every route declares its access, and every declaration names a route.
   expect(Object.keys(access).sort()).toEqual([...keys].sort())
-  // Reads need inspection only; every mutation is an operator-only write under a declared mutation scope.
+  // Reads need inspection only; every mutation is an operator-only write under a declared mutation scope. `POST
+  // prompts/preview` is a read that composes a candidate prompt and persists nothing.
+  const READ_POST = ['POST prompts/preview']
   for (const key of keys) {
     const entry = access[key]!
-    if (key.startsWith('GET ')) expect(entry, key).toEqual({ scope: 'inspection:read', operator: false })
+    if (key.startsWith('GET ') || READ_POST.includes(key)) expect(entry, key).toEqual({ scope: 'inspection:read', operator: false })
     else expect(entry, key).toMatchObject({ operator: true, scope: expect.stringMatching(/:write$/) })
     expect(MANAGEMENT_SCOPES, key).toContain(entry.scope)
   }
@@ -632,4 +634,27 @@ it('lets an authorized operator mutation succeed while the same mutation with th
   expect((await send('GET', 'state')).status).toBe(200)
   principals.revoke(operator)
   expect((await send('POST', 'executor/pause', body, { authorization: `Bearer ${operator}`, ...OPERATOR })).status).toBe(401)
+})
+
+it('lets the read-only service credential preview a prompt while only an operator may save one', async () => {
+  // Preview composes the prompt of a candidate config and persists nothing, so it is an inspection route.
+  const preview = vi.fn(() => ({ orchestrator: 'o', worker: 'w', parts: {}, skills: {}, scope: 's' }))
+  const saved: unknown[] = []
+  const { runtime, operator } = host({ prompts: { preview, save: (...args: unknown[]) => { saved.push(args); return { revision: 2 } } } })
+  const send = mount(runtime)
+  const config = { sections: {}, skills: {} }
+  const asService = await send('POST', 'prompts/preview', config)
+  expect(asService.status).toBe(200)
+  expect(preview).toHaveBeenCalledTimes(1)
+  const asOperator = await send('POST', 'prompts/preview', config, { authorization: `Bearer ${operator}`, ...OPERATOR })
+  expect(asOperator.status).toBe(200)
+  expect(preview).toHaveBeenCalledTimes(2)
+  // Saving is still an operator mutation: the service credential is refused and the save never runs.
+  const refused = await send('PUT', 'prompts', { config, baseRevision: 0 })
+  expect(refused.status).toBe(403)
+  expect(JSON.parse(refused.text)).toEqual(OPERATOR_REQUIRED)
+  expect(saved).toEqual([])
+  expect((await send('PUT', 'prompts', { config, baseRevision: 0 }, { authorization: `Bearer ${operator}`, ...OPERATOR })).status)
+    .toBe(200)
+  expect(saved).toHaveLength(1)
 })

@@ -72,6 +72,37 @@ export function useAction<A extends unknown[]>(action: (...args: A) => Promise<u
   return { run, busy }
 }
 /**
+ * A gated mutation whose result the caller uses: `run` returns the value, or `undefined` when the gate stops the call. A
+ * refusal for want of an operator credential raises the gate; any other failure is rethrown to the caller, which reports it
+ * as the feature it belongs to (a labels refresh names the tool that failed), so nothing is reported as a silent success.
+ */
+export function useMutation<V>(action: () => Promise<V>, { reload }: { reload?: () => Promise<unknown> } = {}) {
+  const { needOperator, operatorRequired } = usePanel()
+  const [busy, setBusy] = useState(false)
+  const running = useRef(false)
+  const run = async (): Promise<V | undefined> => {
+    if (running.current || operatorRequired()) return undefined
+    running.current = true
+    setBusy(true)
+    try { const value = await action(); await reload?.(); return value }
+    catch (failure) {
+      if (needsOperator(failure)) { needOperator(); return undefined }
+      throw failure
+    }
+    finally { running.current = false; setBusy(false) }
+  }
+  return { run, busy }
+}
+/**
+ * Whether the principal a management request was admitted as may read but not mutate. A state view that does not report the
+ * principal is treated as read-only: this version issues no operator credential to the panel, so the safe reading is the true
+ * one and a gated control is honest where an enabled one would fail.
+ */
+export function readOnlyPrincipal(principal: { kind?: string; scopes?: readonly string[] } | undefined): boolean {
+  if (!principal || principal.kind !== 'operator') return true
+  return !(principal.scopes ?? []).some(scope => scope.endsWith(':write'))
+}
+/**
  * Whether a failed management call was refused because the panel's credential may read but not mutate. The management API
  * answers such a mutation with `403 {"error":"Operator credential required","code":"operatorRequired"}`; the panel shows that
  * mutation as unavailable instead of retrying or pretending it worked.
@@ -108,15 +139,20 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, nav
   const call = useMemo(() => caller(() => messages(copy.current)), [])
   const [toast, setToast] = useState<{ text: string; id: number }>()
   const notify = useCallback((text: string) => setToast({ text, id: Date.now() }), [])
-  // The panel's credential is the instance's service credential, which may read but never mutate (docs/010). Until a trusted
-  // operator path exists for the panel, its mutation controls are marked unavailable rather than failing on each click.
-  const [operatorRequired, setOperatorRequired] = useState(false)
-  const needOperator = useCallback(() => setOperatorRequired(true), [])
+  // The panel's credential is the instance's service credential, which may read but never mutate (docs/010). It learns which
+  // principal it holds from the state view, so it is gated from its first render rather than after a refused click.
+  const [refusedMutation, setRefusedMutation] = useState(false)
+  const needOperator = useCallback(() => setRefusedMutation(true), [])
   // Poll at 1s during a restart until the server goes down and answers again, or time out after 30s if the restart completed between polls.
   const [restarting, setRestarting] = useState<{ down: boolean }>()
   const [restarts, setRestarts] = useState(0)
   const restart = useCallback(() => setRestarting({ down: false }), [])
   const { data: state, error, reload } = usePoll(() => call('GET state'), [call], restarting ? 1000 : interval)
+  // A principal that may not mutate — this panel's read-only service credential, or an operator without a mutation scope —
+  // gates every mutation control. A refusal raises the same gate even if the state view could not report the principal.
+  // The gate is decided by the principal the state view reports; an unreported principal gates the panel, which is the safe
+  // reading because this version issues no operator credential to the panel. A refusal raises it for the rest of the session.
+  const operatorRequired = refusedMutation || (state !== undefined && readOnlyPrincipal(state.principal))
   if (restarting && !!error !== restarting.down) {
     setRestarting(error ? { down: true } : undefined)
     if (!error) setRestarts(restarts + 1)
