@@ -534,7 +534,8 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
     try {
       const fetch = await h.request({ op: 'git.fetch', refs: ['refs/heads/main', 'refs/heads/agent/fix-1'], scope: { refs: ['refs/heads/main', 'refs/heads/agent/fix-1'] } })
       expect(fetch).toEqual({ ok: true, exitCode: 0, stdout: 'fetched-ok', stderr: '' })
-      expect(h.calls.fetch).toEqual([[]])
+      // The fetch runs with exactly the explicit refs the request declared (and the grant allows).
+      expect(h.calls.fetch).toEqual([['refs/heads/main', 'refs/heads/agent/fix-1']])
       // Two framed requests in one write: the broker must refuse the request (one per connection).
       const net = await import('node:net')
       const { encodeBrokerRequest } = await import('../src/sandbox/protocol.ts')
