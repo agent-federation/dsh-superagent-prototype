@@ -411,3 +411,13 @@ it('lists in the main Session\'s Policy section exactly the enabled rules, as th
   // The drive disabled the visual rule and changed the copy rule's instruction.
   expect(listed).toEqual([expect.stringMatching(/^- .* \(copy\): .*Keep the wording short\.$/)])
 })
+
+it('names a status as a reply purpose that sends nothing on its own, so a blocked or failed report can reach its source thread', () => {
+  const reply = toolsOf('orchestrator').get('orchestrator_reply')!
+  const purpose = (reply.parameters as { properties: { purpose: { enum: string[] } } }).properties.purpose.enum
+  expect(purpose).toEqual(['answer', 'result', 'attention', 'status'])
+  expect(reply.description).toContain('purpose=status needs that ticket\'s current failed or blocked report and no open question')
+  // The main Session is told it asks for a message, and the worker's scope is unchanged: a report alone never sends one.
+  expect(promptParts(host.runtime.prompts.current().config, 'orchestrator').map(part => part.text).join('\n')).toContain('orchestrator_reply purpose=status')
+  expect(promptParts(host.runtime.prompts.current().config, 'worker').map(part => part.text).join('\n')).not.toContain('purpose=status')
+})

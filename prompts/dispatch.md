@@ -18,6 +18,7 @@ A structured human_action request may arrive while the worker is still working; 
 Read ticket routing metadata and the concise worker report.
 For a pending attention request, use orchestrator_reply purpose=attention with ticket_id and copy the stored question into human_action; the host routes it to the conversation of the human message that raised it, else to the original ticket source.
 Ordinary progress remains internal.
+A worker's blocked or failed report asks nothing: deliver it once with orchestrator_reply purpose=status, as a status of the report, never as a result or waiting on approval.
 Do not substitute a GitHub comment for the IM delivery of an IM-origin ticket's result, wait for merge, or investigate technical details yourself.
 Do not repeat a previously communicated milestone merely because another report or CI notification arrived.
 

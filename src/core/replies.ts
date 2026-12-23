@@ -9,11 +9,13 @@ import { EnginePart } from './part.ts'
 /**
  * A message for a Channel, by purpose: an Executor's acknowledgement of a person's request it works on, the answer to a
  * person's question once the worker reported it, the result of a ticket that is `ready`, `completed`, `merged`, or `dropped`,
- * or the ticket's current `question` for a person (`attention`). When `ticketId` is omitted, the ticket that `triggerId` reached is used.
+ * the ticket's current `question` for a person (`attention`), or the source thread's notice of its current `blocked` or
+ * `failed` report (`status`), which only follows such an attention message when the report asks nothing. When `ticketId` is
+ * omitted, the ticket that `triggerId` reached is used.
  */
 export type ReplyRequest =
   | { purpose: 'acknowledgement'; ticketId: string; triggerId: string; text: string }
-  | { purpose: 'answer' | 'result' | 'attention'; ticketId?: string; triggerId?: string; question?: string; text: string }
+  | { purpose: 'answer' | 'result' | 'attention' | 'status'; ticketId?: string; triggerId?: string; question?: string; text: string }
 /** A queued message: its id, whether it went out, and whether an earlier request had queued it already. */
 export interface Reply { id: string; status: ReplyStatus; reused: boolean }
 
@@ -27,11 +29,13 @@ export class Replies extends EnginePart {
   /**
    * Queue a message for the Channel its purpose names: an acknowledgement or an answer goes where that person's message was
    * written, attention where the message that raised the question was (or to the ticket's starting conversation), and a
-   * result to the conversation where the ticket started (`result` is allowed only for a ticket in `ready`, `completed`,
-   * `merged`, or `dropped`). Each message is queued at most once (idempotent). An acknowledgement, even one already queued,
-   * records that the ticket's worker took the message up.
+   * result or status to the conversation where the ticket started. `result` is allowed only for a ticket in `ready`,
+   * `completed`, `merged`, or `dropped`, and `status` only for a ticket whose latest report is `blocked` or `failed` without a
+   * question: a ticket with a question for a person sends that one message, not a status beside it. Each message is queued at
+   * most once (idempotent): a report that replaces another queues one message, and a read, retry, or repeated call sends none.
+   * An acknowledgement, even one already queued, records that the ticket's worker took the message up.
    * @throws UserError when the ticket or trigger is unknown or the purpose's rule refuses it, such as a result of a ticket
-   * that is not ready, completed, merged, or dropped.
+   * that is not ready, completed, merged, or dropped, or a status of a ticket that has no such report.
    */
   reply(request: ReplyRequest): Reply {
     return request.purpose === 'acknowledgement' ? this.acknowledge(request) : this.answer(request)
@@ -76,7 +80,12 @@ export class Replies extends EnginePart {
     // Attention replies must match the ticket's currently open question text.
     if (request.purpose === 'attention' && (!attention || attention.question !== request.question)) throw new UserError('notAttention')
     if (request.purpose === 'answer' && !trigger?.human) throw new UserError('notQuestion')
-    const id = attention ? key('attention-reply', attention.id) : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
+    // A status follows a blocked or failed report that asks nothing: a ticket with a question sends that one message instead.
+    const status = request.purpose === 'status' ? ticket : undefined
+    const report = status ? latestAssignment(status)?.report : undefined
+    if (status && ((report?.state !== 'blocked' && report?.state !== 'failed') || status.attention)) throw new UserError('notReportedStatus')
+    const id = attention ? key('attention-reply', attention.id) : status ? key('status-reply', status.id, report!.state, report!.at)
+      : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
     const existing = this.options.outbox.status(id)
     const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id)
     if (request.purpose === 'answer' && !ready && !existing) throw new UserError('noAnswer')
