@@ -88,8 +88,9 @@ generation, so its records are never treated as newer than one the ledger orders
 A re-review at a **new** head is a delta review: the record names the previous reviewed head, and its
 `delta` lists the findings that are new since it, the findings it no longer reports, and those it
 carried over (matched by file, line, severity and problem). The delta names the previous comparison by **both** its
-commits, and `retargeted` is set when its base differs: a retargeted pull request can be re-reviewed at the same head, and
-a delta identified by head alone would not say which of the previous reviews it started from. A re-review at the **same** head returns
+commits, and `retargeted` says whether its base differs: a retargeted pull request can be re-reviewed at the same head, and
+a delta identified by head alone would not say which of the previous reviews it started from. A record written before that
+flag existed reads with `retargeted: null`, meaning its origin is unknown; it is never reported as `false`. A re-review at the **same** head returns
 the stored record instead of producing a fresh one, so a re-read never invents a changed result. A
 review stops being presented as current, and is marked `stale`, as soon as a newer review of the same
 pull request is stored: then only a review of the new head, with its delta, is current.
@@ -109,3 +110,13 @@ The advisory view reports `current: false` and a `stale` note as soon as any of 
 intact; its base and head are the commits the pull request holds now; no newer generation of the same pull request under
 the same engine is stored. A stale review is still readable as history and keeps its delta, but it is never presented as
 the review of the pull request as it stands.
+
+## Records across versions
+
+A stored review is read back only if this version's schema accepts it. The schema therefore only ever gains optional
+fields: a field a newer record carries and this version does not know is read as absent, and a field this version knows
+but an older record lacks reads as unknown rather than as a default that changes its meaning (`retargeted: null`).
+
+A value at a review key that this version cannot parse is not treated as a missing review. It stays where it is —
+`writeReview` returns without writing — because it describes a review this version cannot read, and replacing it would
+destroy evidence. Such records are readable again once a version whose schema accepts them runs.

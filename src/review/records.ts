@@ -72,8 +72,11 @@ export const ReviewRecordSchema = z.strictObject({
     removed: z.array(FindingSchema).max(REVIEW_RECORD_LIMITS.findings),
     unchanged: z.number().int().min(0),
     changed: z.boolean(),
-    /** Whether the previous review compared another base: then this delta spans a retarget, not only new commits. */
-    retargeted: z.boolean(),
+    /**
+     * Whether the previous review compared another base: then this delta spans a retarget, not only new commits. Absent in
+     * a record written before the flag existed, which is a forward-compatible read and never a guessed `false`.
+     */
+    retargeted: z.boolean().optional(),
   }).nullish(),
   /** Who asked for the review, and whether a request was made from the author's own Worker tree. */
   requestedBy: z.strictObject({ sessionId: z.string().optional(), ticketId: z.string().optional(), depth: z.number().int().min(0).optional() }),
@@ -100,6 +103,16 @@ export function normalized(result: ReviewResult): ReviewResult {
   return parseReviewResult(JSON.parse(reviewResultText(result)))
 }
 
+/**
+ * What a store holds at one review key: nothing, a record this version reads, or a value it cannot read (written by a
+ * later version, or corrupted). The distinction matters: `writeReview` must never replace an unreadable value, because
+ * the review it describes still exists and overwriting it would destroy evidence this version cannot even parse.
+ */
+export type StoredReview =
+  | { state: 'absent' }
+  | { state: 'record'; record: ReviewRecord }
+  | { state: 'unreadable'; raw: unknown }
+
 /** The store operations a review record needs. */
 export interface ReviewRecordStore<S = never> {
   get(key: S): unknown
@@ -114,10 +127,16 @@ export interface ReviewKeyFamily<S = never> { (key: string): S; readonly prefix:
  * serialize to the digest it was written with is refused rather than shown as the review.
  */
 export function readReviewRecord(store: ReviewRecordStore, family: ReviewKeyFamily, key: string): ReviewRecord | undefined {
+  const stored = storedReview(store, family, key)
+  return stored.state === 'record' ? stored.record : undefined
+}
+
+/** What is stored at one review key, which tells a missing review apart from one this version cannot read. */
+export function storedReview(store: ReviewRecordStore, family: ReviewKeyFamily, key: string): StoredReview {
   const raw = store.get(family(key))
-  if (raw === undefined) return undefined
+  if (raw === undefined) return { state: 'absent' }
   const parsed = ReviewRecordSchema.safeParse(raw)
-  return parsed.success ? parsed.data : undefined
+  return parsed.success ? { state: 'record', record: parsed.data } : { state: 'unreadable', raw }
 }
 
 /** Whether a stored review's findings still serialize to its digest, the proof a re-read is the review that was stored. */
@@ -174,8 +193,10 @@ export function reviewsOf(store: ReviewRecordStore, family: ReviewKeyFamily, rep
 export function writeReview(store: ReviewRecordStore, family: ReviewKeyFamily, record: ReviewRecord): ReviewRecord {
   const checked = ReviewRecordSchema.parse(record)
   const key = reviewKeyText({ repository: checked.repository, prNumber: checked.prNumber, baseSha: checked.baseRef, headSha: checked.headSha, engineFingerprint: checked.engineFingerprint })
-  const existing = readReviewRecord(store, family, key)
-  if (existing) return existing
+  const existing = storedReview(store, family, key)
+  // A record already at this key is the review: it is returned, or, when this version cannot read it, left untouched.
+  if (existing.state === 'record') return existing.record
+  if (existing.state === 'unreadable') return checked
   store.set(family(key), checked)
   return checked
 }

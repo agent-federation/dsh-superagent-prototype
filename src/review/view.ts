@@ -46,11 +46,12 @@ export interface ReviewView {
   findings: ReviewFindingView[]
   /**
    * The findings a re-review added and no longer reports, and how many it carried over; absent for a first review. The
-   * previous comparison is named by both commits, and `retargeted` says the base differs: then this delta spans a
-   * retarget of the pull request rather than only the commits added since.
+   * previous comparison is named by both commits, and `retargeted` says whether the base differs: `true` when it does,
+   * `false` when the two reviews compared the same base, and `null` when the record predates the flag and the previous
+   * base is unknown. `null` is never reported as `false`.
    */
-  delta?: { fromBaseSha: string | null; fromHeadSha: string; retargeted: boolean; added: ReviewFindingView[]; removed: ReviewFindingView[];
-    unchanged: number; changed: boolean }
+  delta?: { fromBaseSha: string | null; fromHeadSha: string; retargeted: boolean | null; added: ReviewFindingView[];
+    removed: ReviewFindingView[]; unchanged: number; changed: boolean }
   checkedAspects: string[]
   notChecked: string[]
   /** What the review could not use, such as an unreadable diff or check snapshot. */
@@ -73,8 +74,9 @@ export function reviewView(record: ReviewRecord, newest?: ReviewRecord, intact =
   if (record.summary !== undefined) result.summary = record.summary
   if (record.salvaged !== undefined) result.salvaged = record.salvaged
   if (record.previousHeadSha && record.delta) {
-    result.delta = { fromBaseSha: record.previousBaseSha ?? null, fromHeadSha: record.previousHeadSha,
-      retargeted: record.delta.retargeted ?? (record.previousBaseSha != null && record.previousBaseSha !== record.baseRef),
+    // A record written before the flag existed reports its delta with an unknown origin, unless both bases are known.
+    const known = record.delta.retargeted ?? (record.previousBaseSha == null ? null : record.previousBaseSha !== record.baseRef)
+    result.delta = { fromBaseSha: record.previousBaseSha ?? null, fromHeadSha: record.previousHeadSha, retargeted: known,
       added: record.delta.added.map(view), removed: record.delta.removed.map(view), unchanged: record.delta.unchanged, changed: record.delta.changed }
   }
   return result

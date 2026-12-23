@@ -13,7 +13,7 @@ import { reviewDelta, findingKey } from '../src/review/delta.ts'
 import { REVIEW_READ_COMMANDS, REVIEW_READ_PATHS, ReviewRefusal, authorsOwnRequest, independentReviewer, readPullEvidence, type ReviewCommands } from '../src/review/evidence.ts'
 import { REVIEW_GIT_COMMANDS, checkoutHead, git, pruneReviewWorktrees, releaseHead, reviewPaths } from '../src/review/head.ts'
 import { KV } from '../src/kv.ts'
-import { REVIEW_RECORD_LIMITS, ReviewRecordSchema, normalized, readReviewRecord, recordIntact, reviewDigest, reviewKeyText, reviewsOf, writeReview, resultOf,
+import { REVIEW_RECORD_LIMITS, ReviewRecordSchema, normalized, readReviewRecord, recordIntact, reviewDigest, reviewKeyText, reviewsOf, storedReview as readStored, writeReview, resultOf,
   type ReviewKeyFamily, type ReviewRecord } from '../src/review/records.ts'
 import { ReviewService, REVIEW_GRAPH_ROOT, changedPaths, reviewJobOf, type ReviewEngineConfig, type ReviewServiceHost } from '../src/review/service.ts'
 import { REVIEW_HEAD_LEDGER, headGeneration, readHeadLedger } from '../src/review/heads.ts'
@@ -261,6 +261,46 @@ describe('a re-review is bound to the head SHA and reports only the delta', () =
     const after = { ...before, problem: 'The same bug, said differently.' }
     expect(findingKey(before)).not.toBe(findingKey(after))
     expect(reviewDelta(HEAD, [before], NEXT, [after])).toMatchObject({ changed: true, added: [after], removed: [before], unchanged: [] })
+  })
+
+  it('reads a record written before the retarget flag existed, and never replaces it', () => {
+    const store = memoryStore()
+    // A re-review, so the record carries a delta: the first review of a pull request has nothing to compare with.
+    storedReview(store, { headSha: HEAD, baseSequence: 1 })
+    const original = storedReview(store, { headSha: NEXT, baseSequence: 2 })
+    // What an earlier version of this branch stored: a delta without `retargeted`, and no previous base. The store holds
+    // JSON, so the keys are removed from the stored text, which is exactly what an upgraded deployment reads.
+    const legacy = JSON.parse(JSON.stringify(original)) as Record<string, unknown>
+    delete (legacy.delta as Record<string, unknown>).retargeted
+    delete legacy.previousBaseSha
+    // The store keys a record by its family key; the record's own `key` is the bare key text.
+    const slot = store.family(original.key)
+    store.set(slot, legacy)
+    // It stays readable, so the review it describes is not lost on upgrade.
+    const read = readReviewRecord(store, store.family, original.key)
+    expect(read).toMatchObject({ key: original.key, headSha: NEXT })
+    expect(recordIntact(read!)).toBe(true)
+    // Its delta is reported with an unknown origin, never as `false`: this record does not say what it compared with.
+    expect(reviewView(read!).delta).toMatchObject({ fromHeadSha: HEAD, fromBaseSha: null, retargeted: null })
+    // Writing the same comparison again returns the stored review and leaves the key untouched.
+    const again = writeReview(store, store.family, { ...original, summary: 'a later run' })
+    expect(again.summary).toBe(original.summary)
+    expect(store.values.get(slot)).toBe(legacy)
+  })
+
+  it('never replaces a value it cannot read at a review key', () => {
+    const store = memoryStore()
+    const original = storedReview(store)
+    // A value this version cannot read: a record whose shape a later version changed, such as a type it no longer accepts.
+    const later = { ...(JSON.parse(JSON.stringify(original)) as Record<string, unknown>) }
+    later.baseSequence = 'second'
+    const slot = store.family(original.key)
+    store.set(slot, later)
+    expect(readStored(store, store.family, original.key)).toMatchObject({ state: 'unreadable' })
+    expect(readReviewRecord(store, store.family, original.key)).toBeUndefined()
+    // A review this version cannot parse is still evidence: writing the same key does not overwrite it.
+    writeReview(store, store.family, original)
+    expect(store.values.get(slot)).toEqual(later)
   })
 
   it('names both commits of the previous review, so a delta across a retarget is not ambiguous', () => {
