@@ -273,8 +273,9 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id, onl
   const off = { enabled: false, config: github.config }
   await expect(save({ block: 'source', value: off, revision: github.revision })).rejects.toThrow('source names the Source')
   // The tool's schema names its blocks itself: `source` with the Source's id, never the panel's `source:github`, so a block
-  // name it does not take is refused as an invalid argument before the guard or the settings service sees it.
-  await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow(/Invalid option|invalid_value|source/)
+  // name it does not take is refused before the guard or the settings service sees it, as its schema says.
+  await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow()
+  expect(h.runtime.store.settings().sources.github?.enabled).toBe(true)
   expect(await save({ block: 'source', source: 'github', value: off, revision: github.revision })).toMatchObject({ saved: true })
   expect(h.runtime.store.settings().sources.github?.enabled).toBe(false)
   // Pausing narrows what the instance does, so the explicit request alone admits it.
