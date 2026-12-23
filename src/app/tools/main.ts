@@ -222,7 +222,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_reply',
-      description: `Send an answer to a human question, a ready result, attention requiring human action, or the source thread's notice of a failed or blocked report, as the replies section says; the gate refuses anything else, such as progress. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. purpose=status replaces the attention message for that ticket's current failed or blocked report when it asks nothing. IM limit: ${IM_WORDS} words.`,
+      description: `Send an answer to a human question, a ready result, attention requiring human action, or the source thread's notice of a failed or blocked report, as the replies section says; the gate refuses anything else, such as progress. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. purpose=status replaces the attention message for that ticket's current failed or blocked report when that report asks nothing. IM limit: ${IM_WORDS} words.`,
       schema: z.object({
         trigger_id: z.string().optional().describe('The original human question, for an answer only.'),
         ticket_id: z.string().optional(),

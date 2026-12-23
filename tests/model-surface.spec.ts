@@ -416,7 +416,7 @@ it('names a status as a reply purpose that sends nothing on its own, so a blocke
   const reply = toolsOf('orchestrator').get('orchestrator_reply')!
   const purpose = (reply.parameters as { properties: { purpose: { enum: string[] } } }).properties.purpose.enum
   expect(purpose).toEqual(['answer', 'result', 'attention', 'status'])
-  expect(reply.description).toContain('purpose=status needs that ticket\'s current failed or blocked report and no open question')
+  expect(reply.description).toContain('purpose=status replaces the attention message for that ticket\'s current failed or blocked report when that report asks nothing')
   // The main Session is told it asks for a message, and the worker's scope is unchanged: a report alone never sends one.
   expect(promptParts(host.runtime.prompts.current().config, 'orchestrator').map(part => part.text).join('\n')).toContain('orchestrator_reply purpose=status')
   expect(promptParts(host.runtime.prompts.current().config, 'worker').map(part => part.text).join('\n')).not.toContain('purpose=status')
