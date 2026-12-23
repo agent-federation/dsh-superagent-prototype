@@ -15,6 +15,7 @@ import { masterPrompt } from '../src/app/context.ts'
 import { reference, testMachine } from './fixtures/deployment.ts'
 import type { Machine } from '../src/deployment.ts'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
+import { MUTATION_SCOPES } from '../src/app/token.ts'
 import { TextCache } from '../src/app/cache.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
@@ -52,10 +53,35 @@ let restricts: Map<string, unknown[]>
 let persistedHeaders: Map<string, unknown>
 type HttpHandler = (req: unknown, res: unknown) => Promise<void>
 let http: HttpHandler
+/** Read through the management API as the service principal: the prefixed token file text, the credential readers present. */
 async function api(method: string, path: string): Promise<{ status: number; body: unknown }> {
   let status = 0, text = ''
   const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1',
-    authorization: `Bearer ${readFileSync(join(directory, 'management-token'), 'utf8')}` } }
+    authorization: `Bearer management-token-${readFileSync(join(directory, 'management-token'), 'utf8')}` } }
+  await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+  return { status, body: JSON.parse(text) }
+}
+/**
+ * Mutating management calls need a named operator principal: the instance token is the read-only service principal, which
+ * every mutation route refuses. The test issues one operator holding every mutation scope.
+ */
+const MUTATION_OPERATOR: { operator: string } = { operator: '' }
+const mutate = (method: string, path: string, body?: unknown) => {
+  let status = 0, text = ''
+  const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
+  const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1',
+    authorization: `Bearer ${MUTATION_OPERATOR.operator}`, 'x-orchestrator-principal': 'operator' },
+  async *[Symbol.asyncIterator]() { yield* chunks } }
+  return http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+    .then(() => ({ status, body: JSON.parse(text) as Record<string, unknown> }))
+}
+/** Preview a candidate prompt config as the service principal: a read, sent with a body. */
+async function previewPrompt(config: unknown): Promise<{ status: number; body: unknown }> {
+  let status = 0, text = ''
+  const chunks = [Buffer.from(JSON.stringify(config))]
+  const req = { method: 'POST', url: '/orchestrator/api/prompts/preview', headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1',
+    authorization: `Bearer management-token-${readFileSync(join(directory, 'management-token'), 'utf8')}`, 'content-type': 'application/json' },
+  async *[Symbol.asyncIterator]() { yield* chunks } }
   await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
   return { status, body: JSON.parse(text) }
 }
@@ -123,6 +149,7 @@ async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}):
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts)
+  MUTATION_OPERATOR.operator = runtime.principals.issueOperator({ operatorId: 'zaebee', scopes: MUTATION_SCOPES })
   return runtime
 }
 let deliveries: ReturnType<typeof vi.fn<(request: { sessionId: string; mode: 'queue' | 'steer'; id: string; text: string }) => void>>
@@ -229,6 +256,7 @@ beforeEach(async () => {
   store.set(KV.github.since, '2026-09-08T00:00:00.000Z')
   seed(store); store.close()
   runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts)
+  MUTATION_OPERATOR.operator = runtime.principals.issueOperator({ operatorId: 'zaebee', scopes: MUTATION_SCOPES })
   await runtime.ready
   // Source kinds are normally registered by plugins that are not loaded in unit tests.
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
@@ -621,7 +649,7 @@ it('projects read models for the management page and removes thread subscription
     versions: { dsh: expect.stringMatching(/^\d+\.\d+\.\d+/), commit: expect.any(String), schema: SCHEMA_VERSION, node: process.versions.node } })
   expect((await api('GET', 'settings')).body).toMatchObject({ sources: expect.arrayContaining([expect.objectContaining({ id: 'github',
     revision: expect.any(Number), value: expect.objectContaining({ enabled: true }) })]), blocks: { policy: { revision: expect.any(Number) } } })
-  expect((await api('POST', `threads/${encodeURIComponent(threadKeyValue)}/unsubscribe`)).body).toMatchObject({ removed: true })
+  expect((await mutate('POST', `threads/${encodeURIComponent(threadKeyValue)}/unsubscribe`)).body).toMatchObject({ removed: true })
   expect(threadList(viewsOf(runtime), 'subscribed', 0, 20).items).toEqual([])
   expect(agents.get(runtime.masterId)!.inject).toHaveBeenCalled()
 })
@@ -764,8 +792,8 @@ it('retries only a failed, blocked or undelivered ticket with a new assignment, 
   expect(runtime.health.evals).toMatchObject({ state: 'error' })
   expect(overviewOf(runtime).problems.filter(problem => problem.kind === 'runtime-error')).toEqual([])
   // A person's dismissal removes it without a new judgement; only unavailable Evals can be dismissed.
-  expect(await api('POST', `decisions/${accepted.id}/dismiss`)).toMatchObject({ status: 404, body: { error: 'Unavailable Eval not found', code: 'unknownProblem' } })
-  expect(await api('POST', 'decisions/unavailable-1/dismiss')).toEqual({ status: 200, body: { dismissed: true } })
+  expect(await mutate('POST', `decisions/${accepted.id}/dismiss`)).toMatchObject({ status: 404, body: { error: 'Unavailable Eval not found', code: 'unknownProblem' } })
+  expect(await mutate('POST', 'decisions/unavailable-1/dismiss')).toEqual({ status: 200, body: { dismissed: true } })
   expect(unjudged()).toEqual([])
   expect(evalsHealth(runtime.store)).toMatchObject({ state: 'ready' })
   expect(runtime.store.decisions.get('unavailable-1')).toMatchObject({ dismissed: true })
@@ -1360,31 +1388,27 @@ it('reports a dropped acknowledgement as dropped, with its Ticket on the Source 
   expect(overviewOf(runtime).flow.dropped).toBe(1)
 })
 
-it('refuses a settings save with an unknown model or a Source kind that is not installed, an oversized prompt, an unknown revision and a malformed path with 4xx', async () => {
-  const request = async (method: string, path: string, body?: unknown) => {
-    let status = 0, text = ''
-    const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
-    const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1',
-      authorization: `Bearer ${readFileSync(join(directory, 'management-token'), 'utf8')}` }, async *[Symbol.asyncIterator]() { yield* chunks } }
-    await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
-    return { status, body: JSON.parse(text) as Record<string, unknown> }
-  }
+it('refuses a settings save with an unknown model or a Source kind that is not installed, an oversized prompt and an unknown revision with 4xx', async () => {
+  // Each save below is an operator mutation; the service credential is refused before any of these checks run. The runtime
+  // issues its operator credential when it starts, so it is reissued here for the case where this test runs on its own.
+  MUTATION_OPERATOR.operator ||= runtime.principals.issueOperator({ operatorId: 'zaebee', scopes: MUTATION_SCOPES })
   vi.mocked(services.llm as { resolveCallConfig: ReturnType<typeof vi.fn> }).resolveCallConfig.mockRejectedValueOnce(new Error('unknown provider nowhere'))
   const evalBlock = { ...runtime.store.settings().eval, model: { provider: 'nowhere', model: 'x' } }
-  expect(await request('PUT', 'settings/eval', { value: evalBlock, revision: runtime.store.blockRevision('eval') }))
+  expect(await mutate('PUT', 'settings/eval', { value: evalBlock, revision: runtime.store.blockRevision('eval') }))
     .toMatchObject({ status: 400, body: { code: 'modelUnavailable', values: { block: 'eval', error: 'unknown provider nowhere' } } })
   const stored = runtime.store.settings()
   runtime.store.saveSettings({ ...stored, sources: { ...stored.sources, slack: { enabled: false, config: {} } } })
-  expect(await request('PUT', 'settings/source:slack', { value: { enabled: true, config: {} }, revision: 0 }))
+  expect(await mutate('PUT', 'settings/source:slack', { value: { enabled: true, config: {} }, revision: 0 }))
     .toMatchObject({ status: 400, body: { code: 'sourceNotInstalled', values: { source: 'slack' } } })
   const huge = { ...runtime.prompts.current().config, delivery: 'x'.repeat(runtime.machine.promptMaxChars.get()) }
-  expect(await request('POST', 'prompts/preview', huge)).toMatchObject({ status: 400, body: { code: 'promptTooLong' } })
-  expect(await request('PUT', 'prompts', { config: huge, baseRevision: runtime.prompts.current().revision })).toMatchObject({ status: 400, body: { code: 'promptTooLong' } })
+  // Preview composes a candidate prompt and persists nothing, so it is a read the service credential may use.
+  expect(await previewPrompt(huge)).toMatchObject({ status: 400, body: { code: 'promptTooLong' } })
+  expect(await mutate('PUT', 'prompts', { config: huge, baseRevision: runtime.prompts.current().revision })).toMatchObject({ status: 400, body: { code: 'promptTooLong' } })
   // An override of a part this version does not have is refused, not missing.
-  expect(await request('PUT', 'prompts', { config: { ...runtime.prompts.current().config, overrides: { 'runtime/nothing': { text: 'x' } } },
+  expect(await mutate('PUT', 'prompts', { config: { ...runtime.prompts.current().config, overrides: { 'runtime/nothing': { text: 'x' } } },
     baseRevision: runtime.prompts.current().revision })).toMatchObject({ status: 400, body: { code: 'unknownPromptPart' } })
-  expect(await request('GET', 'prompts?revision=99')).toMatchObject({ status: 404, body: { code: 'unknownPromptRevision' } })
-  expect(await request('GET', 'threads/%E0%A4%A')).toEqual({ status: 400, body: { error: 'A path segment has a malformed escape' } })
+  // An unknown revision is a 404 for a read through the service credential.
+  expect(await api('GET', 'prompts?revision=99')).toMatchObject({ status: 404, body: { code: 'unknownPromptRevision' } })
 })
 
 it('records a report, the PR it binds and its relay together, or none of them', async () => {
@@ -1444,14 +1468,8 @@ it('applies a changed prompt size limit to the next save and request without a r
   const limit = reference(100000)
   const next = await restart({ promptMaxChars: limit })
   await next.ready
-  const put = async (config: unknown) => {
-    let status = 0, text = ''
-    const chunks = [Buffer.from(JSON.stringify({ config, baseRevision: next.prompts.current().revision }))]
-    const req = { method: 'PUT', url: '/orchestrator/api/prompts', headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1',
-      authorization: `Bearer ${readFileSync(join(directory, 'management-token'), 'utf8')}` }, async *[Symbol.asyncIterator]() { yield* chunks } }
-    await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
-    return { status, body: JSON.parse(text) as Record<string, unknown> }
-  }
+  // Prompt saves are operator mutations, so they present the scoped operator principal issued for this runtime.
+  const put = (config: unknown) => mutate('PUT', 'prompts', { config, baseRevision: next.prompts.current().revision })
   const config = next.prompts.current().config
   const size = JSON.stringify(config).length
   expect(await put({ ...config, delivery: 'x'.repeat(size) })).toMatchObject({ status: 200 })

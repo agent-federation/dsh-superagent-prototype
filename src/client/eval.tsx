@@ -74,7 +74,7 @@ function SourcePart({ source, part, saved, dirty, onChange, reload }: {
   const { t, call, notify } = usePanel()
   const policy = source.policy!
   const sync = policy.sync
-  const run = useAction(() => call('POST policy-sync/:id', { id: source.id }), { reload })
+  const run = useAction(() => call('POST policy-sync/:id', { id: source.id }), { reload, mutation: true })
   // Syncing saves the Policy block, so require unsaved edits to be saved or discarded first.
   const syncNow = () => { if (dirty) notify(t('syncNeedsSave')); else void run.run() }
   return <div className="dt-part">

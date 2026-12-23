@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
 // The overview.
-import { expect, it } from 'vitest'
+import { beforeEach, expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, all, find, tab, click, text } from './fixtures/panel.tsx'
 import { server, droppedReply, threadSummary } from './fixtures/panel-server.ts'
 
 usePanel()
+// These tests exercise what a mutation does once an authorized operator action has happened; the panel's own gated state
+// is covered by the panel gate tests, which leave the default refusal in place.
+beforeEach(() => { server.mutations = 'accepted' })
 it('leads the overview with the pending Tickets, then problems, the last day and the Executor, each linking to its stage', async () => {
   await mount()
   expect(tab(zh['tab.overview']).getAttribute('aria-selected')).toBe('true')

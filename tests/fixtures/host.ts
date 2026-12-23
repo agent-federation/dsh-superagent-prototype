@@ -17,6 +17,7 @@ import { Commands } from '../../src/infra/commands.ts'
 import { credentialHelper, workerGitConfig } from '../../src/infra/environment.ts'
 import type { Trigger } from '../../src/core/index.ts'
 import { KV } from '../../src/kv.ts'
+import { MUTATION_SCOPES } from '../../src/app/token.ts'
 import { testMachine } from './deployment.ts'
 
 export const MEMBER = 'ou_alice'
@@ -347,7 +348,6 @@ export async function startRuntime(seed?: (store: Store) => void, before?: (ctx:
   seed?.(seeded)
   seeded.close()
   before?.(ctx)
-  console.log('MACHINE-STATEDIR', directory)
   const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
@@ -380,11 +380,18 @@ export async function startRuntime(seed?: (store: Store) => void, before?: (ctx:
     const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
     return { trigger, ticket, sessionId: `worker-${ticket.id}` }
   }
+  /**
+   * An operator credential for management mutations: the instance token is the read-only service principal, which every
+   * mutation route refuses, so mutating calls present this scoped operator principal instead.
+   */
+  const operator = runtime.principals.issueOperator({ operatorId: 'operator-fixture', scopes: MUTATION_SCOPES })
   async function api(method: string, path: string, json?: unknown) {
     let status = 0, text = ''
     const chunks = json === undefined ? [] : [Buffer.from(JSON.stringify(json))]
     const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1',
-      authorization: `Bearer ${readFileSync(join(directory, 'management-token'), 'utf8')}` }, async *[Symbol.asyncIterator]() { yield* chunks } }
+      authorization: method === 'GET' ? `Bearer management-token-${readFileSync(join(directory, 'management-token'), 'utf8')}`
+        : `Bearer ${operator}`,
+      ...method === 'GET' ? {} : { 'x-orchestrator-principal': 'operator' } }, async *[Symbol.asyncIterator]() { yield* chunks } }
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }

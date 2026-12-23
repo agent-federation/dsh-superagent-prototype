@@ -10,7 +10,7 @@ import { CheckSetupButton, ConfirmButton, Hint, LoadState, Section, SetupMessage
 
 function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () => Promise<void> }) {
   const { t, call, navigate } = usePanel()
-  const post = useAction((request: () => Promise<unknown>) => request(), { reload: onChanged })
+  const post = useAction((request: () => Promise<unknown>) => request(), { reload: onChanged, mutation: true })
   const row = (title: string, detail: ReactNode, route: Route | undefined, hint?: string, actions?: ReactNode) => <li
     className="dt-row dt-link dt-att dt-att-error">
     <div className="dt-row-main">

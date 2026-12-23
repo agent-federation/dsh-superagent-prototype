@@ -13,6 +13,8 @@ let server: Server | undefined
 let sleepers: ChildProcess[] = []
 const control = (profile: string) => join(root, '.artifacts', 'control', 'profiles', profile)
 const TOKEN = Buffer.alloc(32, 13).toString('base64url')
+// The launcher reads the token file (the secret) and authenticates as the service principal with the prefixed credential.
+const SERVICE_CREDENTIAL = `management-token-${TOKEN}`
 const dshHome = () => join(root, 'dsh-home')
 const stateDir = (profile: string) => join(root, 'state', profile)
 const tokenPath = (profile = 'superagent') => join(stateDir(profile), 'management-token')
@@ -74,7 +76,7 @@ const READY = { health: { runtime: { state: 'ready', detail: '' } }, setup: { pr
 /** Start a mock HTTP server that returns 503 until tmux launches the service (unless always is true). */
 async function answering(state: unknown = READY, always = false): Promise<string> {
   server = createServer((request, response) => {
-    if (request.headers.authorization !== `Bearer ${TOKEN}`) {
+    if (request.headers.authorization !== `Bearer ${SERVICE_CREDENTIAL}`) {
       response.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Unauthorized' }))
       return
     }
@@ -301,7 +303,7 @@ it('resolves stateDir from the profile patch through state-dir and reports missi
   expect(noPort.code).toBe(1)
   expect(noPort.stderr).toContain('no webserver entry')
 })
-it('reads the management token from the state directory and sends it as a Bearer header', async () => {
+it('reads the management token from the state directory and presents it as the service credential', async () => {
   processes(service(sleeper()))
   const seen: (string | undefined)[] = []
   server = createServer((request, response) => {
@@ -311,12 +313,12 @@ it('reads the management token from the state directory and sends it as a Bearer
   await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
   const url = `http://127.0.0.1:${(server!.address() as AddressInfo).port}`
   expect(await run('status', '--url', url)).toMatchObject({ code: 0 })
-  expect(seen).toEqual([`Bearer ${TOKEN}`])
+  expect(seen).toEqual([`Bearer ${SERVICE_CREDENTIAL}`])
   // Rotation is delete-and-restart: the next launcher call reads the new file.
   const rotated = Buffer.alloc(32, 21).toString('base64url')
   writeToken('superagent', rotated)
   expect(await run('status', '--url', url)).toMatchObject({ code: 0 })
-  expect(seen).toEqual([`Bearer ${TOKEN}`, `Bearer ${rotated}`])
+  expect(seen).toEqual([`Bearer ${SERVICE_CREDENTIAL}`, `Bearer management-token-${rotated}`])
 })
 it('retries while the management token is missing during startup, then starts once it appears', async () => {
   rmSync(tokenPath('superagent'))

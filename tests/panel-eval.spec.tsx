@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
 // The Eval status and settings.
 import { act } from 'react'
-import { expect, it } from 'vitest'
+import { beforeEach, expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
+// These tests exercise what a mutation does once an authorized operator action has happened; the panel's own gated state
+// is covered by the panel gate tests, which leave the default refusal in place.
+beforeEach(() => { server.mutations = 'accepted' })
 it('opens the Decisions under Policy from the flow line with their reasons, Decisions that start work first, filterable by kind',
   async () => {
   await mount()

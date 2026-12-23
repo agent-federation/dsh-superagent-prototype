@@ -245,7 +245,9 @@ describe('diagnostics credential rejection on every management route', () => {
       ready: Promise.resolve(),
       store: new Proxy({}, { get: () => { throw new Error('SENTINEL_OPERATION_REACHED') } }),
       diagnostics: disabledDiagnosticsBinding(),
-      managementToken: { read: () => { throw new Error('SENTINEL_READ_TOKEN') }, verify: (presented: string | undefined) => presented === MANAGEMENT_TOKEN },
+      // The instance token is the service credential behind its prefix; a diagnostics:read credential is a different principal.
+      managementToken: { read: () => { throw new Error('SENTINEL_READ_TOKEN') },
+        verify: (presented: string | undefined) => presented === `management-token-${MANAGEMENT_TOKEN}` },
     }
     registerHttp(ctx as never, runtime as never)
     const prefix = routes.find(route => route.kind === 'prefix' && route.path === '/orchestrator')!

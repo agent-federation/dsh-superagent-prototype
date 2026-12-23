@@ -46,7 +46,8 @@ const TOKEN = 'fixture-token'
 const serve = () => vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
   const pathname = new URL(url, 'http://127.0.0.1').pathname
   if (pathname === '/orchestrator/capability') return Response.json({ token: TOKEN })
-  if (new Headers(init?.headers).get('authorization') !== `Bearer ${TOKEN}`) return Response.json({ error: 'Unauthorized' }, { status: 401 })
+  // The panel presents the bootstrap token as the service credential the management API authenticates.
+  if (new Headers(init?.headers).get('authorization') !== `Bearer management-token-${TOKEN}`) return Response.json({ error: 'Unauthorized' }, { status: 401 })
   const path = pathname.replace('/orchestrator/api/', '')
   if (path === 'overview') return Response.json({ problems: [], person: [], executor: { running: 0, queued: 0, maxWorkers: 3, idle: 0 }, flow: { triggers: 0, filtered: 0, judged: 0, accepted: 0, evaluating: 0 }, policyVersion: 'v' })
   if (path === 'state') return Response.json({ masterId: 'master', settings: SettingsSchema.parse({}), revisions: { policy: 0, eval: 0, executor: 0 }, sources: [], policy_version: 'v', health: {}, outgoing: [], load: { running: 0, queued: 0 },
@@ -163,8 +164,9 @@ it('fetches the capability token from the authenticated route, keeps it in memor
   expect(await call('GET state')).toEqual({ ok: true })
   expect(await call('GET overview')).toEqual({ ok: true })
   expect(calls.map(call => call.url)).toEqual(['/orchestrator/capability', '/orchestrator/api/state', '/orchestrator/api/overview'])
+  // The route hands out the token file's secret; the panel presents it as the service credential the API authenticates.
   expect(calls.slice(1).map(call => new Headers(call.init?.headers).get('authorization')))
-    .toEqual(['Bearer memory-token', 'Bearer memory-token'])
+    .toEqual(['Bearer management-token-memory-token', 'Bearer management-token-memory-token'])
   expect(calls[0]!.init).toMatchObject({ method: 'GET', cache: 'no-store' })
   expect(sessionStorage.length).toBe(0)
   expect(JSON.stringify(sessionStorage)).not.toContain('memory-token')
@@ -175,7 +177,7 @@ it('re-fetches the capability token once after a 401 and retries the call, so a 
   let capabilityFetches = 0
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/orchestrator/capability') { capabilityFetches++; return Response.json({ token }) }
-    if (new Headers(init?.headers).get('authorization') !== `Bearer ${token}`) return Response.json({ error: 'Unauthorized' }, { status: 401 })
+    if (new Headers(init?.headers).get('authorization') !== `Bearer management-token-${token}`) return Response.json({ error: 'Unauthorized' }, { status: 401 })
     return Response.json({ ok: true })
   }))
   const call = caller(() => testsMessages)

@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
 // Panel search, glossary, route persistence, and host-down fallback.
 import { act } from 'react'
-import { expect, it } from 'vitest'
+import { beforeEach, expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, settle, all, click, type, text, field } from './fixtures/panel.tsx'
 import { server, found } from './fixtures/panel-server.ts'
 
 usePanel()
+// These tests exercise what a mutation does once an authorized operator action has happened; the panel's own gated state
+// is covered by the panel gate tests, which leave the default refusal in place.
+beforeEach(() => { server.mutations = 'accepted' })
 it('states why a filtered search result has no Thread instead of opening an empty one', async () => {
   server.search = { items: [found('e9', '2026-09-20T00:00:00Z', { source: 'github', actor: { source: 'github', id: 'someone' },
     preview: 'issue text', threads: ['github:7'],

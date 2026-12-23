@@ -5,7 +5,7 @@ import { usePoll, type DroppedReply, type SettingsView, type SourceStatusRow, ty
 import { DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { sourceMark } from './marks.ts'
-import { usePanel, usePanelData } from './provider.tsx'
+import { useMutation, usePanel, usePanelData } from './provider.tsx'
 import { setupPage, settingsRoute, type Route } from './route.ts'
 import { ConfigHistory, Fields, SourceField, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { actorName, healthText, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
@@ -16,8 +16,13 @@ function SourceCard({ source }: { source: SourceView }) {
   const { running } = usePanelData()
   const { reload } = useSettings()
   const [advancedOpen, setAdvancedOpen] = useState(false)
-  const refreshLabels = async () => { const { added } = await call('POST sources/:id/labels',
-    { id: source.id }); await reload(); return added }
+  // Refreshing labels is a mutation: it runs through the action gate, which refuses it once the panel may only read.
+  const labels = useMutation(async () => {
+    const { added } = await call('POST sources/:id/labels', { id: source.id })
+    await reload()
+    return added
+  }, { reload })
+  const refreshLabels = async () => (await labels.run()) ?? []
   const draft = useBlockDraft(`source:${source.id}`, source.value, source.revision)
   const value = draft.value
   const { problem, value: saved } = source

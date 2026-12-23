@@ -114,7 +114,13 @@ export function ThreadPage({ id, target }: { id: string; target?: string }) {
   const requeue = useAction(async (trigger: string) => {
     const result = await call('POST triggers/:id/requeue', { id: trigger })
     if (!result.queued) notify(t('requeueAlready'))
-  }, { reload })
+  }, { reload, mutation: true })
+  // Unsubscribing is a mutation: it runs through the action gate, which refuses it once the panel may only read. Both action
+  // hooks run before the loading return below, so the hook order is the same on every render.
+  const unsubscriber = useAction(async () => {
+    const result = await call('POST threads/:key/unsubscribe', { key: data!.key })
+    if (result.context_delivery === 'pending') notify(t('unsubscribePending'))
+  }, { reload, mutation: true })
   if (!data) return <><PageHead
     title={t('term.thread')} />{error instanceof ApiError && error.missing ? <Hint>{t('threadNotFound')}</Hint> : <LoadState
       error={error} loading />}</>
@@ -122,11 +128,7 @@ export function ThreadPage({ id, target }: { id: string; target?: string }) {
   // Never fold a deep-linked `target` Trigger into an automated run.
   const sender = (trigger: TriggerRow) => !trigger.human && trigger.id !== target ? `${trigger.actor.source}:${trigger.actor.id}`
     : undefined
-  const unsubscribe = async () => {
-    const result = await call('POST threads/:key/unsubscribe', { key: data.key })
-    if (result.context_delivery === 'pending') notify(t('unsubscribePending'))
-    await reload()
-  }
+  const unsubscribe = async () => { await unsubscriber.run() }
   return <>
     <PageHead title={readableMarkers(t, data.title)}>{data.url && <ActionLink href={data.url}>{t('openOriginal')}</ActionLink>}</PageHead>
     {error && <LoadState error={error} loading={false} />}

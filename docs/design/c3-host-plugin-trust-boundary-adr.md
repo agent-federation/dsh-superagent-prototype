@@ -200,7 +200,7 @@ hostile inputs, with a shell. Three sub-cases matter.
 | --- | --- | --- | --- |
 | **T-3a** In-sandbox Worker (M-sandboxed) reaching the host | Inherited fds, mounts, env, local sockets, `/proc`, capability files, broker protocol | C-2 mounts only the Assignment directory RW, the bootstrap/release FIFO and broker socket/mirror RO, `--network none`, no host home/state/socket; capability is delivered after attestation; the broker refuses host and cross-container peers (AC-36, evidence below) | **Implemented for the C-2 Worker plane**; AC-36 fleet run **PASS**, run `c2-ac36-2026-12-23-2` |
 | **T-3b** Worker in M-same-uid (sandbox disabled) | Full service-UID shell: everything in section 3.2 **plus** a shell | Default configuration is `sandbox.enabled: false`; prompt-level rules only | **Absent** |
-| **T-3c** Worker using legitimate authority off-task (either mode) | Act as the deployment account beyond its Ticket (O-C3); call the management API with a token it reads (M-same-uid only); write host-owned prompts/policies (M-same-uid only) | Broker `gh` allowlist restricts the **operation**, not the **Ticket grant**, and applies in both modes; the token is readable only in M-same-uid; mutation paths are not all host-enforced | **Absent** per sub-case: K-11.1 per-Ticket grant **Absent**; K-3.b OS secret **Absent**; K-5 host-enforced mutation **Absent** for M-same-uid |
+| **T-3c** Worker using legitimate authority off-task (either mode) | Act as the deployment account beyond its Ticket (O-C3); call the management API with a token it reads (M-same-uid only, and then only as the read-only service principal, C-3a.1); write host-owned prompts/policies (M-same-uid only) | Broker `gh` allowlist restricts the **operation**, not the **Ticket grant**, and applies in both modes; the token is readable only in M-same-uid; mutation paths are not all host-enforced | **Absent** per sub-case: K-11.1 per-Ticket grant **Absent**; K-3.b OS secret **Absent**; K-5 host-enforced mutation **Absent** for M-same-uid |
 
 T-3c is the most under-rated of the three. Even a well-confined Worker that never escapes can
 misuse the authority it legitimately holds.
@@ -242,7 +242,7 @@ prompt is not a boundary and is listed as such.
 | **B-1a** | Main/plugin vs M-sandboxed Worker | Host process, plugin, broker, operator API | Worker container | State, credentials, token, Docker socket, host filesystem, host network | C-2 container mounts, `--network none`, broker peer identity, capability attestation (AC-36) | **Implemented** for the C-2 Worker plane |
 | **B-1b** | Main/plugin vs M-same-uid Worker | Host process, plugin, broker, operator API | In-process Worker shell | The same | Nothing: the Worker is a same-UID host process | **Absent** (no boundary in this mode) |
 | **B-2** | Host vs unauthenticated local caller | Host control plane | Browser panel / any other local client | Unauthenticated management calls | Per-instance capability token + loopback/origin checks | **Implemented** as HTTP authentication (K-3.a) |
-| **B-2b** | Host vs an authenticated *instance* caller | Host control plane | Holder of the shared instance token (an operator UI *or* any same-UID process) | Distinguishing an operator from a service principal; bounding what the caller may do | Nothing: one token, unscoped, no operator identity, no revocation but delete-and-restart | **Absent** (K-3.c operator identity and scopes, K-3.b non-file custody, #97) |
+| **B-2b** | Host vs an authenticated *instance* caller | Host control plane | Holder of the shared instance token (an operator UI *or* any same-UID process) | Distinguishing an operator from a service principal; bounding what the caller may do | Code-level: the instance token is the service principal (reads only), scoped in-memory operator credentials hold every mutation scope (C-3a.1) | **Partially implemented** (K-3.c authorization at the code level; issuance/custody/audit/approval and K-3.b remain **Absent**) |
 | **B-3** | Ticket grants | Host grant authority | Worker acting for one Ticket | Operations, repositories, connectors and credentials outside the Ticket | Nothing: one uniform worker surface; the broker's per-request check binds a request to an Assignment, not to a narrowed grant | **Absent** (K-10, K-11.1, #101) |
 | **B-4** | Trusted core vs plugin/in-process tools | Minimal core that owns secrets and policy | Plugin parts, tools, skills, adapters | Direct access to secrets, grants and audit writes | Nothing beyond the module boundary in TypeScript | **Absent** |
 | **B-4a** | Reviewer Session vs privileged actions | Host control plane | Reviewer Session (`dsh-superagent-reviewer`) | Writes, shell, jobs, web, subagents, application tools, paths outside its workspace | `cordis.patch.yml` preset plus `tools.restrict` and `tools.guard` (`reviewerCapabilityDenial`) in the host process | **Implemented** as a tool-surface guard; **Absent** as an OS boundary (the Session runs in the host plane, §3.1a) |
@@ -303,7 +303,7 @@ section 10, and can be accepted or rejected without the others.
 | **K-2** | **Dedicated OS account or namespace for the trusted core**, distinct from the Worker UID/container set and from any account that holds raw credentials | #93 |
 | **K-3.a** | **Management request authentication**: every management route requires the instance capability token; missing, malformed or wrongly permissioned token state fails closed | #97 |
 | **K-3.b** | **Management secret custody**: the management token is not readable by a same-UID Worker or host-plane component that is not the authorization authority | #97, #93 |
-| **K-3.c** | **Operator identity and scopes**: a named operator credential distinct from the instance token, read-only vs mutation scopes, short TTL, revocation, fail closed on missing/expired/revoked/ill-scoped | #97 |
+| **K-3.c** | **Operator identity and scopes**: a named operator credential distinct from the instance token, read-only vs mutation scopes, short TTL, revocation, fail closed on missing/expired/revoked/ill-scoped | #97 (code-level authorization half, C-3a.1); issuance, persistent custody and short TTL remain |
 | **K-4** | **Attributable audit for management actions**: actor, scope, target, previous/new digest, result | #97, #100 |
 | **K-5** | **Host-enforced mutation authorization** for settings, prompts, policies, connectors and runtime controls, with an approval path for capability-expanding or security-weakening changes | #98 |
 | **K-6** | **Docker/IPC restriction**: the Docker socket is not reachable by Worker, Main or plugin code; only the minimal manager holds it, and it accepts only an attested container spec | #93 |
@@ -409,6 +409,15 @@ treated as a service principal even if it claims to be an operator. Operator mut
 operator credential; a service or Worker credential attempting one fails closed with the same
 generic error as an absent credential. This is the K-3.c half of #97; the K-3.a token remains as
 regression-only "unauthenticated requests are rejected".
+
+**Code-level status (C-3a.1, #116).** The classification and scope check are implemented in
+`src/app/http.ts` and `src/app/token.ts`: the service credential (`management-token-<secret>`)
+holds `inspection:read` and `diagnostics:read` only, every mutation route declares an
+operator-only `*:write` scope, and an operator principal is `management-operator-<secret>` issued
+in process memory with explicit scopes and an optional expiry. This is K-3.c's **authorization**
+half only. Issuance and revocation endpoints, persistent credential custody outside the service
+UID, a default short TTL, K-4 attribution and K-5 approvals are still absent, and a code-level
+check is not an OS boundary (§6.2.3). See `docs/010-management-api.md`.
 
 ### 6.2 Enforcement points
 
@@ -1061,7 +1070,8 @@ mechanism. Compound claims are split exactly as in
 | 4 | Failure to establish a required boundary fails closed | K-12.1, K-12.2, K-12.3 | Both | **Partially implemented / unverified** (sandbox startup fails closed; the taint-aware gate, the late-attachment gate and reduced mode are proposed only) |
 | 5a | Every management request is authenticated | K-3.a | Host plane | **Implemented** (per-instance token, §4 B-2) |
 | 5b | The management token is not readable by same-UID code | K-3.b | Host plane | **Absent** (file in `stateDir`) |
-| 5c | Management operations require a named, scoped, revocable operator credential | K-3.c | Host plane | **Absent** (service principal only; no operator identity, no scopes, no revocation except delete-and-restart) |
+| 5b.1 | A service credential cannot mutate any management route | K-3.c (scope half) | Host plane | **Implemented at the code level** (C-3a.1: the service principal holds read scopes only, every mutation route is operator-only, and each route is tested for both principal kinds) |
+| 5c | Management operations require a named, scoped, revocable operator credential | K-3.c | Host plane | **Partially implemented** (C-3a.1: named operator principal, explicit read/mutation scopes, optional expiry and revocation in process memory; **Absent**: issuance/revocation endpoints, persistent custody, default short TTL, audit) |
 | 6 | Worker-originated mutation of prompts/policies/settings is impossible | K-5 | Both | **Absent** (mutation paths not uniformly host-enforced) |
 | 7 | The Telegram token is unavailable to Workers at runtime | K-8.a | Both | **Partially implemented / unverified** (no file in an M-sandboxed container and host-side resolution, but same-UID storage and the runtime gate never recorded) |
 | 8 | Workers cannot alter host-owned audit records | K-13 | Both | **Absent** for the main store; broker records are host-owned but not tamper-evident |

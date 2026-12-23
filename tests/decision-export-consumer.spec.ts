@@ -537,7 +537,8 @@ it('fails closed from the CLI on redirects and unexpected media types', async ()
   let mode: 'redirect' | 'json' = 'redirect'
   let requests = 0
   const server = createServer((req, res) => {
-    expect(req.headers.authorization).toBe(`Bearer ${token}`)
+    // The consumer presents the token file's secret as the service credential.
+    expect(req.headers.authorization).toBe(`Bearer management-token-${token}`)
     requests += 1
     if (mode === 'redirect') {
       res.writeHead(302, { location: '/elsewhere' })
@@ -579,7 +580,8 @@ it('fails clearly from the CLI on malformed or unsupported records without print
   const responses = [fixture('malformed.jsonl'), fixture('unsupported-version.jsonl'), fixture('unsupported-type.jsonl'), fixture('contract-violation.jsonl')]
   let index = 0
   const server = createServer((req, res) => {
-    expect(req.headers.authorization).toBe(`Bearer ${token}`)
+    // The consumer presents the token file's secret as the service credential.
+    expect(req.headers.authorization).toBe(`Bearer management-token-${token}`)
     expect(req.headers['x-orchestrator-request']).toBe('1')
     res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8' })
     res.end(responses[index++] ?? '')

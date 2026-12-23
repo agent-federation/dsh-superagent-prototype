@@ -15,10 +15,16 @@ export interface UserFailure { code: UserErrorCode; values: Record<string, strin
  */
 export class ApiError extends Error {
   constructor(message: string, readonly status: number,
-    readonly details: { issues?: { path: string; message: string }[]; setup?: SetupProblem; user?: UserFailure; unreachable?: boolean } = {}) {
+    readonly details: { issues?: { path: string; message: string }[]; setup?: SetupProblem; user?: UserFailure; unreachable?: boolean
+      code?: string } = {}) {
     super(message)
   }
   get issues() { return this.details.issues ?? [] }
+  /**
+   * The machine-readable code of a refusal the panel acts on rather than only reports, such as `operatorRequired` when the
+   * panel's read-only credential may not perform a mutation (docs/010); undefined for ordinary failures.
+   */
+  get code() { return this.details.code }
   /** True when the host confirmed the record does not exist, rather than being unreachable. */
   get missing() { return this.status === 404 && !this.details.unreachable }
 }
@@ -35,14 +41,21 @@ function failureError(messages: ApiMessages, status: number, text: string, value
     values?: Record<string, string> }
   const issues = Array.isArray(failure.issues) ? failure.issues as { path: string; message: string }[] : []
   const user = isUserError(failure.code) ? { code: failure.code, values: failure.values ?? {} } : undefined
+  // A refusal the panel must act on keeps its code even when it is not a user error message.
+  const refusal = !user && typeof failure.code === 'string' ? failure.code : undefined
   // dsh-superagent always responds with a body; an empty 404 comes from the DSH web server when dsh-superagent routes are unmounted during startup or restart.
   const message = failure.setup ? messages.setup(failure.setup) : user ? messages.user(user)
     : typeof failure.error === 'string' ? failure.error : !text && status === 404 ? messages.notRunning
     : status >= 500 ? messages.serverError(status) : messages.requestFailed(status)
   return new ApiError(message, status, { issues, ...failure.setup ? { setup: failure.setup } : {}, ...user ? { user } : {},
-    ...text ? {} : { unreachable: true } })
+    ...refusal ? { code: refusal } : {}, ...text ? {} : { unreachable: true } })
 }
-/** Fetch the instance's bearer token from the DSH Peer-authenticated bootstrap route; the caller keeps it in memory only. */
+/**
+ * Fetch the instance's bearer token from the DSH Peer-authenticated bootstrap route; the caller keeps it in memory only.
+ * The route returns the token file's secret, and the panel presents it as the service credential the management API
+ * authenticates: the instance principal, which may read but never mutate (docs/010-management-api.md).
+ */
+const SERVICE_CREDENTIAL_PREFIX = 'management-token-'
 async function requestCapability(messages: () => ApiMessages): Promise<string> {
   const current = messages()
   let response: Response
@@ -68,10 +81,10 @@ async function requestCapability(messages: () => ApiMessages): Promise<string> {
 async function api<T>(messages: () => ApiMessages, path: string, method: string, body: unknown,
   acquire: () => Promise<string>, invalidate: () => void): Promise<T> {
   const json = body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
-  const send = async (token: string): Promise<Response> => {
+  const send = async (secret: string): Promise<Response> => {
     try {
       return await fetch(`/orchestrator/api/${path}`, { method, ...json,
-        headers: { 'x-orchestrator-request': '1', authorization: `Bearer ${token}`, ...json.headers } })
+        headers: { 'x-orchestrator-request': '1', authorization: `Bearer ${SERVICE_CREDENTIAL_PREFIX}${secret}`, ...json.headers } })
     } catch {
       throw new ApiError(messages().offline, 0, { unreachable: true })
     }
