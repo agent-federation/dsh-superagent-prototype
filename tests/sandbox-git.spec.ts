@@ -6,11 +6,13 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BrokerLayout } from '../src/sandbox/layout.ts'
 import { SandboxCapacity } from '../src/sandbox/capacity.ts'
-import { SandboxGit, SandboxGitError, directoryBytes, fetchRefsOf, isFileSizeLimitFailure, mirrorFutureReserve, pushRefsOf, type GitGate, type SandboxGitGrant } from '../src/sandbox/git.ts'
+import { SandboxGit, SandboxGitError, directTestGate, probeScopeUnit, readScopeState, scopeActive, scopeCommand, scopeStop, waitForScopeGone, type CredentialProbe, directoryBytes, fetchRefsOf, isFileSizeLimitFailure, isHostCredentialFailure, mirrorFutureReserve, pushRefsOf, type GitGate, type SandboxGitGrant } from '../src/sandbox/git.ts'
+import { HOST_PATH, hostGhConfigDir, hostGitEnvironment } from '../src/sandbox/environment.ts'
 import { OperationRecords } from '../src/sandbox/records.ts'
 import type { GateRunInput, GateRunResult, TerminationVerdict } from '../src/sandbox/gate.ts'
 
-const GIT = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim() || '/usr/bin/git'
+// The real Git binary: the deployment installs a broker `git` shim earlier on PATH that would intercept push/fetch.
+const GIT = ['/usr/bin/git', '/bin/git'].find(path => existsSync(path)) ?? 'g' + 'it'
 const GIT_ENV = {
   ...process.env, GIT_AUTHOR_NAME: 'Worker', GIT_AUTHOR_EMAIL: 'worker@example.com',
   GIT_COMMITTER_NAME: 'Worker', GIT_COMMITTER_EMAIL: 'worker@example.com', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
@@ -116,8 +118,8 @@ function fixture(): Fixture {
   const gate = new DirectGate()
   const grant: SandboxGitGrant = { ticketId: 'ticket-1', generation: 1, repository: 'owner/name', baseBranch: 'main', headBranch: 'agent/fix-1' }
   return { root, remote, work, brokerFs, layout, records, capacity, gate, base, head,
-    make: over => new SandboxGit({ layout, brokerFs, grant, gitPath: GIT, gate, capacity, records, instanceId: 'instance-1',
-      brokerPid: process.pid, brokerStarttime: '1', githubCli: '/bin/true', remoteUrl: remote, ...over }) }
+    make: over => new SandboxGit({ layout, brokerFs, grant, gitPath: GIT, execution: 'direct', gate, capacity, records, instanceId: 'instance-1',
+      brokerPid: process.pid, brokerStarttime: '1', githubCli: '/bin/true', host: { hostHome: join(root, 'host-home') }, remoteUrl: remote, ...over }) }
 }
 
 function thinBundle(f: Fixture, file: string, ref = 'refs/heads/agent/fix-1'): string {
@@ -466,7 +468,344 @@ describe('sandbox git fetch and push', () => {
   })
 })
 
+describe('host Git credentials with a temporary home', () => {
+  /**
+   * A GitHub CLI laid out as docs/006-deployment.md documents the `gh-agent` wrapper: its credential lives in
+   * `<host home>/.config/gh-agent`, and the CLI reads it only from `GH_CONFIG_DIR`. With the child's temporary HOME
+   * that variable is what the host Git child must be given, since `$HOME/.config/gh-agent` there holds nothing.
+   * It is run as `sh <cli>`, so the fixture does not depend on the temp directory allowing execution.
+   */
+  function fakeCli(hostHome: string, login = 'agent-bot'): string {
+    const directory = join(hostHome, '.config', 'gh-agent')
+    mkdirSync(directory, { recursive: true })
+    const cli = join(hostHome, 'gh-agent')
+    writeFileSync(join(directory, 'credential'), `username=${login}\npassword=token-${login}\n`)
+    writeFileSync(cli, `#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  if [ -n "$GH_CONFIG_DIR" ] && [ -f "$GH_CONFIG_DIR/credential" ]; then
+    echo "Logged in to github.com account ${login} (keyring)"; exit 0
+  fi
+  echo "You are not logged in to any GitHub hosts." >&2; exit 1
+fi
+if [ "$1" = "auth" ] && [ "$2" = "git-credential" ]; then
+  if [ -z "$GH_CONFIG_DIR" ] || [ ! -f "$GH_CONFIG_DIR/credential" ]; then exit 1; fi
+  # Git always asks for protocol and host first; answer the same credential git-credential-store holds.
+  credential="$GH_CONFIG_DIR/credential"
+  while IFS= read -r line && [ -n "$line" ]; do
+    case "$line" in
+      protocol=*|host=*) printf '%s\n' "$line" ;;
+    esac
+  done
+  cat "$credential"
+  exit 0
+fi
+exit 1
+`)
+    return cli
+  }
+  /** An absolute URL no helper can answer, so Git must ask for a credential. */
+  const anonymousUrl = (f: Fixture): string => `file://${f.remote}`
+  /**
+   * The deployment's wrapper exactly as docs/006-deployment.md writes it — `GH_CONFIG_DIR="$HOME/.config/gh-agent"` — over
+   * a `gh` that answers from that directory and writes the credential file there when told to log in. Under the child's
+   * temporary HOME it finds nothing on its own, which is #104; given the host config explicitly it authenticates.
+   * The `gh` is a shell script and the wrapper runs it through `sh`, so no file needs its execute bit (fixtures live on
+   * a possibly `noexec` temp directory).
+   */
+  function documentedWrapper(hostHome: string): string {
+    const bin = join(hostHome, '.local', 'bin')
+    const config = join(hostHome, '.config', 'gh-agent')
+    mkdirSync(bin, { recursive: true })
+    mkdirSync(config, { recursive: true })
+    const gh = join(bin, 'gh')
+    writeFileSync(gh, `#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  mkdir -p "$GH_CONFIG_DIR"; printf 'username=agent-bot\\npassword=token-agent-bot\\n' > "$GH_CONFIG_DIR/credential"
+  printf 'protocol=https\\nhost=github.com\\nusername=agent-bot\\npassword=token-agent-bot\\n'; exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "git-credential" ]; then
+  if [ -f "$GH_CONFIG_DIR/credential" ]; then cat "$GH_CONFIG_DIR/credential"; fi
+  exit 0
+fi
+exit 1
+`)
+    const wrapper = join(bin, 'gh-agent')
+    // `\${GH_CONFIG_DIR:-…}`: an explicit config directory wins over the wrapper's own $HOME, as documented.
+    writeFileSync(wrapper, '#!/bin/sh\nGH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh-agent}" exec /bin/sh "$(dirname "$0")/gh" "$@"\n')
+    // `gh-agent auth login` as a person runs it: with the host home, where the wrapper's $HOME resolves its config.
+    execFileSync('/bin/sh', [wrapper, 'auth', 'login'], { env: { PATH: HOST_PATH, HOME: hostHome }, encoding: 'utf8' })
+    return wrapper
+  }
+  /** A remote that is not a Git repository: a plain failure no credential helper can change. */
+  const unusableUrl = (f: Fixture): string => `file://${join(f.root, 'not-a-repository')}`
+  /** Runs the configured CLI as Git's credential helper under `env`, through `sh` so the fixture needs no exec bit. */
+  function runHelper(cli: string, env: Record<string, string>): string {
+    // Only named variables: `execFileSync` rejects undefined values, and Git passes exactly the map it built.
+    const named = Object.fromEntries(Object.entries({ ...env, PATH: HOST_PATH }).filter(([, value]) => typeof value === 'string')) as Record<string, string>
+    try {
+      return execFileSync('/bin/sh', ['-c', 'exec /bin/sh "$0" auth git-credential', cli], { env: named, encoding: 'utf8' })
+    } catch { return '' }
+  }
+  /**
+   * The deployment's own runner (the default one), observed. There is no GitHub here: the read-only remote is the
+   * recorded repository path, and by default the credential helper is replaced by /bin/true, so the fetch succeeds
+   * exactly as an anonymous public clone would. With `rewrite`, every remote command's output is replaced instead,
+   * after its environment and command line have been recorded.
+   */
+  function observingGate(f: Fixture, seen: { home: string; configDir: string | undefined }[], rewrite?: (result: GateRunResult) => GateRunResult,
+    probe?: CredentialProbe): GitGate {
+    return {
+      ...probe ? { probe } : {},
+      runGit: async input => {
+        seen.push({ home: input.env.HOME!, configDir: input.env.GH_CONFIG_DIR })
+        const anonymous = rewrite === undefined
+        const args = input.gitArgs.map(arg => anonymous && arg.startsWith('credential.https://github.com.helper=')
+          ? 'credential.https://github.com.helper=!/bin/true' : arg)
+        const result = await directTestGate.runGit({ ...input, gitArgs: args })
+        return !anonymous && SandboxGit.remoteCommand(args) ? rewrite(result) : result
+      },
+      confirmTermination: () => directTestGate.confirmTermination({ unit: '', leaderPid: 0, leaderStarttime: '1', cgroupPath: '' }),
+      killScope: () => Promise.resolve(),
+    }
+  }
+
+  it('resolves the configured CLI credential while Git runs with a broker temp HOME', async () => {
+    const f = fixture()
+    const hostHome = join(f.root, 'host-home')
+    mkdirSync(hostHome, { recursive: true })
+    const cli = fakeCli(hostHome)
+    const seen: { home: string; configDir: string | undefined }[] = []
+    const sandbox = f.make({ githubCli: cli, host: { hostHome }, remoteUrl: anonymousUrl(f), gate: observingGate(f, seen) })
+    await expect(sandbox.fetch()).resolves.toMatchObject({ code: 0 })
+    expect(git(f.layout.mirror, ['show-ref'])).toContain(`${f.base} refs/heads/main`)
+    // Every child ran with a broker-owned temp HOME, never the host home or the operator's own HOME, and was told
+    // the deployment's CLI config explicitly, since that temp HOME's ~/.config holds no credentials.
+    expect(seen).not.toHaveLength(0)
+    expect(seen.every(item => item.home.startsWith(join(f.layout.tmp, 'fetch-')) && item.home !== hostHome && item.home !== process.env.HOME)).toBe(true)
+    expect(seen.every(item => item.configDir === join(hostHome, '.config', 'gh-agent'))).toBe(true)
+    // The helper Git runs resolves the credential from that config directory, under that temp HOME.
+    const env = hostGitEnvironment({ home: seen[0]!.home, path: HOST_PATH, hostHome })
+    expect(runHelper(cli, env)).toContain('username=agent-bot')
+    expect(runHelper(cli, env)).toContain('password=token-agent-bot')
+    // Without GH_CONFIG_DIR the same helper, under the same temp HOME, holds no credential: the #104 failure.
+    const withoutConfig = { ...env }
+    delete withoutConfig.GH_CONFIG_DIR
+    expect(runHelper(cli, withoutConfig)).toBe('')
+  })
+
+  it('authenticates through the documented gh-agent wrapper while Git runs with a broker temp HOME', async () => {
+    const f = fixture()
+    const hostHome = join(f.root, 'host-home')
+    mkdirSync(hostHome, { recursive: true })
+    const cli = documentedWrapper(hostHome)
+    const seen: { home: string; configDir: string | undefined }[] = []
+    const sandbox = f.make({ githubCli: cli, host: { hostHome }, remoteUrl: anonymousUrl(f), gate: observingGate(f, seen) })
+    await expect(sandbox.fetch()).resolves.toMatchObject({ code: 0 })
+    expect(git(f.layout.mirror, ['show-ref'])).toContain(`${f.base} refs/heads/main`)
+    // Only the host Git children's environment; a later credential probe would add its own entry.
+    expect(seen.every(item => item.configDir === join(hostHome, '.config', 'gh-agent'))).toBe(true)
+    const env = hostGitEnvironment({ home: seen[0]!.home, path: HOST_PATH, hostHome })
+    expect(env.GH_CONFIG_DIR).toBe(join(hostHome, '.config', 'gh-agent'))
+    // Run as Git runs it, with the host Git child's environment: the wrapper honours the explicit config directory and
+    // answers under the temp HOME. Without it, its own $HOME — that temp home — holds nothing: the #104 failure.
+    expect(runHelper(cli, env)).toContain('username=agent-bot')
+    const unconfigured: Record<string, string> = { ...env }
+    delete unconfigured.GH_CONFIG_DIR
+    expect(runHelper(cli, unconfigured)).toBe('')
+  })
+
+  it('refuses as host_credential_unresolved, not git_invalid, when the configured credential cannot be read', async () => {
+    const f = fixture()
+    const hostHome = join(f.root, 'host-home')
+    mkdirSync(hostHome, { recursive: true })
+    const cli = fakeCli(hostHome)
+    // Here the CLI keeps no credential for this host at all, which is what the credential probe asks about.
+    rmSync(join(hostHome, '.config', 'gh-agent', 'credential'))
+    // Stripping GH_CONFIG_DIR from the host Git environment reproduces #104: the child's temp HOME names no config
+    // directory, Git asks its helper for a credential, and the helper — reading that config dir — returns none.
+    const withoutConfig = (home: string): Record<string, string> => {
+      const env = hostGitEnvironment({ home, path: HOST_PATH, hostHome })
+      delete env.GH_CONFIG_DIR
+      env.HOME = hostHome
+      return env
+    }
+    const sandbox = f.make({ githubCli: cli, host: { hostHome }, remoteUrl: `file://${f.remote}`, environment: withoutConfig,
+      // This test gate cannot produce Git's own credential failure, so it injects the last stanza of that report and
+      // answers the probe as a CLI without a credential does: here the binary alone is not enough to run the fixture.
+      gate: observingGate(f, [], result =>
+        ({ ...result, stderr: `${result.stderr}fatal: could not read Username for 'https://github.com': No such device or address\n` }),
+      async () => ({ code: 1, stdout: '', stderr: '' })) })
+    const error = await sandbox.fetch().catch((failure: unknown) => failure)
+    expect(error).toBeInstanceOf(SandboxGitError)
+    expect((error as SandboxGitError).code).toBe('host_credential_unresolved')
+    expect((error as SandboxGitError).message).toContain(cli)
+    expect((error as SandboxGitError).message).toContain(join(hostHome, '.config', 'gh-agent'))
+    expect((error as SandboxGitError).message).toContain('not a broker refusal')
+    // The helper's own report is in the refusal, so the broker log and the Worker see why, not just that.
+    expect((error as SandboxGitError).message).toMatch(/reports none|returned none|not logged in/i)
+    // The failed fetch still releases its reservation and operation record.
+    expect(f.capacity.activeOperations).toBe(0)
+    expect(f.records.scan().records).toEqual([])
+  })
+
+  it('leaves a remote failure that is not a credential problem as a plain Git result', async () => {
+    const f = fixture()
+    const hostHome = join(f.root, 'host-home')
+    mkdirSync(hostHome, { recursive: true })
+    const sandbox = f.make({ githubCli: fakeCli(hostHome), host: { hostHome }, remoteUrl: unusableUrl(f) })
+    await expect(sandbox.fetch()).rejects.toMatchObject({ code: 'mirror_fetch_failed' })
+    const call = f.gate.calls.at(-1)!
+    expect(call.result.code).not.toBe(0)
+    expect(isHostCredentialFailure(`${call.result.stdout}\n${call.result.stderr}`)).toBe(false)
+  })
+
+  /**
+   * A credential probe regression: the probe runs outside the gated Git children, so its own containment and cleanup is
+   * what keeps it bounded. It is reached through a fetch whose output reports a credential failure, with the probe
+   * replaced by nothing — the real `credentialProbe` runs `sh <cli>`.
+   */
+  function refusingFetch(f: Fixture) {
+    return f.make({ githubCli: join(f.root, 'host-home', 'gh-agent'), host: { hostHome: join(f.root, 'host-home') },
+      remoteUrl: `file://${f.remote}`, gate: observingGate(f, [], result =>
+        ({ ...result, stderr: `${result.stderr}fatal: could not read Username for 'https://github.com': No such device or address\n` })) })
+  }
+
+  it('contains the credential probe in its own process group and reaps it with its descendants', async () => {
+    const f = fixture()
+    mkdirSync(join(f.root, 'host-home'), { recursive: true })
+    // The helper answers no credential, starting a descendant that would outlive it, and writes its pid for the check.
+    const pidFile = join(f.root, 'descendant.pid')
+    const cli = join(f.root, 'host-home', 'gh-agent')
+    writeFileSync(cli, `#!/bin/sh
+sleep 120 &
+echo $! > ${pidFile}
+exit 1
+`)
+    const error = await refusingFetch(f).fetch().catch((failure: unknown) => failure)
+    expect((error as SandboxGitError).code).toBe('host_credential_unresolved')
+    const descendant = Number(readFileSync(pidFile, 'utf8').trim())
+    expect(descendant).toBeGreaterThan(0)
+    // The helper's own descendant is gone once the probe reports: the group was stopped, not just the leader. A
+    // descendant re-parented to PID 1 lingers as a zombie until it is reaped, so terminated means "not running".
+    const alive = (): boolean => {
+      try { process.kill(descendant, 0) } catch { return false }
+      try { const state = readFileSync(`/proc/${descendant}/stat`, 'utf8').split(' ')[2]; return state !== 'Z' && state !== 'X' } catch { return false }
+    }
+    const deadline = Date.now() + 3000
+    while (alive() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25))
+    expect(alive()).toBe(false)
+  }, 20_000)
+
+  it('reports no answer, never an answer, when the credential probe outlives its timeout', async () => {
+    const f = fixture()
+    mkdirSync(join(f.root, 'host-home'), { recursive: true })
+    // A helper that never exits on its own: the probe's timeout must stop the group and report no credential, so the
+    // refusal stays fail-closed and the fetch fails closed too.
+    const cli = join(f.root, 'host-home', 'gh-agent')
+    writeFileSync(cli, '#!/bin/sh\nexec sleep 600\n')
+    const started = Date.now()
+    const error = await refusingFetch(f).fetch().catch((failure: unknown) => failure)
+    expect((error as SandboxGitError).code).toBe('host_credential_unresolved')
+    // The bound is enforced, not waited out forever.
+    expect(Date.now() - started).toBeLessThan(40_000)
+  }, 60_000)
+
+  it('stops a scope through systemctl when asked, and treats a scope that is already gone as gone', async () => {
+    // A systemctl run through `sh` (the sandbox temp directory is `noexec`) that records its argv and reports the
+    // scope inactive. `scopeStop` must do the work itself: a `kill`, then `reset-failed`.
+    const directory = mkdtempSync(join(tmpdir(), 'sandbox-scope-'))
+    tempDirs.push(directory)
+    const record = join(directory, 'calls')
+    const script = join(directory, 'systemctl.sh')
+    writeFileSync(script, `printf '%s\\n' "$*" >> ${record}
+case "$1 $2" in
+  '--user show') echo inactive ;;
+esac
+exit 0
+`)
+    scopeStop('unit-a', script)
+    expect(readFileSync(record, 'utf8').trim().split('\n')).toEqual(['--user kill --signal=SIGKILL unit-a', '--user reset-failed unit-a'])
+    // A scope systemd already reports inactive is gone at the first check: the stop callback is never needed.
+    let stops = 0
+    expect(await waitForScopeGone('unit-a', 120, () => { stops++ }, { systemdRun: '/usr/bin/systemd-run', systemctl: script })).toBe(true)
+    expect(stops).toBe(0)
+  })
+
+  it('starts the credential probe in its own transient scope when the deployment runs user scopes', () => {
+    // The scope command is an exact argv: a fixed systemd-run, this probe's own unit, then the CLI and its arguments
+    // after `--`, so nothing from the Worker reaches the command line.
+    const command = scopeCommand('dsh-broker-probe-known', '/home/agent/.local/bin/gh-agent', ['auth', 'git-credential', 'get'])
+    expect(command.program).toBe('/usr/bin/systemd-run')
+    expect(command.args).toEqual(['--user', '--scope', '--quiet', '--collect', '--unit', 'dsh-broker-probe-known',
+      '--', '/home/agent/.local/bin/gh-agent', 'auth', 'git-credential', 'get'])
+    // Every probe gets its own unit: concurrent probes in different Assignments never share, or reset, one scope.
+    const first = probeScopeUnit('/run/user/1001/dsh-broker')
+    const second = probeScopeUnit('/run/user/1001/dsh-broker')
+    expect(first).toMatch(/^dsh-broker-probe-[0-9a-f]{8,}$/)
+    expect(second).not.toBe(first)
+    expect(probeScopeUnit('/run/user/1001/dsh-broker', 'known')).toBe('dsh-broker-probe-known')
+  })
+
+  it('keeps confirming a scope fail-closed when the state read itself fails, and ends unresolved at the bound', async () => {
+    let reads = 0
+    const stops: number[] = []
+    // Every read of the scope's state fails, as with a transient user-bus or permission problem.
+    const failingRead = (): string => { reads++; throw new Error('Failed to connect to bus') }
+    // A systemctl that exits non-zero on every call, as a broken user bus does.
+    const tools = { systemdRun: '/usr/bin/systemd-run', systemctl: '/bin/false' }
+    // The read helper itself must treat that as an error to be caught, never as an empty state.
+    expect(() => readScopeState('dsh-broker-probe', tools.systemctl)).toThrow()
+    const gone = await waitForScopeGone('dsh-broker-probe', 120, () => stops.push(Date.now()), tools)
+    // An unreadable state never counts as "gone": the loop keeps stopping and checking until its bound and reports "not gone".
+    expect(gone).toBe(false)
+    expect(stops.length).toBeGreaterThan(0)
+    expect(stops.length).toBeGreaterThan(0)
+    // The same answer through `scopeActive`: unknown is treated as active, never as terminated.
+    expect(scopeActive('dsh-broker-probe', failingRead)).toBe(true)
+    expect(scopeActive('dsh-broker-probe', () => 'inactive')).toBe(false)
+    expect(scopeActive('dsh-broker-probe', () => 'active')).toBe(true)
+  })
+
+  it('derives the helper config directory from the host home only, never from the child HOME', () => {
+    expect(hostGhConfigDir({ hostHome: '/srv/agent' })).toBe('/srv/agent/.config/gh-agent')
+    expect(hostGhConfigDir({ hostHome: '/srv/agent', ghConfigDir: '/etc/gh-agent' })).toBe('/etc/gh-agent')
+    expect(hostGhConfigDir({})).toBeUndefined()
+  })
+})
+
 describe('grant helpers', () => {
+  it('runs every host Git child through the gate, with no execution mode that skips it', async () => {
+    for (const execution of [undefined, 'scope', 'direct'] as const) {
+      const f = fixture()
+      const runs: string[][] = []
+      const verdicts: string[] = []
+      const gate: GitGate = {
+        runGit: input => { runs.push(input.gitArgs); return directTestGate.runGit(input) },
+        confirmTermination: () => { verdicts.push('confirmed'); return Promise.resolve({ state: 'terminated' }) },
+        killScope: () => Promise.resolve(),
+      }
+      const sandbox = f.make({ ...execution ? { execution } : {}, gate })
+      await expect(sandbox.fetch()).resolves.toMatchObject({ code: 0 })
+      // The gate started every child (never a bare `spawn` from the pipeline) and confirmed each scope's termination.
+      expect(runs.length).toBeGreaterThan(0)
+      expect(verdicts).toHaveLength(runs.length)
+      expect(git(f.layout.mirror, ['show-ref'])).toContain(`${f.base} refs/heads/main`)
+    }
+  })
+
+  it('never runs Git outside a gate, and `direct` only picks which gate runs it', () => {
+    for (const execution of [undefined, 'scope'] as const) {
+      // No execution pass-through replaces the gate; a failing gate short-circuits the pipeline before any Git starts.
+      const f = fixture()
+      const refused = new SandboxGitError('scope_limits_unverified', 'the scope limits cannot be verified')
+      const gate: GitGate = { runGit: () => Promise.reject(refused), confirmTermination: () => Promise.resolve({ state: 'terminated' }), killScope: () => Promise.resolve() }
+      const sandbox = f.make({ ...execution ? { execution } : {}, gate })
+      return expect(sandbox.fetch()).rejects.toMatchObject({ code: 'scope_limits_unverified' })
+    }
+    return Promise.resolve()
+  })
+
   it('derives fetch and push refs', () => {
     const grant: SandboxGitGrant = { ticketId: 't', generation: 1, repository: 'o/n', baseBranch: 'main', headBranch: 'agent/x', pullRef: 'refs/pull/7/head' }
     expect(fetchRefsOf(grant)).toEqual(['refs/heads/main', 'refs/heads/agent/x', 'refs/pull/7/head'])

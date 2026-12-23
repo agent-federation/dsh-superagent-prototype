@@ -7,13 +7,14 @@
  * bundle bytes and refspecs over the broker socket; the broker validates them and runs
  * gated Git against host-owned directories only.
  */
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { credentialHelper } from '../infra/environment.ts'
 import { BundleRefusal, isGrantedPushRef, isValidBranchRef, MAX_BUNDLE_BYTES, MAX_BUNDLE_HEADER_BYTES, MAX_BUNDLE_OBJECTS, parseBundleHeader, validateBundleRefs,
   type BundleHeader } from './bundle.ts'
 import { CAPACITY } from './capacity.ts'
-import { hostGitEnvironment, HOST_GIT_CONFIG_ARGS, HOST_PATH } from './environment.ts'
+import { hostGhConfigDir, hostGitEnvironment, HOST_GIT_CONFIG_ARGS, HOST_PATH, type HostCredentials } from './environment.ts'
 import { scopeUnitName as scopeName, type GateRunResult, type TerminationVerdict } from './gate.ts'
 import type { AssignmentLayout } from './layout.ts'
 import { randomToken, type GitPushLease, type GitPushRefspec } from './protocol.ts'
@@ -26,11 +27,225 @@ export interface GitGate {
   killScope(unit: string): Promise<void>
 }
 
+/** Runs the deployment's credential helper as Git does, with `input` on stdin, to learn whether it holds GitHub credentials. */
+export type CredentialProbe = (cli: string, args: readonly string[], env: Record<string, string>, input: string,
+  report?: (message: string) => void, scopePath?: string, tools?: ScopeTools) => Promise<{ code: number; stdout: string; stderr: string }>
+
+/** Absolute paths of the `systemd-run` and `systemctl` the probe uses for its scope: the host's, unless a test names others. */
+export interface ScopeTools { systemdRun: string; systemctl: string }
+
+/** The deployment's systemd user tools. */
+export const HOST_SCOPE_TOOLS: ScopeTools = { systemdRun: '/usr/bin/systemd-run', systemctl: '/usr/bin/systemctl' }
+
+/**
+ * The seam through which `SandboxGit` runs a host Git child and confirms its scope. Production passes `ScopeRunner`,
+ * which starts the child in its own systemd scope; `directTestGate` runs the same calls without scopes, for tests on
+ * hosts with no systemd user bus. `SandboxGit` always calls the gate it is given — there is no mode that runs Git
+ * outside one.
+ */
+export interface SandboxGitExecution extends GitGate {
+  /** Replaces the credential probe; tests only, since production passes `ScopeRunner` itself. */
+  probe?: CredentialProbe
+}
+
+/** How long the credential probe may run, and how long its process group may take to exit after it is stopped. */
+const PROBE_TIMEOUT_MS = 15_000
+const PROBE_KILL_GRACE_MS = 5_000
+/** The most the probe may write to either stream; anything more is discarded, never buffered. */
+const PROBE_MAX_BYTES = 64 * 1024
+
+/**
+ * Runs the deployment's credential helper the way Git runs it, as `sh <cli> auth-args` with the host Git child's own
+ * environment and Git's request on stdin. It is contained separately from the gated Git children: its own process group
+ * (`detached`), so the timeout stops the helper and any descendant it started as one group; bounded input and output;
+ * and a small grace period during which the group's exit is `wait`ed for. Only then is it reported, and a group that
+ * outlives the grace period is killed again and reported as unresolved — never as an answered probe. On a target host it
+ * runs inside a transient systemd scope (`scopePath`), so the OS reaps it; elsewhere the process-group containment below
+ * is what bounds it.
+ */
+const credentialProbe: CredentialProbe = async (cli, args, env, input, report, scopePath, tools = HOST_SCOPE_TOOLS) => {
+  // Every probe gets its own unit: concurrent failures in different Assignments must not share, and reset, one scope.
+  const scope = scopePath ? probeScopeUnit(scopePath) : undefined
+  // Inside a scope, the scope is the session and its leader: the helper runs in it rather than in a group of its own.
+  const command = scope ? scopeCommand(scope, cli, args, tools) : { program: '/bin/sh', args: [cli, ...args] }
+  // A tool that cannot be run is a probe that cannot be made: it is reported as no answer, never as a credential.
+  const spawnFailed = (): void => report?.(`the credential probe could not start ${command.program}`)
+  const child = spawn(command.program, command.args, { env, detached: !scope, stdio: ['pipe', 'pipe', 'pipe'] })
+  // A session leader gets its own process group, so the helper and everything it starts share one id to reap.
+  const group = child.pid ?? 0
+  let stdout = ''
+  let stderr = ''
+  // Bound what is buffered; the helper only needs to print a credential or an error, not a stream.
+  child.stdout.on('data', (chunk: Buffer) => { if (stdout.length < PROBE_MAX_BYTES) stdout += chunk.toString('utf8').slice(0, PROBE_MAX_BYTES - stdout.length) })
+  child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < PROBE_MAX_BYTES) stderr += chunk.toString('utf8').slice(0, PROBE_MAX_BYTES - stderr.length) })
+  // A helper that stops reading its stdin closes the pipe: that must not raise an unhandled stream error.
+  child.stdin.on('error', () => undefined)
+  child.stdin.end(input)
+  let timedOut = false
+  const stop = (): void => {
+    // The whole container: the group, or the scope systemd owns.
+    if (scope) { scopeStop(scope, tools.systemctl); return }
+    try { process.kill(-group, 'SIGKILL') } catch { /* the group is already gone */ }
+  }
+  // The timeout stops the container at once: a helper that hangs would otherwise keep `systemd-run` (or the group
+  // leader) alive, and the exit this waits for would never come.
+  const timer = setTimeout(() => { timedOut = true; stop() }, PROBE_TIMEOUT_MS)
+  // Only the helper itself is awaited: its streams stay open while any descendant it left holds them, so a leader
+  // that exits while its child lives must still be reported, after the group is reaped.
+  const exited = await new Promise<boolean>(resolve => {
+    child.once('error', () => { spawnFailed(); resolve(false) })
+    child.once('exit', () => { child.stdout.destroy(); child.stderr.destroy(); resolve(true) })
+  }).finally(() => clearTimeout(timer))
+  // Whatever Git's helper started, its containment must be gone before this reports; one that survives is no answer.
+  const reaped = scope
+    ? await waitForScopeGone(scope, PROBE_KILL_GRACE_MS, stop, tools)
+    : await waitForGroupGone(group, PROBE_KILL_GRACE_MS, stop)
+  if (timedOut || !reaped) report?.(`the credential probe ${cli} had to be stopped: ${timedOut ? `it ran longer than ${PROBE_TIMEOUT_MS} ms` : 'its process group did not exit'}`)
+  if (!exited || timedOut || !reaped) return { code: 1, stdout: '', stderr: '' }
+  return { code: child.exitCode ?? 1, stdout, stderr }
+}
+
+/** Stopping a transient scope: `systemctl --user reset-failed` after a `kill` is the deployment's existing pattern. */
+export function scopeStop(scope: string, systemctl = HOST_SCOPE_TOOLS.systemctl): void {
+  // Only a tool that cannot run is skipped: any other outcome (`kill` on a scope that already exited, or a failed unit)
+  // is systemd's business and the following state read decides.
+  try { runTool(systemctl, ['--user', 'kill', '--signal=SIGKILL', scope], { stdio: 'ignore' }) } catch { /* gone */ }
+  try { runTool(systemctl, ['--user', 'reset-failed', scope], { stdio: 'ignore' }) } catch { /* not failed */ }
+}
+
+/**
+ * The unit name of one credential probe: the deployment's scope name, `-probe`, and a token unique to this probe, so two
+ * probes never share a unit that another one's `reset-failed` or `kill` would reach.
+ */
+export function probeScopeUnit(scopePath: string, token = randomToken(8)): string {
+  return `${scopePath.slice(scopePath.lastIndexOf('/') + 1)}-probe-${token}`
+}
+
+/** The `systemd-run` command that starts `cli args` in the named transient user scope with no shell around it. */
+export function scopeCommand(unit: string, cli: string, args: readonly string[], tools = HOST_SCOPE_TOOLS): { program: string; args: string[] } {
+  return { program: tools.systemdRun, args: ['--user', '--scope', '--quiet', '--collect', '--unit', unit, '--', cli, ...args] }
+}
+
+/** Waits up to `graceMs` for a transient scope to disappear, stopping it while it waits; true once it is gone. */
+export async function waitForScopeGone(scope: string, graceMs: number, stop: () => void, tools = HOST_SCOPE_TOOLS): Promise<boolean> {
+  const read = (name: string): string => readScopeState(name, tools.systemctl)
+  const deadline = Date.now() + graceMs
+  while (Date.now() < deadline) {
+    if (!scopeActive(scope, read)) return true
+    stop()
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  return !scopeActive(scope, read)
+}
+
+/**
+ * True while systemd still reports a scope, and on any failure to read that: a command that cannot run (a user-bus or
+ * permission problem), or an empty answer, means "unknown", which is treated as still running so the bounded stop and
+ * confirm loop continues and the probe ends unresolved rather than escaping with an unrelated error. `systemd-run
+ * --scope` starts the unit as active, and systemd marks it inactive once its last process exits.
+ */
+/** True when a program can be run at all: present, and on a filesystem that allows execution. */
+export function executable(program: string): boolean {
+  try { execFileSync(program, ['--version'], { stdio: 'ignore' }) } catch (error) { return (error as { code?: string }).code !== 'EACCES' && (error as { code?: string }).code !== 'ENOENT' }
+  return true
+}
+
+/** Runs a systemd tool: as given, or, when that is a script on a filesystem without execution, through `sh`. */
+function runTool(tool: string, args: string[], options: { stdio: 'ignore' } | { encoding: 'utf8'; stdio: Array<'ignore' | 'pipe'> }): string {
+  if (executable(tool)) return String(execFileSync(tool, args, options as never))
+  return String(execFileSync('/bin/sh', [tool, ...args], options as never))
+}
+
+export function scopeActive(scope: string, run: (scope: string) => string = name => readScopeState(name)): boolean {
+  let state: string
+  try { state = run(scope).trim() } catch { return true }
+  return state !== 'inactive' && state !== 'failed' && state !== ''
+}
+
+/** Reads a scope's `ActiveState` through `systemctl`; a non-zero exit is an error, never a state. */
+export function readScopeState(scope: string, systemctl = HOST_SCOPE_TOOLS.systemctl): string {
+
+  return runTool(systemctl, ['--user', 'show', '--property=ActiveState', '--value', scope],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+}
+
+/** Waits up to `graceMs` for a process group to disappear, stopping it while it waits; true once it is gone. */
+async function waitForGroupGone(group: number, graceMs: number, stop: () => void): Promise<boolean> {
+  const deadline = Date.now() + graceMs
+  while (Date.now() < deadline) {
+    if (!groupAlive(group)) return true
+    stop()
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  return !groupAlive(group)
+}
+
+/**
+ * True while a member of the process group is still running. A signal-0 probe still succeeds for a member that has
+ * exited but not yet been reaped (a child whose parent is gone is re-parented and stays a zombie until PID 1 reaps it),
+ * so `/proc` decides. Only entries whose own process-group id is the target group count: an unrelated live process
+ * shares neither the group nor its fate, and must not keep the probe waiting. A member whose state cannot be read is
+ * treated as running, which keeps the probe fail-closed.
+ */
+function groupAlive(group: number): boolean {
+  if (!group) return false
+  try { process.kill(-group, 0) } catch (error) {
+    return (error as { code?: string }).code === 'EPERM'
+  }
+  // That probe can only succeed while some member exists, only for a group the process may signal, and never for a
+  // group of zombies alone; the scan below then ignores any entry that belongs to another group.
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue
+    const pid = Number(entry)
+    if (pid < group) continue
+    const member = processGroupState(pid)
+    if (member?.group !== group) continue
+    if (member.state !== 'Z' && member.state !== 'X') return true
+  }
+  return false
+}
+
+/**
+ * The state letter and process-group id of a process from `/proc/<pid>/stat`, or `undefined` when the entry is gone.
+ * The second field, the command name, is parenthesized and may contain spaces and parentheses, so the fields after it
+ * are read from the last `)`: state is field 3 and pgrp field 5, the first and third fields after the name.
+ */
+function processGroupState(pid: number): { state: string; group: number } | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const afterName = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)
+    return { state: afterName[0] ?? '', group: Number(afterName[2] ?? '') }
+  } catch { return undefined }
+}
+
+/**
+ * The test-only direct execution of a gate: a host Git child run by `spawnSync` under the environment it was given, with
+ * no systemd scope around it, for hosts without a systemd user bus. Production never reaches it: `SandboxGit` always runs
+ * the gate it is given — `ScopeRunner` in production — and only a test passing this runner as that gate and naming
+ * `execution: 'direct'` runs Git without scopes.
+ */
+export const directTestGate: SandboxGitExecution = {
+  runGit(input) {
+    const result = spawnSync(input.gitPath, input.gitArgs, { cwd: input.cwd, env: input.env, encoding: 'utf8',
+      maxBuffer: Math.max(1024 * 1024, input.maxStdoutBytes ?? 1024 * 1024), timeout: 600_000 })
+    // A child killed by a signal reports no status; Git's own exit code is 128 for a fatal error.
+    const code = result.status ?? 128
+    const stdout = input.onStdout ? undefined : (result.stdout ?? '')
+    if (input.onStdout && result.stdout) input.onStdout(result.stdout)
+    return Promise.resolve({ code, stdout: stdout ?? '', stderr: result.stderr ?? '', unit: input.unit, leaderPid: result.pid ?? 0,
+      leaderStarttime: '1', cgroupPath: '', stdoutAborted: false, stdoutBytes: result.stdout?.length ?? 0 })
+  },
+  confirmTermination() { return Promise.resolve({ state: 'terminated' }) },
+  killScope() { return Promise.resolve() },
+  probe: credentialProbe,
+}
+
 export type SandboxGitErrorCode =
   | 'lease_mismatch' | 'lease_check_failed' | 'ref_not_granted' | 'bundle_ref_missing' | 'bundle_ref_not_granted'
   | 'bundle_invalid' | 'bundle_too_many_objects' | 'bundle_too_many_refs' | 'bundle_missing_prerequisite' | 'bundle_too_large'
   | 'mirror_too_large' | 'mirror_fetch_failed' | 'resource_budget_exhausted' | 'scope_limits_unverified' | 'resource_pressure'
   | 'scope_not_terminated' | 'record_unwritable' | 'cleanup_failed' | 'git_invalid' | 'remote_unavailable' | 'mirror_invalid'
+  | 'host_credential_unresolved'
 
 /** A refusal of the Git pipeline with a stable reason class. */
 export class SandboxGitError extends Error {
@@ -99,13 +314,22 @@ export function directoryBytes(path: string): number {
   return total
 }
 
+/** Host Git subcommands that authenticate to a remote, where a missing credential is a host wiring failure. */
+const REMOTE_COMMANDS: readonly string[] = ['push', 'fetch', 'pull', 'ls-remote']
+
 export interface SandboxGitContext {
   layout: AssignmentLayout
   brokerFs: string
   grant: SandboxGitGrant
   /** Absolute path of the host Git binary. */
   gitPath: string
-  gate: GitGate
+  /**
+   * `scope` (the default) runs the gate's systemd scope machinery, as `ScopeRunner` provides it; `direct` is a test
+   * opt-in that runs the gate as it is given, without scopes, on hosts with no systemd user bus. Neither mode runs Git
+   * without a gate.
+   */
+  execution?: 'scope' | 'direct'
+  gate: SandboxGitExecution
   capacity: import('./capacity.ts').SandboxCapacity
   records: OperationRecords
   instanceId: string
@@ -113,6 +337,16 @@ export interface SandboxGitContext {
   brokerStarttime: string
   /** Absolute path of the deployment's GitHub CLI. */
   githubCli: string
+  /** The deployment's host GitHub CLI configuration; the credential helper resolves it, not the temp `HOME`. */
+  host: HostCredentials
+  /**
+   * The transient-scope path the gate uses (`sandbox.socketRoot`), when the deployment runs `systemd` user scopes. The
+   * credential probe then runs in a transient scope of its own so the OS reaps it; without it (tests, hosts without the
+   * user bus) the probe's own process-group containment applies.
+   */
+  scopeRoot?: string
+  /** Test hook: the `systemd-run`/`systemctl` the credential probe uses; production leaves it unset. */
+  scopeTools?: ScopeTools
   /** Test hook: builds the environment for a Git child (never used in production). */
   environment?: (home: string) => Record<string, string>
   /** Called for non-fatal cleanup problems. */
@@ -138,8 +372,23 @@ const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(r
 /** The host-side Git pipeline of one Assignment. */
 export class SandboxGit {
   private childCounter = 0
+  private readonly runner: SandboxGitExecution
+  /** The environment of the most recent host Git child of this operation, reused to question its credential helper. */
+  private childEnvironment?: Record<string, string>
 
-  constructor(private readonly ctx: SandboxGitContext) {}
+  constructor(private readonly ctx: SandboxGitContext) {
+    // The gate always runs the child and confirms its termination; `execution: 'direct'` is a test opt-in that runs that
+    // same gate without the systemd scope machinery, so no mode runs Git without a gate. `ScopeRunner` is the gate that
+    // starts each child in its own systemd scope, so it stays the production default.
+    const gate = ctx.gate
+    this.runner = {
+      // Binding to the gate object keeps its own `this` when the seam calls it.
+      runGit: input => gate.runGit(input),
+      confirmTermination: result => gate.confirmTermination(result),
+      killScope: unit => gate.killScope(unit),
+      probe: credentialProbe,
+    }
+  }
 
   private get layout(): AssignmentLayout { return this.ctx.layout }
   private get grant(): SandboxGitGrant { return this.ctx.grant }
@@ -167,15 +416,39 @@ export class SandboxGit {
   /** Current mirror size in bytes (0 when absent). */
   mirrorBytes(): number { return existsSync(this.layout.mirror) ? directoryBytes(this.layout.mirror) : 0 }
 
+  /**
+   * True for a host Git command that authenticates to the remote. Its credential helper is a deployment setting, so
+   * a failure to read credentials is a host wiring problem rather than a refusal of the Worker's request.
+   */
+  static remoteCommand(gitArgs: readonly string[]): boolean {
+    // Skip global options and their values (`-c name=value`, `--git-dir <path>`): those values are not commands.
+    const withValue = ['-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '-C']
+    for (let index = 0; index < gitArgs.length; index++) {
+      const arg = gitArgs[index]!
+      if (withValue.includes(arg)) { index++; continue }
+      if (arg.startsWith('-')) continue
+      return REMOTE_COMMANDS.includes(arg)
+    }
+    return false
+  }
+
   private configArgs(): string[] {
     return [...HOST_GIT_CONFIG_ARGS, '-c', `credential.https://github.com.helper=${credentialHelper(this.ctx.githubCli)}`]
   }
 
+  /** The broker-owned temp home of an operation's Git children. */
+  private homeOf(opId: string): string { return join(this.layout.tmp, opId, 'home') }
+
   /** Runs one host Git invocation through the gate under the operation's record and reservations. */
   private async gated(opId: string, gitArgs: string[], options: { onStdout?: (chunk: string) => boolean | void; maxStdoutBytes?: number } = {}): Promise<GateRunResult> {
-    const home = join(this.layout.tmp, opId, 'home')
+    const home = this.homeOf(opId)
     ensurePrivateDirectory(home, 0o700)
-    const env = this.ctx.environment ? this.ctx.environment(home) : hostGitEnvironment({ home, path: HOST_PATH })
+    const env = this.ctx.environment
+      ? this.ctx.environment(home)
+      : hostGitEnvironment({ home, path: HOST_PATH, hostHome: this.ctx.host.hostHome,
+        ...this.ctx.host.ghConfigDir ? { ghConfigDir: this.ctx.host.ghConfigDir } : {} })
+    // The credential probe later questions the helper under exactly the environment this child ran with.
+    this.childEnvironment = env
     const unit = scopeName(this.layout.assignmentId, this.grant.generation, `${opId}-${++this.childCounter}`)
     try {
       this.ctx.records.update(opId, { unit })
@@ -185,7 +458,7 @@ export class SandboxGit {
     this.ctx.capacity.reserveChild(opId)
     let gitStarted = false
     try {
-      const result = await this.ctx.gate.runGit({
+      const result = await this.runner.runGit({
         unit, gitPath: this.ctx.gitPath, gitArgs: [...this.configArgs(), ...gitArgs], env,
         cwd: home,
         ...options.onStdout ? { onStdout: options.onStdout } : {},
@@ -215,13 +488,32 @@ export class SandboxGit {
     }
   }
 
+  /**
+   * Runs one host Git command that authenticates to the remote. Git reports a credential it could not read by asking
+   * for a username, even when the helper's own exit status is what Git reports, so a run whose output says so is
+   * reported as the credential failure it is — the host wiring problem this deployment owns, not a Git result.
+   */
+  private async remote(opId: string, gitArgs: string[], options: { onStdout?: (chunk: string) => boolean | void; maxStdoutBytes?: number } = {}): Promise<GateRunResult> {
+    const result = await this.gated(opId, gitArgs, options)
+    const output = `${result.stdout}\n${result.stderr}`
+    if (!isHostCredentialFailure(output)) return result
+    // The helper is questioned under the very environment Git ran in: a temp HOME, the configured GH_CONFIG_DIR.
+    const refusal = await credentialRefusal(this.runner, this.ctx, this.homeOf(opId), this.childEnvironment)
+    if (!refusal) return result
+    // The temp directory of a fetch or push is removed by its caller, so nothing is left to release here.
+    try {
+      this.ctx.records.update(opId, { state: 'quarantined', detail: refusal.message })
+    } catch { /* the caller removes the record with the operation */ }
+    throw refusal
+  }
+
   /** Waits for the whole scope to be confirmed empty; kills it and fails closed otherwise. */
   private async awaitTermination(result: Pick<GateRunResult, 'unit' | 'leaderPid' | 'leaderStarttime' | 'cgroupPath'>): Promise<void> {
     const pause = this.ctx.terminationDelayMs ?? 50
     for (let attempt = 0; attempt < 12; attempt++) {
-      const verdict = await this.ctx.gate.confirmTermination(result)
+      const verdict = await this.runner.confirmTermination(result)
       if (verdict.state === 'terminated') return
-      if (attempt === 0 || attempt === 4) await this.ctx.gate.killScope(result.unit)
+      if (attempt === 0 || attempt === 4) await this.runner.killScope(result.unit)
       await delay(pause * Math.min(attempt + 1, 5))
     }
     throw new SandboxGitError('scope_not_terminated', `The Git scope ${result.unit} could not be confirmed empty; reservation kept`)
@@ -372,7 +664,7 @@ export class SandboxGit {
     const pushArgs = ['--git-dir', repoGit, 'push', '--no-verify']
     if (request.lease !== undefined) pushArgs.push(`--force-with-lease=${request.lease.ref}:${request.lease.expected}`)
     pushArgs.push(this.remoteUrl(), ...mappings.map(item => `${item.importRef}:${item.source}`))
-    const pushed = await this.gated(opId, pushArgs, { maxStdoutBytes: 1024 * 1024 })
+    const pushed = await this.remote(opId, pushArgs, { maxStdoutBytes: 1024 * 1024 })
     return {
       code: pushed.code,
       stdout: scrubHostPaths(pushed.stdout, [this.layout.root, this.ctx.brokerFs]),
@@ -451,7 +743,7 @@ export class SandboxGit {
 
   /** Checks the expected remote OID for `--force-with-lease`; the final push repeats it atomically. */
   private async checkLease(opId: string, lease: GitPushLease): Promise<void> {
-    const listed = await this.gated(opId, ['ls-remote', '--refs', this.remoteUrl(), lease.ref])
+    const listed = await this.remote(opId, ['ls-remote', '--refs', this.remoteUrl(), lease.ref])
     if (listed.code !== 0) throw new SandboxGitError('lease_check_failed', `Cannot read the remote ref ${lease.ref}: ${listed.stderr.trim()}`)
     const line = listed.stdout.split('\n').find(entry => entry.endsWith(`\t${lease.ref}`))
     const remoteOid = line?.split('\t')[0] ?? ''
@@ -499,12 +791,12 @@ export class SandboxGit {
       if (init.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `git init failed: ${init.stderr.trim()}`)
       const url = this.remoteUrl()
       // One ls-remote and one fetch for all granted refs instead of 2*N roundtrips.
-      const listed = await this.gated(opId, ['ls-remote', '--refs', url, ...refs])
+      const listed = await this.remote(opId, ['ls-remote', '--refs', url, ...refs])
       if (listed.code !== 0) throw new SandboxGitError('mirror_fetch_failed', `ls-remote failed: ${listed.stderr.trim()}`)
       const existing = new Set(listed.stdout.split('\n').map(line => line.split('\t')[1]).filter((ref): ref is string => ref !== undefined))
       const fetched = refs.filter(ref => existing.has(ref))
       if (fetched.length > 0) {
-        const fetchedRef = await this.gated(opId, ['--git-dir', staging, 'fetch', '--no-tags', url, ...fetched.map(ref => `+${ref}:${ref}`)])
+        const fetchedRef = await this.remote(opId, ['--git-dir', staging, 'fetch', '--no-tags', url, ...fetched.map(ref => `+${ref}:${ref}`)])
         if (fetchedRef.code !== 0) {
           const text = fetchedRef.stderr.trim()
           if (isFileSizeLimitFailure(text))
@@ -573,8 +865,48 @@ export function isScopeNotTerminated(error: unknown): boolean {
   return (error instanceof SandboxGitError ? error.code : (error as { code?: unknown } | null)?.code) === 'scope_not_terminated'
 }
 
+/**
+ * The probe asks the configured GitHub CLI for the credential of this host, the way Git asks it: on stdin. It runs
+ * with the host Git child's own environment, so it reads exactly the configuration Git read.
+ */
+const CREDENTIAL_PROBE_ARGS: readonly string[] = ['auth', 'git-credential', 'get']
+const CREDENTIAL_PROBE_INPUT = 'protocol=https\nhost=github.com\n\n'
+const CREDENTIAL_OK = /^(?:username|password)=/m
+
+/**
+ * Matches the host Git failures that mean the deployment's GitHub credential could not be read: Git asking for a
+ * username, or its helper exiting without an answer. A broker refusal never produces this output, because it is
+ * decided before host Git starts.
+ */
+export function isHostCredentialFailure(text: string): boolean {
+  return /could not read (Username|Password)|unable to read askpass response|terminal prompts disabled/i.test(text)
+}
+
+/**
+ * The refusal for a host Git command that failed for want of a GitHub credential: `host_credential_unresolved` when the
+ * configured helper confirms it holds none, and `undefined` when the output is a plain Git result. The message names
+ * the helper, the config directory it read and its own report, so the failure cannot be read as a broker refusal.
+ */
+async function credentialRefusal(runner: SandboxGitExecution, ctx: SandboxGitContext, home: string,
+  childEnvironment?: Record<string, string>): Promise<SandboxGitError | undefined> {
+  // A helper's own exit status can hide Git's remark about the username it could not read, so this does not trust
+  // `auth status` — which reports only what Git already authenticated with. It asks the helper the way Git asks it,
+  // for the host a push targets: a helper that returns no credential is this deployment's wiring failure.
+  const base = childEnvironment ?? hostGitEnvironment({ home, path: HOST_PATH, hostHome: ctx.host.hostHome,
+    ...ctx.host.ghConfigDir ? { ghConfigDir: ctx.host.ghConfigDir } : {} })
+  const env = { ...base, PATH: base.PATH || HOST_PATH }
+  // The scope path is the deployment's transient-scope location: present, the probe runs in a scope systemd reaps.
+  const answered = await runner.probe!(ctx.githubCli, CREDENTIAL_PROBE_ARGS, env, CREDENTIAL_PROBE_INPUT, ctx.report, ctx.scopeRoot, ctx.scopeTools)
+  // A helper that returned a credential leaves the failure to Git to report as it is.
+  if (answered.code === 0 && CREDENTIAL_OK.test(answered.stdout)) return undefined
+  const report = answered.stderr.trim() || answered.stdout.trim() || 'it returned no credential and no message'
+  return new SandboxGitError('host_credential_unresolved',
+    `The host Git could not read a GitHub credential, and the configured credential helper ${ctx.githubCli} returned none for github.com, so this is host credential wiring and not a broker refusal. It read ${hostGhConfigDir(ctx.host) ?? 'the default config directory'}; its report: ${report}`)
+}
+
 /** Maps low-level refusals to the stable broker error codes. */
 export function mapGitError(error: unknown): SandboxGitError {
+  // Already classified, including the host credential refusals, which must never be reduced to `git_invalid`.
   if (error instanceof SandboxGitError) return error
   if (error instanceof BundleRefusal) return new SandboxGitError(error.code, error.message)
   if (error && typeof error === 'object' && 'code' in error) {

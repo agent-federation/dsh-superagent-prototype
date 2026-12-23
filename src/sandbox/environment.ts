@@ -39,21 +39,51 @@ export const NEVER_INHERITED_HOST_VARIABLES: readonly string[] = [
 /** The minimal fixed PATH for host children; the DSH process PATH is not inherited. */
 export const HOST_PATH = '/usr/local/bin:/usr/bin:/bin'
 
-export interface HostEnvironmentOptions {
-  /** Broker-owned home for the child (a temp dir for Git, the host home for CLI config). */
-  home: string
-  /** Fixed PATH; defaults to {@link HOST_PATH}. */
-  path?: string
-  /** Host GH config directory, when the deployment uses a non-default one. */
+/**
+ * The host-side GitHub CLI configuration of the deployment: where the agent account's credentials live. Host
+ * children are told this explicitly because a host Git child's `HOME` is a broker-owned temp directory.
+ */
+export interface HostCredentials {
+  /** The deployment's host home, which holds the CLI's default config directory. */
+  hostHome: string
+  /** The host `GH_CONFIG_DIR`, when the deployment uses a non-default config directory. */
   ghConfigDir?: string
 }
 
 /**
+ * The deployment's own GitHub CLI config directory: `~/.config/gh-agent`, the directory the documented `gh-agent`
+ * wrapper signs the agent account in to (docs/006-deployment.md). It is distinct from `gh`'s default `~/.config/gh`,
+ * which holds the operator's own account.
+ */
+export const AGENT_CLI_CONFIG_DIRECTORY = 'gh-agent'
+
+/**
+ * The `GH_CONFIG_DIR` under which a host child resolves the deployed GitHub CLI credentials, independently of the
+ * child's own `HOME`: the configured directory, else the host home's agent CLI directory
+ * (`<hostHome>/.config/gh-agent`). It is never the child's temp `HOME` config, which holds nothing, nor `gh`'s
+ * default `<hostHome>/.config/gh`, which would be the operator's own account; `undefined` when the deployment names no
+ * host home.
+ */
+export function hostGhConfigDir(options: Partial<HostCredentials>): string | undefined {
+  if (options.ghConfigDir) return options.ghConfigDir
+  if (options.hostHome) return join(options.hostHome, '.config', AGENT_CLI_CONFIG_DIRECTORY)
+  return undefined
+}
+
+export interface HostEnvironmentOptions extends Partial<HostCredentials> {
+  /** Broker-owned home for the child (a temp dir for Git, the host home for CLI config). */
+  home: string
+  /** Fixed PATH; defaults to {@link HOST_PATH}. */
+  path?: string
+}
+
+/**
  * Builds the complete environment map for a host Git child. Because `spawn` receives this map as the whole
- * environment, any variable not named here is absent.
+ * environment, any variable not named here is absent. The GitHub CLI credential helper reads its configuration
+ * from the explicit `GH_CONFIG_DIR`, so it resolves the deployment's credentials whatever the child's `HOME` is.
  */
 export function hostGitEnvironment(options: HostEnvironmentOptions): Record<string, string> {
-  return {
+  const env: Record<string, string> = {
     HOME: options.home,
     XDG_CONFIG_HOME: join(options.home, '.config'),
     PATH: options.path ?? HOST_PATH,
@@ -70,6 +100,9 @@ export function hostGitEnvironment(options: HostEnvironmentOptions): Record<stri
     GIT_LFS_SKIP_SMUDGE: '1',
     GIT_OPTIONAL_LOCKS: '0',
   }
+  const ghConfigDir = hostGhConfigDir(options)
+  if (ghConfigDir) env.GH_CONFIG_DIR = ghConfigDir
+  return env
 }
 
 /**
@@ -96,7 +129,8 @@ export function hostCliEnvironment(options: HostEnvironmentOptions & { repositor
     GIT_SSH_COMMAND: '/bin/false',
     GIT_ALLOW_PROTOCOL: 'https:file',
   }
-  if (options.ghConfigDir) env.GH_CONFIG_DIR = options.ghConfigDir
+  const ghConfigDir = hostGhConfigDir(options)
+  if (ghConfigDir) env.GH_CONFIG_DIR = ghConfigDir
   if (options.repository) env.GH_REPO = options.repository
   return env
 }
