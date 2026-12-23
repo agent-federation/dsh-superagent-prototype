@@ -298,8 +298,9 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id, onl
   expect(h.runtime.store.settings().paused).toBe(true)
   expect(await resume({ block: 'pause', value: { paused: false }, revision: 0, approval: 'zaebee asked to resume processing' })).toEqual({ paused: false })
   const record = h.runtime.audit.list({ after: 0, limit: 500 }).filter(item => item.result === 'applied').at(0)!
-  expect(record).toMatchObject({ actor: `main-session:${trigger.id}`, target: { kind: 'settings', id: `pause via orchestrator_settings_save` },
-    authorization: { principal: 'main-session', trigger: trigger.id, thread: `feishu:${CHAT}:om_1`, sender: `feishu:${MEMBER}`,
+  // The resume's own request authorizes it: its Trigger, its thread (om_2) and the person who sent it.
+  expect(record).toMatchObject({ actor: `main-session:${resumeTrigger.id}`, target: { kind: 'settings', id: `pause via orchestrator_settings_save` },
+    authorization: { principal: 'main-session', trigger: resumeTrigger.id, thread: `feishu:${CHAT}:om_2`, sender: `feishu:${MEMBER}`,
       approval: expect.stringMatching(/^[0-9a-f]{64}$/) }, previousDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
     newDigest: expect.stringMatching(/^[0-9a-f]{64}$/) })
   expect(record.previousDigest).not.toBe(record.newDigest)

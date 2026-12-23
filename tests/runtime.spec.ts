@@ -1030,8 +1030,9 @@ it('lists Tickets that wait on a person with where to answer them, as the overvi
 })
 
 it('pauses and resumes processing as its own action, a setting outside every block, which keeps an Executor settings draft valid', async () => {
-  // A person's request arrives for the pause below to cite: it is answered rather than left waiting for an evaluation.
+  // The two requests below cite a person's own messages: each is accepted, so the guard finds the Decision that answered it.
   const askedTrigger = await acceptedTicket()
+  const resumeTrigger = (await acceptedTicket(feishu('9', '@bot 恢复处理'))).trigger
   const revision = runtime.store.blockRevision('executor')
   expect(await runtime.settings.pause(true, 'panel')).toEqual({ paused: true })
   expect(runtime.store.settings().paused).toBe(true)
@@ -1046,7 +1047,6 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   // Pausing and then resuming cite the requests that asked for them: this test's own request pauses, a later one resumes. DSH
   // renders a Session's tools through the guard and the schema, which this harness registers without; the guard's own spec
   // covers those paths, and this case covers the settings end to end. Pausing narrows what the instance does.
-  const resumeTrigger = (await acceptedTicket(feishu('9', '@bot 恢复处理'))).trigger
   // Resuming widens, so it needs the reason as well as the request.
   await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: askedTrigger.trigger.id })
   expect(runtime.store.settings().paused).toBe(true)
