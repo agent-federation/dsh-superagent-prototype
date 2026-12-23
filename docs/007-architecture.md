@@ -294,6 +294,14 @@ Some generic modules still refer directly to GitHub or Feishu:
 | Path | Responsibility |
 | --- | --- |
 | `src/review/contracts.ts` | The orchestrator-owned review contract: the SHA-pinned `ReviewJob` and its validation, the idempotency key and job id, and the normalized `ReviewResult` with its canonical JSON. Contract only: it runs no review and calls no model, provider or GitHub |
+| `src/review/evidence.ts` | What one review reads: the pull request snapshot bound to one head and base commit by reading them around the diff, the pinned head's check evidence, and the closed refusals (`self_review`, `not_independent`, `ticket_mismatch`, `pr_closed`, `unknown_head`, `head_moved`, `evidence_unavailable`, `stale`). Reads only: its GitHub surface is a closed set of read commands and paths (docs/016) |
+| `src/review/heads.ts` | The host's own order on a pull request's heads: every head it first reads gets the next generation of that pull request, so a force-push, a rebase or an unrelated head is ordered by observation, never by Git history (docs/016) |
+| `src/review/head.ts` | The reviewed head as files: a detached worktree at the head commit, the changed files copied out of it, and a symlink or traversal that leaves the checkout refused. Its git commands are a closed read-only set |
+| `src/review/delta.ts` | The delta of a re-review: findings a new review adds and no longer reports, and those it carries over, matched on their file/line anchor, severity and problem |
+| `src/review/records.ts` | A persisted review, identified by its repository, pull request, base and head commits and engine: the head and its generation, the findings in the stable severity and verdict vocabulary, the model and what was not checked, the digest over the canonical result, and the previous head and delta. Written once, read back through the same canonical form; a record whose findings no longer match its digest is not shown as a review |
+| `src/review/view.ts` | The advisory reading form of a review, its delta, its staleness and its intactness. It names no approve, merge, comment or push: a review's only effect is the report |
+| `src/review/service.ts` | The host-side review path: refusals before evidence, the head-pinned job over the host-ordered generation, the reviewed worktree handed to the engine, the single write of the review, and the delta from the previous review of the same pull request |
+| `src/app/review-engine.ts` | The review-engine seam and the unconfigured default, which refuses every job rather than inventing a review. The engine adapter that produces findings is wired behind it (docs/016) |
 | `src/index.ts` | The main plugin entry: checks the running DSH and Node against the package engine ranges, reads the machine settings, starts the Runtime, and gives it the restart that a save of a Source's account uses |
 | `src/deployment.ts` | The plugin `Config` and `Machine`; `resolveDeployment` and `resolveFeishuBot` read the repository and the accounts from the Source settings, each CLI run as Executor shells run it; `SETUP_FIELDS` lists the Source fields setup reads. The code names no person, account or organization |
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
@@ -503,6 +511,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/review-contracts.spec.ts` | The review contract: valid and invalid jobs (repository, SHA, budget, graph path, engine, unknown fields), `headSha` required, key stability with the engine fingerprint, `supersedes`, and result normalization across every outcome and the optional execution-evidence fields |
+| `tests/reviewer-workflow.spec.ts` | The independent reviewer workflow (docs/016): the reviewer tool surface has no write, shell, comment, approval or merge tool, and the review path names no mutation step; the author’s Worker, its subagents and its Ticket are refused before any evidence is read; findings keep their stable severity and verdict with a file:line anchor and survive a re-read (digest and canonical text); a re-review names the previous head and reports only its delta, and a stale review is never presented as current; the reviewed head is a detached worktree whose changed files alone are read, with traversal and escaping symlinks refused, and what an interrupted run left behind pruned at startup; and a Runtime reviews a pull request through the host path with no author Worker, stores it once, and leaves the reviewed repository untouched |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/tool-dispatch.integration.spec.ts` | Production `ToolsService.execute` enforcement (2c-2): real `ToolsService`, the shipped `dsh-tool-registry-native` root, real Cordis scopes and real `Sessions` decoration through the serial Agent carrier; the six file-tool names absent from and refused for the Worker, a direct subagent and a nested subagent; local shadow registrations visible in the Agent's own catalog but refused by the real guard with `toolDenied` counters; the guard `toolNotAllowed` and dispatcher `UNKNOWN_TOOL` paths; allowed tools execute; the main Session keeps only its allow list (`skill`) and adds no Worker denials |
 | `tests/tool-fs-routing.integration.spec.ts` | Real `tool-fs` routing through the guarded adapter (2c-3): real `dsh-tool-fs`, `GuardedFileSystem` over a real `GuardedRoot`/`TrustedAnchor`, and `LocalFileSystem` for the main Session; per-Session adapter instances and identity checks; Worker, direct and nested subagent read/write/edit in-root effects; full absolute/traversal negative matrix; absolute in-root refusal; wrong-cwd refusal; main Session host effects |
@@ -575,6 +584,7 @@ A generated column is computed from its row's JSON and is empty outside its set,
 | Main Session | `master-id` |
 | Session prompt history | `session-prompts:<session id>` |
 | Worker capability denials | `capability-denied:<ticket id>`: bounded per-Ticket tool and refusal-class counts, never paths or arguments; grows only with Tickets. `capability-denied-aggregate`: one bounded total and per-tool aggregate that `GET state` reads without scanning historical Ticket counters |
+| Reviews | `review-record:<repository>#<pr>@<baseSha>..<headSha>:<engineFingerprint>`: one review of one pull request at one head under one engine, written once and never overwritten, with its findings, digest, previous head and delta. `review-heads:<repository>#<pr>`: the heads that pull request was seen at and the host's generation of each, the only record that orders them. Both grow with review activity (docs/016) |
 | Source state | Read positions such as `github-cursor:<number>`, PR CI fingerprints and seen Feishu-topic messages; keys begin with the kind or `thread-` plus a Thread key |
 | Display names | `source-labels:<source id>` |
 
@@ -590,7 +600,7 @@ Nothing deletes old records yet, so these grow without bound: the `trigger`, `di
 
 ### Main Session tools
 
-The main Session has 14 application tools:
+The main Session has 15 application tools:
 
 | Purpose | Tools |
 | --- | --- |
@@ -599,11 +609,14 @@ The main Session has 14 application tools:
 | Re-evaluate | `orchestrator_trigger_requeue` |
 | Assess proactive work | `orchestrator_eval`, `orchestrator_eval_read`, `orchestrator_eval_decide` |
 | Communicate and unsubscribe | `orchestrator_reply`, `orchestrator_thread_unsubscribe` |
+| Review a pull request | `orchestrator_review` |
 | Configure | `orchestrator_settings_save`, `orchestrator_sync`, `orchestrator_prompts_save` |
 
 `orchestrator_route` accepts 1–20 decisions in order. Each accept, attach, stop or ignore runs as a separate Engine command. It also permits ignoring an inferred candidate directly from its card. `orchestrator_ticket_note` sends a fact as context, not authority.
 
 Settings saves select `policy`, `eval`, `executor`, `pause`, or `source`; the last also names its Source id. A prompt save with `preview: true` composes text without saving.
+
+`orchestrator_review` asks the host to review a pull request this Session did not author, or, with `head_sha`, reads back the stored review of that head; the author's own Worker tree is refused, and the host reads the evidence itself (docs/016). A review is advisory: it approves, merges and changes nothing, and the main Session or a person decides what to do with its findings.
 
 Besides its own `orchestrator_*` tools, the main Session has only DeepSeek Harness's `skill` loader, limited to runtime-registered `dsh-superagent-*` skills. Its router preset mounts no shell, filesystem, job, `agent-instructions` or filesystem skill discovery tools (B1 partial remediation). This is tool-surface confinement, not OS isolation: U16/B1 remain open.
 

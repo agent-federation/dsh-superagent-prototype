@@ -14,6 +14,9 @@ import { APPROVAL_LIMIT, GUARDED_TOOLS, approvalOrigin, mutationPath, toolNeedsA
 import type { Sessions } from '../sessions.ts'
 import type { RecordSink, Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
+import type { ReviewOutcome } from '../../review/evidence.ts'
+import type { ReviewService } from '../../review/service.ts'
+import type { ReviewView } from '../../review/view.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 /**
@@ -38,11 +41,29 @@ export interface MainToolsHost {
   readonly resources: ResourceHost
   /** The guard every configuration save passes before it runs: the main Session's identity, an explicit request and an approval. */
   readonly guard: ConfigurationGuard
+  /** The host-side review path: an independent review of a pull request, requested by this Session and never the author's Worker. */
+  readonly reviews: ReviewService
+  /** The Ticket whose Worker wrote an agent pull request, by its number, when the host has bound it. */
+  readonly pullAuthors: Pick<ReadonlyMap<number, string>, 'get'>
+  /** The deployment's one watched repository, or undefined when it watches an organization. */
+  repository(): string | undefined
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
   sendReplies(): Promise<void>
   /** Runs an Engine command initiated by the main Session without emitting self-notifications. */
   quietly<T>(run: () => T): T
+}
+/** The result of `orchestrator_review`: the advisory review, or the closed reason it was refused with. */
+function reviewAnswer(outcome: ReviewOutcome<{ view: ReviewView; current: boolean }>) {
+  if (!outcome.ok) {
+    return { refused: { reason: outcome.refusal.reason, message: outcome.refusal.message,
+      ...(outcome.refusal.reason === 'self_review'
+        ? { next: 'An independent Session requests the review; this Worker cannot review its own pull request.' } : {}) } }
+  }
+  const { view, current } = outcome.review
+  return { review: view, current,
+    ...(current ? {} : { stale: 'The pull request moved past this head since it was reviewed; request a review again for the new head to see the delta.' }),
+    advisory: 'A review is a report only: it approves, merges and changes nothing. Judge the findings and decide what to do.' }
 }
 /** Schedules an Engine pass to execute the recorded routing decision and formats the tool response. */
 function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: string; ticketId?: string | undefined }) {
@@ -321,6 +342,28 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         const names = (from: typeof after, without: typeof after) => from.filter(item => !without.some(other => other.id === item.id))
           .map(item => item.name ?? item.id)
         return { source: args.source, allowed: after.length, added: names(after, before), removed: names(before, after) }
+      },
+    }),
+    tool({
+      name: 'orchestrator_review',
+      description: 'Review an agent pull request read-only, or give head_sha to read its stored reviews: a new head yields only its delta. Refuses the author\'s Worker. Advisory only.',
+      schema: z.object({
+        pr_number: z.number().int(),
+        head_sha: z.string().describe('Read this head\'s stored reviews.').optional(),
+      }).strict(),
+      execute: async args => {
+        const repository = host.repository()
+        if (!repository) throw new Error('Name the repository: this deployment has no single repository')
+        if (args.head_sha) {
+          if (!/^[0-9a-f]{40}$/.test(args.head_sha)) throw new Error('head_sha must be a 40-character lowercase hex commit')
+          const engine = host.reviews.configuredEngine()
+          if (!engine) throw new Error('No review is stored: reviews are not configured on this deployment')
+          const answers = host.reviews.storedOf(repository, args.pr_number, args.head_sha, engine)
+          if (!answers.length) throw new Error('No review is stored for that head')
+          return { reviews: answers.map(answer => ({ review: answer.view, current: answer.current })) }
+        }
+        return reviewAnswer(await host.reviews.requesting({ repository, prNumber: args.pr_number, requester: { sessionId: agent.id },
+          authorTicketId: host.pullAuthors.get(args.pr_number) }))
       },
     }),
     tool({
