@@ -23,7 +23,10 @@ export type ScopeReason = 'outsideScope' | 'notRepositoryIdentifier'
  * its reason instead of parsing the message, which stays the one such refusals have always carried.
  */
 export class ScopeError extends Error {
-  constructor(readonly reason: ScopeReason, message: string) { super(message) }
+  constructor(readonly reason: ScopeReason, message: string) {
+    super(message)
+    this.name = 'ScopeError'
+  }
 }
 /** Extracts a sanitized error from a failed subprocess without echoing argv, which may contain message text. */
 export function commandError(error: unknown, program = 'command'): Error {

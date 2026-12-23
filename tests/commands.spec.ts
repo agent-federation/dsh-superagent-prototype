@@ -225,7 +225,7 @@ describe('scoped views', () => {
     expect(commands.at('acme/widgets')).toBe(commands)
     expect(() => commands.at('elsewhere/widgets')).toThrow(/outside this deployment's scope/)
     // The typed reason distinguishes a well-formed foreign repository from malformed input.
-    expect(() => commands.at('elsewhere/widgets')).toThrow(expect.objectContaining({ name: 'Error', reason: 'outsideScope' }))
+    expect(() => commands.at('elsewhere/widgets')).toThrow(expect.objectContaining({ name: 'ScopeError', reason: 'outsideScope' }))
   })
   it('scopes organization-mode calls per repository and fails closed on an unscoped relative call', async () => {
     const commands = new Commands(() => orgDeployment, {}, new AbortController().signal)
@@ -253,6 +253,9 @@ describe('scoped views', () => {
     // Not a repository: malformed and traversal-like identifiers, which never read as outsideScope.
     expect(() => commands.at('acme/..')).toThrow(new ScopeError('notRepositoryIdentifier', '"acme/.." is not a repository identifier (owner/name)'))
     expect(() => commands.at('../../other')).toThrow(expect.objectContaining({ reason: 'notRepositoryIdentifier' }))
+    // The name is the class, so a log or tracker shows ScopeError rather than a bare Error.
+    expect(() => commands.at('elsewhere/widgets')).toThrow(expect.objectContaining({ name: 'ScopeError' }))
+    try { commands.at('acme/..') } catch (error) { expect(String(error)).toMatch(/^ScopeError: /) }
     // The unscoped organization-mode refusal is not a scope reason at all.
     await expect(commands.api('issues/9')).rejects.not.toBeInstanceOf(ScopeError)
   })
