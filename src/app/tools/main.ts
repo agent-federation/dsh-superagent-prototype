@@ -106,20 +106,26 @@ async function guardedSave<T>(host: MainToolsHost, agent: Agent, tool: string, b
     // The settings service writes no record of its own for this save: it hands the digests to this call's sink, and the guard
     // commits the one record with the Trigger and authorization it admitted.
     const outcome = await run(() => {})
-    host.guard.confirm(admitted)
+    if (!host.guard.confirm(admitted)) throw new Error(`${block} was saved, but its request could not be marked confirmed`)
     if (!host.guard.commit(path, tool, block, before, host.store.settings(), admitted.actor, admitted.authorization)) {
       throw new Error(`${block} was saved, but its audit record could not be written`)
     }
     return outcome
   } catch (error) {
-    // A failure while writing is ambiguous unless it says it wrote nothing; an ambiguous one keeps its claim pending.
-    if (preCommit(error)) host.guard.release(admitted)
-    host.guard.refuse({ agent, tool }, error, { trigger: admitted.trigger, change: admitted.change })
-    throw refusalAnswer(error)
+    // Before the write, a failure has a known outcome: release the claim if nothing was written, record the refusal and tell
+    // the model nothing was saved. At or after the write the outcome is not known here; the claim stays pending and the raw
+    // failure is surfaced, because a "nothing was saved" answer would be false.
+    if (!writing || preCommit(error)) {
+      host.guard.release(admitted)
+      host.guard.refuse({ agent, tool }, error, { trigger: admitted.trigger, change: admitted.change,
+        approvalOutcome: admitted.authorization.approvalOutcome })
+      throw refusalAnswer(error)
+    }
+    throw error
   }
 }
 /** The reasons a save's failure is known to have written nothing: its own value and concurrency checks refusing it. */
-const preCommit = (error: unknown): boolean => error instanceof UserError
+const preCommit = (error: unknown): boolean => error instanceof UserError || error instanceof z.ZodError
   || error instanceof SettingsConflict || error instanceof PromptConflict
 /**
  * Describe the change `orchestrator_settings_save` proposes: the block the call names, as the save parses it, against the

@@ -223,13 +223,14 @@ export type ConfigurationRefusalKind = 'unknown-path' | 'main-session-only' | 'e
 export const APPROVAL_REFUSALS: readonly ConfigurationRefusalKind[] = ['approval-unavailable', 'approval-denied']
 /** A guarded call the host refused before its path ran, carrying the check that refused it. */
 export class ConfigurationRefusal extends Error {
-  constructor(readonly code: ConfigurationRefusalKind, readonly tool: string, message: string) { super(message) }
+  constructor(readonly code: ConfigurationRefusalKind, readonly tool: string, message: string,
+    readonly approvalOutcome?: ApprovalOutcome) { super(message) }
 }
 /**
  * One approval decision as the guard keeps it: the outcome the port gave, or its absence. `absent` says no port is composed on
  * this host — the shipped state of this slice — and `refused` records the approval that answered instead of allowing.
  */
-export type ApprovalOutcome = 'allowed' | 'refused' | 'absent'
+export type ApprovalOutcome = 'allowed' | 'refused' | 'absent' | 'unavailable'
 /** What a port says about the change: `allowed` alone lets a save run; every other answer refuses it. */
 export type ApprovalAnswer = 'allowed' | 'refused' | 'absent'
 /** What the guard asks a port: the exact change, and the request and tool it was described for. */
@@ -372,11 +373,11 @@ export class ConfigurationGuard {
     const change: AdmittedChange = { descriptor, digest: changeDigest(descriptor) }
     this.currentRequest(call.tool, trigger.id)
     const spent = this.host.consumption.entry(trigger.id)
-    if (spent) throw new ConfigurationRefusal(spent.state === 'pending' && spent.changeDigest !== change.digest
-      ? 'approval-in-flight' : 'request-consumed', call.tool, spent.state === 'confirmed'
-      ? `${trigger.id} already spent its configuration change; one request authorizes one change`
-      : `${trigger.id} is ${spent.changeDigest === change.digest ? 'already' : 'also'} claimed for a configuration change; `
-        + 'its approval is in flight, or it awaits an operator\'s recovery and must not be retried')
+    if (spent) throw new ConfigurationRefusal(spent.state === 'pending' ? 'approval-in-flight' : 'request-consumed', call.tool,
+      spent.state === 'confirmed'
+        ? `${trigger.id} already spent its configuration change; one request authorizes one change`
+        : `${trigger.id} ${spent.changeDigest === change.digest ? 'is already' : 'is also'} claimed for a configuration change; `
+          + 'its approval is in flight, or it awaits an operator\'s recovery and must not be retried')
     if (this.asking.has(trigger.id)) throw new ConfigurationRefusal('approval-in-flight', call.tool,
       `${trigger.id} has an approval in flight; ask again after the person answers it`)
     this.asking.add(trigger.id)
@@ -431,7 +432,9 @@ export class ConfigurationGuard {
   refuse(call: ToolCall, error: unknown, context: RefusalContext = {}): void {
     const path = mutationPath(call.tool)
     const approvalOutcome = context.approvalOutcome
-      ?? (error instanceof ConfigurationRefusal && APPROVAL_REFUSALS.includes(error.code) ? 'absent' : undefined)
+      ?? (error instanceof ConfigurationRefusal
+        ? error.approvalOutcome ?? (error.code === 'approval-denied' ? 'refused' : error.code === 'approval-unavailable' ? 'absent' : undefined)
+        : undefined)
     const authorization: GuardAuthorization = { principal: 'main-session', scope: 'refused before its path ran',
       ...approvalOutcome === undefined ? {} : { approvalOutcome },
       ...context.change === undefined ? {} : { changeDigest: context.change.digest },
@@ -457,14 +460,18 @@ export class ConfigurationGuard {
   private async approve(tool: string, trigger: Trigger, change: AdmittedChange): Promise<void> {
     const port = this.host.approval?.()
     if (!port) throw new ConfigurationRefusal('approval-unavailable', tool,
-      `${tool} cannot be approved on this host: it composes no approval port, so nothing was saved`)
+      `${tool} cannot be approved on this host: it composes no approval port, so nothing was saved`, 'absent')
     let outcome: unknown
     try { outcome = await port.request({ trigger, tool, change }) }
-    catch { throw new ConfigurationRefusal('approval-unavailable', tool, `${tool} asked for approval and the ask failed; nothing was saved`) }
+    catch { throw new ConfigurationRefusal('approval-unavailable', tool,
+      `${tool} asked for approval and the ask failed; nothing was saved`, 'unavailable') }
     if (outcome === 'allowed') return
-    if (outcome === 'refused' || outcome === 'absent') throw new ConfigurationRefusal('approval-denied', tool,
-      `${tool} was not approved for this exact change; nothing was saved, and a new approval is needed to try again`)
-    throw new ConfigurationRefusal('approval-unavailable', tool, `${tool} asked for approval and got no answer it takes; nothing was saved`)
+    if (outcome === 'refused') throw new ConfigurationRefusal('approval-denied', tool,
+      `${tool} was not approved for this exact change; nothing was saved, and a new approval is needed to try again`, 'refused')
+    if (outcome === 'absent') throw new ConfigurationRefusal('approval-unavailable', tool,
+      `${tool} got no approval answer; nothing was saved`, 'absent')
+    throw new ConfigurationRefusal('approval-unavailable', tool,
+      `${tool} asked for approval and got no answer it takes; nothing was saved`, 'unavailable')
   }
   /**
    * Whether the cited Trigger is this Session's current request: the delivery ledger shows its card reached this Session, and

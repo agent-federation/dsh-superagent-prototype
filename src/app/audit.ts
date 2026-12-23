@@ -132,7 +132,7 @@ export type AuditEntry = Omit<AuditRecord, 'seq' | 'at' | 'via'>
 export interface MutationAuthorization { readonly principal: 'main-session' | 'operator' | 'deployment'; readonly scope: string
   readonly trigger?: string; readonly thread?: string; readonly sender?: string; readonly approval?: string
   /** A tool save's approval: `allowed`, `refused`, or `absent` when no approval port was composed; never a reason. */
-  readonly approvalOutcome?: 'allowed' | 'refused' | 'absent'
+  readonly approvalOutcome?: 'allowed' | 'refused' | 'absent' | 'unavailable'
   /** The digest of the canonical change a tool save claimed or was refused for. */
   readonly changeDigest?: string }
 

@@ -415,7 +415,7 @@ it('makes the absence of an approval port the refusal of every tool-origin save,
 })
 
 it('refuses a change the approval does not allow, and fails closed on an answer it cannot take', async () => {
-  for (const [outcome, code] of [['refused', 'approval-denied'], ['absent', 'approval-denied'], ['garbage', 'approval-unavailable']] as const) {
+  for (const [outcome, code] of [['refused', 'approval-denied'], ['absent', 'approval-unavailable'], ['garbage', 'approval-unavailable']] as const) {
     const instance = toolGuard({ approval: { request: async () => outcome as never } })
     expect((await instance.refused(() => instance.call()))?.code, outcome).toBe(code)
     expect(instance.ledgers.consumption.entry('t1')).toBeUndefined()
@@ -424,6 +424,24 @@ it('refuses a change the approval does not allow, and fails closed on an answer 
   const broken = toolGuard({ approval: { request: async () => { throw new Error('no turn is open') } } })
   expect((await broken.refused(() => broken.call()))?.code).toBe('approval-unavailable')
   expect(broken.ledgers.consumption.entry('t1')).toBeUndefined()
+})
+
+it('records the actual approval outcome when a port refuses, has no answer, or fails', async () => {
+  const trigger = { id: 't1', human: true, threads: [{ source: 'feishu', id: 'oc:om' }], actor: { source: 'feishu', id: 'ou_alice' } } as unknown as Trigger
+  const cases = [
+    { request: async () => 'refused' as const, code: 'approval-denied', outcome: 'refused' },
+    { request: async () => 'absent' as const, code: 'approval-unavailable', outcome: 'absent' },
+    { request: async () => { throw new Error('no answerer') }, code: 'approval-unavailable', outcome: 'unavailable' },
+  ]
+  for (const item of cases) {
+    const instance = toolGuard({ approval: { request: item.request } })
+    const error = await instance.refused(() => instance.call())
+    expect(error?.code, item.outcome).toBe(item.code)
+    const descriptor = describeOf(request())()
+    instance.guard.refuse({ agent: master, tool: 'orchestrator_settings_save' }, error, { trigger,
+      change: { descriptor, digest: changeDigest(descriptor) } })
+    expect(instance.recorded.at(-1)?.entry.authorization, item.outcome).toMatchObject({ approvalOutcome: item.outcome })
+  }
 })
 
 it('asks the port for the exact change, and claims a request once: a second save on it is refused', async () => {
@@ -451,9 +469,9 @@ it('lets exactly one of two concurrent different-digest claims win, with one app
   expect((lost[0] as PromiseRejectedResult).reason.code).toBe('approval-in-flight')
   expect(asked).toHaveLength(1)
   expect(ledgers.consumption.entry('t1')?.changeDigest).toBe((won[0] as PromiseFulfilledResult<Admission>).value.change.digest)
-  // The request is then spent for both.
+  // The winning claim is still pending, so the request is in flight for both until a confirm.
   expect((await refused(() => guard.admit({ agent: master, tool: 'orchestrator_settings_save' }, { triggerId: 't1', change: describeOf(request()) })))?.code)
-    .toBe('request-consumed')
+    .toBe('approval-in-flight')
 })
 
 it('refuses an approval-stale change and releases the claim, while an ambiguous failure leaves it pending and spent', async () => {
@@ -470,7 +488,7 @@ it('refuses an approval-stale change and releases the claim, while an ambiguous 
   const ambiguous = toolGuard()
   const claimed = await ambiguous.call()
   expect(claimed.claim.entry.state).toBe('pending')
-  expect((await ambiguous.refused(() => ambiguous.call()))?.code).toBe('request-consumed')
+  expect((await ambiguous.refused(() => ambiguous.call()))?.code).toBe('approval-in-flight')
   // A pending entry for another change is that change's approval still in flight.
   const inflight = toolGuard()
   inflight.ledgers.consumption.claim('t1', { changeDigest: 'x', path: 'orchestrator_settings_save', target: 'policy' })

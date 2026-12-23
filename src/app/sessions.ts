@@ -185,23 +185,27 @@ export class Sessions {
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx
+    let created = false
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
+      created = true
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)
-    if (role === 'worker') ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
-    // The main Session keeps its tool surface but must be able to ask a person for approval, which its preset's `ask` policy
-    // allows (design §3). A policy a person set explicitly — in particular `never`, the lockdown — is never overwritten, and a
-    // sandbox this preset does not name is never changed; only the absence of a policy, or a drift back to `ask`, is reasserted.
-    this.permissionPreset(result.agent)
+    if (role === 'worker' || created) ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+    else {
+      // The main Session keeps its tool surface but must be able to ask a person for approval, which its preset's `ask` policy
+      // allows (design §3). A policy a person set explicitly — in particular `never`, the lockdown — is never overwritten, and a
+      // sandbox this preset does not name is never changed; only the absence of a policy, or a drift back to `ask`, is reasserted.
+      this.permissionPreset(result.agent)
+    }
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
   }
@@ -229,7 +233,13 @@ export class Sessions {
   private permissionPreset(agent: Agent): void {
     const session = agent.session
     // An explicit `never` is the person's lockdown and is never touched; the preset is only considered when no policy is on record.
-    const policies = session.snapshotEvents().flatMap(event => event.type === APPROVAL_POLICY ? [event.data as { policy?: ApprovalPolicy }] : [])
+    const policies = session.snapshotEvents().flatMap(event => {
+      if (typeof event !== 'object' || event === null) return []
+      const record = event as { type?: unknown; data?: unknown }
+      if (record.type !== APPROVAL_POLICY || typeof record.data !== 'object' || record.data === null) return []
+      const policy = (record.data as { policy?: unknown }).policy
+      return policy === 'ask' || policy === 'never' ? [{ policy }] : []
+    })
     if (policies.at(-1)?.policy === 'never') return
     try {
       const presets = this.ctx.get('permissionPresets') as PermissionPresets | undefined

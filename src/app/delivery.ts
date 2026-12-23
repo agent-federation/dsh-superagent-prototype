@@ -71,8 +71,11 @@ export class AgentDelivery {
     if (this.ctx.agents.get(agent.id) !== agent) throw new Error('Delivery target was disposed')
     authorize?.()
     const id = messageId(requestId)
+    // Whether this call actually hands the message to the Session, rather than finding it already in history. A deduped
+    // retry must not mark that old message as input of the current turn.
+    const handed = !seen.ids.has(id)
     const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
-    if (!seen.ids.has(id) && !pending) {
+    if (handed && !pending) {
       const source = typeof mode === 'object' ? { kind: 'dsh-superagent' as const, form: 'notice' as const, summary: mode.inject }
         : { kind: 'dsh-superagent' as const, form: 'relay' as const }
       const message = freezeMessage({ id, role: 'user' as const, content: [{ type: 'text' as const, text }], source })
@@ -80,7 +83,7 @@ export class AgentDelivery {
       else if (mode === 'steer') agent.steer(message)
       else agent.followup(message)
     }
-    accepted?.(String(id))
+    if (handed) accepted?.(String(id))
     await this.ctx.sessionPersistence.flush()
   }
 }

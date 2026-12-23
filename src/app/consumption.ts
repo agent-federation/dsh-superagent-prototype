@@ -51,7 +51,7 @@ export class ConsumptionLedger {
   claim(triggerId: string, change: Pick<ConsumptionEntry, 'changeDigest' | 'path' | 'target'>): ClaimResult {
     return this.host.store.atomic(() => {
       const existing = this.host.store.get(KV.consumption.entry(triggerId))
-      if (existing) return { ok: false, code: existing.state === 'pending' && existing.changeDigest !== change.changeDigest
+      if (existing) return { ok: false, code: existing.state === 'pending'
         ? 'approval-in-flight' : 'request-consumed', entry: existing } as ClaimResult
       const entry: ConsumptionEntry = { state: 'pending', changeDigest: change.changeDigest, path: change.path, target: change.target,
         at: this.now() }

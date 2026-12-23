@@ -152,7 +152,7 @@ audit (`GET audit`, `<stateDir>/management-audit.jsonl`):
 | `authorization.scope` | the scopes the path required, or `main-session` for a tool call |
 | `authorization.trigger`, `.thread`, `.sender` | the explicit request a tool call cited, its thread and the person |
 | `authorization.approval` | the digest of the approval reason, when one was cited (management routes) |
-| `authorization.approvalOutcome` | a tool save's approval: `allowed`, `refused`, or `absent` when no approval port was composed; never a reason |
+| `authorization.approvalOutcome` | a tool save's approval: `allowed`, `refused`, `absent` when no approval port was composed, or `unavailable` when the approval ask failed; never a reason |
 | `authorization.changeDigest` | the SHA-256 of the canonical change descriptor a tool save claimed or was refused for, so an attempt is attributable to one exact change |
 
 A Lifecycle record (issue, rotate, revoke) keeps its own intent and outcome records and is not
