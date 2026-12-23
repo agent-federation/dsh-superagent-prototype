@@ -181,6 +181,10 @@ describe('ReviewJob idempotency', () => {
     expect(publishable(head, failed, { headSha: HEAD, baseSequence: 1 })).toBe(false)
     expect(publishable(head, ok, { headSha: NEXT, baseSequence: 2 })).toBe(false)
     expect(publishable(head, ok, { headSha: HEAD, baseSequence: 2 })).toBe(false)
+    // Fail closed: without the generation on both sides nothing is published.
+    expect(publishable(parsed, ok, { headSha: HEAD, baseSequence: 1 })).toBe(false)
+    expect(publishable(head, ok, { headSha: HEAD })).toBe(false)
+    expect(publishable(parseReviewJob(job()), ok, { headSha: HEAD })).toBe(false)
   })
 
   it('serializes one job to one canonical text', () => {
@@ -220,7 +224,13 @@ describe('ReviewResult contract', () => {
     const refuse = (value: unknown) => { const checked = ReviewResultContract.validate(value); return checked.ok ? [] : checked.errors.map(error => error.path) }
     expect(refuse(result({ status: 'ok' }))).toContain('status')
     expect(refuse(result({ status: 'findings', findings: [] }))).toContain('findings')
+    expect(refuse(result({ status: 'parse_failed', findings: [] }))).toEqual([])
+    expect(refuse(result({ status: 'parse_failed', findings: [], parseFailed: false }))).toContain('parseFailed')
+    expect(refuse(result({ status: 'parse_failed', findings: [], parse_failed: false }))).toContain('parseFailed')
     expect(refuse(result({ status: 'parse_failed', findings: [], parseFailed: false, parse_failed: false }))).toContain('parseFailed')
+    expect(refuse(result({ status: 'parse_failed', findings: [], parseFailed: true, parse_failed: true }))).toEqual([])
+    expect(refuse(result({ status: 'parse_failed', findings: [], parseFailed: true, parse_failed: false }))).toContain('parseFailed')
+    expect(refuse(result({ status: 'timeout', findings: [], parseFailed: true, parse_failed: true }))).toContain('status')
     expect(refuse(result({ status: 'ok', findings: [finding()], parse_failed: true }))).toEqual(expect.arrayContaining(['status', 'findings']))
     expect(refuse(result({ status: 'parse_failed', findings: [finding()], parse_failed: true }))).toContain('findings')
   })
@@ -236,6 +246,12 @@ describe('ReviewResult contract', () => {
     expect(refuse(result({ findings: [finding({ title: undefined, problem: undefined })] }))).toEqual(['findings.0.problem'])
     expect(refuse(result({ usage: { prompt_tokens: 1, promptTokens: 2, completion_tokens: 3, total_tokens: 4 } }))).toContain('usage.promptTokens')
     expect(refuse(result({ usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 99 } }))).toContain('usage.totalTokens')
+    expect(refuse(result({ checkedAspects: ['diff'], checked_aspects: ['tests'] }))).toEqual(expect.arrayContaining(['checkedAspects']))
+    expect(refuse(result({ notChecked: ['runtime'], not_checked: ['tests'] }))).toEqual(expect.arrayContaining(['notChecked']))
+    expect(refuse(result({ durationMs: 1, duration_ms: 2 }))).toEqual(expect.arrayContaining(['durationMs']))
+    expect(refuse(result({ reviewFingerprint: 'a', review_fingerprint: 'b' }))).toEqual(expect.arrayContaining(['reviewFingerprint']))
+    expect(refuse(result({ skepticStatus: 'ok', skeptic_status: 'failed' }))).toEqual(expect.arrayContaining(['skepticStatus']))
+    expect(refuse(result({ checkedAspects: ['diff'], checked_aspects: ['diff'], durationMs: 3, duration_ms: 3 }))).toEqual([])
     expect(refuse(result({ findings: [finding({ impactScore: 3, impact_score: 3 })] }))).toEqual([])
   })
   it('normalizes a finding from the engine snake_case report', () => {

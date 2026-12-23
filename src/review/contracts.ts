@@ -306,8 +306,9 @@ const ReviewResultInputSchema = z.strictObject({
   const contradict = (path: ReviewPath, message: string) => ctx.addIssue({ code: 'custom', path, message })
   if (findings.length > 0 && raw.status !== 'findings') contradict(['status'], "status must be 'findings' when findings are present")
   if (raw.status === 'findings' && findings.length === 0) contradict(['findings'], "status 'findings' requires at least one finding")
-  if (raw.status === 'parse_failed' && result.parseFailed === false && result.parse_failed === false) {
-    contradict(['parseFailed'], "status 'parse_failed' contradicts parseFailed: false")
+  // Either spelling is an explicit statement, so an explicit false contradicts the outcome on its own.
+  if (raw.status === 'parse_failed' && (result.parseFailed === false || result.parse_failed === false)) {
+    contradict(['parseFailed'], "status 'parse_failed' contradicts an explicit parseFailed: false")
   }
   if (result.parseFailed === true || result.parse_failed === true) {
     if (raw.status !== 'parse_failed') contradict(['status'], "parseFailed: true requires status 'parse_failed'")
@@ -316,8 +317,14 @@ const ReviewResultInputSchema = z.strictObject({
   if (result.parseFailed !== undefined && result.parse_failed !== undefined && result.parseFailed !== result.parse_failed) {
     contradict(['parseFailed'], 'parseFailed and parse_failed disagree')
   }
-  if (result.skepticStatus !== undefined && result.skeptic_status !== undefined && result.skepticStatus !== result.skeptic_status) {
-    contradict(['skepticStatus'], 'skepticStatus and skeptic_status disagree')
+  // Each alias pair may appear in both spellings only when they agree.
+  const pairs: [string, string][] = [['skepticStatus', 'skeptic_status'], ['checkedAspects', 'checked_aspects'], ['notChecked', 'not_checked'],
+    ['durationMs', 'duration_ms'], ['reviewFingerprint', 'review_fingerprint']]
+  for (const [canonical, alias] of pairs) {
+    const left = raw[canonical]
+    const right = raw[alias]
+    if (left === undefined || right === undefined) continue
+    if (JSON.stringify(left) !== JSON.stringify(right)) contradict([canonical], `${canonical} and ${alias} disagree`)
   }
 })
 
@@ -545,12 +552,14 @@ export function supersedes(candidate: ReviewJob, current: ReviewJob): boolean {
 }
 
 /**
- * Whether a result for the job may still be published as the review of its head. A result is publishable only for an
- * `ok` or `findings` outcome from the head the job pinned, while that head is still the generation the caller vouches
- * for: a stale job finishing after a newer head must not post for the pull request.
+ * Whether a result for the job may still be published as the review of its head: only an `ok` or `findings` outcome,
+ * for the head the job pinned, while that head is still the generation the caller vouches for. The check fails closed:
+ * a job or a current state without a `baseSequence` is never publishable, so a stale job finishing after a newer head
+ * cannot post for the pull request.
  */
 export function publishable(job: ReviewJob, result: ReviewResult, current: { headSha: string; baseSequence?: number }): boolean {
+  if (result.status !== 'ok' && result.status !== 'findings') return false
   if (job.headSha !== current.headSha) return false
-  if (job.baseSequence !== undefined && current.baseSequence !== undefined && job.baseSequence !== current.baseSequence) return false
-  return result.status === 'ok' || result.status === 'findings'
+  // Fail closed: without the generation on both sides there is no evidence the job is still current.
+  return job.baseSequence !== undefined && current.baseSequence !== undefined && job.baseSequence === current.baseSequence
 }
