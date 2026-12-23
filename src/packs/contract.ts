@@ -113,17 +113,14 @@ export function isRegistryName(name: string): boolean {
 export const PACK_FILE = { manifest: 'manifest.json', payload: 'payload.json' } as const
 
 /**
- * Reads a pack file up to `limit` bytes. The size is checked before a byte is read, so an oversized file is refused without its
- * content ever reaching memory or a parser; the bytes are read as they are, never decoded and encoded again.
+ * Reads one of a pack's two files up to `limit` bytes. The size is checked before a byte is read, so an oversized file is refused
+ * without its content ever reaching memory or a parser; the bytes are read as they are, never decoded and encoded again.
  *
- * `file` must be one of `PACK_FILE`'s constants: it names a file inside a pack directory, never a path, and the two names must
- * each pass `isRegistryName` before the join.
+ * The file name is one of `PACK_FILE`'s constants, which the module itself joins, so no caller-supplied string can choose a file.
  */
-export function readBounded(directory: string, file: string, limit: number): Buffer | { readonly failure: PackFailure } {
+export function readBounded(directory: string, file: (typeof PACK_FILE)[keyof typeof PACK_FILE], limit: number): Buffer | { readonly failure: PackFailure } {
+  const path = join(directory, file)
   try {
-    if (!Object.values(PACK_FILE).includes(file as (typeof PACK_FILE)[keyof typeof PACK_FILE]) || !isRegistryName(file))
-      return { failure: { code: 'unreadable', detail: `${directory}: not a pack file name` } }
-    const path = join(directory, file)
     const size = statSync(path).size
     if (size > limit) return { failure: { code: 'oversized', detail: `${file} holds ${size} bytes, more than ${limit}` } }
     return readFileSync(path)

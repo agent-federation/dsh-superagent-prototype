@@ -12,8 +12,8 @@
  * The surfaces stay a library on purpose: Slice A adds no management route, no main-Session tool and no authority. An operator
  * calls them through a short `node` script against a registry checkout; `scripts/prompt-packs.ts` is that entry point.
  */
-import { readdirSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { readBaselineFacts } from './baseline.ts'
 import type { PromptBaselineFacts } from './baseline.ts'
 import { PACK_FILE, PACK_FAILURES, PACK_LIMITS, PACK_ROLES, PackInvalid, isRegistryName, readBounded, registryDirectory } from './contract.ts'
@@ -88,8 +88,10 @@ export function listPacks(registry: string, given?: PromptBaselineFacts): PackLi
   const factsOf = facts(given)
   const packs: PackSummary[] = []
   const notes: PackNote[] = []
-  const root = registryOf(registry)
-  if (root === undefined) return { registry, packs, notes: [{ reason: 'registry directory is not readable' }] }
+  // The one directory the caller names: a registry they point at, read as read-only input like the artifact files themselves.
+  const root = registry
+  if (subdirectories(root).length === 0 && !existsSync(join(root, 'packs')))
+    return { registry, packs, notes: [{ reason: 'registry directory is not readable' }] }
   for (const role of PACK_ROLES) for (const name of subdirectories(join(root, 'packs', role))) {
     for (const version of subdirectories(join(root, 'packs', role, name))) {
       const entry = `${role}/${name}/${version}`
@@ -169,12 +171,6 @@ export function verifyPack(registry: string, entry: string, given?: PromptBaseli
 /** One named check and whether its failures are absent. */
 const check = (name: string, ok: boolean, failures: readonly PackFailure[]): PackCheck => ({
   check: name, ok, ...(ok ? {} : { detail: failures.map(failure => failure.code).join(', ') }) })
-
-/** The registry's own path, built once from the caller's directory, and whether it is a readable directory there. */
-function registryOf(registry: string): string | undefined {
-  const path = resolve(registry)
-  try { return statSync(path).isDirectory() ? path : undefined } catch { return undefined }
-}
 
 export { PACK_FAILURES, PACK_ROLES, PackInvalid }
 export type { PackFailure, PackRole, PackValidation, ValidatedPack, PromptBaselineFacts }
