@@ -210,6 +210,12 @@ describe('gh and lark argument validation', () => {
     expect(ghRequestScope(['api', `/repos/${repo}/git/refs/heads/agent/fix`])).toEqual({ ok: true, scope: { repository: repo, head: 'refs/heads/agent/fix' } })
   })
 
+  it('refuses the account-wide gh status dashboard, which no grant covers', () => {
+    // `gh status` names no repository and reads the account: the grant repository does not cover it.
+    expect(() => validateGhArgv(['status'], repo)).toThrow(SandboxCommandError)
+    expect(() => validateGhArgv(['status'], repo)).toThrow('gh status is not allowed')
+  })
+
   it('refuses gh reads that name no repository, so a grant always covers the target', () => {
     // `gh search` is not repository-bound by GH_REPO; only an explicit --repo keeps it inside the grant.
     expect(() => validateGhArgv(['search', 'issues', 'foo'], repo)).toThrow(SandboxCommandError)
@@ -897,6 +903,27 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
       expect(replay.nonce).toBe('')
       expect(auditRows(h).map(row => row.code)).toEqual([undefined, 'replay_cache_exhausted'])
       expect(h.calls.gh).toHaveLength(1)
+    } finally { await h.broker.stop() }
+  })
+
+  it('refuses an account-wide gh operation that names no repository of the grant', async () => {
+    const h = await harness()
+    try {
+      // The runtime's gh service is the broker's mediator, which validates the argv before any CLI runs;
+      // with it, a grant pinned to owner/name refuses `gh status` (it reads the account, not a repository).
+      const calls: string[][] = []
+      const clis = new SandboxClis({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp',
+        run: async command => { calls.push(command); return { code: 0, stdout: 'must-not-run', stderr: '' } } })
+      h.assignment.runGh = (argv, stdin, scope) => clis.runGh(argv, stdin, scope)
+      // The broker answers with the refusal rather than dispatching: the CLI never runs.
+      expect(await h.request({ op: 'gh', argv: ['status'], scope: {} })).toMatchObject({ ok: false })
+      expect(calls).toHaveLength(0)
+      // The allowlist is the gate: `gh status` is not on it, so no request for it can be dispatched by any
+      // deployment, whatever the gh service behind the broker does.
+      expect(() => validateGhArgv(['status'], 'owner/name')).toThrow('gh status is not allowed')
+      // The refusal is audited as a denial, and no gh operation was ever allowed.
+      expect(auditRows(h).at(-1)).toMatchObject({ result: 'deny', code: 'gh_operation_refused' })
+      expect(auditRows(h).some(row => row.result === 'allow')).toBe(false)
     } finally { await h.broker.stop() }
   })
 

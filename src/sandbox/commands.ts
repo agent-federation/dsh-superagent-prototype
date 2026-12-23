@@ -62,7 +62,6 @@ const GH_GROUPS: Readonly<Record<string, readonly string[]>> = {
   run: ['list', 'view'],
   release: ['list', 'view'],
   label: ['list'],
-  status: [],
 }
 
 function refused(message: string): never {
@@ -319,12 +318,10 @@ export function validateGhArgv(argv: readonly string[], repository: string): voi
   if (group === 'api') { validateGhApi(argv.slice(1), repository); return }
   // `gh graphql` is the same operation as `gh api graphql`; both go through the same review-thread check.
   if (group === 'graphql') { validateGhApi(['graphql', ...argv.slice(1)], repository); return }
-  if (group === 'pr' || group === 'issue' || group === 'repo' || group === 'search' || group === 'run' || group === 'release' || group === 'label' || group === 'status') {
+  // `gh status` is the account-wide dashboard: it names no repository, so no grant covers it, and it is
+  // not on the allowlist at all (with no subcommand-form groups left, every allowed group has subcommands).
+  if (group === 'pr' || group === 'issue' || group === 'repo' || group === 'search' || group === 'run' || group === 'release' || group === 'label') {
     const allowed = GH_GROUPS[group]!
-    if (allowed.length === 0) {
-      if (sub !== undefined) refused(`gh ${group} takes no subcommand`)
-      return
-    }
     if (!sub || !allowed.includes(sub)) refused(`gh ${group} ${sub ?? ''} is not allowed`)
     if (group === 'pr' && sub === 'merge' && !argv.includes('--auto') && !argv.includes('--disable-auto'))
       refused('gh pr merge is only allowed with --auto or --disable-auto')
@@ -348,7 +345,7 @@ export interface GhRequestScope { repository?: string; head?: string }
  * is refused as unscopable), and the head of an allowed `git/refs/heads/<head>` endpoint — so the
  * grant check sees the real target rather than the repository the caller declares.
  */
-export function ghRequestScope(argv: readonly string[]): { ok: true; scope: GhRequestScope } | { ok: false; message: string } {
+export function ghRequestScope(argv: readonly string[], thisRepository?: string): { ok: true; scope: GhRequestScope } | { ok: false; message: string } {
   if (argv.length === 0) return { ok: false, message: 'gh needs at least one argument' }
   const repository = repositoryFlagOf(argv)
   if (repository === 'invalid') return { ok: false, message: 'gh names a repository that is not owner/name' }
@@ -367,6 +364,9 @@ export function ghRequestScope(argv: readonly string[]): { ok: true; scope: GhRe
     }
     return { ok: true, scope: {} }
   }
+  // Every command the allowlist admits after this point operates on the commit repository when it names
+  // none (\`GH_REPO\` in the container), so the grant's repository covers it even though this derivation
+  // reports no explicit target; a command that would not is kept off the allowlist.
   return { ok: true, scope: repository === undefined ? {} : { repository } }
 }
 

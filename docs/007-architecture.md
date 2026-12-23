@@ -667,7 +667,8 @@ the grant does not name is refused as an out-of-scope request even if it would p
 **Repository-scoped reads name their repository.** `gh search` must pass `--repo`, because it is not
 bound to the commit repository the way other commands are, and an `api users/<login>` endpoint is
 refused: neither can be attributed to the grant's repository, and a grant authorizes operations in its
-repository, never account-wide reads.
+repository, never account-wide reads. `gh status` — the account-wide dashboard — is not on the
+allowlist at all: no grant carries an account-wide scope, so no grant could cover it.
 
 **One account for the principal and its grant.** The runtime derives the container's caller principal
 and its grant's principal from one helper, so a deployment without the account variable does not end up
