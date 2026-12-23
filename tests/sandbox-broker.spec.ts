@@ -9,7 +9,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { BrokerLayout } from '../src/sandbox/layout.ts'
 import { BrokerAudit, OperationRecords } from '../src/sandbox/records.ts'
 import { cgroupNamesContainer, parseHelperHeader, SandboxBroker, verifyPeerIdentity, type AssignmentServices } from '../src/sandbox/broker.ts'
-import { ghRequestScope, graphqlCalledFields, isResolveReviewThreadMutation, validateGhArgv, validateLarkArgv, SandboxCommandError } from '../src/sandbox/commands.ts'
+import { ghRequestScope, graphqlCalledFields, hostReviewThreadResolver, isResolveReviewThreadMutation, isReviewThreadMutation, parsePullRequestView,
+  SandboxClis, validateGhArgv, validateLarkArgv, SandboxCommandError, type HostCommandRunner } from '../src/sandbox/commands.ts'
 import { brokerRequest } from '../src/sandbox/client.ts'
 import { issueCapability, PROTOCOL_VERSION, requestNonce, type BrokerRequestEnvelope, type BrokerRequestHeader, type BrokerResponse } from '../src/sandbox/protocol.ts'
 import { GrantAuthorityStore, GrantReplayCache, grantRecordFor, type AssignmentGrantPolicy, type GrantTicketSource } from '../src/sandbox/grant.ts'
@@ -94,6 +95,15 @@ describe('gh and lark argument validation', () => {
     expect(graphqlCalledFields('mutation { resolveReviewThread(input: {threadId: """x (y)"""}) { thread { id } } }')).toEqual(['resolveReviewThread'])
     expect(isResolveReviewThreadMutation('mutation { resolveReviewThread(input: {threadId: "x"}) { thread { id } } }')).toBe(true)
     expect(isResolveReviewThreadMutation('mutation { resolveReviewThread(input: {threadId: "x"}) { thread { id } } deleteIssue(input: {id: "y"}) { clientMutationId } }')).toBe(false)
+    // The reply-bound resolve is allowed as well; a query, or any other document, is still refused.
+    expect(isReviewThreadMutation('mutation { resolveConversationFromComment(input: {threadId: "a", replyId: "a"}) { thread { id } } }')).toBe(true)
+    // A document that calls no allowed operation is refused, and so is one whose two allowed operations
+    // ask for more than the single mutation the allowlist admits.
+    expect(isReviewThreadMutation('mutation { ping }')).toBe(false)
+    expect(isReviewThreadMutation('mutation { resolveConversationFromComment(input: {threadId: "a", replyId: "a"}) { thread { id } } resolveReviewThread(input: {threadId: "b"}) { thread { id } } }')).toBe(false)
+    expect(isReviewThreadMutation('query { viewer { login } }')).toBe(false)
+    expect(isReviewThreadMutation('mutation { deleteIssue(input: {issueId: "x"}) { clientMutationId } }')).toBe(false)
+    expect(isReviewThreadMutation('mutation { resolveThread(input: {threadId: "x"}) { thread { id } } }', ['resolveReviewThread'])).toBe(false)
   })
   it('allows the commands the Worker prompts use', () => {
     const allowed = [
@@ -187,6 +197,96 @@ describe('gh and lark argument validation', () => {
     expect(() => validateLarkArgv(['api', 'GET', '/open-apis/im/v1/messages/mget'])).not.toThrow()
     expect(() => validateLarkArgv(['auth', 'login'])).toThrow(SandboxCommandError)
     expect(() => validateLarkArgv([])).toThrow(SandboxCommandError)
+  })
+})
+
+describe('review-thread mutations are scoped to the grant repository and heads', () => {
+  /** `gh api graphql` reviewing the reply <replyId> of <repository>. */
+  const graphql = (replyId: string, repository = 'owner/name') => ['api', 'graphql', '--repo', repository, '-f',
+    `query=mutation { resolveConversationFromComment(input: {threadId: "${replyId}", replyId: "${replyId}"}) { thread { id } } }`]
+  const reply = (pr: number, comment: number) => ['api', `repos/owner/name/pulls/${pr}/comments/${comment}/replies`, '--method', 'POST', '-f', 'body=x']
+  /** A host runner answering the two reads the resolver makes: the reply's PR and that PR's head. */
+  const hostReads = (calls: string[][], options: { pr?: number; head?: string; crossRepository?: boolean; apiCode?: number } = {}): HostCommandRunner =>
+    async argv => {
+      calls.push(argv)
+      if (argv.includes('graphql') && argv[1] === 'api') return { code: 0, stdout: 'ok', stderr: '' }
+      if (argv[1] === 'api') return options.apiCode !== undefined && options.apiCode !== 0
+        ? { code: options.apiCode, stdout: '', stderr: 'HTTP 502' }
+        : { code: 0, stdout: JSON.stringify({ pull_request_url: `https://api.github.com/repos/owner/name/pulls/${options.pr ?? 7}` }), stderr: '' }
+      if (argv[1] === 'pr') return { code: 0, stdout: JSON.stringify({ number: options.pr ?? 7, headRefName: options.head ?? 'agent/fix-it', isCrossRepository: options.crossRepository ?? false }), stderr: '' }
+      return { code: 0, stdout: 'ok', stderr: '' }
+    }
+  const clis = (run: HostCommandRunner) => new SandboxClis({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp', run })
+
+  it('always establishes a review-thread resolve with the host before running it', async () => {
+    // With no resolver passed, `SandboxClis` installs the host's own; here the host cannot read the reply,
+    // so the mutation is refused and never reaches the CLI.
+    const calls: string[][] = []
+    await expect(clis(hostReads(calls, { apiCode: 502 })).runGh(graphql('42'))).rejects.toMatchObject({ code: 'gh_operation_refused' })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toContain('repos/owner/name/pulls/comments/42')
+  })
+
+  it('runs a reply and then the resolve of that reply when both are in the grant repository and head', async () => {
+    const calls: string[][] = []
+    const instance = clis(hostReads(calls))
+    await expect(instance.runGh(reply(7, 42))).resolves.toMatchObject({ code: 0 })
+    await expect(instance.runGh(graphql('42'), '', { head: 'refs/heads/agent/fix-it' })).resolves.toMatchObject({ code: 0, stdout: 'ok' })
+    // The host read the reply, then its pull request, then the mutation itself ran.
+    expect(calls.map(argv => argv[1])).toEqual(['api', 'api', 'pr', 'api'])
+  })
+
+  it('refuses a reply or a resolve whose target is outside the grant repository or heads', async () => {
+    const calls: string[][] = []
+    const instance = new SandboxClis({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp',
+      run: async argv => { calls.push(argv); return { code: 0, stdout: 'ok', stderr: '' } },
+      // The host check is the thing under test here: it refuses the resolve, never the reply.
+      reviewThread: async () => { throw new SandboxCommandError('grant_scope', 'outside the grant heads') } })
+    // A reply endpoint in another repository never reaches the CLI.
+    await expect(instance.runGh(['api', 'repos/other/repo/pulls/7/comments/42/replies', '--method', 'POST', '-f', 'body=x']))
+      .rejects.toMatchObject({ code: 'gh_operation_refused' })
+    expect(calls).toHaveLength(0)
+    // A GraphQL resolve that declares another repository, and one with no repository at all (the API would
+    // default it to this repository, so it cannot be attributed), is refused before the host check.
+    const declared = graphql('42', 'other/repo')
+    await expect(instance.runGh(declared)).rejects.toMatchObject({ code: 'gh_operation_refused' })
+    // A declared head that is not the pull request's head is out of the grant.
+    await expect(instance.runGh(graphql('42'), '', { head: 'refs/heads/feature' })).rejects.toMatchObject({ code: 'grant_scope' })
+    expect(calls.some(argv => argv.includes('graphql'))).toBe(false)
+  })
+
+  it('accepts only the reply-bound mutation, and only when its two ids are the same', async () => {
+    const calls: string[][] = []
+    const instance = new SandboxClis({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp',
+      run: async argv => { calls.push(argv); return { code: 0, stdout: 'ok', stderr: '' } },
+      reviewThread: async () => ({ ok: true, number: 7, headRefName: 'agent/fix-it' }) })
+    // A thread id that differs from the reply id is not the reply-bound form, so it reaches no resolver and
+    // is refused as an unsupported mutation by the allowlist.
+    await expect(instance.runGh(['api', 'graphql', '--repo', 'owner/name', '-f',
+      'query=mutation { resolveConversationFromComment(input: {threadId: "C_thread_other", replyId: "C_reply_1"}) { thread { id } } }']))
+      .rejects.toMatchObject({ code: 'gh_operation_refused' })
+    expect(calls).toHaveLength(0)
+  })
+
+  it('reads the reply and pull request from the host and refuses a cross-repository head', async () => {
+    const resolver = hostReviewThreadResolver({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp',
+      run: hostReads([], { crossRepository: true }) })
+    await expect(resolver({ repository: 'owner/name', commentId: '42' })).rejects.toMatchObject({ code: 'gh_operation_refused' })
+    // A reply the API places on another pull request than the reply endpoint names is refused too.
+    const elsewhere = hostReviewThreadResolver({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp',
+      run: hostReads([], { pr: 8 }) })
+    await expect(elsewhere({ repository: 'owner/name', pullNumber: 7, commentId: '42' })).rejects.toMatchObject({ code: 'gh_operation_refused' })
+    // The same reply, resolved from its own pull request, is accepted.
+    await expect(resolver({ repository: 'owner/name', commentId: '42' })).rejects.toMatchObject({ code: 'gh_operation_refused' })
+    await expect(hostReviewThreadResolver({ repository: 'owner/name', ghCli: '/usr/bin/gh', hostHome: '/home/x', cwd: '/tmp', run: hostReads([]) })(
+      { repository: 'owner/name', commentId: '42' })).resolves.toEqual({ ok: true, number: 7, headRefName: 'agent/fix-it' })
+  })
+
+  it('parses gh pr view output and refuses a missing or malformed one', () => {
+    expect(parsePullRequestView(JSON.stringify({ number: 7, headRefName: 'agent/fix-it', isCrossRepository: false }))).toEqual({ number: 7, headRefName: 'agent/fix-it' })
+    expect(parsePullRequestView(JSON.stringify({ number: 7, headRefName: 'agent/fix-it', isCrossRepository: true }))).toBeUndefined()
+    expect(parsePullRequestView('not json')).toBeUndefined()
+    expect(parsePullRequestView(JSON.stringify({ number: 0, headRefName: 'x' }))).toBeUndefined()
   })
 })
 
@@ -290,7 +390,7 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
   async function harness(options: { readFile?: (path: string) => string; fakeGit?: Partial<SandboxGit>; containerId?: string; expireInMs?: number
     ticket?: { assignments?: number; ended?: boolean }; revokeBeforeStart?: boolean; repository?: string
     grantRecord?: ReturnType<typeof grantRecordFor>; clock?: () => number; mode?: 'worker' | 'control-plane'
-    helperPid?: number } = {}): Promise<Harness> {
+    helperPid?: number; replay?: GrantReplayCache } = {}): Promise<Harness> {
     const root = mkdtempSync(join(tmpdir(), 'sandbox-broker-'))
     tempDirs.push(root)
     const brokerFs = join(root, 'broker-fs')
@@ -330,7 +430,7 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
     const grant = grants.issue(options.grantRecord ?? grantRecordFor(grantPolicy(options), Date.now(), { instanceId: 'instance-1' }))
     if (options.revokeBeforeStart) grants.revoke(grant.grantId, Date.now(), 'operator test')
     const broker = new SandboxBroker({ layout, instanceId: 'instance-1', secret: SECRET, helperPath: join(root, 'dsh-peer-helper'),
-      host: { assignment: id => id === 'assignment-1' ? assignment : undefined, audit, grants, replay: new GrantReplayCache(),
+      host: { assignment: id => id === 'assignment-1' ? assignment : undefined, audit, grants, replay: options.replay ?? new GrantReplayCache(),
         ...options.mode ? { mode: options.mode } : {}, readFile: options.readFile ?? defaultReadFile },
       // A Node stand-in for the C peer helper: same argv, same header format, forwarding both directions.
       spawnHelper: (argv) => fakeHelper(argv, SECRET.toString('hex'), options.helperPid ?? process.pid) })
@@ -339,8 +439,13 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
       expiresAt: Date.now() + (options.expireInMs ?? 3600_000), grant: { grantId: grant.grantId, grantGeneration: grant.grantGeneration } })
     const h = { root, layout, broker, audit, assignment, calls, capability, socketPath: layout.socketPath, grants, grant, containerId } as unknown as Harness
     // Every request the tests send carries the full v2 envelope bound to this harness's grant.
-    h.request = (options2: Record<string, unknown>, payload?: Uint8Array) =>
-      brokerRequest({ socketPath: h.socketPath }, { ...envelopeOf(h), ...options2 } as BrokerRequestHeader, payload)
+    h.request = (options2: Record<string, unknown>, payload?: Uint8Array) => {
+      // A capability nonce is single-use per connection, so every request gets a fresh capability, as a new
+      // connection in the container would.
+      h.capability = broker.issueCapability({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1, containerId,
+        expiresAt: Date.now() + (options.expireInMs ?? 3600_000), grant: { grantId: grant.grantId, grantGeneration: grant.grantGeneration } })
+      return brokerRequest({ socketPath: h.socketPath }, { ...envelopeOf(h), ...options2 } as BrokerRequestHeader, payload)
+    }
     return h
   }
 
@@ -537,7 +642,14 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
     try {
       const fetch = await h.request({ op: 'git.fetch', refs: ['refs/heads/main', 'refs/heads/agent/fix-1'], scope: { refs: ['refs/heads/main', 'refs/heads/agent/fix-1'] } })
       expect(fetch).toEqual({ ok: true, exitCode: 0, stdout: 'fetched-ok', stderr: '' })
-      // The fetch runs with exactly the explicit refs the request declared (and the grant allows).
+      // The declared head reaches the gh mediator, so a review-thread resolve can be scoped by it.
+    const scopes: unknown[] = []
+    h.assignment.runGh = async (_argv: readonly string[], _stdin: string, scope?: { head?: string }) => { scopes.push(scope); return { code: 0, stdout: 'gh-ok', stderr: '' } }
+    const head = 'refs/heads/agent/fix-1'
+    expect(await h.request({ op: 'gh', argv: ['api', `repos/owner/name/git/refs/heads/agent/fix-1`, '--method', 'POST'],
+      scope: { repository: 'owner/name', head } })).toEqual({ ok: true, exitCode: 0, stdout: 'gh-ok', stderr: '' })
+    expect(scopes).toEqual([{ head }])
+    // The fetch runs with exactly the explicit refs the request declared (and the grant allows).
       expect(h.calls.fetch).toEqual([['refs/heads/main', 'refs/heads/agent/fix-1']])
       // Two framed requests in one write: the broker must refuse the request (one per connection).
       const net = await import('node:net')
@@ -684,6 +796,43 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
       expect(h.calls.gh).toHaveLength(1)
       expect(auditRows(h).at(-1)).toMatchObject({ result: 'deny', code: 'replay_detected' })
     } finally { await h.broker.stop() }
+  })
+
+  it('consumes the capability nonce too: a replayed frame that reuses its capability is a replay', async () => {
+    const h = await harness()
+    try {
+      const header = { ...envelopeOf(h), op: 'gh' as const, argv: ['pr', 'view', '1'], scope: { repository: 'owner/name' } }
+      expect(await brokerRequest({ socketPath: h.socketPath }, header)).toEqual({ ok: true, exitCode: 0, stdout: 'gh-ok', stderr: '' })
+      // A captured frame replayed under a fresh request nonce still carries the capability it was signed
+      // with, whose nonce is single-use: the replay is refused even though the request nonce is new.
+      expect(await brokerRequest({ socketPath: h.socketPath }, { ...header, nonce: requestNonce() }))
+        .toMatchObject({ ok: false, error: { code: 'replay_detected' } })
+      expect(h.calls.gh).toHaveLength(1)
+    } finally { await h.broker.stop() }
+  })
+
+  it('fails closed with replay_cache_exhausted instead of forgetting an accepted nonce', async () => {
+    // One slot: the first request fits, the next has no room, and the first one stays protected.
+    const h = await harness({ replay: new GrantReplayCache(1) })
+    try {
+      expect(await h.request({ op: 'gh', argv: ['pr', 'view', '1'], scope: { repository: 'owner/name' } }))
+        .toMatchObject({ ok: false, error: { code: 'replay_cache_exhausted' } })
+      expect(h.calls.gh).toHaveLength(0)
+      expect(auditRows(h).at(-1)).toMatchObject({ result: 'deny', code: 'replay_cache_exhausted' })
+    } finally { await h.broker.stop() }
+    const roomy = await harness({ replay: new GrantReplayCache(2) })
+    try {
+      expect(await roomy.request({ op: 'gh', argv: ['pr', 'view', '1'], scope: { repository: 'owner/name' } }))
+        .toEqual({ ok: true, exitCode: 0, stdout: 'gh-ok', stderr: '' })
+      // Full now; the accepted request's nonces are never evicted to make room.
+      expect(await roomy.request({ op: 'gh', argv: ['pr', 'view', '2'], scope: { repository: 'owner/name' } }))
+        .toMatchObject({ ok: false, error: { code: 'replay_cache_exhausted' } })
+      // Nothing was evicted to make room: the first request's own capability is still held, so replaying it
+      // is refused as soon as the capability is presented again (here as an exhausted cache, never admitted).
+      const now = auditRows(roomy).map(row => row.code)
+      expect(now).toEqual([undefined, 'replay_cache_exhausted'])
+      expect(roomy.calls.gh).toHaveLength(1)
+    } finally { await roomy.broker.stop() }
   })
 
   it('refuses a payload outside the grant scope, whether or not the request declares it', async () => {

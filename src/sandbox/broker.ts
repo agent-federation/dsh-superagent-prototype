@@ -131,7 +131,8 @@ export interface AssignmentServices {
   accountId: string
   expectedHostUid?: number
   git: SandboxGit
-  runGh(argv: readonly string[], stdin: string): Promise<HostCommandResult>
+  /** Runs one allowlisted gh command; `scope` carries the head the request declared, for target checks. */
+  runGh(argv: readonly string[], stdin: string, scope?: { head?: string }): Promise<HostCommandResult>
   runLark(argv: readonly string[], stdin: string): Promise<HostCommandResult>
 }
 
@@ -383,7 +384,7 @@ export class SandboxBroker {
    * control-plane mode the request comes from the broker's own host process.
    */
   private authenticate(helper: HelperHeader, header: BrokerRequestHeader, now: number):
-  { ok: true; assignment: AssignmentServices; principal: CallerPrincipal } | { ok: false; code: string; message: string } {
+  { ok: true; assignment: AssignmentServices; principal: CallerPrincipal; claims: CapabilityClaims } | { ok: false; code: string; message: string } {
     const claims = readCapability(header.capability, this.options.secret, now)
     if (claims.instanceId !== this.options.instanceId)
       throw new CapabilityError('capability_mismatch', 'The capability belongs to another broker instance')
@@ -402,7 +403,7 @@ export class SandboxBroker {
       // of a Worker peer, so this mode is a host-plane invariant only: a container socket is always a
       // different process (and in production a different broker instance in Worker mode).
       if (helper.pid !== process.pid) return { ok: false, code: 'principal_unknown', message: 'The host plane caller is not the broker process' }
-      return { ok: true, assignment, principal: { kind: 'coordinator', instanceId: this.options.instanceId, accountId: assignment.accountId } }
+      return { ok: true, assignment, claims, principal: { kind: 'coordinator', instanceId: this.options.instanceId, accountId: assignment.accountId } }
     }
     const peer = verifyPeerIdentity({
       pid: helper.pid, uid: helper.uid, gid: helper.gid,
@@ -411,7 +412,7 @@ export class SandboxBroker {
       ...this.options.host.readFile ? { readFile: this.options.host.readFile } : {},
     })
     if (!peer.ok) return { ok: false, code: peer.code, message: peer.message }
-    return { ok: true, assignment, principal: { kind: 'worker', instanceId: this.options.instanceId, accountId: assignment.accountId } }
+    return { ok: true, assignment, claims, principal: { kind: 'worker', instanceId: this.options.instanceId, accountId: assignment.accountId } }
   }
 
   private async handleConnection(socket: net.Socket): Promise<void> {
@@ -477,6 +478,7 @@ export class SandboxBroker {
           // Steps 1–3: helper transport, the derived peer identity and the capability.
           const auth = this.authenticate(helper, value, now)
           if (!auth.ok) throw new BrokerRefusal(auth.code, auth.message)
+          const claims = auth.claims
           assignment = auth.assignment
           principal = auth.principal
           const mismatch = principalRefusal(value.peer, auth.principal)
@@ -495,6 +497,7 @@ export class SandboxBroker {
             binding: { grantId: value.grant.grantId, grantGeneration: value.grant.grantGeneration, role: value.grant.role },
             ...requestBindingOf(value),
             nonce: value.nonce,
+            capabilityNonce: claims.nonce,
             op: value.op,
             scope: derived.scope,
           }, { instanceId: this.options.instanceId, authenticated: auth.principal, now,
@@ -558,7 +561,8 @@ export class SandboxBroker {
           break
         }
         case 'gh': {
-          const result = await assignment!.runGh(header!.argv, Buffer.concat(chunks).toString('utf8'))
+          const result = await assignment!.runGh(header!.argv, Buffer.concat(chunks).toString('utf8'),
+            header!.scope.head !== undefined ? { head: header!.scope.head } : undefined)
           response = { ok: true, exitCode: result.code, stdout: result.stdout, stderr: result.stderr }
           await audit('allow', undefined, result.code)
           break

@@ -43,6 +43,7 @@ const request = (over: Record<string, unknown> = {}) => ({
   ticketId: 'ticket-1', ticketGeneration: 1,
   assignmentId: 'assignment-1', assignmentGeneration: 1,
   nonce: 'nonce-000001',
+  capabilityNonce: 'capability-0001',
   op: 'gh' as const,
   scope: { repository: 'owner/name' },
   ...over,
@@ -182,21 +183,25 @@ describe('point-of-use binding', () => {
   it('refuses a replayed request nonce and keeps serving fresh ones', () => {
     const grant = grantRecordFor(POLICY, NOW, { instanceId: 'instance-1' })
     const replay = new GrantReplayCache()
-    expect(decide(grant, { nonce: 'nonce-replay' }, { replay })).toMatchObject({ ok: true })
-    expect(decide(grant, { nonce: 'nonce-replay' }, { replay })).toMatchObject({ ok: false, code: 'replay_detected' })
+    expect(decide(grant, { nonce: 'nonce-replay', capabilityNonce: 'cap-replay' }, { replay })).toMatchObject({ ok: true })
+    expect(decide(grant, { nonce: 'nonce-replay', capabilityNonce: 'cap-other' }, { replay })).toMatchObject({ ok: false, code: 'replay_detected' })
     // A refused request never consumes a nonce: it is recorded only after every other check passed.
-    expect(decide(grant, { nonce: 'nonce-refused', scope: { repository: 'other/repo' } }, { replay })).toMatchObject({ ok: false, code: 'grant_scope' })
-    expect(decide(grant, { nonce: 'nonce-refused' }, { replay })).toMatchObject({ ok: true })
+    expect(decide(grant, { nonce: 'nonce-refused', capabilityNonce: 'cap-refused', scope: { repository: 'other/repo' } }, { replay }))
+      .toMatchObject({ ok: false, code: 'grant_scope' })
+    expect(decide(grant, { nonce: 'nonce-refused', capabilityNonce: 'cap-refused' }, { replay })).toMatchObject({ ok: true })
     // The cache is per Assignment generation: the same nonce under a new generation is a new request.
     expect(replay.record('assignment-1:2', 'nonce-replay', NOW)).toBe(true)
-    expect(replay.size('assignment-1:1')).toBe(2)
+    expect(replay.size('assignment-1:1')).toBe(4)
   })
 
-  it('bounds the replay cache, dropping the oldest nonce of an overfull key', () => {
+  it('never forgets an accepted nonce while the credentials live: a full key refuses instead of evicting', () => {
     const replay = new GrantReplayCache(2)
     expect(replay.record('k', 'a', NOW)).toBe(true)
     expect(replay.record('k', 'b', NOW)).toBe(true)
-    expect(replay.record('k', 'c', NOW)).toBe(true)
+    // The key is full: a new nonce is refused, and the accepted ones stay replay-protected.
+    expect(replay.admit([{ key: 'k', nonce: 'c' }], NOW)).toEqual({ ok: false, accepted: false, reason: 'exhausted' })
+    expect(replay.record('k', 'c', NOW)).toBe(false)
+    expect(replay.record('k', 'a', NOW)).toBe(false)
     expect(replay.size('k')).toBe(2)
     replay.forget('k')
     expect(replay.size('k')).toBe(0)
@@ -208,6 +213,30 @@ describe('point-of-use binding', () => {
     expect(replay.size('assignment-1:1')).toBe(0)
     expect(replay.size('assignment-1:2')).toBe(0)
     expect(replay.size('assignment-2:1')).toBe(1)
+  })
+
+  it('admits the request nonce and the capability nonce together, all or nothing', () => {
+    const grant = grantRecordFor(POLICY, NOW, { instanceId: 'instance-1' })
+    const replay = new GrantReplayCache()
+    expect(decide(grant, { nonce: 'n-1', capabilityNonce: 'c-1' }, { replay })).toMatchObject({ ok: true })
+    // Replaying the request nonce or the capability nonce of an accepted request is a replay.
+    expect(decide(grant, { nonce: 'n-1', capabilityNonce: 'c-2' }, { replay })).toMatchObject({ ok: false, code: 'replay_detected' })
+    expect(decide(grant, { nonce: 'n-2', capabilityNonce: 'c-1' }, { replay })).toMatchObject({ ok: false, code: 'replay_detected' })
+    expect(decide(grant, { nonce: 'n-2', capabilityNonce: 'c-2' }, { replay })).toMatchObject({ ok: true })
+    // A refused admission records nothing, so neither of its nonces is consumed.
+    expect(decide(grant, { nonce: 'n-2', capabilityNonce: 'c-2' }, { replay })).toMatchObject({ ok: false, code: 'replay_detected' })
+    expect(replay.size('assignment-1:1')).toBe(4)
+  })
+
+  it('fails closed with replay_cache_exhausted when the cache for a generation is full', () => {
+    const grant = grantRecordFor(POLICY, NOW, { instanceId: 'instance-1' })
+    // Two slots hold one request's two nonces; a second request has no room and is refused.
+    const replay = new GrantReplayCache(2)
+    expect(decide(grant, { nonce: 'n-1', capabilityNonce: 'c-1' }, { replay })).toMatchObject({ ok: true })
+    expect(decide(grant, { nonce: 'n-2', capabilityNonce: 'c-2' }, { replay })).toMatchObject({ ok: false, code: 'replay_cache_exhausted' })
+    // The accepted request's nonces are still protected: no eviction happened.
+    expect(decide(grant, { nonce: 'n-1', capabilityNonce: 'c-1' }, { replay })).toMatchObject({ ok: false, code: 'replay_detected' })
+    expect(replay.size('assignment-1:1')).toBe(2)
   })
 })
 
@@ -242,6 +271,38 @@ describe('grant authority store', () => {
     const next = store.issue({ ...grant, grantGeneration: 2, revision: 0 })
     expect(next.grantGeneration).toBe(2)
     expect(store.list()).toHaveLength(1)
+  })
+
+  it('never hands out its stored records: mutating what issue, grant or list returned changes nothing', () => {
+    const grant = grantRecordFor(POLICY, NOW, { instanceId: 'instance-1' })
+    const store = new GrantAuthorityStore(tickets())
+    const issued = store.issue(grant)
+    const before = JSON.stringify(store.grant(grant.grantId))
+    // Mutate everything a caller could reach, including nested scope data, on each returned shape.
+    // The shapes are mutable copies, so this is what a host caller could actually do to them.
+    for (const shape of [issued, store.grant(grant.grantId)!, store.list()[0]!]) {
+      const mutable = shape as unknown as { scopes: Record<string, string[]>, audience: { roles: string[], ticketGenerations: { max?: number } },
+        principal: { accountId: string }, expiresAt: number, revokedAt?: number, revision: number, basis?: { policyVersion?: string } }
+      mutable.scopes.pushRefs!.push('refs/heads/main')
+      mutable.scopes.fetchRefs!.length = 0
+      mutable.audience.roles.push('control-plane')
+      mutable.audience.ticketGenerations.max = 99
+      mutable.principal.accountId = 'someone-else'
+      mutable.expiresAt = NOW + 10 * 365 * 24 * 3600 * 1000
+      mutable.revokedAt = undefined
+      mutable.revision = 0
+      if (mutable.basis) mutable.basis.policyVersion = 'forged'
+    }
+    expect(JSON.stringify(store.grant(grant.grantId))).toBe(before)
+    // And the mutated objects are not the store's own: a fresh read still refuses a wider push.
+    expect(grantScopeRefusal(store.grant(grant.grantId)!.scopes, 'git.push', { refs: ['refs/heads/main'] })).toMatch(/push scope/)
+    expect(store.grant(grant.grantId)!.audience.roles).toEqual(['worker-tool'])
+    // Mutating the record passed to issue() cannot reach the stored one either.
+    const input = grantRecordFor(POLICY, NOW, { instanceId: 'instance-1', grantId: 'g-input' })
+    const returned = store.issue(input)
+    ;(input.scopes.connectorDestinations as string[]).length = 0
+    ;(returned.scopes.connectorDestinations as string[]).length = 0
+    expect(store.grant('g-input')!.scopes.connectorDestinations).toEqual(['im'])
   })
 
   it('reads the current Assignment state from the Ticket store on every request', () => {

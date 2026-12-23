@@ -447,7 +447,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       ticketGeneration: active.generation.generation, containerId: active.containerId,
       accountId: principalAccountOf(active.environment, deployment),
       git,
-      runGh: (argv, stdin) => clis.runGh(argv, stdin),
+      runGh: (argv, stdin, scope) => clis.runGh(argv, stdin, scope),
       runLark: (argv, stdin) => clis.runLark(argv, stdin),
     }
     active.services = services

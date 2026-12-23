@@ -214,6 +214,8 @@ export interface GrantRequest {
   nonce: string
   op: 'git.fetch' | 'git.push' | 'gh' | 'lark'
   scope: GrantScopeInput
+  /** The capability nonce the connection was issued with (C-2); each one is single-use per generation. */
+  capabilityNonce: string
 }
 
 /** The current authorization state of one Assignment, as the host grant authority computes it. */
@@ -227,28 +229,49 @@ export interface GrantBindingState {
 
 /**
  * The host-side replay cache: per Assignment generation, the request nonces already seen.
- * It is host-owned (never in the container) and lives at least as long as the capabilities
- * it serves, so a replayed frame is refused for the whole life of its Assignment generation.
+ *
+ * It is host-owned (never in the container) and it never forgets an accepted nonce while the
+ * credentials that could replay it are alive. A full cache therefore refuses a new request instead of
+ * evicting an old nonce: evicting one would let the exact frame it came from run again under a grant
+ * and capability that are still valid. Entries are dropped only when the Assignment is retired, which
+ * also retires its grant and its container's capability, or when an operator clears one key.
  */
 export class GrantReplayCache {
   private readonly entries = new Map<string, Map<string, number>>()
   constructor(private readonly maxEntriesPerKey = 100_000) {}
 
-  /** Records `nonce` for `key`; false when it was already seen (a replay). */
+  /** Records `nonce` for `key` in one step. False when it was already seen, or when the key is full. */
   record(key: string, nonce: string, at: number): boolean {
-    let seen = this.entries.get(key)
-    if (!seen) { seen = new Map(); this.entries.set(key, seen) }
-    if (seen.has(nonce)) return false
-    seen.set(nonce, at)
-    // Bounded: the oldest nonce of an overfull key is dropped, never the newest.
-    if (seen.size > this.maxEntriesPerKey) {
-      const oldest = seen.keys().next().value
-      if (oldest !== undefined) seen.delete(oldest)
-    }
-    return true
+    return this.admit([{ key, nonce }], at).accepted
   }
 
-  /** Drops every nonce of a retired Assignment generation. */
+  /**
+   * Atomically records a request's nonces for its key, all or nothing: false when one of them was
+   * already seen, or when the key has no room for all of them. Nothing is recorded on a refusal, so a
+   * refused request never consumes the nonces of one it was entitled to.
+   */
+  admit(entries: readonly { key: string; nonce: string }[], at: number): { ok: true; accepted: true } | { ok: false; accepted: false; reason: 'replay' | 'exhausted' } {
+    const fresh = new Map<string, { nonce: string }[]>()
+    for (const entry of entries) {
+      const seen = this.entries.get(entry.key)
+      if (seen?.has(entry.nonce)) return { ok: false, accepted: false, reason: 'replay' }
+      const list = fresh.get(entry.key)
+      if (list ? list.some(item => item.nonce === entry.nonce) : false) return { ok: false, accepted: false, reason: 'replay' }
+      if (list) list.push({ nonce: entry.nonce }); else fresh.set(entry.key, [{ nonce: entry.nonce }])
+    }
+    // Room is checked for every key before anything is recorded, so a full key costs nothing.
+    for (const [key, list] of fresh) {
+      if ((this.entries.get(key)?.size ?? 0) + list.length > this.maxEntriesPerKey) return { ok: false, accepted: false, reason: 'exhausted' }
+    }
+    for (const [key, list] of fresh) {
+      let seen = this.entries.get(key)
+      if (!seen) { seen = new Map(); this.entries.set(key, seen) }
+      for (const item of list) seen.set(item.nonce, at)
+    }
+    return { ok: true, accepted: true }
+  }
+
+  /** Drops every nonce of a retired Assignment generation (only once its grant and capability are dead). */
   forget(key: string): void { this.entries.delete(key) }
 
   /** Drops every nonce of an Assignment (all its generations), when the Assignment is retired. */
@@ -259,6 +282,9 @@ export class GrantReplayCache {
   /** Number of nonces held for one key (tests and diagnostics). */
   size(key: string): number { return this.entries.get(key)?.size ?? 0 }
 }
+
+/** One request nonce to record: the Assignment generation it belongs to and the nonce itself. */
+export interface ReplayEntry { key: string; nonce: string }
 
 /** The host grant authority the broker consults at the point of use. */
 export interface GrantAuthority {
@@ -326,8 +352,18 @@ export function bindGrant(request: GrantRequest, options: BindGrantOptions): Gra
   if (!grantOperationAllowed(grant, request.op)) return deny('grant_scope', `The grant does not authorize ${request.op}`)
   const refusal = grantScopeRefusal(grant.scopes, request.op, options.scope)
   if (refusal !== undefined) return deny('grant_scope', refusal)
-  if (!options.replay.record(`${request.assignmentId}:${request.assignmentGeneration}`, request.nonce, options.now))
-    return deny('replay_detected', 'The request nonce has already been used for this Assignment generation')
+  // Both nonces are admitted together: the request's own, and the capability nonce that is bound to
+  // this Assignment generation. A replay of either is a replay of the connection, and a cache with no
+  // room refuses rather than forgetting a nonce an accepted request may still be replayed from.
+  const admission = options.replay.admit([
+    { key: replayKey(request.assignmentId, request.assignmentGeneration), nonce: request.nonce },
+    { key: replayKey(request.assignmentId, request.assignmentGeneration), nonce: request.capabilityNonce },
+  ].filter(entry => entry.nonce.length > 0), options.now)
+  if (!admission.ok) {
+    return admission.reason === 'replay'
+      ? deny('replay_detected', 'The request or capability nonce has already been used for this Assignment generation')
+      : deny('replay_cache_exhausted', 'The replay cache for this Assignment generation is full; no request is admitted rather than forgetting an accepted nonce')
+  }
   return { ok: true, grant }
 }
 
@@ -368,9 +404,30 @@ export function assignmentGrantState(tickets: GrantTicketSource, ticketId: strin
 }
 
 /**
+ * A grant record the host may hand out without handing out the store's authority: every object and
+ * array is a fresh copy, so a caller that mutates what it received cannot change what the store will
+ * authorize next.
+ */
+export function copyGrant(record: GrantRecord): GrantRecord {
+  return {
+    ...record,
+    principal: { ...record.principal },
+    audience: { roles: [...record.audience.roles], ticketGenerations: { ...record.audience.ticketGenerations },
+      assignmentGenerations: { ...record.audience.assignmentGenerations } },
+    scopes: { repository: record.scopes.repository, fetchRefs: [...record.scopes.fetchRefs], pushRefs: [...record.scopes.pushRefs],
+      ghRefHeads: [...record.scopes.ghRefHeads], connectorDestinations: [...record.scopes.connectorDestinations] },
+    ...record.basis ? { basis: { ...record.basis } } : {},
+  }
+}
+
+/**
  * The host grant authority of one process: immutable grant records keyed by id, revocable per
- * record, and the current Ticket/Assignment authorization state read live from the Ticket
- * store on every request. The broker only reads it; the coordinator issues, replaces and revokes.
+ * record, and the current Ticket/Assignment authorization state read live from the Ticket store on
+ * every request. The broker only reads it; the coordinator issues, replaces and revokes.
+ *
+ * The store keeps its own copy of every record and never returns a reference to it: `issue`, `grant`
+ * and `list` all return copies, so host code that mutates a returned object changes its own view and
+ * nothing the next authorization decision reads.
  */
 export class GrantAuthorityStore implements GrantAuthority {
   private readonly records = new Map<string, GrantRecord>()
@@ -383,23 +440,28 @@ export class GrantAuthorityStore implements GrantAuthority {
     if (existing && (valid.grantGeneration < existing.grantGeneration
       || (valid.grantGeneration === existing.grantGeneration && valid.revision <= existing.revision)))
       throw new GrantIssueError('grant_invalid', 'A newer generation or revision of this grant already exists')
-    this.records.set(valid.grantId, valid)
-    return valid
+    // The store keeps its own copy of the normalized record, never the caller's object.
+    const stored = copyGrant(valid)
+    this.records.set(valid.grantId, stored)
+    return copyGrant(stored)
   }
 
-  grant(grantId: string): GrantRecord | undefined { return this.records.get(grantId) }
+  grant(grantId: string): GrantRecord | undefined {
+    const stored = this.records.get(grantId)
+    return stored === undefined ? undefined : copyGrant(stored)
+  }
 
-  /** Every stored grant, oldest first (for the panel and diagnostics). */
-  list(): GrantRecord[] { return [...this.records.values()] }
+  /** Every stored grant, oldest first (for the panel and diagnostics), each as a copy. */
+  list(): GrantRecord[] { return [...this.records.values()].map(copyGrant) }
 
   /** Revokes a grant: from the next request on it is refused per request. A second revocation keeps the first. */
   revoke(grantId: string, at: number, reason: string): GrantRecord | undefined {
     const current = this.records.get(grantId)
     if (!current) return undefined
-    if (current.revokedAt !== undefined) return current
+    if (current.revokedAt !== undefined) return copyGrant(current)
     const next: GrantRecord = { ...current, revision: current.revision + 1, revokedAt: at, revocationReason: reason }
     this.records.set(grantId, next)
-    return next
+    return copyGrant(next)
   }
 
   /** The current Ticket/Assignment authorization state, re-read from the store on every call. */
@@ -465,3 +527,6 @@ export function grantRecordFor(policy: AssignmentGrantPolicy, at: number, option
     ...policy.basis ? { basis: policy.basis } : {},
   })
 }
+
+/** The replay-cache key of one Assignment generation. */
+export const replayKey = (assignmentId: string, assignmentGeneration: number): string => `${assignmentId}:${assignmentGeneration}`

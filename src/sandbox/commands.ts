@@ -125,11 +125,57 @@ export function graphqlCalledFields(query: string): string[] {
 }
 
 /** Allows only mutations that resolve one review thread. */
-export function isResolveReviewThreadMutation(query: string): boolean {
-  if (!query.trimStart().startsWith('mutation')) return false
-  const called = graphqlCalledFields(query)
-  return called.length === 1 && called[0] === 'resolveReviewThread'
+/**
+ * The mutation a query may be: it starts with `mutation` (an anonymous or named one) and its operation
+ * calls exactly one field, which is one of `allowed`. A GraphQL document must be a mutation to reach
+ * this path, so the starting keyword is not a field name and is not counted among the called fields.
+ */
+/**
+ * The root fields of a GraphQL operation's selection set: the names that sit directly in the outermost
+ * set, outside every argument and every nested selection. A document's other calls are those fields'
+ * arguments and selections, and never fields of their own.
+ */
+export function rootFieldsOf(query: string): string[] {
+  const fields: string[] = []
+  let depth = 0
+  let expectField = false
+  for (let index = 0; index < query.length; index++) {
+    const char = query[index]!
+    if (char === '"') {
+      // A string literal (or a block string) may contain braces and names; skip it whole.
+      if (query.startsWith('"""', index)) { const end = query.indexOf('"""', index + 3); index = end === -1 ? query.length : end + 2; continue }
+      index++
+      while (index < query.length) { if (query[index] === '\\') { index += 2; continue } if (query[index] === '"') break; index++ }
+      continue
+    }
+    if (char === '(') { depth++; expectField = false; continue }
+    if (char === ')') { depth--; continue }
+    if (char === '{') { depth++; expectField = depth === 1; continue }
+    if (char === '}') { depth--; expectField = false; continue }
+    if (depth !== 1) continue
+    if (/\s/.test(char) || char === ',') { expectField = true; continue }
+    if (!expectField || !/[A-Za-z_]/.test(char)) { expectField = false; continue }
+    let end = index
+    while (end < query.length && /[A-Za-z0-9_]/.test(query[end]!)) end++
+    if (query.startsWith('on ', end)) { expectField = false; index = end - 1; continue }
+    fields.push(query.slice(index, end))
+    expectField = false
+    index = end - 1
+  }
+  return fields
 }
+
+export function isReviewThreadMutation(query: string, allowed: readonly string[] = ['resolveReviewThread', 'resolveConversationFromComment']): boolean {
+  if (!query.trimStart().startsWith('mutation')) return false
+  // A GraphQL operation names its fields directly in its outermost selection set; arguments and nested
+  // selections are other calls. The document must open with the one allowed mutation, and ask for no
+  // other mutation beside it.
+  const roots = rootFieldsOf(query)
+  return roots.length === 1 && allowed.includes(roots[0]!)
+}
+
+/** Kept for callers that mean the whole review-thread mutation set. */
+export const isResolveReviewThreadMutation = (query: string): boolean => isReviewThreadMutation(query)
 
 /** Positional arguments of `gh api`, skipping flags and the values of flags that take one. */
 export function ghApiPositionals(args: readonly string[]): string[] {
@@ -169,7 +215,9 @@ function validateGhApi(args: readonly string[], repository: string): void {
   }
   if (endpoint === 'graphql') {
     const query = graphqlQuery(args)
-    if (!query || !isResolveReviewThreadMutation(query)) refused('gh api graphql is limited to resolveReviewThread mutations')
+    // Only a mutation that resolves one review thread is allowed; the thread it names is checked
+    // against the repository and the grant's heads before the host CLI runs (see `resolveReviewScope`).
+    if (!query || !isReviewThreadMutation(query)) refused('gh api graphql is limited to review-thread resolve mutations')
     return
   }
   if (/^users\/[A-Za-z0-9-]+$/.test(endpoint)) {
@@ -225,6 +273,8 @@ export function validateGhArgv(argv: readonly string[], repository: string): voi
   validateGhFileArguments(argv)
   const [group, sub] = argv
   if (group === 'api') { validateGhApi(argv.slice(1), repository); return }
+  // `gh graphql` is the same operation as `gh api graphql`; both go through the same review-thread check.
+  if (group === 'graphql') { validateGhApi(['graphql', ...argv.slice(1)], repository); return }
   if (group === 'pr' || group === 'issue' || group === 'repo' || group === 'search' || group === 'run' || group === 'release' || group === 'label' || group === 'status') {
     const allowed = GH_GROUPS[group]!
     if (allowed.length === 0) {
@@ -286,11 +336,72 @@ function repositoryFlagOf(argv: readonly string[]): string | undefined | 'invali
   return undefined
 }
 
+/**
+ * The review thread and reply a `ResolveConversationFromComment` mutation names.
+ *
+ * Resolving a thread by its own id would need a GraphQL read whose node id the broker cannot derive
+ * from anything it is allowed to read; replying (REST, already allowlisted and repository-pinned)
+ * gives the host a reply id, and `ResolveConversationFromComment` resolves the thread of that reply.
+ * Both arguments must be that same reply id, so the mutation can only resolve a thread the caller has
+ * just answered.
+ */
+export function resolveConversationArguments(argv: readonly string[]): { threadId: string; replyId: string; replyBound: boolean } | undefined {
+  // Called both with the full argv (`api graphql ...`) and with the arguments after `api`.
+  const query = graphqlQuery(argv[0] === 'api' ? argv.slice(2) : argv.slice(1))
+  if (query === undefined || !/\bresolveConversationFromComment\s*\(/.test(query)) return undefined
+  const value = (name: string): string | undefined => {
+    const match = new RegExp(`\\b${name}\\s*:\\s*"([^"\\\\]+)"`).exec(query)
+    return match?.[1]
+  }
+  const threadId = value('threadId'), replyId = value('replyId')
+  if (threadId === undefined || replyId === undefined) return undefined
+  if (!/^[A-Za-z0-9_+/=-]{1,256}$/.test(threadId) || !/^[A-Za-z0-9_+/=-]{1,256}$/.test(replyId)) return undefined
+  return { threadId, replyId, replyBound: threadId === replyId }
+}
+
+/**
+ * The reply a GraphQL review-thread mutation resolves, and the repository it declares for it.
+ * A GraphQL document carries no reply endpoint, so the caller declares the repository (`--repo` or
+ * `repo=`); without one the mutation has no scope and is refused.
+ */
+export function graphqlReplyOf(argv: readonly string[]): { ok: true; repository: string; replyId: string } | { ok: false; message: string } | undefined {
+  const args = resolveConversationArguments(argv)
+  if (args === undefined) return undefined
+  // A thread id that is not the reply's own id names a thread this request did not answer: the mutation
+  // is not the reply-bound form, and only that form can be scoped.
+  if (!args.replyBound)
+    return { ok: false, message: 'a GraphQL review-thread resolve must name one reply as both its thread and its reply id' }
+  const flag = argv.indexOf('--repo')
+  const declared = argv.find(argument => argument.startsWith('repo='))?.slice('repo='.length) ?? (flag === -1 ? undefined : argv[flag + 1])
+  if (declared === undefined || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(declared))
+    return { ok: false, message: 'a GraphQL review-thread resolve must declare the repository of the reply it answers' }
+  return { ok: true, repository: declared, replyId: args.replyId }
+}
+
+/** The repository, pull request and comment a review comment reply endpoint names (`repos/<o>/<n>/pulls/<p>/comments/<c>/replies`). */
+export function reviewReplyEndpoint(argv: readonly string[]): { repository: string; pullNumber: number; commentId: string } | undefined {
+  const endpoint = ghApiPositionals(argv[0] === 'api' ? argv.slice(1) : argv)[0] ?? ''
+  const match = /^repos\/([^/%\\]+)\/([^/%\\]+)\/pulls\/(\d+)\/comments\/(\d+)\/replies$/.exec(endpoint.replace(/^\/+/, ''))
+  if (!match) return undefined
+  return { repository: `${match[1]}/${match[2]}`, pullNumber: Number(match[3]), commentId: match[4]! }
+}
+
+/** What the host learned about a review thread before a resolve mutation runs. */
+export interface ReviewThreadScope { ok: true; number: number; headRefName: string }
+
 /** Validates a `lark-cli` argv. Feishu is unverified for the current deployment (O-C4). */
 export function validateLarkArgv(argv: readonly string[]): void {
   assertArgvShape(argv)
   if (argv[0] !== 'im' && argv[0] !== 'api') throw new SandboxCommandError('lark_operation_refused', `lark-cli ${argv[0] ?? ''} is not allowed`)
 }
+
+/**
+ * Reads what the host can establish about a review reply before a resolve mutation runs: the pull
+ * request the reply belongs to, and whether a `git/refs/heads/<head>` endpoint addresses the same one.
+ * The host reads it with its own credential and sanitized environment, never the Worker's request.
+ */
+export type ReviewThreadResolver = (input: { repository: string; pullNumber?: number; commentId: string; head?: string }) =>
+  Promise<ReviewThreadScope | { ok: false; message: string }>
 
 export interface SandboxCliOptions {
   repository: string
@@ -302,17 +413,99 @@ export interface SandboxCliOptions {
   /** Host-owned empty working directory, outside every Assignment directory. */
   cwd: string
   run?: HostCommandRunner
+  /**
+   * Checks a review-thread resolve mutation's target against the repository and the grant's heads.
+   * It is required: without it, `gh api graphql` review-thread mutations are refused rather than run
+   * unchecked.
+   */
+  reviewThread?: ReviewThreadResolver
+}
+
+/** Parses the pull request a host `gh pr view` answered with. */
+export function parsePullRequestView(stdout: string): { number: number; headRefName: string } | undefined {
+  let value: unknown
+  try { value = JSON.parse(stdout) } catch { return undefined }
+  if (typeof value !== 'object' || value === null) return undefined
+  const { number, headRefName, isCrossRepository } = value as Record<string, unknown>
+  if (typeof number !== 'number' || !Number.isInteger(number) || number <= 0 || typeof headRefName !== 'string' || headRefName === '') return undefined
+  // A head branch name alone cannot identify a branch in another fork, so a cross-repository head is
+  // not evidence about this repository and is refused.
+  if (isCrossRepository === true) return undefined
+  return { number, headRefName }
+}
+
+/** The host's own implementation of {@link ReviewThreadResolver}, over the deployment's `gh`. */
+export function hostReviewThreadResolver(cli: Pick<SandboxCliOptions, 'repository' | 'ghCli' | 'hostHome' | 'ghConfigDir' | 'cwd'> & { run?: HostCommandRunner }): ReviewThreadResolver {
+  const env = hostCliEnvironment({ home: cli.hostHome, repository: cli.repository,
+    ...cli.ghConfigDir ? { ghConfigDir: cli.ghConfigDir } : {}, path: HOST_PATH })
+  const run = cli.run ?? runHostCommand
+  const read = async (argv: string[]): Promise<unknown> => {
+    const result = await run([cli.ghCli, ...argv], { cwd: cli.cwd, env, timeoutMs: 30_000, maxBufferBytes: 64 * 1024 })
+    if (result.code !== 0) throw new SandboxCommandError('gh_operation_refused', `the host could not read the review comment: ${result.stderr.trim().slice(0, 300)}`)
+    try { return JSON.parse(result.stdout) } catch { throw new SandboxCommandError('gh_operation_refused', 'the host read of the review comment is not valid JSON') }
+  }
+  return async ({ repository, pullNumber, commentId, head }) => {
+    // The reply's own pull request is read from the API, so a GraphQL caller cannot point the check at
+    // a pull request of its choosing; a reply endpoint also names one, and the two must agree.
+    const comment = await read(['api', `repos/${repository}/pulls/comments/${commentId}`]) as Record<string, unknown> | null
+    const found = typeof comment?.pull_request_url === 'string'
+      ? Number(/(?:^|\/)pulls\/(\d+)$/.exec(comment.pull_request_url)?.[1])
+      : undefined
+    if (found === undefined || !Number.isInteger(found) || found <= 0)
+      throw new SandboxCommandError('gh_operation_refused', 'the host cannot tell which pull request the review comment belongs to')
+    if (pullNumber !== undefined && found !== pullNumber)
+      throw new SandboxCommandError('gh_operation_refused', 'the review comment does not belong to the pull request the reply names')
+    const view = await read(['pr', 'view', String(found), '--repo', repository, '--json', 'number,headRefName,isCrossRepository'])
+    const pull = parsePullRequestView(JSON.stringify(view))
+    if (!pull || pull.number !== found) throw new SandboxCommandError('gh_operation_refused', 'the host could not identify the pull request')
+    const scope = { number: pull.number, headRefName: pull.headRefName }
+    if (head !== undefined) {
+      const wanted = head.replace(/^refs\/heads\//, '')
+      if (wanted !== scope.headRefName)
+        throw new SandboxCommandError('grant_scope', `the review thread would resolve a thread of ${wanted}, outside the grant's heads (${scope.headRefName})`)
+    }
+    return { ok: true, ...scope }
+  }
 }
 
 /** Runs host `gh` and `lark-cli` for one Assignment under the broker's sanitized environment. */
 export class SandboxClis {
   private readonly run: HostCommandRunner
+  private readonly reviewThread: ReviewThreadResolver
   constructor(private readonly options: SandboxCliOptions) {
     this.run = options.run ?? runHostCommand
+    this.reviewThread = options.reviewThread ?? hostReviewThreadResolver({ ...options, run: this.run })
   }
 
-  async runGh(argv: readonly string[], stdin = ''): Promise<HostCommandResult> {
+  /**
+   * Runs one `gh` command. A review-thread resolve mutation first has its target established by the
+   * host: the thread's pull request must be the one the reply names, and, when the caller declared a
+   * head, it must be the pull request's head — otherwise the mutation is refused before it runs.
+   */
+  async runGh(argv: readonly string[], stdin = '', scope?: { head?: string }): Promise<HostCommandResult> {
     validateGhArgv(argv, this.options.repository)
+    const reply = reviewReplyEndpoint(argv)
+    if (reply !== undefined && reply.repository.toLowerCase() !== this.options.repository.toLowerCase())
+      throw new SandboxCommandError('gh_operation_refused', `the review reply endpoint ${reply.repository} is outside the grant's repository`)
+    // A review-thread resolve is scoped by the reply it answers, wherever it is spelled: as a reply to a
+    // review comment, or as a GraphQL mutation whose `--repo` names the repository. GitHub serves that
+    // reply's id as the REST comment id, so the target is established from data the host reads, never
+    // from the ids the query declares about itself.
+    const graphqlReply = reply === undefined ? graphqlReplyOf(argv) : undefined
+    if (graphqlReply !== undefined) {
+      if (!graphqlReply.ok) throw new SandboxCommandError('gh_operation_refused', graphqlReply.message)
+      if (graphqlReply.repository.toLowerCase() !== this.options.repository.toLowerCase())
+        throw new SandboxCommandError('gh_operation_refused', `the review reply endpoint ${graphqlReply.repository} is outside the grant's repository`)
+      const thread = await this.reviewThread({ repository: graphqlReply.repository, commentId: graphqlReply.replyId,
+        ...scope?.head !== undefined ? { head: scope.head } : {} })
+      if (!thread.ok) throw new SandboxCommandError('gh_operation_refused', thread.message)
+    }
+    const resolve = reply === undefined ? undefined : resolveConversationArguments(argv)
+    if (resolve !== undefined && reply !== undefined) {
+      const thread = await this.reviewThread({ repository: reply.repository, pullNumber: reply.pullNumber, commentId: reply.commentId,
+        ...scope?.head !== undefined ? { head: scope.head } : {} })
+      if (!thread.ok) throw new SandboxCommandError('gh_operation_refused', thread.message)
+    }
     return this.run([this.options.ghCli, ...argv], {
       cwd: this.options.cwd,
       env: hostCliEnvironment({ home: this.options.hostHome, repository: this.options.repository,

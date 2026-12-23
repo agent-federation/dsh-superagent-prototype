@@ -623,7 +623,7 @@ The envelope, the grant record and the refusal codes render as follows:
 | Current Ticket and Assignment generations | `binding_stale` |
 | Grant identity, revocation, expiry, principal | `grant_unknown`, `grant_revoked`, `grant_expired` |
 | Role, operation and derived scope (a declared value that contradicts the payload is refused) | `grant_scope` |
-| Per-request nonce | `replay_detected` |
+| Per-request and per-capability nonce | `replay_detected`, `replay_cache_exhausted` |
 | Dispatch and audit | none: the operation runs |
 
 #### The grant record
@@ -644,9 +644,15 @@ For every request the broker performs these steps in order and refuses with a st
 skipped because an earlier one passed.
 
 
-The nonce is recorded only after every other check passed, so a refused request never consumes a nonce
-it was not entitled to. The replay cache is host-owned, lives in the `workerSandbox` runtime and is
-shared by every Assignment broker.
+Both nonces are recorded together and only after every other check passed, so a refused request never
+consumes a nonce it was not entitled to. The **capability nonce** is single-use as well: a captured frame
+replayed under a fresh request nonce still carries the capability it was signed with, and is refused.
+
+The replay cache is host-owned, lives in the `workerSandbox` runtime and is shared by every Assignment
+broker. It **never forgets an accepted nonce while the credentials that could replay it are alive**: a
+full cache refuses the next request (`replay_cache_exhausted`) instead of evicting an old nonce, and
+entries are dropped only when the Assignment is retired (which retires its grant and its container's
+capability) or by an explicit operator clear.
 
 **Derived scope, not the declared one.** The repository, refs, head and destination are derived from
 the payload itself (`ghRequestScope` in `src/sandbox/commands.ts`, the refspecs of a push, the ref run
@@ -657,6 +663,18 @@ the grant does not name is refused as an out-of-scope request even if it would p
 **Identity is transport, grant is authority.** A valid `SO_PEERCRED` peer with a valid capability and
 no matching grant is refused as an unknown grant: this is the confused-deputy case (S-16). A missing
 grant is never replaced by a default for the Assignment.
+
+**Review-thread resolves are target-scoped.** The `gh api graphql` allowlist admits exactly one
+review-thread mutation, `resolveConversationFromComment`, and only in its **reply-bound** form: its
+`threadId` and `replyId` are the same reply id, in a repository the request declares with `--repo`. The
+host then establishes the target from data it reads itself, never from what the query declares: it
+reads the reply with the deployment's `gh`, takes the pull request the reply belongs to, and, when the
+request declares a head, requires that pull request's head to be the granted one. A mutation that
+answers another repository's reply, another pull request's, or another head's is refused before it
+runs. The reply-bound form exists because GitHub serves a reply's id as its REST comment id, so the
+reply the host scopes really is the reply the mutation resolves; resolving a thread by its own id would
+need a GraphQL read the K-11.2 allowlist does not admit, and the old `resolveReviewThread` form is
+therefore refused.
 
 The same validation, as a list:
 
@@ -681,6 +699,10 @@ The grant record, as a list:
 - **Times.** The issue time and a mandatory expiry, never later than the capability that carries it.
 - **Revocation.** When and why it was revoked, checked per request.
 - **Basis.** The Policy version the grant derives from.
+
+The host grant authority keeps its own copy of every record and hands out copies: `issue`, `grant` and
+`list` return fresh objects (including nested scope, audience and principal data), so host code that
+mutates what it received changes its own view and nothing the next authorization decision reads.
 
 #### Host-plane caller
 
