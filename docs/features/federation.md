@@ -1,6 +1,6 @@
 # Federation participant
 
-dsh-superagent is the federation's **operations agent**: it takes shaped issues, dispatches worker runs, and requests independent reviews of pull requests. It does **not** hold merge authority: the host has no merge-specific decision logic, and any auto-merge is prompt-level Delivery guidance under the Executor's GitHub account, constrained by external branch protection. Autonomous merges are outside the approved operating scope recorded in [012 Federation boundary](../012-federation-boundary.md). It is **not** a federation protocol participant yet. No UIA identity version, Gateway delegation evaluation, PAP verification or Registry client is wired in.
+dsh-superagent is the federation's **operations agent**: it takes shaped issues, dispatches worker runs, and requests independent reviews of pull requests. It does **not** hold merge authority: the host has no merge-specific decision logic, and any auto-merge is prompt-level Delivery guidance, performed through an external GitHub account and constrained by branch protection. Autonomous merges are outside the approved operating scope recorded in [012 Federation boundary](../012-federation-boundary.md). It is **not** a federation protocol participant yet. No UIA identity version, Gateway delegation evaluation, PAP verification or Registry client is wired in.
 
 **Status:** `Planned`. The canonical status is the [README capability table](../../README.md#what-it-does-today).
 
