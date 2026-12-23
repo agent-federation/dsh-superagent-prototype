@@ -12,7 +12,8 @@ import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { Worker } from 'node:worker_threads'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { rowByteLength } from '../src/app/diagnostics/budget.ts'
 import { ModeUnavailableError, SourceReadError, type ExecutionLimits, type PlannedSqlStep } from '../src/app/diagnostics/executor.ts'
 import { createModeAExecutor, type ModeAOptions } from '../src/app/diagnostics/mode-a.ts'
@@ -143,6 +144,18 @@ describe.skipIf(artifact === null)('Mode A instrumented-binding executor', () =>
       expect(Number((row as { n: number }).n)).toBe(0)
     } finally {
       check.close()
+    }
+  })
+
+  it('terminates the result worker instead of relying on unref alone', async () => {
+    const terminate = vi.spyOn(Worker.prototype, 'terminate')
+    try {
+      const executor = createModeAExecutor(options())
+      await executor.verify()
+      await executor.run([stepOf(PROBE_ONE)], NORMAL_LIMITS)
+      expect(terminate).toHaveBeenCalled()
+    } finally {
+      terminate.mockRestore()
     }
   })
 
