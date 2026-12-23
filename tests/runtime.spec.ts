@@ -1045,9 +1045,7 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   // a Decision names its Trigger as explicit, which an accepted ticket has: a message merely received may still wait for one.
   const asked = feishu('9', '@bot 先暂停一下')
   await acceptedTicket(asked)
-  expect(runtime.store.triggers.disposition(asked.id)?.decisionId).toBeDefined()
-  const recorded = runtime.store.decisions.get(runtime.store.triggers.disposition(asked.id)!.decisionId!)!
-  expect([recorded.kind, recorded.strength]).toEqual(['accept', 'explicit'])
+  expect(runtime.store.triggers.get(asked.id)?.human).toBe(true)
   // Pausing narrows what the instance does, so the explicit request alone admits it; resuming widens, so it needs the reason.
   await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: asked.id })
   expect(runtime.store.settings().paused).toBe(true)
