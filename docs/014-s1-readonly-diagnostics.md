@@ -15,10 +15,13 @@ add the Worker filesystem containment core (#35) (#63)`) on 2026-12-21:
   sandbox record/backend foundation is not an M1 isolation claim.
 - PR #63 is merged as `70a1b37`: a host-side Worker filesystem containment core, not wired
   into Runtime/Worker launch and not an M1 isolation boundary.
-- #35 M2 (scoped `diagnostics:read` credential lifecycle) has no implementation yet. S1
-  therefore consumes only the narrow `DiagnosticsCredentialVerifier` interface
-  (`src/app/diagnostics/verifier.ts`), uses a fake verifier only in tests, and mounts no
-  diagnostics route, credential or tool in the Runtime.
+- #35 M2 (management API principals with scoped operator credentials) landed as #116/#117
+  (`ManagementPrincipals` in `src/app/token.ts`): a credential is issued with explicit scopes
+  and a bounded lifetime and can be rotated and revoked without a restart. S1 consumes that
+  lifecycle through `DiagnosticsOperatorCredentialVerifier`
+  (`src/app/diagnostics/verifier.ts`) and never implements issuance, storage or rotation itself.
+  The adapter is not mounted: the Runtime's diagnostics binding stays `disabledDiagnosticsBinding()`,
+  so no route, credential activation or tool is exposed.
 - Store schema remains 13; the existing `Store`, `Sessions`, `HealthBoard`, capability-denial
   counters and regret facts are read-only inputs. No new database or observation store exists.
 
@@ -140,8 +143,45 @@ findings, credentials or raw errors, and never persists or forwards results.
 
 `registerHttp` accepts an optional diagnostics binding; the Runtime's default is
 `disabledDiagnosticsBinding()`, which registers no route and has no verifier or executor. The
-existing management routes keep using the management token; a `diagnostics:read` credential
-is rejected there (tested for every management route and mutation route in the table).
+existing management routes keep using the management token.
+
+### The #35 M2 consumer adapter
+
+`DiagnosticsOperatorCredentialVerifier` (`src/app/diagnostics/verifier.ts`) adapts #35 M2's
+operator credential lifecycle to `DiagnosticsCredentialVerifier`. It reads one thing from #35 M2
+— `ManagementPrincipals.operator(presented)`, which returns a grant (operator, its scopes and the
+`credentialId` its lifecycle answers by, never a secret) only for an active, unrotated,
+unrevoked, unexpired credential — and issues, stores, rotates or revokes nothing.
+
+- **Admitted:** a `management-operator-…` or `management-bootstrap-…` credential whose whole
+  scope set is `diagnostics:read`. The scope set must be exactly that one scope: a credential that
+  also holds `inspection:read` or a mutation scope is a wider management principal and S1 refuses
+  it rather than narrowing it.
+- **Refused:** the instance management token and its bare file secret (an operator credential
+  needs the operator form; presenting a service token as one fails the form check), malformed
+  secrets, unknown/expired/rotated/revoked credentials, and any `requiredScope` or instance id
+  other than the verifier's own. There is no fallback to an instance-wide token, loopback-only or
+  origin-only admission.
+- **Claim:** #35 M2's operator principal is claim-gated (`x-orchestrator-principal: operator`,
+  `docs/010-management-api.md`), and S1 requires the same claim so one #35 M2 principal never has
+  two claim requirements depending on the entry path. It is mandatory by default: the handler and
+  the HTTP binding require it unless a host passes exactly `false` (`claimRequired()`), and a
+  missing, malformed or inherited option still requires it. A credential presented without the
+  claim, or with the header repeated, gets the generic 401 before any verification runs.
+  Relaxing it is a deliberate host decision, and it grants nothing by itself: the adapter still
+  verifies the credential and its exact scope.
+- **Unavailable:** the adapter reports itself unavailable — and every verification fails closed —
+  unless #35 M2's credential source is present, the verifier is bound to an instance id, and the
+  M1/M2 isolation evidence is verified. Nothing in this repository verifies that evidence yet, so a
+  deployment's handler must keep the gate disabled.
+- **Expiry:** #35 M2's grant carries no instant, so an authorized verdict names no deadline of its
+  own; #35 M2 rechecks expiry, rotation and revocation on every request, and the gate rechecks the
+  verifier per request.
+
+The adapter is S1's only consumer of #35 M2 in the handler closure. The management API keeps its
+own classification: an operator holding only `diagnostics:read` is refused every management read
+with the generic 401 and every mutation with `operatorRequired` (tested for every route in the
+table), and no mutation ever runs for it.
 
 ## Privacy and conservative classification
 
@@ -284,8 +324,18 @@ hard execution-time guarantee.
   spec re-executes its integration half inside a transient `systemd-run --user --scope`; tests
   skip that integration half only when neither migration path is available, while fail-closed
   unit checks always run. An unavailable mode stays disabled (fail closed).
-- No deployed instance was verified, no live credential was issued or activated, no cutover
-  was performed, and the diagnostics handler is intentionally unmounted in the Runtime until
-  #35 M2 exists and a deployment satisfies the gate. No evidence from an actual Worker
-  execution context exists in this repository yet; the harness/evidence code is verified with
-  classification/writer tests and the runbook above.
+- No deployed instance was verified, no live credential was issued or activated for S1, no
+  cutover was performed, and the diagnostics handler is intentionally unmounted in the Runtime.
+  #35 M2 now exists (`ManagementPrincipals`), and `DiagnosticsOperatorCredentialVerifier` adapts
+  it; mounting still requires gate facts no deployment has: M1/M2 isolation evidence, cutover
+  evidence, a profile/artifact digest, a read-only reader verification and a verified execution
+  mode. No evidence from an actual Worker execution context exists in this repository yet; the
+  harness/evidence code is verified with classification/writer tests and the runbook above.
+- The adapter's expiry handling is bounded by #35 M2's contract: its grant carries the operator,
+  its scopes and its credential id, so the S1 verdict states no deadline of its own. Expiry,
+  rotation and revocation are enforced by `ManagementPrincipals` on every lookup and rechecked by
+  the gate per request; a change to that grant shape is a contract change S1 must follow.
+- Wiring S1 never widens the management API: the adapter only *narrows* which credentials the
+  diagnostics handler admits, and an operator holding only `diagnostics:read` stays a refused
+  credential on every management route (generic 401 for reads, `operatorRequired` before dispatch
+  for mutations, recorded as a refusal and never applied).

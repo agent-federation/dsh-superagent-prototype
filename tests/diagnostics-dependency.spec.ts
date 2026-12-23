@@ -30,6 +30,9 @@ describe('diagnostics dependency direction and closed query surface', () => {
   it('keeps the host handler closure free of Engine/Effects/Outbox/Sources/Sessions/Settings/Prompts/Commands/model, shell, network and arbitrary filesystem dependencies', () => {
     const allowedRuntime = new Set([
       'node:crypto', 'node:perf_hooks',
+      // The #35 M2 credential form is the only thing the handler closure borrows from the management credential module: two
+      // pure predicates over a presented string. Nothing there opens, stores, issues or rotates a credential.
+      '../token.ts',
       ...HANDLER_CLOSURE.map(name => `./${name}`),
     ])
     const allowedTypeOnly = new Set(['node:http', ...HANDLER_CLOSURE.map(name => `./${name}`)])
@@ -39,7 +42,9 @@ describe('diagnostics dependency direction and closed query surface', () => {
       const { runtime, typeOnly } = importsOf(file)
       for (const specifier of runtime) {
         expect(allowedRuntime.has(specifier), `${name} runtime import ${specifier}`).toBe(true)
-        expect(specifier).not.toMatch(/(^|\/)(engine|effects|outbox|sources|sessions|settings|prompts|commands|token|store|runtime|tools)(\.ts)?$/)
+        if (specifier !== '../token.ts') {
+          expect(specifier).not.toMatch(/(^|\/)(engine|effects|outbox|sources|sessions|settings|prompts|commands|token|store|runtime|tools)(\.ts)?$/)
+        }
         expect(specifier).not.toMatch(/^node:(fs|child_process|net|http|https|dgram|os|vm|worker_threads|cluster|dns|tls)$/)
       }
       for (const specifier of typeOnly) {
