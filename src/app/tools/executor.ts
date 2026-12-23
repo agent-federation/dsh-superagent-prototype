@@ -11,6 +11,7 @@ import type { Deployment } from '../../deployment.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
+import { resolveAutomatedReviewThread } from './review-threads.ts'
 
 export interface ExecutorToolsHost {
   readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
@@ -79,6 +80,28 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         reason: z.string().trim().min(1).max(300).describe('One sentence on what it asks for beyond this ticket.'),
       }).strict(),
       execute: async args => ({ trigger_id: args.trigger_id, queued: host.engine.handback(ticketId, args.trigger_id, args.reason) }),
+    }),
+    tool({
+      name: 'orchestrator_review_resolve',
+      description: 'Resolve one automated review thread on the ticket PR; human findings stay open.',
+      schema: z.object({
+        pr_number: z.number().int().positive(),
+        comment_id: z.number().int().positive(),
+        repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).nullish(),
+      }).strict(),
+      execute: async (args, signal) => {
+        const current = host.store.tickets.get(ticketId)
+        if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
+        const origin = current.origin.triggerId ? host.store.triggers.get(current.origin.triggerId) : undefined
+        const repository = pullRepository(origin, args, host.github.deployment)
+        if (!repository)
+          throw new Error('The ticket\'s origin does not name a repository and the deployment watches an organization: pass repository (owner/name) with pr_number')
+        const pull = await readPull(host.github, { repository, number: args.pr_number }, signal)
+        const refused = claimPull(host.github, ticketId, pull)
+        if (refused) throw new Error(refused)
+        return resolveAutomatedReviewThread(host.github.commands.at(repository).withSignal(signal),
+          { repository, number: args.pr_number }, args.comment_id)
+      },
     }),
     tool({
       name: 'orchestrator_report',
