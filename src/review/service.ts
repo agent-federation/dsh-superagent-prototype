@@ -21,6 +21,11 @@ import { currentReview, reviewView, type ReviewView } from './view.ts'
 export const REVIEW_BUDGET = { timeoutMs: 900_000, maxTokens: 200_000 } as const
 /** The graph the reviewed head is handed as: a source root the review runtime builds from, never a prebuilt artifact. */
 export const REVIEW_GRAPH_ROOT = 'review-head'
+/** Why a review from the author's own side is refused: the two sentences a `not_independent` refusal carries. */
+const NOT_INDEPENDENT = {
+  unbound: 'This pull request is bound to no Ticket, so a Worker or Ticket Session cannot prove it is not its author; the main Session requests the review',
+  ticket: "A Session of the author's Ticket is not independent of the change it would review",
+} as const
 
 /** One request for a review, as the calling Session, the pull request and the requesting Ticket describe it. */
 export interface ReviewRequestInput {
@@ -150,13 +155,13 @@ export class ReviewService {
     const sessionId = input.requester.sessionId
     if (authorTicketId === undefined) {
       const authorSide = input.requester.ticketId !== undefined || sessionId === undefined || sessionId.startsWith('worker-')
-      if (authorSide) throw new ReviewRefusal('not_independent', 'This pull request is bound to no Ticket, so a Worker or Ticket Session cannot prove it is not its author; the main Session requests the review')
+      if (authorSide) throw new ReviewRefusal('not_independent', NOT_INDEPENDENT.unbound)
       return
     }
     if (authorsOwnRequest(input.requester, authorTicketId))
       throw new ReviewRefusal('self_review', 'The Worker that wrote the pull request cannot request a review of its own work; an independent Session requests it')
     if (sessionId !== undefined && !independentReviewer(sessionId, { authorTicketId }))
-      throw new ReviewRefusal('not_independent', "A Session of the author's Ticket is not independent of the change it would review")
+      throw new ReviewRefusal('not_independent', NOT_INDEPENDENT.ticket)
   }
   private async request(input: ReviewRequestInput): Promise<ReviewAnswer> {
     this.refuse(input, input.authorTicketId)
