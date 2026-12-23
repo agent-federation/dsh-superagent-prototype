@@ -4,6 +4,14 @@ import { z } from 'zod'
 import { UserError, type EngineForSettings } from '../core/index.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
 import type { Settings as SettingsValue, SettingsBlock, SettingsOrigin, SettingsSave } from '../policy.ts'
+/** The digests of the settings around one save, which its record keeps. */
+export interface SettingsDigests { readonly previousDigest: string; readonly newDigest: string }
+/**
+ * The sink a save's record goes to when the caller owns it: the request guard of a management route, or the tool guard, writes
+ * the one record with the authority it admitted. It is passed per call, never held on the settings service, so two concurrent
+ * saves cannot take each other's record.
+ */
+export type RecordSink = (block: SettingsBlock | 'pause', origin: SettingsOrigin, digests: SettingsDigests) => void
 import type { SourceHost } from '../sources/host.ts'
 import { approvalDigest, recordedApproval, settingsScopes, type GuardEntry } from './mutation-guard.ts'
 import { stateDigest } from './attribution.ts'
@@ -115,28 +123,19 @@ export class Settings {
   /** Returns the current validated settings from `Store`. */
   current(): SettingsValue { return this.host.store.settings() }
   /**
-   * Hands a save's record to the caller that owns it, when that caller records it itself: the request guard of a management
-   * route stamps the authority it admitted, and the tool guard records its own call, so each of them owns its one record.
-   * A save made anywhere else — a sync, a setup step, code — is recorded here, under the origin it was made for.
+   * Whether a save with `record` is recorded by its caller: an owner takes the save's digests and writes the one record itself
+   * — a management route's request guard with the authority it admitted, the tool guard with the Trigger it cited — while a
+   * caller without one gets the record this class writes under the origin the save was made for.
    */
-  private recorder: ((block: SettingsBlock | 'pause', origin: SettingsOrigin, digests: { previousDigest: string; newDigest: string }) => void) | undefined
-  /**
-   * Hand every save's record to `recorder`, which owns it from then on; a route's request guard sets this for its own request so
-   * a save it makes is recorded once, with the authority it admitted rather than the route's default origin.
-   */
-  handRecordsTo(recorder: ((block: SettingsBlock | 'pause', origin: SettingsOrigin, digests: { previousDigest: string; newDigest: string }) => void) | undefined): void {
-    this.recorder = recorder
-  }
-  /** Whether this class records the save, which the request guard of a management route settles before it runs the route. */
-  recordsItself(): boolean { return !this.host.audit || this.recorder !== undefined }
+  recordsItself(record?: RecordSink): boolean { return !this.host.audit || record !== undefined }
   /**
    * Record one applied block save with the digests of the whole settings around it, its origin and the approval it recorded.
    * A save a guard already recorded (`origin` is the guard's own tool call) records nothing here: one change, one record.
    */
-  private record(block: SettingsBlock | 'pause', origin: SettingsOrigin, digests: { previousDigest: string; newDigest: string }): void {
+  private record(block: SettingsBlock | 'pause', origin: SettingsOrigin, digests: SettingsDigests, record?: RecordSink): void {
     const audit = this.host.audit
     if (!audit) return
-    if (this.recorder) return this.recorder(block, origin, digests)
+    if (record) return record(block, origin, digests)
     // A tool save is recorded by the tool guard that admitted it, with the Trigger it cited; nothing is recorded here.
     if (origin === 'tool') return
     const approval = recordedApproval(origin)
@@ -188,7 +187,7 @@ export class Settings {
    * @throws SettingsConflict when `block`'s revision changed before or during validation checks.
    * @throws UserError | z.ZodError when `block` is unknown, the source is not installed, `value` is invalid (such as an `executor` block carrying `paused`, which only `pause` sets), a non-panel `origin` changes panel-only fields, or a role-model or account check fails.
    */
-  async save(block: SettingsBlock, value: unknown, revision: number, origin: SettingsOrigin) {
+  async save(block: SettingsBlock, value: unknown, revision: number, origin: SettingsOrigin, record?: RecordSink) {
     const { store, sources, engine, sessions } = this.host
     const stale = () => revision !== store.blockRevision(block)
     if (stale()) throw new SettingsConflict('Settings changed. Reload before saving.')
@@ -226,7 +225,7 @@ export class Settings {
     // The applied change and its attributable record commit together: a save that cannot be recorded does not happen.
     store.atomic(() => {
       store.saveSettings(next, { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
-      this.record(block, origin, { previousDigest: stateDigest(SettingsSchema.parse(old)), newDigest: stateDigest(next) })
+      this.record(block, origin, { previousDigest: stateDigest(SettingsSchema.parse(old)), newDigest: stateDigest(next) }, record)
       if (origin !== 'tool') sessions.notify(...settingsNotice(block, changedPaths(old, settings)))
       if (before !== after) engine.policyChanged(before, after, effects)
     })
@@ -245,15 +244,15 @@ export class Settings {
    * Triggers); saved in its own `'pause'` block so concurrent `executor` edits remain valid across it.
    * @returns Whether processing is now paused (`{ paused }`).
    */
-  async pause(paused: boolean, origin: SettingsOrigin): Promise<{ paused: boolean }> {
+  async pause(paused: boolean, origin: SettingsOrigin, record?: RecordSink): Promise<{ paused: boolean }> {
     const { store, sessions } = this.host
     const old = store.settings()
     if (old.paused === paused) return { paused }
     const next = SettingsSchema.parse({ ...old, paused })
     store.atomic(() => {
-      const record = { source: origin, block: 'pause' as const, policyVersion: policyVersion(old), policyChanged: false, notified: [] }
-      store.saveSettings(next, record)
-      this.record('pause', origin, { previousDigest: stateDigest(SettingsSchema.parse(old)), newDigest: stateDigest(next) })
+      const revision = { source: origin, block: 'pause' as const, policyVersion: policyVersion(old), policyChanged: false, notified: [] }
+      store.saveSettings(next, revision)
+      this.record('pause', origin, { previousDigest: stateDigest(SettingsSchema.parse(old)), newDigest: stateDigest(next) }, record)
       if (origin !== 'tool') sessions.notify(...settingsNotice('pause', ['paused']))
     })
     await sessions.delivery('settings:pause')
@@ -276,7 +275,7 @@ export class Settings {
    * @returns The synchronized policy section for `id`.
    * @throws UserError (`nothingToSync`) when `id` cannot sync now, `SettingsConflict` if the `'policy'` block changed during synchronization, or the underlying sync error on failure.
    */
-  async sync(id: string) {
+  async sync(id: string, record?: RecordSink) {
     const { store, sources } = this.host
     if (!this.syncable().includes(id)) throw new UserError('nothingToSync', { source: id })
     const health = this.syncHealth(id)
@@ -287,7 +286,7 @@ export class Settings {
       const policy = store.settings().policy
       // Skip saving a new revision when the synced list is unchanged.
       if (JSON.stringify(part) !== JSON.stringify(policy.sources[id])) {
-        await this.save('policy', { ...policy, sources: { ...policy.sources, [id]: part } }, revision, 'sync')
+        await this.save('policy', { ...policy, sources: { ...policy.sources, [id]: part } }, revision, 'sync', record)
       }
       health.set({ state: 'ready', detail: `${part.allowed.length} allowed`, at: now() })
       this.retrySync(id, false)

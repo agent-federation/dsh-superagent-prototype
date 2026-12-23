@@ -14,6 +14,7 @@ import { DEFAULT_OPERATOR_TTL_MS, MANAGEMENT_SCOPES, ManagementPrincipals, Manag
   from '../src/app/token.ts'
 import { ManagementAudit, OperatorLifecycle } from '../src/app/audit.ts'
 import { SettingsSchema } from '../src/policy.ts'
+import { approvalDigest } from '../src/app/mutation-guard.ts'
 import { SetupError } from '../src/setup.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
@@ -59,7 +60,7 @@ function defaults(): Partial<Record<keyof HttpHost, unknown>> {
     sources: { instances: () => [], environments: () => [], declarations: () => [] },
     // A save route's record belongs to the request guard, which asks the settings service who owns it and hands it the sink.
     settings: { save: async () => ({ saved: true, revision: 1, restarting: false }), pause: async (paused: boolean) => ({ paused }),
-      sync: async () => ({ allowed: [] }), refreshLabels: async () => ({}), view: () => ({}), recordsItself: () => false, handRecordsTo: () => {} },
+      sync: async () => ({ allowed: [] }), refreshLabels: async () => ({}), view: () => ({}), recordsItself: () => true },
     links: () => () => ({ url: '', label: { zh: '', en: '' } }),
     // Session notice delivery is awaited by the unsubscribe route; a resolved delivery keeps it dispatchable.
     sessions: { delivery: () => Promise.resolve('injected'), status: () => ({}), notify: () => {} },
@@ -149,7 +150,7 @@ it('answers each kind of failure with its own status', async () => {
       if (args[1] === 'refused') throw new SetupError('agentCliUnset')
       if (args[1] === 'broken') throw new Error('disk full')
       return { saved: true, revision: 1, restarting: false }
-    }, recordsItself: () => false, handRecordsTo: () => {} },
+    }, recordsItself: () => true },
   })
   // Every mutation below is presented by an operator holding settings, tickets and executor scopes.
   const call = serve(runtime)
@@ -668,11 +669,76 @@ it('lets an authorized operator mutation succeed while the same mutation with th
   const authorized = await send('POST', 'executor/pause', body, { authorization: `Bearer ${operator}`, ...OPERATOR })
   expect(authorized.status).toBe(200)
   expect(JSON.parse(authorized.text)).toEqual({ paused: true })
-  expect(paused).toHaveBeenCalledWith(true, 'panel')
+  // The mock takes the request's own record sink besides: the record belongs to that request, not to the service.
+  expect(paused).toHaveBeenCalledWith(true, 'panel', expect.any(Function))
   // A read with the service credential still works, and a mutation with a revoked operator credential is refused.
   expect((await send('GET', 'state')).status).toBe(200)
   principals.revoke(principals.operator(operator)!.credentialId!, { operatorId: 'zaebee', credentialId: 'operator-issuer' })
   expect((await send('POST', 'executor/pause', body, { authorization: `Bearer ${operator}`, ...OPERATOR })).status).toBe(401)
+})
+
+it('records two concurrent settings saves each under its own request\'s principal, scope and approval', async () => {
+  // The settings service hands each save's digests to the request that made it: two saves in flight at once never take each
+  // other's record, actor, reason or target.
+  const saves: { block: string; origin: string; approval?: string }[] = []
+  const save = async (block: string, _value: unknown, _revision: number, origin: string,
+    record?: (block: string, origin: string, digests: { previousDigest: string; newDigest: string }) => void) => {
+    const approval = origin.startsWith('approval:') ? origin.slice('approval:'.length) : undefined
+    saves.push({ block, origin, approval })
+    // Each save waits for the other to start, so both requests are in flight when their records are written.
+    await new Promise(resolve => setTimeout(resolve, 5))
+    record?.(block, origin, { previousDigest: 'a'.repeat(64), newDigest: 'b'.repeat(64) })
+    return { saved: true, revision: 1, restarting: false }
+  }
+  const { runtime, principals, audit, operator } = host({ settings: { save, recordsItself: () => false },
+    sources: { instances: () => [{ id: 'github' }] },
+    store: { settings: () => SettingsSchema.parse({}), blockRevision: () => 0, tickets: { get: () => undefined } } })
+  const send = mount(runtime)
+  // Two operators, each with the levels a Source's block needs, saving at the same moment.
+  const scopes = [...READ_SCOPES, 'settings:write', 'sources:write'] as const
+  const alice = principals.issueOperator({ operatorId: 'alice', scopes: [...scopes] })
+  const bob = principals.issueOperator({ operatorId: 'bob', scopes: [...scopes] })
+  const [first, second] = await Promise.all([
+    send('PUT', 'settings/source:github', { value: { enabled: false, config: {} }, revision: 0, approval: 'alice disabled github' },
+      { authorization: `Bearer ${alice}`, ...OPERATOR }),
+    send('PUT', 'settings/source:github', { value: { enabled: true, config: {} }, revision: 0, approval: 'bob enabled github' },
+      { authorization: `Bearer ${bob}`, ...OPERATOR }),
+  ])
+  expect([first.status, second.status]).toEqual([200, 200])
+  const records = audit.list({ after: 0, limit: 100 }).filter(entry => entry.result === 'applied' && entry.action === 'mutation')
+  expect(records).toHaveLength(2)
+  // Each record names its own operator, and keeps the digest of the reason that request gave, not the other request's.
+  const byActor = new Map(records.map(entry => [entry.actor, entry]))
+  expect([...byActor.keys()].sort()).toEqual(['alice', 'bob'])
+  const digest = (reason: string) => approvalDigest(reason)
+  expect(byActor.get('alice')!.authorization).toMatchObject({ principal: 'operator', approval: digest('alice disabled github') })
+  expect(byActor.get('bob')!.authorization).toMatchObject({ principal: 'operator', approval: digest('bob enabled github') })
+  expect(byActor.get('alice')!.target).toEqual({ kind: 'source', id: 'source:github (approval:alice disabled github)' })
+  expect(byActor.get('bob')!.target).toEqual({ kind: 'source', id: 'source:github (approval:bob enabled github)' })
+  // The service principal's own view is unchanged: one record per change, never one shared between the two.
+  expect(records.filter(entry => entry.authorization?.approval === digest('alice disabled github'))).toHaveLength(1)
+})
+
+it('answers a policy sync that cites no approval with 400, and records an approved one once', async () => {
+  const synced: { id: string; approval?: boolean }[] = []
+  const sync = async (id: string, record?: (block: string, origin: string, digests: { previousDigest: string; newDigest: string }) => void) => {
+    synced.push({ id, approval: record !== undefined })
+    record?.('policy', 'approval:zaebee asked to sync', { previousDigest: 'c'.repeat(64), newDigest: 'd'.repeat(64) })
+    return { allowed: [] }
+  }
+  const { runtime, audit, operator } = host({ settings: { sync, recordsItself: () => false } })
+  const send = mount(runtime)
+  const asOperator = { authorization: `Bearer ${operator}`, ...OPERATOR }
+  // A sync replaces the senders the Policy admits: without the reason the route refuses it and nothing runs.
+  expect(await send('POST', 'policy-sync/feishu', { approval: '' }, asOperator))
+    .toMatchObject({ status: 400, text: expect.stringContaining('"approvalRequired"') as unknown as string })
+  expect(synced).toEqual([])
+  // With the reason it runs, and its change leaves one record that keeps the reason's digest.
+  expect((await send('POST', 'policy-sync/feishu', { approval: 'zaebee asked to sync' }, asOperator)).status).toBe(200)
+  expect(synced).toEqual([{ id: 'feishu', approval: true }])
+  const records = audit.list({ after: 0, limit: 100 }).filter(entry => entry.result === 'applied' && entry.action === 'mutation')
+  expect(records).toHaveLength(1)
+  expect(records[0]!.authorization).toMatchObject({ principal: 'operator', approval: approvalDigest('zaebee asked to sync') })
 })
 
 it('lets the read-only service credential preview a prompt while only an operator may save one', async () => {

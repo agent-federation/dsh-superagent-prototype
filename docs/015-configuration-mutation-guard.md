@@ -36,12 +36,13 @@ operator-only. `tests/configuration-guard.spec.ts` holds the inventory, the rout
 
 | Path | Kind | Authority | Approval reason |
 | --- | --- | --- | --- |
-| `PUT settings/:block` | settings block (Policy, eval, executor, pause, `source:<id>`) | operator, `settings:write`, and `sources:write` for a Source's block | Policy, eval, an enabled Source, and the executor block when the path changes commands |
-| `orchestrator_settings_save` | the same block, from the main Session | the main Session, on a person's explicit request | Policy, eval, an enabled Source, pausing or resuming the executor |
+| `PUT settings/:block` | settings block (Policy, eval, executor, `source:<id>`) | operator, `settings:write`, and `sources:write` for a Source's block | Policy, eval, an enabled Source, and the executor block when `directory`, `prepare` or `blockedCommands` changes |
+| `orchestrator_settings_save` | the same block, from the main Session | the main Session, on a person's explicit request | Policy, eval, an enabled Source, resuming the executor, and executor limits that change |
 | `PUT prompts` | prompt configuration | operator, `prompts:write` | none: prompts are instructions, not authority |
 | `orchestrator_prompts_save` | the same configuration, from the main Session | the main Session, on a person's explicit request | none |
-| `POST policy-sync/:id` | a Source's synchronized policy list | operator, `policy:write` | recorded as a policy change |
-| `POST executor/pause` | runtime pause | operator, `executor:write` | none: the operator states it |
+| `POST policy-sync/:id` | a Source's synchronized policy list | operator, `policy:write` | yes: a sync replaces the senders the Policy admits |
+| `orchestrator_policy_sync` | the same list, from the main Session | the main Session, on a person's explicit request | yes, for the same reason |
+| `POST executor/pause` | runtime pause | operator, `executor:write` | none |
 | `POST setup/check` | setup re-check and restart | operator, `setup:write` | none |
 | `POST sources/:id/labels` | connector labels read from the Source | operator, `sources:write` | none |
 | `POST operator/credentials`, `…/:id/rotate`, `…/:id/revoke` | operator credentials | operator, `credentials:write`, delegation bound to the issuer | none: the lifecycle records intent and outcome |
@@ -125,9 +126,13 @@ audit (`GET audit`, `<stateDir>/management-audit.jsonl`):
 | `authorization.approval` | the digest of the approval reason, when one was cited |
 
 A Lifecycle record (issue, rotate, revoke) keeps its own intent and outcome records and is not
-duplicated by the generic mutation record. A settings save a guard made is recorded by the guard; a
-save made directly by the panel, policy sync or code is recorded inside `Settings.save`, with the
-same fields, so neither path leaves a change unrecorded.
+duplicated by the generic mutation record. One change makes one record: a settings, pause or policy-sync
+change reached through the API or a guarded tool is recorded by the guard that admitted it, with the
+principal, scope, Trigger and approval it admitted, and the settings service hands the save's digests to
+that guard through the call's own `record` sink. No recorder state is held on the settings service or
+anywhere else shared, so two saves in flight at once can never take each other's record. A save made
+elsewhere — a scheduled sync, a setup step, code — is recorded inside `Settings.save` with the same
+fields.
 
 ## What the guard does not cover
 

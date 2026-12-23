@@ -12,7 +12,7 @@ import type { SettingsBlock, SettingsOrigin } from '../../policy.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
 import { APPROVAL_LIMIT, GUARDED_TOOLS, approvalOrigin, mutationPath, toolNeedsApproval, type ConfigurationGuard } from '../mutation-guard.ts'
 import type { Sessions } from '../sessions.ts'
-import type { Settings } from '../settings.ts'
+import type { RecordSink, Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
@@ -58,13 +58,15 @@ function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: 
  * is never told of an unrecorded change.
  */
 async function guardedSave<T>(host: MainToolsHost, agent: Agent, tool: string, block: string, call: { triggerId: string | undefined
-  approval: string | undefined; value: unknown; block?: string }, run: () => Promise<T>): Promise<T> {
+  approval: string | undefined; value: unknown; block?: string }, run: (record: RecordSink) => Promise<T>): Promise<T> {
   const path = mutationPath(tool)!
   const before = host.store.settings()
   // The guard is told the block the tool's call named, not the settings name the save takes: the settings service wants
   // `source:<id>` for a Source's block, while the tool's own call names it `source`.
   const admitted = host.guard.admit({ agent, tool }, { block: call.block ?? block, value: call.value, triggerId: call.triggerId, approval: call.approval })
-  const outcome = await run()
+  // The settings service writes no record of its own for this save: it hands the digests to this call's sink, and the guard
+  // commits the one record with the Trigger and authorization it admitted.
+  const outcome = await run(() => {})
   if (!host.guard.commit(path, tool, block, before, host.store.settings(), admitted.actor, admitted.authorization)) {
     throw new Error(`${block} was saved, but its audit record could not be written`)
   }
@@ -293,13 +295,13 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         const name = args.block === 'source' ? `source:${args.source!}` : args.block
         // The guard holds the same rule for every tool: a widening change without its reason is refused before the path runs.
         return guardedSave(host, agent, 'orchestrator_settings_save', name,
-          { triggerId: args.trigger_id, approval: args.approval, value: args.value, block: args.block }, async () => {
-            if (args.block === 'pause') return host.settings.pause(z.object({ paused: z.boolean() }).parse(args.value).paused, 'tool')
+          { triggerId: args.trigger_id, approval: args.approval, value: args.value, block: args.block }, async record => {
+            if (args.block === 'pause') return host.settings.pause(z.object({ paused: z.boolean() }).parse(args.value).paused, 'tool', record)
             // Strip context_delivery since the main Session initiated the save itself.
             // An approved save stores its reason in the block's origin, so the history shows what was approved beside it.
             const block = (args.block === 'source' ? name : args.block) as SettingsBlock
             const { context_delivery: _delivery, ...saved } = await host.settings.save(block, args.value, args.revision,
-              args.approval === undefined ? 'tool' : approvalOrigin(args.approval) as SettingsOrigin)
+              args.approval === undefined ? 'tool' : approvalOrigin(args.approval) as SettingsOrigin, record)
             return saved
           })
       },
@@ -315,7 +317,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         const before = host.store.settings().policy.sources[args.source]?.allowed ?? []
         const after = await guardedSave(host, agent, 'orchestrator_policy_sync', `source:${args.source}`,
           { triggerId: args.trigger_id, approval: args.approval, block: 'policy', value: { source: args.source } },
-          async () => (await host.settings.sync(args.source)).allowed)
+          async record => (await host.settings.sync(args.source, record)).allowed)
         const names = (from: typeof after, without: typeof after) => from.filter(item => !without.some(other => other.id === item.id))
           .map(item => item.name ?? item.id)
         return { source: args.source, allowed: after.length, added: names(after, before), removed: names(before, after) }

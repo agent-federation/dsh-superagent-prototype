@@ -106,6 +106,11 @@ export interface AuditRecord {
   readonly result: 'intent' | 'applied' | 'refused' | 'appliedWithErrors'
   /** Why a refused action was refused, or what a rotation did: a bounded summary that names no credential. */
   readonly error?: string
+  /**
+   * How a mutation was authorized, as the trail keeps it: the principal, the scope it acted under, the Trigger a tool save
+   * cited and the digest of an approval reason. It records no secret and no free text.
+   */
+  readonly authorization?: MutationAuthorization
 }
 /** A caller that may act: the operator it was admitted as, the credential it presented and the scopes that credential holds. */
 export interface AuditActor { readonly operatorId: string; readonly credentialId: string; readonly scopes: readonly ManagementScope[] }
@@ -122,7 +127,7 @@ export interface IssueRequest {
  * principal, the Trigger it cited and the digest of its approval reason (`mutation-guard.ts`) — so a reader of the trail
  * tells a panel save from a tool save, and an approved widening change from a routine one.
  */
-export type AuditEntry = Omit<AuditRecord, 'seq' | 'at' | 'via'> & { readonly authorization?: MutationAuthorization }
+export type AuditEntry = Omit<AuditRecord, 'seq' | 'at' | 'via'>
 /** How a mutation was authorized, as the trail keeps it: the principal, what it acted on, and the approval's digest. */
 export interface MutationAuthorization { readonly principal: 'main-session' | 'operator' | 'deployment'; readonly scope: string
   readonly trigger?: string; readonly thread?: string; readonly sender?: string; readonly approval?: string }
