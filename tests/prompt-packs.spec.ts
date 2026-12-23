@@ -5,7 +5,7 @@
  * canonical bytes changes them and fails here. Every refusal case starts from a pack that passes clean and adds the one defect it
  * expects, so the code it asserts is the code that defect earns.
  */
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -213,6 +213,32 @@ describe('baseline and prompt_schema compatibility', () => {
   })
 })
 
+describe('the baseline pins exactly the overridden parts', () => {
+  const worker = validWorkerPack()
+  const rebuilt = (changes: Record<string, unknown>) => {
+    const manifest = { ...worker.manifest, ...changes }
+    return codes(packOf({ ...manifest, content_digest: contentDigest(manifest, worker.payload) }, worker.payload))
+  }
+  const baseline = worker.manifest.baseline as { plugin_version: string; parts: Record<string, string> }
+  it('refuses a pack that overrides a part its baseline never pins', () => {
+    // The reproduction from the review: a worker pack carrying runtime/work with an empty baseline.
+    const payload = payloadOf({ 'runtime/work': { text: 'Unpinned part text.' } })
+    expect(codes(built('worker', payload, []))).toEqual(['baseline_unpinned_part'])
+    // One pin dropped from an otherwise complete baseline is refused too, and the refusal names the part.
+    const { 'runtime/work': _dropped, ...rest } = baseline.parts
+    const partial = rebuilt({ baseline: { ...baseline, parts: rest } })
+    expect(partial).toEqual(['baseline_unpinned_part'])
+  })
+  it('refuses a baseline that pins a part the payload does not carry', () => {
+    const payload = payloadOf({ 'runtime/work': { text: 'Only this part.' } })
+    expect(codes(built('worker', payload, ['runtime/work', 'runtime/worker']))).toEqual(['baseline_extra_part'])
+  })
+  it('accepts a baseline that pins exactly the overridden parts', () => {
+    const payload = payloadOf({ 'runtime/work': { text: 'Only this part.' } })
+    expect(codes(built('worker', payload, ['runtime/work']))).toEqual([])
+  })
+})
+
 describe('malformed and oversized artifacts', () => {
   const worker = validWorkerPack()
   it('refuses JSON that does not parse, or nests too deeply to parse safely', () => {
@@ -262,7 +288,7 @@ describe('read-only surfaces', () => {
       const verification = verifyPack(registry, 'orchestrator/dispatch-lens/2.1.0', REAL_FACTS)
       expect(verification).toMatchObject({ ok: true, unchecked: [] })
       expect(verification.checks.map(entry => entry.check)).toEqual(['manifest_schema', 'bounded_size', 'role_allow_list', 'content_digest',
-        'config_digest', 'prompt_schema', 'baseline'])
+        'config_digest', 'prompt_schema', 'baseline', 'baseline_pins', 'entry_identity', 'file_containment', 'admission_composition'])
       expect([...verification.checks, ...verification.baseline.parts].every(entry => entry.ok)).toBe(true)
       expect(snapshot(registry)).toEqual(before)
     } finally { rmSync(registry, { recursive: true, force: true }) }
@@ -310,6 +336,56 @@ describe('read-only surfaces', () => {
   it('reports a registry it cannot read instead of throwing', () => {
     const missing = join(mkdtempSync(join(tmpdir(), 'prompt-packs-missing-')), 'not-there')
     expect(listPacks(missing, REAL_FACTS)).toMatchObject({ packs: [], notes: [{ reason: 'registry directory is not readable' }] })
+  })
+})
+
+describe('the registry entry is an identity, and a pack file stays inside the registry', () => {
+  const registryOf = (): string => writeRegistry([
+    { role: 'worker', name: 'review-lens', version: '1.0.0', pack: validWorkerPack() },
+    { role: 'orchestrator', name: 'dispatch-lens', version: '2.1.0', pack: validOrchestratorPack() },
+  ])
+  it('refuses a pack filed under an entry its manifest does not claim', () => {
+    const registry = registryOf()
+    try {
+      const source = join(registry, 'packs', 'worker', 'review-lens', '1.0.0')
+      const renamed = join(registry, 'packs', 'worker', 'renamed', '9.9.9')
+      mkdirSync(renamed, { recursive: true })
+      for (const file of ['manifest.json', 'payload.json'] as const) writeFileSync(join(renamed, file), readFileSync(join(source, file)))
+      expect(inspectPack(registry, 'worker/renamed/9.9.9', REAL_FACTS)).toMatchObject({ ok: false, failures: [{ code: 'entry_mismatch' }] })
+      const listed = listPacks(registry, REAL_FACTS).packs.find(pack => pack.entry === 'worker/renamed/9.9.9')
+      expect(listed).toMatchObject({ ok: false, failures: [{ code: 'entry_mismatch' }] })
+      expect(verifyPack(registry, 'worker/renamed/9.9.9', REAL_FACTS)).toMatchObject({ ok: false, failures: [{ code: 'entry_mismatch' }] })
+    } finally { rmSync(registry, { recursive: true, force: true }) }
+  })
+  it('refuses a pack whose manifest.json or payload.json is a symlink outside the registry', () => {
+    const registry = registryOf()
+    const outside = mkdtempSync(join(tmpdir(), 'prompt-packs-outside-'))
+    try {
+      const source = join(registry, 'packs', 'worker', 'review-lens', '1.0.0')
+      for (const file of ['manifest.json', 'payload.json'] as const) {
+        // A valid artifact placed outside the registry, linked in: same bytes, but not a file of this registry.
+        writeFileSync(join(outside, file), readFileSync(join(source, file)))
+        rmSync(join(source, file))
+        symlinkSync(join(outside, file), join(source, file))
+        expect(inspectPack(registry, 'worker/review-lens/1.0.0', REAL_FACTS)).toMatchObject({ ok: false, failures: [{ code: 'symlink_escape' }] })
+        expect(listPacks(registry, REAL_FACTS).packs.find(pack => pack.entry === 'worker/review-lens/1.0.0'))
+          .toMatchObject({ ok: false, failures: [{ code: 'symlink_escape' }] })
+        rmSync(join(source, file))
+        writeFileSync(join(source, file), readFileSync(join(outside, file)))
+      }
+      expect(inspectPack(registry, 'worker/review-lens/1.0.0', REAL_FACTS).ok).toBe(true)
+    } finally { rmSync(outside, { recursive: true, force: true }); rmSync(registry, { recursive: true, force: true }) }
+  })
+  it('reports the admission composition check, and every entry to a clean verify is present', () => {
+    const registry = registryOf()
+    try {
+      const verification = verifyPack(registry, 'worker/review-lens/1.0.0', REAL_FACTS)
+      expect(verification.ok).toBe(true)
+      expect(verification.checks.map(check => check.check)).toEqual(['manifest_schema', 'bounded_size', 'role_allow_list',
+        'content_digest', 'config_digest', 'prompt_schema', 'baseline', 'baseline_pins', 'entry_identity', 'file_containment',
+        'admission_composition'])
+      expect(verification.checks.every(check => check.ok)).toBe(true)
+    } finally { rmSync(registry, { recursive: true, force: true }) }
   })
 })
 

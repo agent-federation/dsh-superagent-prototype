@@ -7,7 +7,7 @@
  * management route, main-Session tool or prompt revision. Exit status is 0 when every requested pack verifies, 1 when one is
  * refused, and 2 when the command itself is wrong.
  *
- *   node scripts/prompt-packs.ts list --registry <dir> [--json]
+ *   node scripts/prompt-packs.ts list --registry <dir>
  *   node scripts/prompt-packs.ts inspect <role/name/version> --registry <dir>
  *   node scripts/prompt-packs.ts verify <role/name/version> --registry <dir>
  *

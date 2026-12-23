@@ -24,6 +24,13 @@ export interface PackSources {
   readonly payload: string
 }
 
+/** The `role/name/version` an artifact is filed under, when the caller knows it: the manifest must agree with it. */
+export interface PackExpected {
+  readonly role: string
+  readonly name: string
+  readonly version: string
+}
+
 /** A payload part as validation reports it: its key, and the text it sets. */
 export interface ValidatedPart { readonly part: string; readonly text: string }
 
@@ -110,8 +117,10 @@ const strictExtra = (value: unknown, fields: readonly string[]): string[] =>
 /**
  * Validates one pack's bytes for read-only reporting. `facts` supplies the installation's plugin version and built-in hashes; when
  * it is absent the baseline could not be checked, which is reported in `unchecked` and never treated as a pass or a refusal.
+ * `expected` is the registry entry the bytes were read from, when a registry named them: a manifest that disagrees with it is
+ * `entry_mismatch`, so an artifact cannot be filed, listed or inspected under a path it does not claim.
  */
-export function validatePack(sources: PackSources, facts: PromptBaselineFacts | undefined): PackValidation {
+export function validatePack(sources: PackSources, facts: PromptBaselineFacts | undefined, expected?: PackExpected): PackValidation {
   const failures: PackFailure[] = []
   const unchecked: string[] = []
   const manifestBytes = Buffer.byteLength(sources.manifest, 'utf8'), payloadBytes = Buffer.byteLength(sources.payload, 'utf8')
@@ -133,6 +142,11 @@ export function validatePack(sources: PackSources, facts: PromptBaselineFacts | 
     code: 'invalid_manifest', detail: `${issue.path.join('.') || 'manifest'}: ${issue.message}` })), unchecked }
   const manifest = parsedManifest.data
 
+  // The registry entry is an identity claim: the manifest has to be the artifact that entry names.
+  if (expected && (manifest.role !== expected.role || manifest.name !== expected.name || manifest.version !== expected.version))
+    failures.push({ code: 'entry_mismatch',
+      detail: `${expected.role}/${expected.name}/${expected.version} holds ${manifest.role}/${manifest.name}/${manifest.version}` })
+
   const naming: PackFailure[] = []
   if (!PACK_NAME.test(manifest.name)) naming.push({ code: 'invalid_manifest', detail: `name ${JSON.stringify(manifest.name)} is not lowercase letters, digits, . and -` })
   if (!PACK_VERSION.test(manifest.version)) naming.push({ code: 'invalid_manifest', detail: `version ${JSON.stringify(manifest.version)} is not a semver version` })
@@ -143,7 +157,7 @@ export function validatePack(sources: PackSources, facts: PromptBaselineFacts | 
   if (baselineExtra.length > 0) naming.push(...baselineExtra.map(field => ({ code: 'invalid_manifest' as const, detail: `unexpected baseline field ${field}` })))
   if (baselineParts.length > PACK_LIMITS.baselineParts) naming.push({ code: 'invalid_manifest', detail: `baseline pins ${baselineParts.length} parts, more than ${PACK_LIMITS.baselineParts}` })
   for (const part of baselineParts) if (!isDigest(manifest.baseline.parts[part])) naming.push({ code: 'invalid_manifest', detail: `baseline hash of ${part} is not a lowercase hexadecimal SHA-256` })
-  if (naming.length > 0) return { ok: false, failures: naming, unchecked }
+  if (naming.length > 0 || failures.length > 0) return { ok: false, failures: [...failures, ...naming], unchecked }
 
   const payloadJson = parse(sources.payload)
   if ('failure' in payloadJson) return { ok: false, failures: [{ ...payloadJson.failure, detail: `payload.json ${payloadJson.failure.detail}` }], unchecked }
@@ -172,6 +186,17 @@ export function validatePack(sources: PackSources, facts: PromptBaselineFacts | 
 
   const classification = classify(parsedPayload.data, manifest.role)
   if (classification.length > 0) return { ok: false, failures: classification, unchecked: notChecked }
+
+  // Every part the pack carries is pinned: a part whose built-in text was never named is a part the author never read, and a pin for
+  // a part the pack does not carry names nothing. Both refuse rather than pass, because a baseline is the record of what was read.
+  const pins = Object.keys(manifest.baseline.parts)
+  const missing = ROLE_PARTS[manifest.role].filter(part => parsedPayload.data.overrides?.[part] !== undefined && !pins.includes(part))
+  const unused = pins.filter(part => parsedPayload.data.overrides?.[part] === undefined)
+  const unpinned = [
+    ...missing.map(part => ({ code: 'baseline_unpinned_part' as const, detail: `${part} is overridden but not pinned in the baseline` })),
+    ...unused.map(part => ({ code: 'baseline_extra_part' as const, detail: `the baseline pins ${part}, which the payload does not override` })),
+  ]
+  if (unpinned.length > 0) return { ok: false, failures: unpinned, unchecked: notChecked }
 
   const parts = ROLE_PARTS[manifest.role].filter(part => parsedPayload.data.overrides?.[part] !== undefined)
     .map(part => ({ part, text: parsedPayload.data.overrides![part]!.text }))

@@ -38,9 +38,10 @@ Shared parts, the team sections (`communication`, `scope`, `delivery`), the gene
 every `skill/*` override and inline `skills` text stay outside a role pack. `reviewer` is not a role here: there is no reviewer
 prompt path yet.
 
-`runtime/admission` is accepted only for the orchestrator, and the allow-list is not the proof the contract asks for. The
-validator runs the real `promptParts()` under a probe configuration and asserts that the part is composed for the orchestrator
-and never for the worker (`src/packs/admission.ts`, `tests/prompt-pack-admission.spec.ts`).
+`runtime/admission` is accepted only for the orchestrator, and the allow-list is not the proof the contract asks for. `verify`
+therefore runs the real `promptParts()`, under the plugin defaults and a probe configuration, and reports an
+`admission_composition` check: the part is composed for the orchestrator and never for the worker
+(`src/packs/admission.ts`, `tests/prompt-pack-admission.spec.ts`).
 
 ## Canonical bytes and identities
 
@@ -55,6 +56,13 @@ config_digest  = SHA-256("dsh-prompt-config:v1" || 0x00 || JCS(published PromptC
 `result_digest` over a resulting full `PromptConfig` is Slice B's, where a result exists; nothing here computes or claims it.
 The validator does not reuse the insertion-order `stateDigest` helper. `tests/prompt-packs.spec.ts` pins the canonicalization
 and identity vectors as fixed expected values, so a change to the bytes fails a test instead of silently restamping packs.
+
+## One pin per overridden part
+
+A baseline carries exactly one built-in hash for each part the payload overrides — no fewer and no more. A part whose built-in
+text was never pinned is a part its author never read (`baseline_unpinned_part`), and a pin for a part the payload does not
+carry names nothing (`baseline_extra_part`). Both refuse the pack, so the baseline is a complete record of what the pack relies
+on rather than a partial one.
 
 ## Baseline before content
 
@@ -77,10 +85,23 @@ Every refusal is closed and names one defect:
 | `invalid_manifest`, `invalid_payload`, `unsupported_schema` | A shape the contract does not have, a field it does not name, or a role that is not `worker` or `orchestrator` |
 | `cross_role_part`, `shared_part`, `generated_part`, `skill_part`, `inline_skills`, `team_section`, `unknown_part` | A part or content the role does not own |
 | `content_mismatch` | A manifest, payload or digest that does not hash to the stated `content_digest` |
+| `baseline_unpinned_part`, `baseline_extra_part` | A pack part with no baseline pin, or a pin for a part the pack does not carry |
+| `entry_mismatch` | A manifest whose `role`, `name` or `version` is not the registry entry it is filed under |
+| `symlink_escape` | A pack file that is a symlink or resolves outside the registry root |
 | `incompatible_baseline`, `incompatible_schema` | A baseline or `prompt_schema` this installation does not hold |
 
-The checks run in contract order — bytes, manifest, digest, `prompt_schema`, baseline, then parts — so a tampered artifact
-reports one tamper, not a list of unrelated parts.
+The checks run in contract order — bytes, manifest, digest, `prompt_schema`, baseline, parts, then the pins — so a tampered
+artifact reports one tamper, not a list of unrelated parts.
+
+## A registry entry is an identity
+
+A pack is filed under `packs/<role>/<name>/<version>/`, and its manifest has to claim that same `role`, `name` and `version`.
+A manifest that disagrees with its directory is `entry_mismatch`, for `list`, `inspect` and `verify` alike, so the same
+artifact cannot be listed or inspected under a path it does not claim.
+
+Reading is confined to the registry: a `manifest.json` or `payload.json` that is a symlink, or whose real path leaves the
+registry root, is refused as `symlink_escape` and its bytes are never read. A registry is untrusted input, and a link there would
+otherwise turn a read-only surface into a read of any file the process can open.
 
 ## Read-only surfaces
 

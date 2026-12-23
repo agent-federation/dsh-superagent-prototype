@@ -14,12 +14,13 @@
  */
 import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { admissionIsOrchestratorOnly } from './admission.ts'
 import { readBaselineFacts } from './baseline.ts'
 import type { PromptBaselineFacts } from './baseline.ts'
 import { PACK_FILE, PACK_FAILURES, PACK_LIMITS, PACK_ROLES, PackInvalid, isRegistryName, readBounded, registryDirectory } from './contract.ts'
 import type { PackFailure, PackRole } from './contract.ts'
 import { UNREADABLE_BASELINE, validatePack } from './validate.ts'
-import type { PackValidation, ValidatedPack } from './validate.ts'
+import type { PackExpected, PackValidation, ValidatedPack } from './validate.ts'
 
 /** Where a registry keeps a pack: its role, name and version directory, refused when a segment could leave the registry. */
 export const packDirectory = (registry: string, role: PackRole, name: string, version: string): string | undefined =>
@@ -74,13 +75,16 @@ function subdirectories(directory: string): string[] {
   } catch { return [] }
 }
 
-/** Reads and validates one pack directory; `undefined` when the directory holds no readable `manifest.json` at all. */
-function readDirectory(directory: string, factsOf: PromptBaselineFacts): PackValidation | undefined {
-  const manifest = readBounded(directory, PACK_FILE.manifest, PACK_LIMITS.manifestBytes)
+/**
+ * Reads and validates one pack directory under `root`; `undefined` when the directory holds no readable `manifest.json` at all.
+ * `expected` is the `role/name/version` the registry filed it under, which the manifest must claim too.
+ */
+function readDirectory(root: string, directory: string, expected: PackExpected, factsOf: PromptBaselineFacts): PackValidation | undefined {
+  const manifest = readBounded(directory, PACK_FILE.manifest, PACK_LIMITS.manifestBytes, root)
   if (!Buffer.isBuffer(manifest)) return 'failure' in manifest && manifest.failure.code === 'unreadable' ? undefined : { ok: false, failures: [manifest.failure], unchecked: [] }
-  const payload = readBounded(directory, PACK_FILE.payload, PACK_LIMITS.payloadBytes)
+  const payload = readBounded(directory, PACK_FILE.payload, PACK_LIMITS.payloadBytes, root)
   if (!Buffer.isBuffer(payload)) return { ok: false, failures: ['failure' in payload ? payload.failure : { code: 'unreadable', detail: join(directory, PACK_FILE.payload) }], unchecked: [] }
-  return validatePack({ manifest: manifest.toString('utf8'), payload: payload.toString('utf8') }, factsOf)
+  return validatePack({ manifest: manifest.toString('utf8'), payload: payload.toString('utf8') }, factsOf, expected)
 }
 
 /** Every pack a registry holds, by role, name and version, each validated read-only. */
@@ -97,7 +101,7 @@ export function listPacks(registry: string, given?: PromptBaselineFacts): PackLi
       const entry = `${role}/${name}/${version}`
       const directory = packDirectory(root, role, name, version)
       if (directory === undefined) { notes.push({ entry, reason: 'the directory name is not a registry name' }); continue }
-      const result = readDirectory(directory, factsOf)
+      const result = readDirectory(root, directory, { role, name, version }, factsOf)
       if (!result) { notes.push({ entry, reason: 'no manifest.json' }); continue }
       packs.push(result.ok ? { entry, ok: true, pack: result.pack } : { entry, ok: false, failures: result.failures })
     }
@@ -109,25 +113,26 @@ export function listPacks(registry: string, given?: PromptBaselineFacts): PackLi
 const notAnEntry = (entry: string): { ok: false; failures: readonly PackFailure[] } =>
   ({ ok: false, failures: [{ code: 'unreadable', detail: `${entry} is not a registry entry role/name/version` }] })
 
-/** The directory an entry names, or `undefined` when it is not a `role/name/version` inside the registry. */
-function locate(registry: string, entry: string): string | undefined {
+/** The directory an entry names, and the identity it stands for; `undefined` when it is not a `role/name/version` entry. */
+function locate(registry: string, entry: string): { directory: string; expected: PackExpected } | undefined {
   const [role, name, version, ...rest] = entry.split('/')
   if (rest.length > 0 || !role || !name || !version || !(PACK_ROLES as readonly string[]).includes(role)) return undefined
-  return packDirectory(registry, role as PackRole, name, version)
+  const directory = packDirectory(registry, role as PackRole, name, version)
+  return directory === undefined ? undefined : { directory, expected: { role, name, version } }
 }
 
 /** The identity and parts of one pack, by its registry entry `role/name/version`. */
 export function inspectPack(registry: string, entry: string, given?: PromptBaselineFacts): PackInspection {
-  const directory = locate(registry, entry)
-  if (directory === undefined) return notAnEntry(entry)
-  const result = readDirectory(directory, facts(given))
-  if (!result) return { ok: false, failures: [{ code: 'unreadable', detail: `${directory}/${PACK_FILE.manifest}` }] }
+  const located = locate(registry, entry)
+  if (located === undefined) return notAnEntry(entry)
+  const result = readDirectory(registry, located.directory, located.expected, facts(given))
+  if (!result) return { ok: false, failures: [{ code: 'unreadable', detail: `${located.directory}/${PACK_FILE.manifest}` }] }
   return result.ok ? { ok: true, ...result.pack } : { ok: false, failures: result.failures }
 }
 
 /** The manifest fields `verify` reports beside the validation: the baseline it pinned, as far as it could be read. */
-function readManifestFacts(directory: string): { readonly parts: string[]; readonly pinned: Record<string, string> } {
-  const bytes = readBounded(directory, PACK_FILE.manifest, PACK_LIMITS.manifestBytes)
+function readManifestFacts(root: string, directory: string): { readonly parts: string[]; readonly pinned: Record<string, string> } {
+  const bytes = readBounded(directory, PACK_FILE.manifest, PACK_LIMITS.manifestBytes, root)
   if (!Buffer.isBuffer(bytes)) return { parts: [], pinned: {} }
   try {
     const pinned = (JSON.parse(bytes.toString('utf8')) as { baseline?: { parts?: Record<string, string> } }).baseline?.parts ?? {}
@@ -138,13 +143,13 @@ function readManifestFacts(directory: string): { readonly parts: string[]; reado
 /** Every contract check on one pack, each reported with its result; `checks` names what was established, not what was claimed. */
 export function verifyPack(registry: string, entry: string, given?: PromptBaselineFacts): PackVerification {
   const factsOf = facts(given)
-  const directory = locate(registry, entry)
-  if (directory === undefined) return { entry, ok: false, checks: [], failures: notAnEntry(entry).failures,
+  const located = locate(registry, entry)
+  if (located === undefined) return { entry, ok: false, checks: [], failures: notAnEntry(entry).failures,
     unchecked: ['the entry is not a pack'], baseline: { pluginVersion: factsOf.pluginVersion, parts: [] } }
-  const result = readDirectory(directory, factsOf)
+  const result = readDirectory(registry, located.directory, located.expected, factsOf)
   const failures = result && !result.ok ? [...result.failures] : []
   const unchecked = result && !result.ok ? [...result.unchecked] : result?.ok ? [...result.pack.unchecked] : ['the pack is unreadable']
-  const manifest = readManifestFacts(directory)
+  const manifest = readManifestFacts(registry, located.directory)
   // A baseline this installation cannot read is unchecked: the check is not established, and the answer is therefore unclean.
   const sparse = manifest.parts.some(part => factsOf.partDigest(part) === undefined)
   if (sparse && !unchecked.some(note => note.startsWith('baseline'))) unchecked.push(UNREADABLE_BASELINE)
@@ -157,6 +162,12 @@ export function verifyPack(registry: string, entry: string, given?: PromptBaseli
     check('config_digest', !holds('invalid_payload', 'malformed_json') && result?.ok === true, failures),
     check('prompt_schema', !holds('incompatible_schema'), failures),
     check('baseline', !sparse && !unchecked.some(note => note.startsWith('baseline')), failures),
+    check('baseline_pins', !holds('baseline_unpinned_part', 'baseline_extra_part'), failures),
+    check('entry_identity', !holds('entry_mismatch'), failures),
+    check('file_containment', !holds('symlink_escape'), failures),
+    // The role allow-list keeps runtime/admission out of a worker pack; this proves the composed prompt agrees, by running the real
+    // promptParts() the Runtime uses, under both the plugin defaults and a probe configuration.
+    check('admission_composition', admissionIsOrchestratorOnly().ok, []),
   ]
   return {
     entry, ok: failures.length === 0 && unchecked.length === 0 && checks.every(entry => entry.ok), checks, failures, unchecked,

@@ -15,8 +15,12 @@ status is the [README capability table](../../README.md#what-it-does-today).
   `runtime/handoff/orchestrator`. Anything else — cross-role, shared, generated, `skill/*`, inline skills, team sections — is
   refused with a stable code.
 - Computes `content_digest` and `config_digest` over RFC 8785 canonical bytes with `0x00` domain separation.
-- Checks the pack's `prompt_schema` and baseline against this installation, refusing a mismatch rather than restamping it.
-- Proves through the real `promptParts()` that `runtime/admission` is composed only for the orchestrator.
+- Checks the pack's `prompt_schema` and baseline against this installation, refusing a mismatch rather than restamping it, and
+  requires exactly one baseline pin for each part the pack overrides.
+- Treats the registry entry as the pack's identity: a manifest that disagrees with `role/name/version` is refused, and a pack file
+  that is a symlink or resolves outside the registry is never read.
+- Proves through the real `promptParts()` that `runtime/admission` is composed only for the orchestrator, as a check `verify`
+  reports.
 
 ## How to use it
 
@@ -28,7 +32,9 @@ node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts inspect wo
 node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts verify worker/my-pack/1.2.0 --registry <dir>
 ```
 
-Each prints JSON. `verify` exits 0 only when nothing failed and nothing was left unchecked.
+Each prints JSON. `verify` exits 0 only when nothing failed and nothing was left unchecked; it reports `manifest_schema`,
+`bounded_size`, `role_allow_list`, `content_digest`, `config_digest`, `prompt_schema`, `baseline`, `baseline_pins`,
+`entry_identity`, `file_containment` and `admission_composition`.
 
 ## Limits
 

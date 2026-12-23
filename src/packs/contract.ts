@@ -10,8 +10,8 @@
  * This module declares the contract and its closed failure vocabulary. It validates nothing and reads nothing: `validate.ts`
  * applies the checks and `verify.ts` exposes them.
  */
-import { readFileSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { join, sep } from 'node:path'
 
 /** The pack roles the contract supports: `reviewer` is out until a reviewer prompt path exists (OD-1). */
 export const PACK_ROLES = ['orchestrator', 'worker'] as const
@@ -52,7 +52,10 @@ export const PROMPT_SCHEMA = /^[0-9a-z][0-9a-z.\/-]{0,63}$/
 /** The manifest's field names, the whole set: an artifact naming another field is refused rather than ignored. */
 export const MANIFEST_FIELDS: readonly string[] = ['schema', 'kind', 'role', 'name', 'version', 'prompt_schema', 'baseline',
   'content_digest', 'signature']
-/** The baseline's field names: the plugin version the pack was authored against and one built-in hash per part it overrides. */
+/**
+ * The baseline's field names: the plugin version the pack was authored against, and exactly one built-in hash for each part the
+ * payload overrides — no fewer (`baseline_unpinned_part`) and no more (`baseline_extra_part`).
+ */
 export const BASELINE_FIELDS: readonly string[] = ['plugin_version', 'parts']
 
 /** Read-only artifact bounds, refused before any content is parsed or hashed. (#147 Slice A, "oversized payload" case.) */
@@ -77,7 +80,8 @@ export const PACK_LIMITS = {
 export const PACK_FAILURES = [
   'unreadable', 'oversized', 'malformed_json', 'invalid_manifest', 'invalid_payload', 'unsupported_schema',
   'unknown_part', 'cross_role_part', 'shared_part', 'generated_part', 'skill_part', 'inline_skills',
-  'team_section', 'not_canonical', 'content_mismatch', 'incompatible_baseline', 'incompatible_schema', 'signature_unsupported',
+  'team_section', 'not_canonical', 'content_mismatch', 'baseline_unpinned_part', 'baseline_extra_part', 'incompatible_baseline',
+  'incompatible_schema', 'entry_mismatch', 'symlink_escape', 'signature_unsupported',
 ] as const
 export type PackFailureCode = typeof PACK_FAILURES[number]
 
@@ -113,17 +117,24 @@ export function isRegistryName(name: string): boolean {
 export const PACK_FILE = { manifest: 'manifest.json', payload: 'payload.json' } as const
 
 /**
- * Reads one of a pack's two files up to `limit` bytes. The size is checked before a byte is read, so an oversized file is refused
- * without its content ever reaching memory or a parser; the bytes are read as they are, never decoded and encoded again.
+ * Reads one of a pack's two files up to `limit` bytes, with the registry `root` its directory must stay inside. The size is
+ * checked before a byte is read, so an oversized file is refused without its content ever reaching memory or a parser; the bytes
+ * are read as they are, never decoded and encoded again.
  *
- * The file name is one of `PACK_FILE`'s constants, which the module itself joins, so no caller-supplied string can choose a file.
+ * A symlink is refused, and so is a file whose real path leaves the root: a registry is untrusted input, and a link there would
+ * otherwise make this a read of any file the process can open (`symlink_escape`). The file name is one of `PACK_FILE`'s
+ * constants, so no caller-supplied string chooses which file is read.
  */
-export function readBounded(directory: string, file: (typeof PACK_FILE)[keyof typeof PACK_FILE], limit: number): Buffer | { readonly failure: PackFailure } {
+export function readBounded(directory: string, file: (typeof PACK_FILE)[keyof typeof PACK_FILE], limit: number,
+  root: string): Buffer | { readonly failure: PackFailure } {
   const path = join(directory, file)
   try {
-    const size = statSync(path).size
+    if (lstatSync(path).isSymbolicLink()) return { failure: { code: 'symlink_escape', detail: `${file} in a pack directory is a symlink` } }
+    const inside = realpathSync(path), base = realpathSync(root)
+    if (inside !== base && !inside.startsWith(base + sep)) return { failure: { code: 'symlink_escape', detail: `${file} resolves outside the registry` } }
+    const size = statSync(inside).size
     if (size > limit) return { failure: { code: 'oversized', detail: `${file} holds ${size} bytes, more than ${limit}` } }
-    return readFileSync(path)
+    return readFileSync(inside)
   } catch (error) { return { failure: { code: 'unreadable', detail: `${directory}: ${error instanceof Error ? error.message.slice(0, 160) : 'unreadable'}` } } }
 }
 
