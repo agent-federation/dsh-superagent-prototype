@@ -474,7 +474,7 @@ export class SandboxBroker {
         onHeader: async (value) => {
           header = value
           const now = this.now()
-          // Step 1–3: transport, caller principal and capability.
+          // Steps 1–3: helper transport, the derived peer identity and the capability.
           const auth = this.authenticate(helper, value, now)
           if (!auth.ok) throw new BrokerRefusal(auth.code, auth.message)
           assignment = auth.assignment
@@ -483,10 +483,12 @@ export class SandboxBroker {
           if (mismatch) throw new BrokerRefusal(mismatch.code, mismatch.message)
           if (value.ticket.ticketId !== assignment.ticketId || value.assignment.assignmentId !== assignment.assignmentId)
             throw new BrokerRefusal('binding_stale', 'The request names another Ticket or Assignment than its capability')
-          // Step 7's derivation first, so the grant is checked against the payload's real scope.
+          // Step 7's derivation runs before the grant is looked at, so the grant is always checked
+          // against the scope the payload really has and never against the caller's declaration alone.
           const derived = this.derivedScope(value, assignment)
           if (derived.refusal !== undefined) throw new BrokerRefusal('grant_scope', derived.refusal)
-          // Steps 4–7: binding, grant, replay and scope.
+          // Steps 4–8: claimed principal, current generations, the grant, role/operation/scope and the
+          // nonce recorded last, so a refused request never consumes a nonce it was not entitled to.
           const decision = bindGrant({
             instanceId: this.options.instanceId,
             principal: auth.principal,
