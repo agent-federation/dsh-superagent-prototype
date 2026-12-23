@@ -10,7 +10,7 @@ import { EnginePart } from './part.ts'
  * A message for a Channel, by purpose: an Executor's acknowledgement of a person's request it works on, the answer to a
  * person's question once the worker reported it, the result of a ticket that is `ready`, `completed`, `merged`, or `dropped`,
  * the ticket's current `question` for a person (`attention`), or the source thread's notice of its current `blocked` or
- * `failed` report (`status`), which only follows such an attention message when the report asks nothing. When `ticketId` is
+ * `failed` report (`status`), which replaces the attention message when the report asks nothing. When `ticketId` is
  * omitted, the ticket that `triggerId` reached is used.
  */
 export type ReplyRequest =
@@ -30,8 +30,9 @@ export class Replies extends EnginePart {
    * Queue a message for the Channel its purpose names: an acknowledgement or an answer goes where that person's message was
    * written, attention where the message that raised the question was (or to the ticket's starting conversation), and a
    * result or status to the conversation where the ticket started. `result` is allowed only for a ticket in `ready`,
-   * `completed`, `merged`, or `dropped`, and `status` only for a ticket whose latest report is `blocked` or `failed` without a
-   * question: a ticket with a question for a person sends that one message, not a status beside it. Each message is queued at
+   * `completed`, `merged`, or `dropped`, and `status` only for an open ticket whose latest report is `blocked` or `failed`:
+   * it replaces the attention message when the report asks nothing, and an ended ticket's `result` is its only delivery. Each
+   * message is queued at
    * most once (idempotent): a report that replaces another queues one message, and a read, retry, or repeated call sends none.
    * An acknowledgement, even one already queued, records that the ticket's worker took the message up.
    * @throws UserError when the ticket or trigger is unknown or the purpose's rule refuses it, such as a result of a ticket
@@ -80,10 +81,11 @@ export class Replies extends EnginePart {
     // Attention replies must match the ticket's currently open question text.
     if (request.purpose === 'attention' && (!attention || attention.question !== request.question)) throw new UserError('notAttention')
     if (request.purpose === 'answer' && !trigger?.human) throw new UserError('notQuestion')
-    // A status follows a blocked or failed report that asks nothing: a ticket with a question sends that one message instead.
+    // A status replaces the attention message of a blocked or failed report that asks nothing. An ended ticket's result is its
+    // only delivery: an end clears its question but leaves that report, which a status could otherwise repeat as stale news.
     const status = request.purpose === 'status' ? ticket : undefined
     const report = status ? latestAssignment(status)?.report : undefined
-    if (status && ((report?.state !== 'blocked' && report?.state !== 'failed') || status.attention)) throw new UserError('notReportedStatus')
+    if (status && (!liveTicket(status) || (report?.state !== 'blocked' && report?.state !== 'failed') || status.attention)) throw new UserError('notReportedStatus')
     const id = attention ? key('attention-reply', attention.id) : status ? key('status-reply', status.id, report!.state, report!.at)
       : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
     const existing = this.options.outbox.status(id)

@@ -378,7 +378,7 @@ it('delivers a blocked or failed report that asks nothing once as a status in th
   const status = async (text: string) => await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'status', text })
   // A progress report, and a ticket that has not reported, send nothing.
   await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'started' })
-  await expect(status('Started.')).rejects.toThrow('A status names the ticket')
+  await expect(status('Started.')).rejects.toThrow('A status replaces the attention message')
   await runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'The bot cannot read the document' })
   // Not a result: a blocked ticket is not ready for delivery.
   await expect(runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'Done' })).rejects.toThrow('not ready')
@@ -393,13 +393,18 @@ it('delivers a blocked or failed report that asks nothing once as a status in th
   expect(written).toHaveLength(2)
   // A blocked report that asks something sends that attention message alone.
   await runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'needs a decision', human_action: 'Keep the PR and record the reason in a follow-up?' })
-  await expect(status('Blocked.')).rejects.toThrow('A status names the ticket')
+  await expect(status('Blocked.')).rejects.toThrow('A status replaces the attention message')
   expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'attention', human_action: 'Keep the PR and record the reason in a follow-up?', text: 'Keep the PR and record the reason in a follow-up?' })).toEqual({ status: 'sent' })
   expect(written).toHaveLength(3)
   // A ready report still uses the result path.
   await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'reviewed', human_action: null })
-  await expect(status('Done.')).rejects.toThrow('A status names the ticket')
+  await expect(status('Done.')).rejects.toThrow('A status replaces the attention message')
   expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'Done.' })).toEqual({ status: 'sent' })
+  expect(written).toHaveLength(4)
+  // An ended ticket sends no stale status: its stop, a close or a merge is news its result path owns, and a status is refused.
+  runtime.engine.stopTicket(ticket.id, 'no longer needed')
+  await expect(status('Still blocked.')).rejects.toThrow('A status replaces the attention message')
+  expect(written).toHaveLength(4)
 })
 it('lists each ticket with the Threads it subscribes to, as their Sources describe them', async () => {
   const { sessionId, ticket } = await acceptedTicket()

@@ -31,7 +31,7 @@ export const USER_ERRORS = {
   ackNotPerson: ['refused', 'Use the original human trigger, not a bot, CI or worker report'],
   notReady: ['refused', 'Ticket is not ready for delivery. Keep progress internal and wait for a verified ready report; do not relabel progress as an answer or send it through another channel.'],
   notAttention: ['refused', 'Attention requires the ticket\'s current attention question in human_action. Routine unfinished work stays internal.'],
-  notReportedStatus: ['refused', 'A status names the ticket\'s current failed or blocked report; a ticket without one keeps its progress internal, and a ready one is delivered as its result.'],
+  notReportedStatus: ['refused', 'A status replaces the attention message of an open ticket\'s current failed or blocked report when it asks nothing: a ticket without one keeps its progress internal, and an ended or ready one is delivered as its result.'],
   notQuestion: ['refused', 'An answer must target the original human question, not a worker report or automated trigger'],
   noAnswer: ['refused', 'No worker answer is ready for this human trigger. Wait for the worker\'s report, or request one with orchestrator_ticket_request_status, which acts only on a worker that reported waiting; ordinary progress cannot be relabelled as an answer.'],
   noChannel: ['refused', 'No reply channel for this ticket or trigger'],

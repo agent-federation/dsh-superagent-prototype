@@ -1130,6 +1130,14 @@ describe('replies', () => {
     expect(() => h.engine.reply({ purpose: 'status', ticketId, text: 'Done' })).toThrow(new UserError('notReportedStatus'))
     expect(h.engine.reply({ purpose: 'result', ticketId, text: 'Done' })).toMatchObject({ status: 'pending' })
     expect(h.outbox.at(-1)).toMatchObject({ channel: source, text: 'Done' })
+    // An end keeps the blocked report it ended with: its result is the ticket's only delivery then, never a stale status.
+    const ended = accepted(h, '3', 't3').ticketId!
+    h.engine.report(ended, { state: 'blocked', summary: 'still blocked' })
+    h.engine.bindThread(ended, { source: 'gh', id: 'pr-7' }, true)
+    h.engine.threadClosed({ source: 'gh', id: 'pr-7' }, 'merged', '2026-09-23T00:02:00Z')
+    expect([h.repo.tickets.get(ended)!.ended, h.repo.tickets.get(ended)!.attention]).toEqual([expect.objectContaining({ outcome: 'merged' }), undefined])
+    expect(() => h.engine.reply({ purpose: 'status', ticketId: ended, text: 'Still blocked.' })).toThrow(new UserError('notReportedStatus'))
+    expect(h.engine.reply({ purpose: 'result', ticketId: ended, text: 'Merged as #7.' })).toMatchObject({ status: 'pending' })
   })
 })
 describe('ticket commands', () => {
