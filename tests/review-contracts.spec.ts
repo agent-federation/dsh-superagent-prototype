@@ -255,7 +255,9 @@ describe('ReviewResult contract', () => {
       const parsed = parseReviewResult(result({ status, findings: status === 'findings' ? [finding()] : [] }))
       expect(parsed.status).toBe(status)
     }
-    expect(parseReviewResult(result({ status: 'parse_failed', findings: [], parseFailed: undefined })).parseFailed).toBe(true)
+    // The base fixture sets parse_failed: false, so the derived default is checked on a result without it.
+    const { parse_failed: _omitted, ...derived } = result({ status: 'parse_failed', findings: [] })
+    expect(parseReviewResult(derived).parseFailed).toBe(true)
     expect(parseReviewResult(result({ status: 'timeout', findings: [] })).parseFailed).toBe(false)
     expect(() => parseReviewResult(result({ status: 'bogus' }))).toThrow(ReviewContractError)
   })
