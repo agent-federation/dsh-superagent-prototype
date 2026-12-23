@@ -47,6 +47,8 @@ export const APPROVAL_LIMIT = 500
  * panel saves it. A name outside this table is refused rather than passed on.
  */
 export const TOOL_BLOCKS = { policy: 'policy', eval: 'eval', executor: 'executor', pause: 'pause', source: 'source' } as const
+/** Whether `block` is one of the tool's own block names; a name an object's prototype has, such as `constructor`, names none. */
+const isToolBlock = (block: string): block is ToolBlock => Object.hasOwn(TOOL_BLOCKS, block)
 export type ToolBlock = keyof typeof TOOL_BLOCKS
 
 /**
@@ -278,9 +280,9 @@ export class ConfigurationGuard {
       const trigger = this.explicitRequest(call.tool, request.triggerId)
       const approval = request.approval?.trim() === '' ? undefined : request.approval?.trim()
       // The settings tool names its blocks by the tool's own names; the prompts tool saves one path and names no block.
-      if (call.tool === 'orchestrator_settings_save' && !(request.block in TOOL_BLOCKS)) throw new ConfigurationRefusal('unknown-path', call.tool,
+      if (call.tool === 'orchestrator_settings_save' && !isToolBlock(request.block)) throw new ConfigurationRefusal('unknown-path', call.tool,
         `${request.block} is not a settings block this tool saves`)
-      if (toolNeedsApproval(TOOL_BLOCKS[request.block as ToolBlock] ?? '', request.value) && approval === undefined) throw new ConfigurationRefusal('approval-required', call.tool,
+      if (toolNeedsApproval(isToolBlock(request.block) ? TOOL_BLOCKS[request.block] : '', request.value) && approval === undefined) throw new ConfigurationRefusal('approval-required', call.tool,
         `${request.block} is capability-expanding or security-weakening: cite the approval reason in approval, the record the operator approved; ` +
         `the tool replies with it in the request's thread`)
       const sender = `${trigger.actor.source}:${trigger.actor.id}`

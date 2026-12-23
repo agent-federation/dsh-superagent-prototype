@@ -369,6 +369,10 @@ it('refuses a widening save without its approval reason, and admits a narrowing 
   // A block the tool does not save, and a tool the inventory does not guard, are refused rather than passed on.
   expect(refused(() => guard.admit({ agent: master, tool: 'orchestrator_settings_save' }, request({ block: 'deployment' })))?.code).toBe('unknown-path')
   expect(refused(() => guard.admit({ agent: master, tool: 'orchestrator_ticket_retry' }, request()))?.code).toBe('unknown-path')
+  // A name an object's prototype has is not a block, and is refused rather than looked up.
+  for (const name of ['constructor', '__proto__', 'toString']) {
+    expect(refused(() => guard.admit({ agent: master, tool: 'orchestrator_settings_save' }, request({ block: name })))?.code, name).toBe('unknown-path')
+  }
 })
 
 /**
