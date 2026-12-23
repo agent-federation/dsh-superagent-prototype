@@ -283,6 +283,8 @@ const ReviewResultInputSchema = z.strictObject({
   status: z.enum(REVIEW_OUTCOMES),
   parse_failed: z.boolean().optional(),
   parseFailed: z.boolean().optional(),
+  // Accepted so the canonical form of a salvaged result, which writes this flag, parses back to the same result.
+  salvaged: z.boolean().optional().describe('true when findings were salvaged from a truncated response'),
   skeptic_status: z.enum(SKEPTIC_STATUSES).optional(),
   skepticStatus: z.enum(SKEPTIC_STATUSES).optional(),
   checked_aspects: z.array(z.string().trim().min(1)).optional(),
@@ -450,7 +452,10 @@ const orderedFindings = (findings: ReviewFinding[]): ReviewFinding[] => [...find
 
 /** Serializes a job as canonical JSON. */
 export const reviewJobText = (job: ReviewJob): string => JSON.stringify(reviewJobCanonical(job))
-/** Serializes a result as canonical JSON: fixed key order, sorted aspect lists and findings. */
+/**
+ * Serializes a result as canonical JSON: fixed key order, sorted aspect lists and findings. A canonical text parses back
+ * (through {@link parseReviewResult}) to a result with the same canonical text, so a stored review reads back unchanged.
+ */
 export function reviewResultText(result: ReviewResult): string {
   const ordered = { findings: orderedFindings(result.findings), summary: result.summary, status: result.status, parseFailed: result.parseFailed,
     salvaged: result.salvaged,
@@ -523,6 +528,7 @@ function normalizeReviewResult(input: z.infer<typeof ReviewResultInputSchema>): 
   if (duration !== undefined) result.durationMs = duration
   const fingerprint = input.reviewFingerprint ?? input.review_fingerprint
   if (fingerprint !== undefined) result.reviewFingerprint = fingerprint
+  if (input.salvaged !== undefined) result.salvaged = input.salvaged
   if (input.engine !== undefined) result.engine = input.engine
   if (input.reasoningEffort !== undefined) result.reasoningEffort = input.reasoningEffort
   if (input.error !== undefined) result.error = input.error

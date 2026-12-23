@@ -1,0 +1,167 @@
+/**
+ * Persisted reviews: one record per (repository, pull request, reviewed head, engine), written once and read back
+ * through the contract's canonical form. The record carries the reviewed head and its generation, the findings with
+ * their file/line anchors in the stable severity and verdict vocabulary, what the engine did and did not check, and
+ * for a re-review the previous head and the delta from its findings.
+ */
+import { createHash } from 'node:crypto'
+import { z } from 'zod'
+import { EVIDENCE_KINDS, REVIEW_OUTCOMES, REVIEW_REASONING_EFFORTS, SEVERITIES, SKEPTIC_STATUSES, VERDICTS, parseReviewResult,
+  reviewEngineFingerprint, reviewJobKey, reviewJobKeyText, reviewResultText, type ReviewJob, type ReviewResult } from './contracts.ts'
+
+/** Bounds of a stored review: the text fields are already bounded by the contract, and these bound the lists. */
+export const REVIEW_RECORD_LIMITS = { findings: 500, notChecked: 100, aspects: 100, reviewsPerPull: 1_000 } as const
+
+/** One finding as stored: the contract's normalized shape, whose severity, verdict and line anchor are the stable ones. */
+const FindingSchema = z.strictObject({
+  file: z.string(), line: z.number().int().min(1).nullable(), severity: z.enum(SEVERITIES), category: z.string(),
+  evidence: z.string(), problem: z.string(), fix: z.string(), confidence: z.number().int().min(0).max(100),
+  anchor: z.string().nullish(), verdict: z.enum(VERDICTS).nullish(),
+  impactScore: z.number().int().nullish(), evidenceKind: z.enum(EVIDENCE_KINDS).nullish(),
+  reproCommand: z.string().nullish(), evidenceRef: z.string().nullish(),
+})
+
+/** A stored review. Every field of the outcome the engine reported survives, so a re-read changes nothing. */
+export const ReviewRecordSchema = z.strictObject({
+  jobId: z.string().min(1),
+  key: z.string().min(1),
+  repository: z.string().min(1),
+  prNumber: z.number().int().positive(),
+  baseRef: z.string(),
+  baseSequence: z.number().int().min(0),
+  headSha: z.string(),
+  engineFingerprint: z.string(),
+  engine: z.literal('guardian'),
+  model: z.strictObject({ finder: z.string().nullish(), skeptic: z.string().nullish() }),
+  status: z.enum(REVIEW_OUTCOMES),
+  parseFailed: z.boolean(),
+  salvaged: z.boolean().optional(),
+  summary: z.string().optional(),
+  findings: z.array(FindingSchema).max(REVIEW_RECORD_LIMITS.findings),
+  checkedAspects: z.array(z.string()).max(REVIEW_RECORD_LIMITS.aspects),
+  notChecked: z.array(z.string()).max(REVIEW_RECORD_LIMITS.notChecked),
+  skepticStatus: z.enum(SKEPTIC_STATUSES),
+  reasoningEffort: z.enum(REVIEW_REASONING_EFFORTS).nullish(),
+  usage: z.strictObject({ promptTokens: z.number().int().min(0), completionTokens: z.number().int().min(0), totalTokens: z.number().int().min(0) }).optional(),
+  durationMs: z.number().int().min(0).optional(),
+  reviewFingerprint: z.string().optional(),
+  engineName: z.string(),
+  error: z.string().optional(),
+  /** SHA-256 over the canonical serialization of the result, so a re-read provably matches what was stored. */
+  findingsDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  /** The reviewed head of the previous review of this pull request under the same engine, and the delta from it. */
+  previousHeadSha: z.string().nullish(),
+  delta: z.strictObject({
+    added: z.array(FindingSchema).max(REVIEW_RECORD_LIMITS.findings),
+    removed: z.array(FindingSchema).max(REVIEW_RECORD_LIMITS.findings),
+    unchanged: z.number().int().min(0),
+    changed: z.boolean(),
+  }).nullish(),
+  /** Who asked for the review, and whether a request was made from the author's own Worker tree. */
+  requestedBy: z.strictObject({ sessionId: z.string().optional(), ticketId: z.string().optional(), depth: z.number().int().min(0).optional() }),
+  /** The authoring side recorded at review time, for the independence check of a later reviewer. */
+  authorship: z.strictObject({ authorSessionId: z.string().optional(), authorTicketId: z.string().optional(), authorLogin: z.string().optional() }),
+  /** What the review did not use: a diff or check snapshot that could not be read. */
+  limitations: z.array(z.string()).max(REVIEW_RECORD_LIMITS.aspects),
+  /** Whether the review is publishable as the review of its head, by the contract's own gate. */
+  publishable: z.boolean(),
+  createdAt: z.string().min(1),
+})
+/** A persisted review. */
+export type ReviewRecord = z.infer<typeof ReviewRecordSchema>
+
+/** The canonical serialization of a result: the exact bytes its digest is taken over. */
+export const reviewDigest = (result: ReviewResult): string => createHash('sha256').update(reviewResultText(normalized(result))).digest('hex')
+
+/**
+ * A result in the one form that survives a canonical round trip. The contract's default fields appear on a parsed
+ * result and are dropped when it is parsed again, so a stored review is re-read from its own canonical text first: then
+ * serializing the stored record reproduces exactly the bytes its digest was taken over, whichever reader produced it.
+ */
+export function normalized(result: ReviewResult): ReviewResult {
+  return parseReviewResult(JSON.parse(reviewResultText(result)))
+}
+
+/** The store operations a review record needs. */
+export interface ReviewRecordStore<S = never> {
+  get(key: S): unknown
+  set(key: S, value: unknown): void
+  keys(prefix: string | { prefix: string }): string[]
+}
+/** The key family of stored reviews, by the canonical job key. */
+export interface ReviewKeyFamily<S = never> { (key: string): S; readonly prefix: string }
+
+/**
+ * Reads back a stored review and checks that it still matches its digest: a record whose stored findings no longer
+ * serialize to the digest it was written with is refused rather than shown as the review.
+ */
+export function readReviewRecord(store: ReviewRecordStore, family: ReviewKeyFamily, key: string): ReviewRecord | undefined {
+  const raw = store.get(family(key))
+  if (raw === undefined) return undefined
+  const parsed = ReviewRecordSchema.safeParse(raw)
+  return parsed.success ? parsed.data : undefined
+}
+
+/** Whether a stored review's findings still serialize to its digest, the proof a re-read is the review that was stored. */
+export function recordIntact(record: ReviewRecord): boolean {
+  return reviewDigest(resultOf(record)) === record.findingsDigest
+}
+
+/**
+ * The result a record holds, in the contract's shape, for re-serialization and comparison.
+ *
+ * The optional fields are spelled out with their null default wherever the canonical form always writes them, and left
+ * out where it writes them only when they were set: then a stored review serializes to exactly the text its digest was
+ * taken over, whichever fields the engine left out.
+ */
+export function resultOf(record: ReviewRecord): ReviewResult {
+  const result: ReviewResult = {
+    findings: record.findings.map(finding => ({ ...finding, anchor: finding.anchor ?? null, verdict: finding.verdict ?? null,
+      impactScore: finding.impactScore ?? null, evidenceKind: finding.evidenceKind ?? null, reproCommand: finding.reproCommand ?? null,
+      evidenceRef: finding.evidenceRef ?? null })),
+    status: record.status, parseFailed: record.parseFailed, skepticStatus: record.skepticStatus,
+    // A stored list is already in canonical order, so it serializes to the same text it was read from.
+    checkedAspects: record.checkedAspects, notChecked: record.notChecked,
+    model: { finder: record.model.finder ?? null, skeptic: record.model.skeptic ?? null },
+  }
+  // A null effort and an unset one serialize differently, so the record repeats whichever the review carried.
+  if (record.reasoningEffort !== undefined) result.reasoningEffort = record.reasoningEffort
+  // The record's own engine name is the result's `engine` only when the engine did not report one.
+  if (record.engineName !== record.engine) result.engine = record.engineName
+  if (record.summary !== undefined) result.summary = record.summary
+  if (record.salvaged !== undefined) result.salvaged = record.salvaged
+  if (record.usage !== undefined) result.usage = record.usage
+  if (record.durationMs !== undefined) result.durationMs = record.durationMs
+  if (record.reviewFingerprint !== undefined) result.reviewFingerprint = record.reviewFingerprint
+  if (record.error !== undefined) result.error = record.error
+  return result
+}
+
+/** The stored reviews of one pull request under one engine, newest head generation first. */
+export function reviewsOf(store: ReviewRecordStore, family: ReviewKeyFamily, repository: string, prNumber: number, engineFingerprint: string): ReviewRecord[] {
+  const prefix = `${repository.toLowerCase()}#${prNumber}@`
+  return store.keys(family.prefix).flatMap(name => {
+    const key = name.slice(family.prefix.length)
+    if (!key.startsWith(prefix) || !key.endsWith(`:${engineFingerprint}`)) return []
+    const record = readReviewRecord(store, family, key)
+    return record ? [record] : []
+  }).sort((a, b) => b.baseSequence - a.baseSequence || a.headSha.localeCompare(b.headSha))
+}
+
+/**
+ * Writes a review once. A record for the same key is not written again: the same head under the same engine is the same
+ * review, and a stored review is never overwritten by a later run, so a re-read cannot change what it said.
+ */
+export function writeReview(store: ReviewRecordStore, family: ReviewKeyFamily, record: ReviewRecord): ReviewRecord {
+  const checked = ReviewRecordSchema.parse(record)
+  const key = reviewJobKeyText({ repository: checked.repository, prNumber: checked.prNumber, headSha: checked.headSha, engineFingerprint: checked.engineFingerprint })
+  const existing = readReviewRecord(store, family, key)
+  if (existing) return existing
+  store.set(family(key), checked)
+  return checked
+}
+
+/** Builds the key of `job`, so a record and its job name the same line. */
+export const recordKey = (job: ReviewJob): string => reviewJobKeyText(reviewJobKey(job))
+/** The engine fingerprint of `job`. */
+export const recordEngine = (job: ReviewJob): string => reviewEngineFingerprint(job.engine)

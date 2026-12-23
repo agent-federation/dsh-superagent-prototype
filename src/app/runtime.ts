@@ -53,6 +53,11 @@ import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
+import { ReviewService, type ReviewEngineConfig } from '../review/service.ts'
+import type { ReviewKeyFamily } from '../review/records.ts'
+import type { CheckoutSource } from '../review/head.ts'
+import { pullsOf } from '../sources/github-pull.ts'
+import { unconfiguredReviewEngine, type ReviewEngine, type ReviewHost } from './review-engine.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { ConfigurationGuard } from './mutation-guard.ts'
 
@@ -91,6 +96,18 @@ export class Runtime extends Service implements SourceHost {
   readonly lifecycle: OperatorLifecycle
   /** Running DSH, prototype commit, database schema and Node versions shown read-only on Deployment. */
   readonly versions: RuntimeVersions
+  /**
+   * The host-side review path: an independent review of a pull request, requested here rather than by the author's
+   * Worker. It runs only once a review engine and a repository checkout are configured, which this build does not do;
+   * until then every request is refused with a closed reason and nothing is stored (docs/015-reviewer-workflow.md).
+   */
+  readonly reviews: ReviewService
+  /** The review engine and repository checkout, when a deployment configures them; undefined otherwise. */
+  reviewEngine: ReviewEngine = unconfiguredReviewEngine
+  /** The engine configuration reviews run with, set only together with a review engine. */
+  reviewEngineConfig: ReviewEngineConfig | undefined
+  /** The repository checkout the reviewed head commit is read from, set with the engine. */
+  reviewCheckout: CheckoutSource | undefined
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   readonly masterId: string
@@ -176,10 +193,22 @@ export class Runtime extends Service implements SourceHost {
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime, closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+      const reviewHost: ReviewHost = {
+        engine: () => this.reviewEngineConfig,
+        checkout: () => this.reviewCheckout,
+        checkoutRoot: () => join(machine.stateDir, 'review-worktrees'),
+        // The service hands the engine the job and the reviewed head; the seam runs it under the runtime's lifetime.
+        run: (job, head) => this.reviewEngine.run(job, head),
+      }
+      this.reviews = new ReviewService({ store, records: KV.review.record as unknown as ReviewKeyFamily, commands: () => this.commands,
+        agentLogin: () => setup.deployment.github.login, ...reviewHost })
       this.toolHost = { context: ctx, get engine() { return runtime.engine }, store, prompts, sessions, settings: this.settings,
         get assessor() { return runtime.assessor }, resources,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
-        guard: this.configurationGuard, requestPass: () => { this.passes.request() }, sendReplies: () => outbox.sent(),
+        guard: this.configurationGuard,
+        reviews: this.reviews, pullAuthors: { get: prNumber => pullAuthorTicket(store, prNumber) },
+        repository: () => setup.configured() ? setup.deployment.repository : undefined,
+        requestPass: () => { this.passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
@@ -320,4 +349,14 @@ export class Runtime extends Service implements SourceHost {
       }
     }
   }
+}
+
+/**
+ * The Ticket whose Worker wrote the agent pull request numbered `prNumber`, read from the open Tickets' followed pull
+ * requests. It answers the self-review refusal, so it fails closed: no binding means no author is known, and a review
+ * then still refuses any requester of that ticket by its own Ticket id.
+ */
+function pullAuthorTicket(store: Pick<Store, 'tickets'>, prNumber: number): string | undefined {
+  const owners = store.tickets.open().filter(ticket => pullsOf(ticket, true).some(ref => ref.number === prNumber))
+  return owners.length === 1 ? owners[0]!.id : undefined
 }

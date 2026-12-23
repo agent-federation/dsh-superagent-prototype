@@ -9,6 +9,7 @@ import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
 import type { CiCache } from './sources/github-read.ts'
 import type { CapabilityDeniedAggregate, CapabilityDeniedCounter } from './app/capability-denials.ts'
+import type { ReviewRecord } from './review/records.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
@@ -41,6 +42,12 @@ export const KV = {
   /** Worker capability denials: one bounded tool and refusal-class counter per Ticket, and one bounded aggregate for state polls. */
   capability: { denied: family<CapabilityDeniedCounter, [ticketId: string]>('capability-denied:'),
     deniedAggregate: record<CapabilityDeniedAggregate>('capability-denied-aggregate') },
+  /**
+   * Reviews: one record per (repository, pull request, reviewed head, engine), keyed by the canonical review job key
+   * (`<repository>#<pr>@<headSha>:<engineFingerprint>`, the repository lowercased), written once and read back by the
+   * same key. See docs/015-reviewer-workflow.md.
+   */
+  review: { record: family<ReviewRecord, [key: string]>('review-record:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
