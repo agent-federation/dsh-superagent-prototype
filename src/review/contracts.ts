@@ -136,21 +136,10 @@ export const ReviewGraphSchema = z.strictObject({
   mode: z.enum(REVIEW_GRAPH_MODES).describe('artifact reads a prebuilt graph database; build produces one from sourceRoot'),
   path: graphPath('path').optional().describe('Graph artifact location, relative to the review runtime'),
   sourceRoot: graphPath('sourceRoot').optional().describe('Source tree to build the graph from, relative to the review runtime'),
-}).superRefine((graph, ctx) => {
-  // A refinement on an object hides that object's own issues (such as an unrecognized key), so carry them over.
-  // After them the refined value is not a graph to check further.
-  if (!graph.ok) {
-    for (const issue of graph.issues) ctx.addIssue(issue)
-    return
-  }
-  if (graph.mode === 'artifact') {
-    if (graph.path === undefined) ctx.addIssue({ code: 'custom', path: ['path'], message: 'graph.mode=artifact requires path' })
-    if (graph.sourceRoot !== undefined) ctx.addIssue({ code: 'custom', path: ['sourceRoot'], message: 'graph.mode=artifact must not take sourceRoot' })
-    return
-  }
-  if (graph.sourceRoot === undefined) ctx.addIssue({ code: 'custom', path: ['sourceRoot'], message: 'graph.mode=build requires sourceRoot' })
-  if (graph.path !== undefined) ctx.addIssue({ code: 'custom', path: ['path'], message: 'graph.mode=build must not take path' })
-})
+}).refine(graph => graph.mode === 'artifact' ? graph.path !== undefined : graph.sourceRoot !== undefined,
+  graph => ({ message: graph.mode === 'artifact' ? 'graph.mode=artifact requires path' : 'graph.mode=build requires sourceRoot' }))
+  .refine(graph => graph.mode === 'artifact' ? graph.sourceRoot === undefined : graph.path === undefined,
+    graph => ({ message: graph.mode === 'artifact' ? 'graph.mode=artifact must not take sourceRoot' : 'graph.mode=build must not take path' }))
 
 /** Engine and model selection; the finder and skeptic passes share one reasoning effort. */
 export const ReviewEngineSchema = z.strictObject({
