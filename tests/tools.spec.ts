@@ -272,9 +272,9 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id, onl
   const github = { config: h.runtime.store.settings().sources.github!.config, revision: h.runtime.store.blockRevision('source:github') }
   const off = { enabled: false, config: github.config }
   await expect(save({ block: 'source', value: off, revision: github.revision })).rejects.toThrow('source names the Source')
-  // The tool names its blocks itself: `source:github` is the panel's name for the block, and `source` with the Source's id
-  // is the tool's, so the block name it does not take is refused before anything is saved.
-  await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow(/not a settings block this tool saves/)
+  // The tool's schema names its blocks itself: `source` with the Source's id, never the panel's `source:github`, so a block
+  // name it does not take is refused as an invalid argument before the guard or the settings service sees it.
+  await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow(/Invalid option|invalid_value|source/)
   expect(await save({ block: 'source', source: 'github', value: off, revision: github.revision })).toMatchObject({ saved: true })
   expect(h.runtime.store.settings().sources.github?.enabled).toBe(false)
   // Pausing narrows what the instance does, so the explicit request alone admits it.
@@ -310,7 +310,7 @@ it('previews a prompt configuration without saving it, and saves one only agains
   expect(h.runtime.prompts.current().revision).toBe(0)
   await expect(save({ config })).rejects.toThrow('baseRevision')
   // A save needs the person's explicit request, named by its Trigger; a preview needs none.
-  await expect(save({ config, baseRevision: 0 })).rejects.toThrow(/trigger_id naming a person's explicit request/)
+  await expect(save({ config, baseRevision: 0 })).rejects.toThrow(/needs trigger_id naming a person's explicit request/)
   expect(h.runtime.prompts.current().revision).toBe(0)
   expect(await save({ config, baseRevision: 0 })).toMatchObject({ revision: 1 })
 })

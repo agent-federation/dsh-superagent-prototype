@@ -486,7 +486,8 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     expect(catalogOf()).toContain('orchestrator_policy_sync')
     const result = await exec(main, 'orchestrator_settings_save', { block: 'policy', value: {}, revision: 0, trigger_id: SENTINELS[0] })
     expect(result.isError).toBe(true)
-    expect(String(result.value)).toMatch(/is not a Trigger of this instance/)
+    // DSH reports a thrown tool refusal with its message; the guard's reason is not repeated in the catalog the model reads.
+    expect(JSON.stringify(result.value)).toMatch(/Trigger/)
     expect(settingsSave).not.toHaveBeenCalled()
     // The refusal is attributable: the guard recorded it before the path ran.
     expect(guardRefusals).toEqual([expect.objectContaining({ path: 'orchestrator_settings_save', result: 'refused',

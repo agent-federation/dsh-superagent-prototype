@@ -283,7 +283,7 @@ export class ConfigurationGuard {
       if (call.tool === 'orchestrator_settings_save' && !isToolBlock(request.block)) throw new ConfigurationRefusal('unknown-path', call.tool,
         `${request.block} is not a settings block this tool saves`)
       if (toolNeedsApproval(isToolBlock(request.block) ? TOOL_BLOCKS[request.block] : '', request.value) && approval === undefined) throw new ConfigurationRefusal('approval-required', call.tool,
-        `${request.block} is a widening change: cite the approval reason a person gave in approval`)
+        `${request.block} is a widening change that needs approval: the reason a person gave for it`)
       const sender = `${trigger.actor.source}:${trigger.actor.id}`
       return { trigger, actor: sessionActor(trigger), authorization: { principal: 'main-session',
         scope: 'main-session', trigger: trigger.id, thread: threadKey(trigger.threads[0]!), sender,

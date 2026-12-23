@@ -1041,7 +1041,8 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   expect(runtime.store.settings()).toMatchObject({ paused: true, executor: { maxWorkers: 5 } })
   // The orchestrator pauses and resumes the same way, through the settings tool's pause block — on a person's explicit
   // request, which the tool cites by its Trigger, and with the approval reason that resuming a paused executor needs.
-  const asked = feishu('1', '@bot 修一下回归')
+  // The person's own request, separate from the ticket accepted at the start of this test: its Trigger stays explicit.
+  const asked = feishu('9', '@bot 先暂停一下')
   await receive(asked)
   // Pausing narrows what the instance does, so the explicit request alone admits it; resuming widens, so it needs the reason.
   await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: asked.id })
@@ -1491,8 +1492,8 @@ it('applies a changed prompt size limit to the next save and request without a r
   // So does the request body limit, four bytes a character and a margin.
   const bytes = 4 * (size + 1000) + 4096
   // The body limit is checked before the approval is read, so the oversized request answers with the limit it exceeded.
-  expect(await mutate('PUT', 'prompts', { config: { ...config, delivery: 'z'.repeat(bytes) }, baseRevision: next.prompts.current().revision }))
-    .toMatchObject({ status: 400, body: { error: `Request exceeds ${bytes} bytes` } })
+  expect(await mutate('PUT', 'prompts', { config: { ...config, delivery: 'z'.repeat(bytes) }, baseRevision: next.prompts.current().revision,
+    approval: 'zaebee asked' })).toMatchObject({ status: 400, body: { error: `Request exceeds ${bytes} bytes` } })
   expect(restarts).not.toHaveBeenCalled()
 })
 

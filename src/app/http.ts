@@ -94,7 +94,7 @@ function hasApprovalField(value: unknown): boolean {
   return typeof value === 'object' && value !== null && Object.hasOwn(value, 'approval')
 }
 /** A capability-expanding or security-weakening settings save that cited no approval reason; answered `400 approvalRequired`. */
-class ApprovalRequiredError extends Error { constructor(readonly block: string) { super(`${block} is capability-expanding or security-weakening and needs an approval reason`) } }
+class ApprovalRequiredError extends Error { constructor(readonly block: string) { super(`${block} is a widening change that needs an approval reason`) } }
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
