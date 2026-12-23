@@ -286,9 +286,12 @@ mutations stay best effort: their record is kept in memory and appended, and a t
 written is reported by `ManagementAudit.problem` without failing a settings save or a ticket stop.
 
 **Restart and crash.** Records are numbered by a sequence that continues across a restart: a
-reopened trail is read when the instance starts, a torn tail or unparsable line is skipped as not a
-record, and the next record is numbered above everything the file still shows, so numbers are
-strictly increasing and unique across instances rather than restarting from one. A lifecycle change
+reopened trail is read when the instance starts and the next record is numbered above every complete
+record it holds, so numbers are strictly increasing and unique across instances rather than
+restarting from one. A crash can leave a torn final line, and the trail is repaired before anything
+is appended to it: the fragment is cut off at the end of the last complete record, the cut is
+synchronized, and only then is the next line written, so every record stays its own valid JSONL
+line and no fragment is glued to the record after it. A lifecycle change
 writes its durable `intent`, makes the change, and then writes a durable terminal record — `applied`
 or `refused` — that is synchronized before the caller hears back. A crash between the change and its
 terminal record therefore leaves an `intent` with no terminal record, and that state means **pending

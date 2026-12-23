@@ -5,7 +5,8 @@
  * code-level record written by the same process it describes, and it does not make the action it names atomic with it: it is
  * not the host-owned append-only store of K-13.
  */
-import { closeSync, constants, existsSync, fchmodSync, fdatasyncSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs'
+import { closeSync, constants, existsSync, fchmodSync, fdatasyncSync, fsyncSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync,
+  writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { CredentialError, DEFAULT_OPERATOR_TTL_MS, MAX_OPERATOR_TTL_MS, type CredentialDigests, type CredentialRotation, type CredentialStatus,
   type ManagementPrincipals, type ManagementScope } from './token.ts'
@@ -27,24 +28,33 @@ export const MANAGEMENT_AUDIT_FILE = 'management-audit.jsonl'
 export const AUDIT_MEMORY_LIMIT = 1000
 const LINE_LIMIT = 64 * 1024
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
+/** What a trail already on storage holds: the last sequence a complete record used, and how many bytes of complete lines. */
+export interface TrailRecovery { readonly last: number; readonly complete: number }
 /**
- * The sequence number the last complete record in a trail used, so a reopened instance numbers after it. Only a line the
- * append wrote in full — one that ends in a newline — is a record: the trailing fragment of a crash and any unparsable line
- * are skipped, and numbering continues above what the file does show. A trail without a complete record starts at zero.
+ * Recover a trail a previous instance left, so this one continues it instead of corrupting it. Only a line the append wrote
+ * in full — one that ends in a newline — is a record: a trailing fragment of a crash is the torn tail. The byte length up to
+ * the last newline is where the next append belongs, so the fragment is not glued to the record that follows it. A line that
+ * does not parse is skipped for the sequence and still counted as complete: the append did finish it.
  */
-export function lastSequence(path: string): number {
+export function recoverTrail(path: string): TrailRecovery {
   let text: string
-  try { text = readFileSync(path, 'utf8') } catch { return 0 }
-  // Everything after the last newline is the torn tail of an interrupted append, not a record.
-  const complete = text.includes('\n') ? text.slice(0, text.lastIndexOf('\n')) : ''
+  try { text = readFileSync(path, 'utf8') } catch { return { last: 0, complete: 0 } }
+  const cut = text.lastIndexOf('\n')
+  if (cut < 0) return { last: 0, complete: 0 }
+  const complete = Buffer.byteLength(text.slice(0, cut + 1), 'utf8')
   let last = 0
-  for (const line of complete.split('\n')) {
+  for (const line of text.slice(0, cut).split('\n')) {
     try {
       const seq = (JSON.parse(line) as { seq?: unknown }).seq
       if (typeof seq === 'number' && Number.isInteger(seq) && seq >= last) last = seq
     } catch { /* An unparsable line names no record, and numbering continues above what the file does show. */ }
   }
-  return last
+  return { last, complete }
+}
+
+/** The sequence number the last complete record in a trail used, for a reader that only needs the numbering. */
+export function lastSequence(path: string): number {
+  return recoverTrail(path).last
 }
 
 /**
@@ -124,6 +134,8 @@ export class ManagementAudit {
    * decided once, when the file is first opened, and never by a later append.
    */
   private created = false
+  /** The byte length of the complete records found when the trail was opened; anything past it is a torn tail to cut off. */
+  private torn: number | undefined
   private unwritable?: string
 
   /**
@@ -132,9 +144,14 @@ export class ManagementAudit {
    */
   constructor(private readonly stateDir: string | undefined, private readonly credentialDigest: (credentialId: string) => string,
     private readonly now: () => number = () => Date.now(), private readonly synchronize: (fd: number, directory: string, created: boolean) => void = filesync) {
-    // The first record a reopened instance numbers must follow the trail already on storage, so the sequence is taken now,
-    // not when the file is first appended to.
-    if (stateDir !== undefined) this.sequence = lastSequence(join(stateDir, MANAGEMENT_AUDIT_FILE))
+    // The first record a reopened instance numbers must follow the trail already on storage, so the trail is recovered now,
+    // not when the file is first appended to: the sequence continues it, and a torn tail left by a crash is remembered so the
+    // first append repairs the file before writing.
+    if (stateDir !== undefined) {
+      const recovered = recoverTrail(join(stateDir, MANAGEMENT_AUDIT_FILE))
+      this.sequence = recovered.last
+      this.torn = recovered.complete
+    }
   }
 
   /** Record one action by `actor`, through the credential it presented, numbering it and appending it to the trail. */
@@ -243,6 +260,13 @@ export class ManagementAudit {
     const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)
     try {
       fchmodSync(fd, 0o600)
+      // A crash may have left a torn tail after the last complete record. The repair cuts it off and synchronizes the cut
+      // before anything is appended: the next record must begin its own line, not be glued to the fragment.
+      if (this.torn !== undefined && fstatSync(fd).size > this.torn) {
+        ftruncateSync(fd, this.torn)
+        fdatasyncSync(fd)
+      }
+      this.torn = undefined
     } catch (error) {
       closeSync(fd)
       throw error

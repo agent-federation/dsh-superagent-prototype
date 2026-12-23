@@ -7,8 +7,8 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import { AUDIT_UNAVAILABLE, MANAGEMENT_AUDIT_FILE, UNDURABLE, UndurableAuditError, ManagementAudit, OperatorLifecycle, lastSequence }
-  from '../src/app/audit.ts'
+import { AUDIT_UNAVAILABLE, MANAGEMENT_AUDIT_FILE, UNDURABLE, UndurableAuditError, ManagementAudit, OperatorLifecycle, lastSequence,
+  recoverTrail } from '../src/app/audit.ts'
 import { DEFAULT_OPERATOR_TTL_MS, MANAGEMENT_SCOPES, MAX_OPERATOR_TTL_MS, CredentialError, ManagementPrincipals, READ_SCOPES,
   MUTATION_SCOPES, type ManagementScope } from '../src/app/token.ts'
 
@@ -291,6 +291,9 @@ it('continues the trail sequence across a restart, past a torn tail', () => {
   const path = join(directory, MANAGEMENT_AUDIT_FILE)
   writeFileSync(path, `${readFileSync(path, 'utf8')}{"seq":99,"act`)
   expect(lastSequence(path)).toBe(4)
+  // The recovery reports where the complete records end; everything past it is the fragment a crash left.
+  const damaged = readFileSync(path, 'utf8')
+  expect(recoverTrail(path).complete).toBe(Buffer.byteLength(damaged.slice(0, damaged.lastIndexOf('\n') + 1), 'utf8'))
   // A second instance over the same state directory numbers its records above the first instance's.
   const restarted = setup(directory)
   const issued = issue(restarted.lifecycle, 'c2')
@@ -299,13 +302,14 @@ it('continues the trail sequence across a restart, past a torn tail', () => {
   expect(issued.audit.seq).toBe(6)
   expect(restarted.audit.list().map(record => record.seq)).toEqual([6, 5])
   expect(restarted.audit.list().map(record => record.result)).toEqual(['applied', 'intent'])
-  // The restarted instance appends after the torn line: it is not a record, and every record numbered once. The torn line and
-  // the record that follows it share one line in the file, so only the record that completes it parses.
-  const sequences = readFileSync(path, 'utf8').split('\n').flatMap(line => {
-    try { return [(JSON.parse(line) as { seq: number }).seq] } catch { return [] }
-  })
-  expect(sequences).toEqual([1, 2, 3, 4, 6])
-  expect(new Set(sequences).size).toBe(sequences.length)
+  // The repair cut the torn fragment off, so every record the file holds — the first instance's and both of the restarted
+  // instance's — is its own valid line, with no malformed line and no sequence missing.
+  const text = readFileSync(path, 'utf8')
+  expect(text.endsWith('\n')).toBe(true)
+  const lines = text.trim().split('\n').map(line => JSON.parse(line) as { seq: number; result: string; action: string })
+  expect(lines.map(line => line.seq)).toEqual([1, 2, 3, 4, 5, 6])
+  expect(lines.slice(4).map(line => line.result)).toEqual(['intent', 'applied'])
+  expect(text).not.toContain('{"seq":99')
 })
 
 /**
