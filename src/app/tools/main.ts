@@ -58,10 +58,12 @@ function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: 
  * is never told of an unrecorded change.
  */
 async function guardedSave<T>(host: MainToolsHost, agent: Agent, tool: string, block: string, call: { triggerId: string | undefined
-  approval: string | undefined; value: unknown }, run: () => Promise<T>): Promise<T> {
+  approval: string | undefined; value: unknown; block?: string }, run: () => Promise<T>): Promise<T> {
   const path = mutationPath(tool)!
   const before = host.store.settings()
-  const admitted = host.guard.admit({ agent, tool }, { block, value: call.value, triggerId: call.triggerId, approval: call.approval })
+  // The guard is told the block the tool's call named, not the settings name the save takes: the settings service wants
+  // `source:<id>` for a Source's block, while the tool's own call names it `source`.
+  const admitted = host.guard.admit({ agent, tool }, { block: call.block ?? block, value: call.value, triggerId: call.triggerId, approval: call.approval })
   const outcome = await run()
   if (!host.guard.commit(path, tool, block, before, host.store.settings(), admitted.actor, admitted.authorization)) {
     throw new Error(`${block} was saved, but its audit record could not be written`)
@@ -291,7 +293,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         const name = args.block === 'source' ? `source:${args.source!}` : args.block
         // The guard holds the same rule for every tool: a widening change without its reason is refused before the path runs.
         return guardedSave(host, agent, 'orchestrator_settings_save', name,
-          { triggerId: args.trigger_id, approval: args.approval, value: args.value }, async () => {
+          { triggerId: args.trigger_id, approval: args.approval, value: args.value, block: args.block }, async () => {
             if (args.block === 'pause') return host.settings.pause(z.object({ paused: z.boolean() }).parse(args.value).paused, 'tool')
             // Strip context_delivery since the main Session initiated the save itself.
             // An approved save stores its reason in the block's origin, so the history shows what was approved beside it.
