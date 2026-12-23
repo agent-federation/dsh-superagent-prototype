@@ -10,11 +10,16 @@ Related: #101. Parent: #35. This document does one thing: it states what K-3 has
 whom, and what shape of architecture is proposed, so the five slices can be specified and accepted
 independently.
 
-**Baseline:** `main` at `e593cf1` (including #35 C-2/G3 Worker-plane sandbox U16-C, #95, and the
-merged slices listed in `docs/` 000–014), plus the C-2 AC-36 evidence merged in `57a1c61`
-(PR #88), which is newer than `e593cf1` and is cited from issue #35 rather than from the tree.
-C-2 is the accepted Worker-plane baseline; this ADR does not reopen it, re-score it or change its
-acceptance evidence — it reads that evidence and records its current status.
+**Baseline:** `main` at `05b6b63` (PR #107), which is `e593cf1` plus the read-only reviewer
+Session preset (`dsh-superagent-reviewer`, `REVIEWER_TOOLS` and `reviewerCapabilityDenial()` in
+`src/app/capabilities.ts`, and the reviewer guard path in `src/app/sessions.ts`). The baseline
+includes #35 C-2/G3 Worker-plane sandbox U16-C, #95, and the merged slices listed in `docs/`
+000–014. The C-2 AC-36 evidence merged in `57a1c61` (PR #88) is an ancestor of `main` but is
+cited from issue #35 rather than assumed implemented from the tree. C-2 is the accepted
+Worker-plane baseline; this ADR does not reopen it, re-score it or change its acceptance
+evidence — it reads that evidence and records its current status. The reviewer Session is
+inventoried in §3.1a: it adds a Session actor and a tool-surface guard, **not** a host isolation
+boundary.
 
 ## Status vocabulary
 
@@ -144,6 +149,29 @@ The important property for K-3 is the last two rows: the Main Session is **not a
 boundary**. It is a model with application authority. Its confinement must therefore be an
 authorization problem (#97, #98), not a tool-list problem alone.
 
+### 3.1a T-1r Reviewer Session (read-only, tool-surface guard)
+
+`main` at `05b6b63` adds an independent **reviewer Session** (`dsh-superagent-reviewer`). It is a
+model-driven actor that reads a PR, an issue and repository guidance, and reports structured
+findings. Its enforcement surface is a **host-side tool guard**, not an OS boundary:
+
+| Property | Current state | Status |
+| --- | --- | --- |
+| Tool surface | The preset mounts read/read_image/glob/grep/skill/todo only; `Sessions.reviewerOnly` additionally installs `tools.restrict({allow: REVIEWER_TOOLS})` and a per-call `tools.guard` running `reviewerCapabilityDenial()` | **Implemented** (tool-surface confinement) |
+| Path scope | The guard refuses reads outside the reviewer workspace root (its Session cwd); a missing root refuses every read | **Implemented** (in-process path check) |
+| Mutation, shell, jobs, web, subagents, application tools | Refused by the guard | **Implemented** (in-process guard) |
+| Read host state, credentials, token or the Docker socket **through a tool** | Not reachable through the surface it exposes; the guard is still a policy check inside the same process | **Absent** as an OS boundary |
+| Read them through the **process**, or bypass the guard by running code as the service UID | Yes: the reviewer runs in the host plane with the same UID (§7.2) | **Absent** (host-plane residual) |
+| Prompt-injected PR text or comments | The reviewer persona says to treat PR text and comments as untrusted data, which is guidance only; the content is **externally sourced** and tainted under §7.1.1 | **Absent** (no taint or confidentiality control inside the reviewer Session) |
+
+The reviewer Session is **T-1r in the actor inventory**: a tool-surface-confined reader whose only
+boundary is *report versus code* — its findings are text, not privileged actions — and whose
+read-only property must **not** be cited as host isolation. It runs in the host plane, so it holds
+the same residual as the plugin host or the Main Session (T-2, §7.2). Its findings reach other
+Sessions as **derived content**: a Worker or Main Session that acts on a reviewer finding is acting
+on a report, so the taint and provenance rules of §7.1.1 apply to it as to any other derived chunk,
+and K-12.4/K-12.1 govern where that output may drive an execution.
+
 ### 3.2 T-2 Compromised plugin or in-process tool
 
 A dependency in the plugin bundle, a skill file, a tool implementation, a parser or an in-process
@@ -217,6 +245,7 @@ prompt is not a boundary and is listed as such.
 | **B-2b** | Host vs an authenticated *instance* caller | Host control plane | Holder of the shared instance token (an operator UI *or* any same-UID process) | Distinguishing an operator from a service principal; bounding what the caller may do | Nothing: one token, unscoped, no operator identity, no revocation but delete-and-restart | **Absent** (K-3.c operator identity and scopes, K-3.b non-file custody, #97) |
 | **B-3** | Ticket grants | Host grant authority | Worker acting for one Ticket | Operations, repositories, connectors and credentials outside the Ticket | Nothing: one uniform worker surface; the broker's per-request check binds a request to an Assignment, not to a narrowed grant | **Absent** (K-10, K-11.1, #101) |
 | **B-4** | Trusted core vs plugin/in-process tools | Minimal core that owns secrets and policy | Plugin parts, tools, skills, adapters | Direct access to secrets, grants and audit writes | Nothing beyond the module boundary in TypeScript | **Absent** |
+| **B-4a** | Reviewer Session vs privileged actions | Host control plane | Reviewer Session (`dsh-superagent-reviewer`) | Writes, shell, jobs, web, subagents, application tools, paths outside its workspace | `cordis.patch.yml` preset plus `tools.restrict` and `tools.guard` (`reviewerCapabilityDenial`) in the host process | **Implemented** as a tool-surface guard; **Absent** as an OS boundary (the Session runs in the host plane, §3.1a) |
 | **B-5** | Host audit vs everyone | Host-owned, append-only record | Host plane and Workers in either mode | Modification, truncation, reordering | C-2 broker operation records only; main store is same-UID SQLite | **Partially implemented / unverified**: broker records implemented, main store **Absent** (K-13, #100) |
 | **B-6a** | Secret custody vs M-sandboxed Worker | Credential broker / host-side adapters | Worker container, prompts, logs, diagnostics | Raw credential bytes | No credential files or shims in the container; connectors are spent by the broker | **Implemented** for the C-2 Worker plane; not proven at runtime for the Telegram token (#99) |
 | **B-6b** | Secret custody vs host plane and M-same-uid Worker | Credential broker | Everything else in the host account | Raw credential bytes | Secrets are same-UID files; Telegram is resolved host-side but stored under that UID | **Absent** (K-7.a custody, #99) |
@@ -225,7 +254,8 @@ prompt is not a boundary and is listed as such.
 Boundary B-1a is what C-2 provides and C-3 does not re-derive; B-1b exists only in M-same-uid and
 is the mode a taint-aware D0 gate must keep from running external content
 ([section 7.1](#71-deployment-tiers-and-d0-refusal-rule)).
-B-2b, B-3 and B-4 are the K-3 core; B-5, B-6b and B-7 are the evidence and secret-handling
+B-2b, B-3 and B-4 are the K-3 core; B-4a is the reviewer Session’s tool-surface guard (§3.1a),
+which is a control but not an OS boundary; B-5, B-6b and B-7 are the evidence and secret-handling
 consequences.
 
 ## 5. Threat scenarios and proposed controls
@@ -880,6 +910,7 @@ document.
 | **A7** connector credentials | Same-UID files; Telegram resolved host-side | No token in container; Feishu/GitHub through broker | Same-UID files and shims |
 | **A8** deployment GitHub authority | In-process `Commands` | Through broker (allowlisted operations, not a grant) | Through shims and broker, unbounded by Ticket |
 | **A9** host env, fds, loopback | Shared | Own namespace; broker request surface | Shared |
+| **Reviewer Session** (T-1r) | Same host plane: reads state, credentials and the socket by construction, and the guard is in-process | n/a (not a Worker) | n/a (not a Worker) |
 
 Two consequences follow, and both are load-bearing for K-3:
 
@@ -1032,6 +1063,8 @@ mechanism. Compound claims are split exactly as in
 | 10 | A revoked or superseded grant cannot authorize a new credential-bearing operation | K-11.4 | Both | **Absent** (no grant model, no dispatch ticket and no linearization point) |
 | 12 | External content cannot reach the Main Session without a boundary | K-12.4 | Host plane | **Absent** (the Main Session reads external text directly, so D1 refuses external input **always**; a verified K-12.4 makes the deployment D2) |
 | 11 | Derived content cannot launder the trust of what it quotes | K-12.1 | Both | **Absent** (no lineage is recorded, so nothing can be propagated) |
+| 13 | The reviewer Session cannot perform privileged actions | B-4a | Host plane | **Implemented** as an in-process tool guard; **Absent** as an OS boundary (its read-only surface is not host isolation) |
+| 14 | A reviewer finding is treated as derived content when it drives an execution | K-12.1 | Host plane | **Absent** (no taint is recorded for reviewer output) |
 
 ## 10. Mapping to acceptance criteria
 
@@ -1174,9 +1207,10 @@ review, and K-1, K-2, K-6, K-7.a and K-9 are targets rather than commitments (§
 
 ## 14. Review notes
 
-This document was prepared as a design draft on a branch from `main` at `e593cf1`. It changes
-documentation only. It does not modify host code, fleet configuration, `BROKER_FS`, credentials or
-the management token. It has not been merged and must not be merged without the owner's decision
+This document was prepared as a design draft and is maintained against `main` at `05b6b63`; the
+baseline is restated in the header and advanced with each revision (see §14.5). It changes
+documentation only. It does not modify host code, fleet configuration, `BROKER_FS`, credentials
+or the management token. It has not been merged and must not be merged without the owner's decision
 on the open questions in section 11.
 
 Every "Implemented" row refers to code in this repository; every "Proposed" row refers to a control
@@ -1184,8 +1218,8 @@ that is not enforced today. No row in this document asserts that K-3 is satisfie
 
 ### 14.1 Revision record
 
-**Revision 2** (this one) addresses the reviewer findings on PR #103. Each finding and where it is
-resolved:
+**Revision 2** (the first revision) addresses the reviewer findings on PR #103. Each finding and
+where it is resolved:
 
 | # | Reviewer finding | Where it is resolved |
 | --- | --- | --- |
@@ -1243,6 +1277,18 @@ What revision 5 deliberately did **not** change: the taint propagation rules the
 late-attachment gate, the dispatch-ticket linearization point and the credential-custody rules,
 which this round accepted.
 
+### 14.5 Revision 6 — fifth review round
+
+**Revision 6** addresses the P2 item in the review of Revision 5
+([6472361355](https://github.com/agent-federation/dsh-superagent-prototype/pull/108#pullrequestreview-6472361355)).
+
+| # | Reviewer finding | Where it is resolved |
+| --- | --- | --- |
+| 1 | P2 — the threat-model baseline does not account for the merged reviewer Session preset (PR #107) | The header baseline is advanced from `e593cf1` to **`05b6b63`** and says what that commit added. New **§3.1a (T-1r)** inventories the reviewer Session: the `dsh-superagent-reviewer` preset, `REVIEWER_TOOLS`, `reviewerCapabilityDenial()` and `Sessions.reviewerOnly`, with a row-by-row status showing each property as an **in-process tool-surface guard**, never an OS boundary. New boundary **B-4a** (reviewer Session vs privileged actions) is **Implemented** as a tool guard and **Absent** as an OS boundary; the §7.2 exposure matrix gains a reviewer column showing the same host-plane residual; §9 gains rows 13 (the guard) and 14 (reviewer output as derived content for taint). Appendix A points at the three files that implement it. The reviewer's own read-only property is explicitly not cited as host isolation, and its findings are treated as **derived content** under §7.1.1 |
+
+What revision 6 deliberately did **not** change: the taint model, the D1/D2 profile rule, the
+dispatch ticket and the credential-custody rules, which this round accepted.
+
 What the revisions together deliberately did **not** change: the architectural direction (K-1, K-2, K-6, K-9 and
 the four roles), the C-2 acceptance evidence itself, and the authority boundary — accepting this ADR
 ratifies the threat model and direction only, and authorizes no slice.
@@ -1251,7 +1297,7 @@ ratifies the threat model and direction only, and authorizes no slice.
 
 Pointers that a reviewer can use to check the "Implemented" and "Partially implemented" rows
 against code. Line-level claims are deliberately avoided; this ADR is a design record, not an
-audit of a fixed revision beyond `e593cf1`.
+audit of a fixed revision beyond `05b6b63`.
 
 | Topic | Where to look |
 | --- | --- |
@@ -1263,6 +1309,7 @@ audit of a fixed revision beyond `e593cf1`.
 | Management token creation, permissions and per-request check | [`src/app/token.ts`](../../src/app/token.ts), [`src/app/http.ts`](../../src/app/http.ts) |
 | In-process capability guard and denial counters | [`src/app/capabilities.ts`](../../src/app/capabilities.ts), [`src/app/capability-denials.ts`](../../src/app/capability-denials.ts) |
 | Main/Worker presets and Session tool surfaces | [`src/app/sessions.ts`](../../src/app/sessions.ts), [`cordis.patch.yml`](../../cordis.patch.yml) |
+| Reviewer Session preset and its host-enforced read-only guard (§3.1a) | [`cordis.patch.yml`](../../cordis.patch.yml) (`dsh-superagent-reviewer-preset`), [`src/app/capabilities.ts`](../../src/app/capabilities.ts) (`REVIEWER_TOOLS`, `reviewerCapabilityDenial`), [`src/app/sessions.ts`](../../src/app/sessions.ts) (`Sessions.reviewerOnly`) |
 | Worker PATH shims and credential environment | [`src/infra/environment.ts`](../../src/infra/environment.ts) |
 | Telegram credential reference and redaction | [`src/sources/telegram-config.ts`](../../src/sources/telegram-config.ts), [`src/sources/telegram-api.ts`](../../src/sources/telegram-api.ts) |
 | C-2 acceptance rows and evidence model | [C-2 acceptance harness](../acceptance/issue-35-c2-acceptance-harness.md) |
