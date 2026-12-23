@@ -35,7 +35,7 @@ import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import { settingsView } from './views/settings.ts'
 import { disabledDiagnosticsBinding } from './diagnostics/handler.ts'
-import { ManagementPrincipals, ManagementToken } from './token.ts'
+import { ManagementPrincipals, ManagementToken, type ManagementScope } from './token.ts'
 import { ManagementAudit, OperatorLifecycle } from './audit.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
@@ -113,6 +113,16 @@ export class Runtime extends Service implements SourceHost {
     // The audit names credentials by digest, so a record identifies a credential without containing it.
     this.audit = new ManagementAudit(machine.stateDir, id => this.principals.digestOf(id))
     this.lifecycle = new OperatorLifecycle(this.principals, this.audit, this.principals.digests)
+    // The deployment-provisioned bootstrap credential is adopted before any route mounts, so a fresh instance has one
+    // operator that can issue its own short-lived credentials; without the setting no operator exists and the lifecycle is
+    // closed. The secret never leaves the process: the record names the operator and its scopes, never the credential.
+    if (machine.bootstrap.credential !== '') {
+      const { operator, scopes, credential } = machine.bootstrap
+      this.principals.adopt({ operatorId: operator, scopes: scopes as ManagementScope[], credential })
+      this.audit.durable({ operatorId: operator, credentialId: `bootstrap-${operator}`, scopes: scopes as ManagementScope[] },
+        { action: 'credential.issue', actor: 'deployment', scope: 'credentials:write', target: { kind: 'credential', id: `bootstrap-${operator}` },
+          result: 'applied', error: 'adopted the deployment-provisioned bootstrap credential' })
+    }
     const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
     const release = lockSync(machine.stateDir, { stale: 30_000, onCompromised: compromised })
     this.releaseLock = async () => { release() }

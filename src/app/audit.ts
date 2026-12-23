@@ -294,14 +294,32 @@ export class ManagementAudit {
  * (`docs/010-management-api.md`).
  */
 export class OperatorLifecycle {
+  /** The operations in flight: a lifecycle change is a read-check-write sequence, so only one may run at a time. */
+  private running = false
+
   constructor(private readonly principals: ManagementPrincipals, private readonly audit: ManagementAudit,
     private readonly digests: CredentialDigests, private readonly now: () => number = () => Date.now()) {}
+
+  /**
+   * Run one lifecycle change exclusively. Each is a check-then-act sequence over the credential store, so two at once could
+   * both pass a check and act on the same credential; a second one arriving while the first runs is refused, which the caller
+   * sees as `409` and can retry.
+   */
+  private exclusive<T>(operation: () => T): T {
+    if (this.running) throw new CredentialError('conflict', 'Another operator credential change is in progress')
+    this.running = true
+    try { return operation() } finally { this.running = false }
+  }
 
   /**
    * Issue a credential for `request.target` within `actor`'s own scopes; a refused request is audited and rethrown. The trail
    * says what was intended before the credential exists and what became of it after, so an intent is never read as a change.
    */
   issue(actor: AuditActor, request: IssueRequest): { credential: string; status: CredentialStatus; audit: AuditRecord } {
+    return this.exclusive(() => this.issuing(actor, request))
+  }
+
+  private issuing(actor: AuditActor, request: IssueRequest): { credential: string; status: CredentialStatus; audit: AuditRecord } {
     const at = this.now()
     const expiresAt = request.expiresAt ?? at + DEFAULT_OPERATOR_TTL_MS
     let intent: AuditRecord
@@ -347,6 +365,10 @@ export class OperatorLifecycle {
    * the new one starts. The retired credential is named by its id, so its secret never has to be presented again.
    */
   rotate(actor: AuditActor, previousId: string, request: IssueRequest): CredentialRotation & { audit: readonly AuditRecord[] } {
+    return this.exclusive(() => this.rotating(actor, previousId, request))
+  }
+
+  private rotating(actor: AuditActor, previousId: string, request: IssueRequest): CredentialRotation & { audit: readonly AuditRecord[] } {
     const at = this.now()
     const expiresAt = request.expiresAt ?? at + DEFAULT_OPERATOR_TTL_MS
     const previousDigest = this.principals.digestOf(previousId)
@@ -383,6 +405,9 @@ export class OperatorLifecycle {
       // The answer describes the rotation as it now stands: the previous credential has ended, and the replacement is active.
       return { ...rotated, previous: this.principals.status(retiredId) ?? rotated.previous, audit: [retired, issued] }
     } catch (error) {
+      // A replacement whose rotation cannot be recorded is withdrawn, so it is neither live nor undisclosed: the caller heard an
+      // error and the old credential still works, and no credential exists that nobody was told about.
+      this.principals.discard(request.credentialId)
       this.outcomeFailed(actor, 'credential.rotate', { kind: 'credential', id: previousId }, intent, error)
       throw error
     }
@@ -393,6 +418,10 @@ export class OperatorLifecycle {
    * ended, so revoking another operator's credential is attributable to the caller without a delegation check.
    */
   revoke(actor: AuditActor, credentialId: string): { status: CredentialStatus; audit: AuditRecord } {
+    return this.exclusive(() => this.revoking(actor, credentialId))
+  }
+
+  private revoking(actor: AuditActor, credentialId: string): { status: CredentialStatus; audit: AuditRecord } {
     const previousDigest = this.principals.digestOf(credentialId)
     let intent: AuditRecord
     try {

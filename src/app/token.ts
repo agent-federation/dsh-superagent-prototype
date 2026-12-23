@@ -11,10 +11,12 @@ import { join } from 'node:path'
 export const MANAGEMENT_TOKEN_FILE = 'management-token'
 /** Prefix of a service credential: the token file's text is the secret, this prefix makes it the presented credential. */
 export const SERVICE_CREDENTIAL_PREFIX = 'management-token-'
+/** Prefix of the deployment-provisioned bootstrap credential; its secret is the deployment's, not one this process minted. */
+export const BOOTSTRAP_CREDENTIAL_PREFIX = 'management-bootstrap-'
 /** Prefix of an operator credential. */
 export const OPERATOR_CREDENTIAL_PREFIX = 'management-operator-'
 const TOKEN_BYTES = 32
-const CREDENTIAL_PATTERN = /^management-(?:token|operator)-[A-Za-z0-9_-]{43}$/
+const CREDENTIAL_PATTERN = /^management-(?:token|operator|bootstrap)-[A-Za-z0-9_-]{43}$/
 const READ_LIMIT = 128
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
 
@@ -62,6 +64,11 @@ function validSecret(text: string): boolean {
   return Buffer.from(text, 'base64url').length === TOKEN_BYTES && Buffer.from(text, 'base64url').toString('base64url') === text
 }
 
+/** Whether `text` is a deployment-provisioned bootstrap credential: `management-bootstrap-<43 base64url characters>`. */
+export function validBootstrapCredential(text: string): boolean {
+  return text.startsWith(BOOTSTRAP_CREDENTIAL_PREFIX) && operatorForm(text.slice(BOOTSTRAP_CREDENTIAL_PREFIX.length))
+}
+
 /** Whether a full **operator** credential has the issued form `management-operator-<43 base64url characters>`. */
 export function validOperatorCredential(text: string): boolean {
   return text.startsWith(OPERATOR_CREDENTIAL_PREFIX) && operatorForm(text.slice(OPERATOR_CREDENTIAL_PREFIX.length))
@@ -70,7 +77,7 @@ export function validOperatorCredential(text: string): boolean {
 /** Whether `text` is the canonical base64url text of an operator credential's secret, 43 characters for 32 bytes. */
 const operatorForm = (text: string): boolean => text.length === 43 && validSecret(text)
 
-/** Whether a full management credential has the issued form `management-(token|operator)-<43 base64url characters>`. */
+/** Whether a full management credential has an issued form: the service token, an operator credential, or a bootstrap one. */
 export function validCredential(text: string): boolean {
   return CREDENTIAL_PATTERN.test(text) && validSecret(text.slice(text.indexOf('-', 'management-'.length) + 1))
 }
@@ -366,6 +373,31 @@ export class ManagementPrincipals {
     return { ...call, scopes, previousCredentialId: found.record.credentialId, previous: this.statusOf(found.record), ...issued }
   }
 
+  /**
+   * Hold a credential whose secret the deployment provisioned, so a fresh instance has one operator that can issue for itself.
+   * The secret is adopted as given, never minted here, and is subject to the same scope and lifetime checks as an issued one.
+   * @throws Error when the grant is not a valid credential, which fails startup instead of running unadministered.
+   */
+  adopt(grant: OperatorGrant & { readonly credential: string }, now = Date.now()): string {
+    if (!grant.credential.startsWith(BOOTSTRAP_CREDENTIAL_PREFIX) || !grant.credential.slice(BOOTSTRAP_CREDENTIAL_PREFIX.length).match(/^[A-Za-z0-9_-]{43}$/)) {
+      throw new Error('The bootstrap credential must be management-bootstrap-<43 base64url characters>')
+    }
+    if (!OPERATOR_NAME.test(grant.operatorId)) throw new Error('A bootstrap operator name must be 1-64 characters of letters, digits and . _ @ + -')
+    const scopes = [...grant.scopes]
+    if (scopes.length === 0) throw new Error('A bootstrap credential needs at least one scope')
+    for (const scope of scopes) if (!MANAGEMENT_SCOPES.includes(scope)) throw new Error(`Unknown management scope: ${scope}`)
+    if (new Set(scopes).size !== scopes.length) throw new Error('A bootstrap credential must not repeat a scope')
+    const expiresAt = grant.expiresAt ?? now + DEFAULT_OPERATOR_TTL_MS
+    const credentialId = `bootstrap-${grant.operatorId}`
+    const digest = this.digests.digest(grant.credential)
+    const record: CredentialRecord = { credentialId, operatorId: grant.operatorId, scopes, issuedAt: now, expiresAt, digest }
+    this.held.set(digest, { secret: grant.credential, record, digest, live: true })
+    // A trailing delimiter separates the deployment-issued credential on disk from the next append, as the token file's
+    // text is not newline-terminated and an adopted secret must not be glued to a record.
+    this.identifiers.set(credentialId, digest)
+    return grant.credential
+  }
+
   /** Withdraw a credential this instance minted but could not report: it ends as if revoked, and its record says so. */
   discard(credentialId: string): void {
     const found = this.found(credentialId)
@@ -476,12 +508,14 @@ export class ManagementPrincipals {
 
   /** The active credential a presented secret belongs to: only a secret in the issued form is compared, and it is long. */
   private presented(secret: string, at = this.now()): Held | undefined {
-    if (this.disposed || !validOperatorCredential(secret)) return undefined
+    if (this.disposed || !validOperatorCredential(secret) && !validBootstrapCredential(secret)) return undefined
+    // Credentials differ in length by kind — bootstrap and operator prefixed secrets — so the comparison is over their
+    // fixed-length digests, which keeps timingSafeEqual usable and every comparison equal in size.
     let found: Held | undefined
-    const actual = Buffer.from(secret, 'utf8')
+    const actual = Buffer.from(this.digests.digest(secret), 'utf8')
     for (const held of this.held.values()) {
-      // Compare against every held secret without an early return, so timing does not reveal a match position.
-      if (timingSafeEqual(actual, Buffer.from(held.secret, 'utf8'))) found = held
+      // Compare against every held credential without an early return, so timing does not reveal a match position.
+      if (timingSafeEqual(actual, Buffer.from(held.digest, 'utf8'))) found = held
     }
     return found === undefined ? undefined : this.accepted(found, at)
   }

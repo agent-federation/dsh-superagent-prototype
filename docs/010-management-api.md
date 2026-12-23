@@ -178,7 +178,9 @@ The one place a secret appears is the one-time `credential` field of the issue a
 - **Rotation.** The previous secret stops being accepted on the very next request and the new secret
   works on the next request, both without a restart. The previous credential is ended only after both
   of the rotation's records are durable, so a trail that fails mid-rotation leaves the old credential
-  working rather than an operator holding neither. The retired credential keeps its record as
+  working rather than an operator holding neither; a replacement whose records could not be written is
+  withdrawn, so no undisclosed credential stays live. Lifecycle changes are serialized: a second one
+  arriving while another runs is refused with `409` and may be retried. The retired credential keeps its record as
   `rotated`, naming the id that superseded it, so the audit can follow the history of one operator.
   Rotating a credential that is not active, or into an id another credential holds, is refused.
 - **Revocation.** A revoked credential is refused on the next request with the same generic `401`
@@ -192,9 +194,9 @@ The one place a secret appears is the one-time `credential` field of the issue a
   it, and it cannot obtain a credential under another operator's name, so the operator an audit
   record names is always the operator that holds and used the credential. Reassigning a scope an
   operator should lose is that operator's own issuance, or a revocation of its credential. The
-  deployment bootstraps a credential in code for any name it chooses
-  (`ManagementPrincipals.issueOperator`): that is the trusted provisioning step outside the HTTP
-  lifecycle, and it is named as the `deployment` actor in the trail.
+  deployment provisions the **bootstrap credential** from its own configuration (below): that is the
+  trusted provisioning step outside the HTTP lifecycle, named as the `deployment` actor in the
+  trail.
 - **Credential-asserted identity, not verified identity.** `operator_id` and the audit `actor` name
   the operator a credential was issued for and used as; they are **asserted by that credential and
   bound at issuance** to the operator that issued it, but the management API verifies possession of a
@@ -211,6 +213,36 @@ The one place a secret appears is the one-time `credential` field of the issue a
   issuance, rotation and revocation is an operator mutation, and the service credential is refused
   with the same `403 operatorRequired` as any other mutation. Holding the token file still yields
   reads only, and there is no service-write exception for credentials.
+
+### The bootstrap credential
+
+A fresh instance has no operator, and the service principal cannot issue one, so the deployment
+provisions exactly one: the `bootstrap` setting of the plugin configuration names the operator and its
+scopes, and points at a file holding the credential's secret.
+
+```yaml
+bootstrap:
+  operator: zaebee                      # the bootstrap operator's name
+  scopes: [inspection:read, credentials:write]   # what it may delegate, and nothing beyond
+  credentialFile: /home/agent/.dsh/state/superagent/bootstrap-credential   # 43 base64url characters
+```
+
+- The secret is **the deployment's**, never one this process mints and forgets: the file is read at
+  startup with the service token's discipline — a regular file owned by the same user, `0600`, never
+  a symlink — and presented as `management-bootstrap-<secret>`. A missing, insecure or malformed
+  file, or an incomplete setting, fails startup instead of running without an administrator. Neither
+  the secret nor the file is logged, audited or returned by any route.
+- The credential is **adopted into the in-memory principal store** and is an operator like any other:
+  it reads, it issues and rotates its own short-lived credentials, and it can be revoked with `POST
+  operator/credentials/bootstrap-<operator>/revoke`. It is bounded by the same maximum lifetime, so it
+  ends on its own and the deployment provisions it again (or the operator re-issues) at the next start.
+  Adopting it writes one attributable record with the `deployment` actor.
+- It is **never a browser or panel credential**: no route hands it to the panel, and the panel keeps
+  only the service credential. The operator uses it once to issue its own credential and then revokes
+  it.
+- **Without the setting** no operator exists: the lifecycle routes are closed (every mutation is
+  refused for want of an operator credential) and the instance is read-only through the service
+  principal until the deployment provisions one.
 
 ### Custody is code-level, not K-3.b
 
