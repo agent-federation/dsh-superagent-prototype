@@ -329,8 +329,8 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         'Read it with orchestrator_read prompts.',
       schema: z.object({
         config: PromptConfigSchema,
-        baseRevision: z.number().int().min(0).optional().describe('The revision the configuration edits; required unless preview is set.'),
-        preview: z.boolean().default(false).describe('true saves nothing: it composes both roles\' prompts from the configuration and returns their prompt-preview resources.'),
+        baseRevision: z.number().int().min(0).optional().describe('The revision the configuration edits; required to save.'),
+        preview: z.boolean().default(false).describe('true saves nothing: it returns both roles\' prompt-preview resources.'),
         trigger_id: RequestTrigger.optional().describe('The trigger_id of the person\'s explicit request; needed to save, ignored for a preview.'),
       }).strict(),
       execute: async args => {
