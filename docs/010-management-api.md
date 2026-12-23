@@ -31,7 +31,7 @@ route's required scope is checked:
 | Principal | Credential | Holds | May do |
 | --- | --- | --- | --- |
 | **Service** (the instance) | `management-token-<43 base64url characters>`, the text of `<stateDir>/management-token` behind its prefix | `inspection:read`, `diagnostics:read` | Read-only inspection: every `GET` route. **Never** a mutation. |
-| **Operator** (a named person or named automation) | `management-operator-<43 base64url characters>`, issued in memory by the deployment through `ManagementPrincipals.issueOperator` | The scopes its operator was issued with | Reads within `inspection:read`, and the mutations whose `*:write` scope it holds |
+| **Operator** (a named person or named automation) | `management-operator-<43 base64url characters>`, issued in memory through the lifecycle (`POST operator/credentials`, or `ManagementPrincipals.issue` in code) with an explicit scope set and a bounded lifetime | The scopes its operator was issued with | Reads within `inspection:read`, and the mutations whose `*:write` scope it holds |
 
 The rule is **deny-by-default on principal kind**. The instance token always means the service
 principal, whatever headers accompany it, so holding the token file never yields mutation
@@ -49,7 +49,7 @@ declaration disagree:
 
 | Scope | Kind | Routes |
 | --- | --- | --- |
-| `inspection:read` | read | `GET state`, `GET overview`, `GET search`, `GET sources`, `GET settings`, `GET threads`, `GET threads/:key`, `GET decisions`, `GET decisions/export`, `GET decisions/aggregate`, `GET tickets`, `GET tickets/:id`, `GET policy/history`, `GET models`, `GET prompts` |
+| `inspection:read` | read | `GET state`, `GET overview`, `GET search`, `GET sources`, `GET settings`, `GET threads`, `GET threads/:key`, `GET decisions`, `GET decisions/export`, `GET decisions/aggregate`, `GET tickets`, `GET tickets/:id`, `GET policy/history`, `GET models`, `GET prompts`, `GET audit`, `GET operator/credentials` |
 | `diagnostics:read` | read | the separately mounted diagnostics surface (`docs/014`); never a panel route |
 | `sources:write` | mutation, operator only | `POST sources/:id/labels` |
 | `threads:write` | mutation, operator only | `POST threads/:key/unsubscribe` |
@@ -61,6 +61,7 @@ declaration disagree:
 | `policy:write` | mutation, operator only | `POST policy-sync/:id` |
 | `setup:write` | mutation, operator only | `POST setup/check` |
 | `prompts:write` | mutation, operator only | `PUT prompts` |
+| `credentials:write` | mutation, operator only | `POST operator/credentials`, `POST operator/credentials/:id/rotate`, `POST operator/credentials/:id/revoke` |
 
 `POST prompts/preview` is a **read**: it composes the prompt of a candidate config and persists nothing, so it needs `inspection:read` like any other read even though it is sent with `POST`.
 
@@ -113,9 +114,10 @@ capability token:
 - Unreadable, malformed or insecurely permissioned token state (`mode & 0o077 != 0`, owner not the
   process user) is a startup or request failure. The plugin never falls back to the
   origin-only admission model.
-- Rotation is delete-and-restart in v1: delete `<stateDir>/management-token` and restart the
-  instance; the plugin creates a new token, and the launcher, panel and other host callers read
-  it again.
+- The service token is rotated by delete-and-restart, not by a route: delete
+  `<stateDir>/management-token` and restart the instance; the plugin creates a new token, and the
+  launcher, panel and other host callers read it again. Operator credentials are rotated and revoked
+  through the lifecycle above, without a restart.
 - `GET /orchestrator/capability` is registered with DSH `auth: 'required'`, so the DSH Browser
   Peer (cookie) authenticates the panel before the route returns `{ "token": … }` with
   `Cache-Control: no-store`. The panel keeps the token in memory only and presents it as the
@@ -146,25 +148,94 @@ A same-UID process that can read `<stateDir>/management-token` — including the
 Workers in M-same-uid — obtains the service principal: full read-only inspection of the
 management API and every mutation refused. It does not obtain operator mutation authority.
 
-## Operator credential lifecycle, and what this slice does not do
+## Operator credential lifecycle (C-3a.2)
 
-Operator credentials are issued by the deployment through `ManagementPrincipals.issueOperator`
-(`src/app/token.ts`) with a name, an explicit non-empty scope list and an optional `expiresAt`;
-an issued credential can be withdrawn with `ManagementPrincipals.revoke` and an expired one is
-refused from its expiry instant. Credentials are held in process memory only and are gone on
-restart: nothing is written next to the service token, so **token custody is unchanged** and the
-K-3.b gap (a same-UID process can still read the service token file) is not addressed here.
+An operator credential has an **identity**, an explicit **scope set**, a **bounded lifetime** and a
+**revocation**, and its issue, rotation and revocation take effect on the caller's next request,
+without a restart of the host.
 
-What this slice deliberately does **not** provide, and does not claim:
+| Route | Needs | Does |
+| --- | --- | --- |
+| `POST operator/credentials` | operator + `credentials:write` | issues a credential for `operator_id` under the caller-chosen `credential_id`, with `scopes` and an optional `ttl_ms`; answers the secret **once** and its state |
+| `GET operator/credentials` | `inspection:read` | lists every held and retired credential's id, operator, scopes, lifetime and state; never a secret or a digest |
+| `POST operator/credentials/:id/rotate` | operator + `credentials:write` | replaces the credential named by the `:id` segment with a new secret under a new `credential_id` and keeps the retired record as `rotated` |
+| `POST operator/credentials/:id/revoke` | operator + `credentials:write` | revokes the credential the segment names; it is refused on the next request |
+| `GET audit` | `inspection:read` | the attributable audit records, newest first, paged by `after` and `limit` |
 
-- no issuance or revocation **endpoint** on the management API, and no persistent credential
-  store: how a deployment hands an operator its credential and survives restarts is the open
-  K-3.c/K-8.b design;
-- no default TTL: an operator credential expires only when the issuer sets `expiresAt`;
-- no attributable audit trail of operator actions (K-4);
-- no approval path for capability-expanding changes (K-5);
-- no OS/UID separation (K-1/K-2) and no claim that the checks survive a compromised instance
-  process: code-level checks reduce accidental misuse and are not an OS boundary (ADR §6.2.3).
+The `:id` segment of rotation and revocation is the secret itself: a credential whose secret leaked is
+the one somebody must rotate or revoke, and its id is only known to whoever read the response to the
+issuance. A lifecycle call names its target operator in the body (`operator_id`), and the audit
+names its **actor**, which is the caller, so rotating somebody else's credential records the caller.
+
+- **Lifetime.** A credential expires at its `expiresAt` instant. When the caller states no lifetime,
+  the default is one hour; the longest lifetime is 24 hours, and a non-positive lifetime is refused
+  rather than issued already expired. An expired credential is refused from its expiry instant, and
+  `GET operator/credentials` reports it as `expired`.
+- **Rotation.** The previous secret stops being accepted on the very next request and the new secret
+  works on the next request, both without a restart. The retired credential keeps its record as
+  `rotated`, naming the id that superseded it, so the audit can follow the history of one operator.
+- **Revocation.** A revoked credential is refused on the next request with the same generic `401`
+  as an absent credential. Revoking a credential that is no longer active changes nothing and is
+  refused as an invalid request instead of being recorded twice.
+- **Fail closed.** An unknown, malformed, expired, rotated or revoked credential, and a service
+  credential presented as an operator, are all refused: the instance never falls back to admitting a
+  request because a lifecycle route was unavailable. A lifecycle route that the host does not mount
+  answers `404` after admission.
+- **The service principal stays read-only.** The instance token reaches no lifecycle route: every
+  issuance, rotation and revocation is an operator mutation, and the service credential is refused
+  with the same `403 operatorRequired` as any other mutation. Holding the token file still yields
+  reads only, and there is no service-write exception for credentials.
+
+### Custody is code-level, not K-3.b
+
+Issued operator credentials are held **in process memory** by the running instance; the audit trail is
+the only lifecycle artifact written to disk, at `<stateDir>/management-audit.jsonl` with mode `0600`
+inside the existing private state directory. Nothing else is written next to the service token, so
+**token custody is unchanged** and K-3.b (a same-UID process can read the service token file) is not
+addressed by this slice. The lifecycle is a code-level credential store the instance enforces, not an
+OS boundary: it does not separate the operator from the instance's own Unix account, and it does not
+survive a restart.
+
+### Attributable audit
+
+Every lifecycle call and every operator mutation produces one record with the same shape:
+
+| Field | Meaning |
+| --- | --- |
+| `seq`, `at` | The record's number in this instance's trail and its timestamp |
+| `action` | `credential.issue`, `credential.rotate`, `credential.revoke`, the same with `.refused`, or `mutation` |
+| `actor` | The operator the request was admitted as (`service`/`deployment` where code acted) and, for a person, `actorDigest` of its name |
+| `via` | The credential the caller presented: its id and its digest |
+| `scope` | The lifecycle scope, or the route's `*:write` scope for a mutation |
+| `target` | The credential id the action is about, or the `METHOD path` of the mutation route |
+| `previousDigest`, `newDigest` | The target's digest before, and after, the action; absent when nothing changed |
+| `result` | `applied`, or `refused` with a bounded `error` that names no credential |
+
+Digests are keyed SHA-256 over the credential secret or the actor's name; the key is generated per
+instance and never written, so a record identifies a credential without containing it and cannot be
+replayed against the instance. Records are kept in memory for `GET audit` (the newest 1000) and
+appended as JSON Lines to `<stateDir>/management-audit.jsonl`, which keeps the whole trail across a
+restart. A trail file that cannot be opened is reported, never silently skipped, and does not fail the
+action it describes: the in-memory record is still written.
+
+What the audit does **not** claim: it is written by the same process and Unix account it describes,
+it is not the host-owned append-only store of K-13, and a record does not make the action atomic with
+it (a crash between the two can leave an action applied and, at worst, recorded without its earlier
+entries). The mutation digest is the route that changed state: management state has no rolling digest
+of its own in this slice. The `previousDigest`/`newDigest` of a lifecycle record are the exact
+credential digests; those of a mutation are therefore its target, not a state hash.
+
+### What this slice does not do
+
+- no browser/panel operator flow: the panel still holds only the read-only service credential, and a
+  trusted operator path (host-side authenticated operator context and a narrow action capability) is
+  a separate follow-up slice;
+- no persistent credential custody, so issued credentials are gone on restart and a deployment
+  re-issues them: how a deployment hands an operator its credential is the open K-3.b/K-8.b design;
+- no OS/UID separation (K-1/K-2) and no approval path for capability-expanding changes (K-5);
+- no change to the service token, the production state directory, connector credentials or the
+  broker: this is a code-level check that reduces accidental misuse and is not an OS boundary
+  (ADR §6.2.3).
 
 ## Deployment gate
 

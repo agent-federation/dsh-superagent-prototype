@@ -3,7 +3,7 @@
  * creation, cached reads, constant-time verification) and the in-process operator credentials that make a named operator
  * principal distinct from the service principal (`docs/010-management-api.md`).
  */
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs'
 import type { Stats } from 'node:fs'
 import { join } from 'node:path'
@@ -25,7 +25,7 @@ export const READ_SCOPES = ['inspection:read', 'diagnostics:read'] as const
  * never change instance state; an operator credential is refused every mutation outside the scopes it was issued with.
  */
 export const MUTATION_SCOPES = ['sources:write', 'threads:write', 'triggers:write', 'decisions:write', 'tickets:write',
-  'executor:write', 'settings:write', 'policy:write', 'setup:write', 'prompts:write'] as const
+  'executor:write', 'settings:write', 'policy:write', 'setup:write', 'prompts:write', 'credentials:write'] as const
 export type ReadScope = typeof READ_SCOPES[number]
 export type MutationScope = typeof MUTATION_SCOPES[number]
 export type ManagementScope = ReadScope | MutationScope
@@ -40,11 +40,15 @@ export interface Principal {
   readonly scopes: readonly ManagementScope[]
   /** The operator's name; absent for the service principal, which is not a person. */
   readonly operatorId?: string
+  /** The credential this principal was admitted with, so an attributable record names it; `service` for the instance token. */
+  readonly credentialId?: string
 }
 
 /** The operator an operator credential is issued for: a name, its scopes and an optional expiry. */
 export interface OperatorGrant {
   readonly operatorId: string
+  /** The credential id this grant was issued under, so a mutation audit record names the credential that made it. */
+  readonly credentialId?: string
   readonly scopes: readonly ManagementScope[]
   /** Epoch milliseconds after which the credential is refused; omitted means the credential does not expire. */
   readonly expiresAt?: number
@@ -195,57 +199,267 @@ export class ManagementToken {
 
 /** An operator name is shown in diagnostics but never decides anything: bounded, printable and not credential-like. */
 const OPERATOR_NAME = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$/
+/** A credential id names one issued operator credential in the lifecycle routes and its audit records. */
+const CREDENTIAL_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+/** The longest lifetime a deployment may issue an operator credential for, so a TTL is always bounded and deliberate. */
+export const MAX_OPERATOR_TTL_MS = 24 * 60 * 60 * 1000
+/**
+ * The lifetime an operator credential gets when the caller states none: short by design (K-3.c), because a credential that
+ * expires is a stolen one that stops working, while an unexpired one ends only when it is revoked or rotated.
+ */
+export const DEFAULT_OPERATOR_TTL_MS = 60 * 60 * 1000
 
 /**
- * Operator credentials held by the running instance, one per named operator, in process memory only: the deployment issues
- * them through `issueOperator` and they are gone on restart. Nothing stores them next to the service token, so custody
- * (K-3.b) is unchanged and every operator credential is scoped. The service credential is never looked up here, so holding
- * the instance token cannot yield an operator principal. Verification is constant time over every held credential and never
- * throws: an unknown or malformed credential is simply not admitted.
+ * What a lifecycle operation names: the caller that makes it, the operator it is for, the credential id it issues and the
+ * scopes that credential holds. Every one of these ends in an attributable `ManagementAudit` record.
+ */
+export interface CredentialRequest {
+  readonly actor: string
+  readonly operatorId: string
+  readonly credentialId: string
+  readonly scopes: readonly ManagementScope[]
+}
+/** A rotated credential: the retired id, the replacement's id and secret, and the public state of both. */
+export interface CredentialRotation extends CredentialRequest {
+  readonly previousCredentialId: string
+  readonly previous: CredentialStatus
+  readonly credential: string
+  readonly status: CredentialStatus
+}
+/** The public lifecycle state of one operator credential; it never carries the secret or the digest. */
+export interface CredentialStatus {
+  readonly credentialId: string
+  readonly operatorId: string
+  readonly scopes: readonly ManagementScope[]
+  readonly issuedAt: number
+  readonly expiresAt: number
+  /** The credential this one replaced, when it was issued by a rotation. */
+  readonly supersedes?: string
+  /** `active` until its expiry instant, then `expired`; `rotated` and `revoked` end it at once. */
+  readonly state: 'active' | 'expired' | 'rotated' | 'revoked'
+}
+/** Who made a lifecycle call over the management API: the operator it was admitted as, and the credential it presented. */
+export interface OperatorAction {
+  readonly operatorId: string
+  readonly credentialId: string
+}
+/** What a refused lifecycle call is: its request is invalid, or another credential already owns the id. */
+export class CredentialError extends Error {
+  constructor(readonly kind: 'invalid' | 'conflict', message: string) { super(message) }
+}
+/** Names credentials in audit records without containing them: a keyed SHA-256 digest, so a record is checkable and not replayable. */
+export class CredentialDigests {
+  constructor(private readonly secret: Buffer) {}
+  /** A 64-character hexadecimal digest of a credential, an operator principal or a code-level actor. */
+  digest(subject: string): string {
+    return createHmac('sha256', this.secret).update(`management-credential\0${subject}`, 'utf8').digest('hex')
+  }
+}
+
+/** A credential the instance holds: the secret, the lifecycle record, and the digest it is stored and audited under. */
+interface Held {
+  readonly secret: string
+  readonly record: CredentialRecord
+  readonly digest: string
+  /** Whether the secret may still authenticate; a rotated or revoked credential keeps its record without this. */
+  readonly live: boolean
+}
+/** A held credential's lifecycle record; rotation and revocation amend it in place so one history stays per credential. */
+interface CredentialRecord {
+  readonly credentialId: string
+  readonly operatorId: string
+  readonly scopes: readonly ManagementScope[]
+  readonly issuedAt: number
+  readonly expiresAt: number
+  readonly supersedes?: string
+  readonly digest: string
+  rotatedAt?: number
+  retiredBy?: string
+  revokedAt?: number
+  revokedBy?: string
+}
+
+/** The checks issue and rotate share, so a route and the code-level API refuse the same requests for the same reason. */
+function checkedCall(call: Omit<CredentialRequest, 'scopes'>, scopes: readonly ManagementScope[], at: number, expiresAt: number): void {
+  if (!OPERATOR_NAME.test(call.actor)) throw new CredentialError('invalid', 'An actor must be 1-64 characters of letters, digits and . _ @ + -')
+  if (!OPERATOR_NAME.test(call.operatorId)) throw new CredentialError('invalid', 'An operator name must be 1-64 characters of letters, digits and . _ @ + -')
+  if (!CREDENTIAL_ID.test(call.credentialId)) throw new CredentialError('invalid', 'A credential id must be 1-64 characters of letters, digits and . _ -')
+  if (scopes.length === 0) throw new CredentialError('invalid', 'An operator credential needs at least one scope')
+  for (const scope of scopes) if (!MANAGEMENT_SCOPES.includes(scope)) throw new CredentialError('invalid', `Unknown management scope: ${scope}`)
+  if (new Set(scopes).size !== scopes.length) throw new CredentialError('invalid', 'An operator credential must not repeat a scope')
+  if (!Number.isFinite(expiresAt)) throw new CredentialError('invalid', 'An operator credential expiry must be a finite timestamp')
+  // A lifetime that has already run out is accepted: it yields an unusable credential, so a race at the expiry instant can
+  // only make a credential weaker, never stronger. A lifetime beyond the maximum is a deliberate refusal.
+  if (expiresAt - at > MAX_OPERATOR_TTL_MS) throw new CredentialError('invalid', `An operator credential may live at most ${MAX_OPERATOR_TTL_MS} ms`)
+}
+
+/**
+ * The operator credentials the running instance holds, in process memory only: custody is code-level, not K-3.b, so nothing
+ * is written next to the service token. Each credential is a name, an explicit scope list, a bounded lifetime and a
+ * revocation, and issue, rotate and revoke take effect on the caller's next request without a restart. The service credential
+ * is never looked up here, so holding the instance token yields no operator principal. Verification is constant time over
+ * every held secret and never throws: an unknown, malformed, expired, rotated or revoked credential is not admitted.
  */
 export class ManagementPrincipals {
-  private readonly held = new Map<string, OperatorGrant & { readonly credential: string }>()
+  private readonly held = new Map<string, Held>()
+  private readonly identifiers = new Map<string, string>()
+  private disposed = false
 
-  /** Issue a scoped operator credential; an empty, unknown or repeated scope list or a non-finite expiry is a programming error. */
+  /**
+   * The keyed digests this instance names credentials by; the audit reads them and never their key. It is created once per
+   * instance, so a credential's digest stays the same for every record it appears in.
+   */
+  readonly digests = new CredentialDigests(randomBytes(TOKEN_BYTES))
+
+  constructor(private readonly now: () => number = () => Date.now(), private readonly random: (bytes: number) => string = bytes => randomBytes(bytes).toString('base64url')) {}
+
+  /**
+   * Issue a scoped operator credential under `credentialId`, expiring at `expiresAt`.
+   * @returns the secret, returned once to the caller, and the credential's public lifecycle state.
+   */
+  issue(call: CredentialRequest, expiresAt: number): { credential: string; status: CredentialStatus } {
+    const scopes = [...call.scopes]
+    const at = this.now()
+    checkedCall(call, scopes, at, expiresAt)
+    if (this.identifiers.has(call.credentialId)) throw new CredentialError('conflict', `Credential ${call.credentialId} already exists`)
+    return this.create(call, scopes, at, expiresAt)
+  }
+
+  /** Issue a credential for the deployment's own use; a programming error in the grant throws a plain `Error` and is not audited. */
   issueOperator(grant: OperatorGrant, now = Date.now()): string {
-    if (!OPERATOR_NAME.test(grant.operatorId)) {
-      throw new Error('An operator name must be 1-64 characters of letters, digits and . _ @ + -')
-    }
-    if (grant.scopes.length === 0) throw new Error('An operator credential needs at least one scope')
-    for (const scope of grant.scopes) if (!MANAGEMENT_SCOPES.includes(scope)) throw new Error(`Unknown management scope: ${scope}`)
-    if (new Set(grant.scopes).size !== grant.scopes.length) throw new Error('An operator credential must not repeat a scope')
-    // An expiry that has already passed is accepted: it yields an unusable credential, so a race at the expiry instant can
-    // only make a credential weaker, never stronger. Only a non-finite expiry is a programming error.
-    if (grant.expiresAt !== undefined && !Number.isFinite(grant.expiresAt)) {
-      throw new Error('An operator credential expiry must be a finite timestamp')
-    }
-    const credential = `${OPERATOR_CREDENTIAL_PREFIX}${randomBytes(TOKEN_BYTES).toString('base64url')}`
-    this.held.set(credential, { ...grant, scopes: [...grant.scopes], credential })
-    return credential
+    if (!OPERATOR_NAME.test(grant.operatorId)) throw new Error('An operator name must be 1-64 characters of letters, digits and . _ @ + -')
+    const scopes = [...grant.scopes]
+    if (scopes.length === 0) throw new Error('An operator credential needs at least one scope')
+    for (const scope of scopes) if (!MANAGEMENT_SCOPES.includes(scope)) throw new Error(`Unknown management scope: ${scope}`)
+    if (new Set(scopes).size !== scopes.length) throw new Error('An operator credential must not repeat a scope')
+    if (grant.expiresAt !== undefined && !Number.isFinite(grant.expiresAt)) throw new Error('An operator credential expiry must be a finite timestamp')
+    const credentialId = `issued-${this.random(12)}`
+    const expiresAt = grant.expiresAt ?? now + DEFAULT_OPERATOR_TTL_MS
+    return this.create({ actor: grant.operatorId, operatorId: grant.operatorId, credentialId }, scopes, now, expiresAt).credential
   }
 
-  /** Withdraw an operator credential; the caller's next request is refused like any absent credential. */
-  revoke(credential: string): boolean {
-    return this.held.delete(credential)
+  /**
+   * Replace a credential with a new secret under a new id: the old secret is refused on the next request and the new one
+   * works at once, both without a restart.
+   * @throws CredentialError when the previous credential is not active or the replacement is not a valid request.
+   */
+  rotate(previous: string, call: CredentialRequest, expiresAt: number): CredentialRotation {
+    const scopes = [...call.scopes]
+    const at = this.now()
+    checkedCall(call, scopes, at, expiresAt)
+    const found = this.live(previous, at)
+    if (!found) throw new CredentialError('invalid', 'The credential to rotate is not active')
+    if (this.identifiers.has(call.credentialId)) throw new CredentialError('conflict', `Credential ${call.credentialId} already exists`)
+    found.record.rotatedAt = at
+    found.record.retiredBy = call.credentialId
+    this.retire(found)
+    const issued = this.create({ ...call, supersedes: found.record.credentialId }, scopes, at, expiresAt)
+    return { ...call, scopes, previousCredentialId: found.record.credentialId, previous: this.statusOf(found.record), ...issued }
   }
 
-  /** The operator holding an unexpired `presented` credential, or `undefined` for any unknown, malformed or expired one. */
-  operator(presented: string, now = Date.now()): OperatorGrant | undefined {
-    // Only an issued operator credential is compared: a service credential or a malformed one is never admitted here.
-    if (!presented.startsWith(OPERATOR_CREDENTIAL_PREFIX) || !validCredential(presented)) return undefined
-    let found: OperatorGrant | undefined
-    const actual = Buffer.from(presented, 'utf8')
-    for (const grant of this.held.values()) {
-      // Compare against every held credential without an early return, so timing does not reveal a match position.
-      if (timingSafeEqual(actual, Buffer.from(grant.credential, 'utf8'))) found = grant
-    }
+  /**
+   * Revoke a credential, by its secret or by its id: it is refused on the next request.
+   * @throws CredentialError when the credential is unknown, expired or already rotated or revoked.
+   */
+  revoke(target: string, by: OperatorAction): CredentialStatus {
+    const found = this.found(target)
+    // The credential must be active: a live secret is what proves it, so a retired or expired one is refused here.
+    if (!found || !found.live || !this.live(found.secret)) throw new CredentialError('invalid', 'The credential to revoke is not active')
+    found.record.revokedAt = this.now()
+    found.record.revokedBy = by.operatorId
+    this.retire(found)
+    return this.statusOf(found.record)
+  }
+
+  /** The lifecycle state of a credential, by its id or by the secret itself; retired credentials keep theirs. */
+  status(idOrSecret: string): CredentialStatus | undefined {
+    const found = this.found(idOrSecret)
     if (found === undefined) return undefined
-    if (found.expiresAt !== undefined && found.expiresAt <= now) return undefined
-    return { operatorId: found.operatorId, scopes: found.scopes }
+    // A credential the deployment issued is also addressed by its secret; its id is registered only for a lifecycle issue.
+    return this.statusOf(found.record)
   }
 
-  /** Whether any operator credential is held; the same-origin capability bootstrap needs one to identify the operator. */
+  /** The state of one credential record, from its expiry or the rotation or revocation that ended it. */
+  private statusOf(record: CredentialRecord): CredentialStatus {
+    const state = record.revokedAt !== undefined ? 'revoked' : record.rotatedAt !== undefined ? 'rotated'
+      : record.expiresAt <= this.now() ? 'expired' : 'active'
+    return { credentialId: record.credentialId, operatorId: record.operatorId, scopes: record.scopes, issuedAt: record.issuedAt,
+      expiresAt: record.expiresAt, state, ...record.supersedes !== undefined ? { supersedes: record.supersedes } : {} }
+  }
+
+  /** Every credential this instance holds or retired, newest first, without secrets or digests. */
+  list(): CredentialStatus[] {
+    return [...this.held.values()].map(found => this.statusOf(found.record)).sort((left, right) => right.issuedAt - left.issuedAt)
+  }
+
+  /** The operator holding an unexpired, unrevoked `presented` credential, or `undefined` for any refused one. */
+  operator(presented: string, now = this.now()): OperatorGrant | undefined {
+    const found = this.live(presented, now)
+    if (!found) return undefined
+    const { operatorId, scopes, credentialId } = found.record
+    return { operatorId, credentialId, scopes }
+  }
+
+  /**
+   * The digest an audit record names a credential by: the same digest it was issued under. A name this instance never held
+   * is digested as itself, so a refusal still names its target and reveals nothing about a credential the instance does hold.
+   */
+  digestOf(credentialId: string): string {
+    return this.found(credentialId)?.digest ?? this.digests.digest(credentialId)
+  }
+
+  /** Whether any credential is held and still active; the panel gates its mutation controls on it. */
   get size(): number {
-    return this.held.size
+    return [...this.held.values()].filter(found => this.live(found.secret) !== undefined).length
+  }
+
+  /** Drop every credential and its history: a stopped instance holds nothing a later request could use. */
+  dispose(): void {
+    this.disposed = true
+    this.held.clear()
+    this.identifiers.clear()
+  }
+
+  /** The held credential an id or secret names, retired ones included; a secret the deployment issued is found by its digest. */
+  private found(idOrSecret: string): Held | undefined {
+    if (this.identifiers.has(idOrSecret)) return this.held.get(this.identifiers.get(idOrSecret)!)
+    const held = this.held.get(idOrSecret)
+    if (held !== undefined) return held
+    // A secret that was issued outside the lifecycle is addressed by its own digest.
+    const digest = this.digests.digest(idOrSecret)
+    return idOrSecret.startsWith(OPERATOR_CREDENTIAL_PREFIX) ? this.held.get(digest) : undefined
+  }
+
+  /** Mint and hold a credential; its id is registered so a later rotation can supersede it. */
+  private create(call: Omit<CredentialRequest, 'scopes'> & { readonly supersedes?: string }, scopes: readonly ManagementScope[], issuedAt: number, expiresAt: number): { credential: string; status: CredentialStatus } {
+    const secret = `${OPERATOR_CREDENTIAL_PREFIX}${this.random(TOKEN_BYTES)}`
+    const digest = this.digests.digest(secret)
+    const record: CredentialRecord = { credentialId: call.credentialId, operatorId: call.operatorId, scopes, issuedAt, expiresAt, digest,
+      ...call.supersedes !== undefined ? { supersedes: call.supersedes } : {} }
+    this.held.set(digest, { secret, record, digest, live: true })
+    this.identifiers.set(record.credentialId, digest)
+    return { credential: secret, status: this.statusOf(record) }
+  }
+
+  /** The held credential a presented secret names, when it is still accepted at `at`. */
+  private live(presented: string, at = this.now()): Held | undefined {
+    if (this.disposed || !presented.startsWith(OPERATOR_CREDENTIAL_PREFIX) || !validCredential(presented)) return undefined
+    let found: Held | undefined
+    const actual = Buffer.from(presented, 'utf8')
+    for (const held of this.held.values()) {
+      // Compare against every held secret without an early return, so timing does not reveal a match position.
+      if (timingSafeEqual(actual, Buffer.from(held.secret, 'utf8'))) found = held
+    }
+    if (!found || !found.live || found.record.revokedAt !== undefined || found.record.rotatedAt !== undefined) return undefined
+    return found.record.expiresAt <= at ? undefined : found
+  }
+
+  /** Stop accepting a credential's secret while keeping only its record, so its id still answers status and its audit stays. */
+  private retire(found: Held): void {
+    // The secret is replaced by a marker of its own length: only a digest key, its record and `live: false` remain, and a
+    // constant-time comparison against every marker keeps the same work as against every live secret.
+    const marker = '-'.repeat(found.secret.length)
+    this.held.delete(found.digest)
+    this.held.set(found.digest, { secret: marker, record: found.record, digest: found.digest, live: false })
   }
 }

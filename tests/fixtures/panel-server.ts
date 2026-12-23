@@ -15,7 +15,8 @@ import type { DroppedReply, HistoryView, Problem, PromptsView, SetupView, Source
 import { SETUP_FIELDS } from '../../src/deployment.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema } from '../../src/policy.ts'
 import { SetupError, type SetupCode } from '../../src/setup.ts'
-import type { Principal } from '../../src/app/token.ts'
+import type { CredentialStatus, Principal } from '../../src/app/token.ts'
+import type { AuditRecord } from '../../src/app/audit.ts'
 import { feishuChannel } from '../../src/sources/feishu-trigger.ts'
 import { githubChannel } from '../../src/sources/github-trigger.ts'
 
@@ -71,6 +72,10 @@ export function found(id: string, at: string, { threadTitle, filtered,
   const { text: _text, ...result } = trigger(id, at, fields)
   return filtered === undefined ? { ...result, threadTitle } : { ...result, threadTitle: undefined, filtered }
 }
+/** An operator credential's public state, as the lifecycle routes report it; it never carries the secret. */
+export const credentialOf = (credentialId: string, operatorId: string, scopes: readonly string[], state: CredentialStatus['state'],
+  issuedAt = Date.parse('2026-09-23T00:00:00Z')): CredentialStatus =>
+  ({ credentialId, operatorId, scopes: scopes as CredentialStatus['scopes'], issuedAt, expiresAt: issuedAt + 3_600_000, state })
 export const promptVersion = (revision: number, config: PromptsView['current']['config']): PromptsView['current'] =>
   ({ revision, previousRevision: revision ? revision - 1 : null, savedAt: '', source: 'panel', config })
 /** Build a dropped outbound reply fixture (`feishu` replies to `oc_1`/`om_root`; `github` comments on PR #42). */
@@ -133,6 +138,9 @@ export interface PanelServer {
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
   /** Panel URL derived from the loopback Web server port. */
   panelUrl: string
+  /** Operator credentials the lifecycle routes issued or rotated, and the audit records they answer. */
+  credentials: CredentialStatus[]
+  audit: AuditRecord[]
 }
 export let server: PanelServer
 
@@ -297,7 +305,7 @@ function initial(): PanelServer {
       ticketSummary({ id: 't4', title: '截图工具', actions: { retry: true, stop: true }, sessionId: 'worker-t4',
         summary: 'LlmError: no adapter registered for provider "provider-a"',
         note: { text: 'LlmError: no adapter registered for provider "provider-a"', error: true } }, { stage: 'person', action: 'failed' })],
-    search: { items: [], threads: [] },
+    search: { items: [], threads: [] }, credentials: [], audit: [],
     history: { current: 3, policyVersion: 'abcdef1234567890', items: [
       { revision: 4, savedAt: '2026-09-23T00:00:00Z', source: 'panel', policyVersion: '9876543210fedcba', policyChanged: true, notified: [],
         block: 'source:feishu',
@@ -432,6 +440,29 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     return { parts: { orchestrator: promptParts(body, 'orchestrator', environment, policy), worker: promptParts(body, 'worker', environment) },
       skills: Object.fromEntries(skills),
       orchestrator: composePrompt(body, 'orchestrator'), worker: composePrompt(body, 'worker'), scope: '' }
+  } },
+  // The operator credential lifecycle and its audit: the panel has no control for either, so the fixture answers the read
+  // views and the mutating routes for a test that asks for them.
+  'GET audit': { query: ['after', 'limit'], answer: () => ({ records: server.audit, next: null }) },
+  'GET operator/credentials': { answer: () => ({ credentials: server.credentials }) },
+  'POST operator/credentials': { body: true, answer: ({ body }) => {
+    const status = credentialOf(body.credential_id, body.operator_id, body.scopes, 'active')
+    server.credentials = [...server.credentials, status]
+    return { credential: `management-operator-${'C'.repeat(43)}`, status, audit: 1 }
+  } },
+  'POST operator/credentials/:id/rotate': { body: true, answer: ({ body, params }) => {
+    const previous: CredentialStatus = { ...(server.credentials.find(entry => entry.credentialId === params.id)
+      ?? credentialOf(params.id, body.operator_id, body.scopes, 'active')), state: 'rotated' }
+    const status = credentialOf(body.credential_id, body.operator_id, body.scopes, 'active')
+    server.credentials = [...server.credentials.filter(entry => entry.credentialId !== params.id), previous, status]
+    return { credential: `management-operator-${'C'.repeat(43)}`, previous, status, audit: [1, 2] }
+  } },
+  'POST operator/credentials/:id/revoke': { answer: ({ params }) => {
+    const found = server.credentials.find(entry => entry.credentialId === params.id)
+      ?? credentialOf(params.id, 'operator', [], 'active')
+    const status: CredentialStatus = { ...found, state: 'revoked' }
+    server.credentials = server.credentials.map(entry => entry.credentialId === params.id ? status : entry)
+    return { status, audit: 1 }
   } },
 }
 
