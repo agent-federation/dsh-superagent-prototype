@@ -220,7 +220,9 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     // A real guard over an instance with no Triggers, a record sink and the main Session id: a save the model asks for reaches
     // the settings service only when the configuration guard admits it, so a call without a person's request never does.
     guardRefusals = []
-    const guard = new ConfigurationGuard({ masterId: MASTER_ID, current: () => ({}),
+    // The guard reads the settings it compares against, so this save answers about them before it reads any Trigger.
+    const guard = new ConfigurationGuard({ masterId: MASTER_ID, current: () => ({
+      policy: {}, eval: {}, executor: {}, sources: {}, paused: false, setup: {}, context_delivery: '' }),
       store: { triggers: { get: () => undefined, disposition: () => undefined }, decisions: { get: () => undefined } },
       audit: { record: (_actor: unknown, entry: unknown) => { guardRefusals.push(entry) }, durable: () => {} } as never })
     const toolsHost = {
@@ -485,7 +487,8 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     expect(catalogOf()).toContain('orchestrator_settings_save')
     expect(catalogOf()).toContain('orchestrator_prompts_save')
     expect(catalogOf()).toContain('orchestrator_policy_sync')
-    const result = await exec(main, 'orchestrator_settings_save', { block: 'policy', value: {}, revision: 0, trigger_id: SENTINELS[0] })
+    const policy = { rules: [] }
+    const result = await exec(main, 'orchestrator_settings_save', { block: 'policy', value: policy, revision: 0, trigger_id: SENTINELS[0] })
     expect(result.isError).toBe(true)
     expect(settingsSave).not.toHaveBeenCalled()
     // The refusal is attributable: the guard recorded it before the path ran.

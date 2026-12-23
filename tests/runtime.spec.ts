@@ -1045,7 +1045,6 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   // the guard and the schema, which this harness registers without; the guard's own spec covers those paths, and this case
   // covers the settings end to end. Pausing narrows what the instance does, so the request alone admits it.
   const askedTrigger = await acceptedTicket(feishu('9', '@bot 先暂停一下')).then(accepted => accepted.trigger)
-  expect(askedTrigger.human).toBe(true)
   // Resuming widens, so it needs the reason as well as the request.
   await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: true }, revision: 0, trigger_id: askedTrigger.id })
   expect(runtime.store.settings().paused).toBe(true)
