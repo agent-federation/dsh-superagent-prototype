@@ -198,14 +198,16 @@ export class Sessions {
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
-    await this.decorate(result.agent)
+    // Set the permission baseline before decoration: decoration reasserts the main Session's policy and must see the
+    // baseline (a fresh Session's initial `never`) rather than racing this block into a second preset selection.
     if (role === 'worker' || created) ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
-    else {
-      // The main Session keeps its tool surface but must be able to ask a person for approval, which its preset's `ask` policy
-      // allows (design §3). A policy a person set explicitly — in particular `never`, the lockdown — is never overwritten, and a
-      // sandbox this preset does not name is never changed; only the absence of a policy, or a drift back to `ask`, is reasserted.
-      this.permissionPreset(result.agent)
+    if (role !== 'worker') {
+      // A newly created main Session starts from the baseline sandbox it always had; the preset below then raises only the
+      // approval policy to `ask` when the profile provides it. On reload, a policy a person set explicitly — in particular
+      // `never`, the lockdown — is never overwritten.
+      this.permissionPreset(result.agent, created)
     }
+    await this.decorate(result.agent)
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
   }
@@ -230,9 +232,10 @@ export class Sessions {
    * without changing the sandbox: with no policy on record the preset is selected, a `never` policy is kept, and a `ask` policy
    * is already what the preset names. Reasserted at creation and on every reload, so a restart cannot silently widen a lockdown.
    */
-  private permissionPreset(agent: Agent): void {
+  private permissionPreset(agent: Agent, fresh = false): void {
     const session = agent.session
-    // An explicit `never` is the person's lockdown and is never touched; the preset is only considered when no policy is on record.
+    // An explicit `never` is the person's lockdown and is never touched on reload; a fresh Session's `never` comes from DSH's
+    // initial default pin, not from a person, so the main preset may raise that one to `ask`.
     const policies = session.snapshotEvents().flatMap(event => {
       if (typeof event !== 'object' || event === null) return []
       const record = event as { type?: unknown; data?: unknown }
@@ -240,13 +243,15 @@ export class Sessions {
       const policy = (record.data as { policy?: unknown }).policy
       return policy === 'ask' || policy === 'never' ? [{ policy }] : []
     })
-    if (policies.at(-1)?.policy === 'never') return
+    if (!fresh && policies.at(-1)?.policy === 'never') return
     try {
       const presets = this.ctx.get('permissionPresets') as PermissionPresets | undefined
       if (!presets) return
       const main = presets.resolve(ROUTER_PERMISSION_PRESET)
-      // Selecting a preset changes every knob it names, so only a Session whose knobs match the preset but for its approval policy
-      // is selected; any other sandbox stays exactly as it is.
+      // A fresh creation always adopts the main preset after the baseline. On reload, selecting a preset changes every knob
+      // it names, so only a Session whose knobs match the preset but for its approval policy is selected; any other sandbox
+      // stays exactly as it is.
+      if (fresh) { presets.set(session, ROUTER_PERMISSION_PRESET); return }
       const current = presets.resolve(presets.current(session))
       if (current.sandbox !== main.sandbox || current.approval === main.approval) return
       presets.set(session, ROUTER_PERMISSION_PRESET)

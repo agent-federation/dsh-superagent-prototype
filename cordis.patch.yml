@@ -286,3 +286,21 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
+
+# The main Session's permission preset (ROUTER_PERMISSION_PRESET in src/app/sessions.ts). A patch config is replaced wholesale,
+# so the stock table is restated beside it; the main Session keeps danger-full-access and gains the `ask` approval policy.
+- id: permission
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+      dsh-superagent-main:
+        sandbox: danger-full-access
+        approval: ask

@@ -115,10 +115,13 @@ records an approval outcome and a change digest instead (`docs/design/agent-conf
    before any claim. The Trigger is then claimed for `(triggerId, changeDigest)` in one atomic
    compare-and-set (`src/app/consumption.ts`), so of two concurrent attempts — even two different
    changes — exactly one proceeds; the other is refused `approval-in-flight` or `request-consumed`.
+   The pending claim is written **before** the approval ask, not after it, so it also serializes
+   approval across processes; a crash during the ask leaves the claim pending for operator recovery.
 5. **A human approves that exact change.** The host asks its approval port for the descriptor's digest.
    The port is **absent by default** and every tool-origin save is then refused `approval-unavailable`
-   before anything is written; an answer other than `allowed` is refused `approval-denied`. Slice 1
-   composes no port, so this deployment's tool-origin saves fail closed.
+   before anything is written; an answer of `refused` is refused `approval-denied`, an absent answer is
+   `approval-unavailable`, and a failed ask records `unavailable`. Slice 1 composes no port, so this
+   deployment's tool-origin saves fail closed.
 6. **The change is revalidated at commit.** Immediately before the save, the block revision and the
    digest must be the ones the approval covered, or the save is refused `approval-stale` and nothing is
    written. A known pre-commit refusal (a conflict, a refused value or check) releases the claim, so

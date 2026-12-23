@@ -380,13 +380,16 @@ export class ConfigurationGuard {
           + 'its approval is in flight, or it awaits an operator\'s recovery and must not be retried')
     if (this.asking.has(trigger.id)) throw new ConfigurationRefusal('approval-in-flight', call.tool,
       `${trigger.id} has an approval in flight; ask again after the person answers it`)
+    // Claim before asking. The durable pending entry makes the approval wait serialized across processes, not only by this
+    // process's in-memory `asking` set; a refusal before the write clears it, and a crash leaves it pending for recovery.
+    const claim = this.host.consumption.claim(trigger.id, { changeDigest: change.digest, path: call.tool, target: descriptor.block })
+    if (!claim.ok) throw new ConfigurationRefusal(claim.code, call.tool, claim.code === 'approval-in-flight'
+      ? `${trigger.id} is being claimed for another configuration change; this one was refused`
+      : `${trigger.id} already spent its configuration change`)
     this.asking.add(trigger.id)
     try {
-      await this.approve(call.tool, trigger, change)
-      const claim = this.host.consumption.claim(trigger.id, { changeDigest: change.digest, path: call.tool, target: descriptor.block })
-      if (!claim.ok) throw new ConfigurationRefusal(claim.code, call.tool, claim.code === 'approval-in-flight'
-        ? `${trigger.id} is being claimed for another configuration change; this one was refused`
-        : `${trigger.id} already spent its configuration change`)
+      try { await this.approve(call.tool, trigger, change) }
+      catch (error) { this.host.consumption.clear(trigger.id, change.digest); throw error }
       const sender = `${trigger.actor.source}:${trigger.actor.id}`
       return { trigger, change, claim, actor: sessionActor(trigger), authorization: { principal: 'main-session', scope: 'main-session',
         trigger: trigger.id, thread: threadKey(trigger.threads[0]!), sender, approvalOutcome: 'allowed', changeDigest: change.digest } }

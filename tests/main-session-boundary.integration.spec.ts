@@ -115,7 +115,7 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
   /** The main Session manager the instance builds, which `ensure()` creates and reloads Sessions through. */
   let sessions: Sessions
   /** What `Sessions.ensure()` finds when it resolves the main Session: this instance's agent, already created above. */
-  const resolveMain = async (id: string) => id === MASTER_ID && agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
+  const resolveMain = async (id: string) => id === MASTER_ID && agents.has(id) ? { agent: agents.get(id)! } : { error: { code: 'session/not-found' } }
   const agents = new Map<string, Agent>()
   const restrictCalls: RestrictCall[] = []
   const guardCalls: GuardCall[] = []
@@ -487,7 +487,7 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     expect(hostCalls.slice(beforeHost)).toEqual([])
   })
 
-  it('D: the main Session asks for approval, and a person\'s `never` survives every reload (#28 Slice 1)', async () => {
+  it('D: the main Session asks for approval on creation, and a person\'s `never` survives every reload (#28 Slice 1)', async () => {
     // DSH's permission presets, as the composed profile provides them: the main Session's preset asks within the sandbox it had,
     // and selecting a preset writes the knobs onto the Session's own log.
     const presets = { preset: 'danger-full-access', selected: [] as string[] }
@@ -509,9 +509,25 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     })
     root.reflect.provide('permissionPresets', { current: () => presets.preset,
       resolve: (name: string) => table[name] ?? { sandbox: 'danger-full-access', approval: 'never' as const }, set })
-    // The Session controller the host runs with: the main Session already exists, so `ensure()` reloads it.
-    root.reflect.provide('sessionController', { resolveAgent: resolveMain, create: async () => {}, rename: async () => {} })
-    // First creation with no policy on record selects the main Session's preset, and the policy it leaves is `ask`.
+    // A Session controller that creates the main Session once, then reloads it on later calls.
+    root.reflect.provide('workspaceRegistry', { create: async (cwd: string) => ({ id: cwd }) })
+    let created = false
+    const controller = {
+      resolveAgent: async (_id: string) => created ? { agent: main } : { error: { code: 'session/not-found' } },
+      create: async () => { created = true }, rename: async () => {},
+    }
+    root.reflect.provide('sessionController', controller)
+    // Fresh creation gets the baseline sandbox and then the main preset's `ask` policy.
+    await sessions.ensure(MASTER_ID, stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    expect(presets.selected).toEqual(['danger-full-access', ROUTER_PERMISSION_PRESET])
+    expect(policyEvent()).toBe('ask')
+    // Later reloads already have a Session: reset to the state before the first existing-session selection.
+    created = true
+    controller.resolveAgent = resolveMain
+    presets.preset = 'danger-full-access'
+    presets.selected.length = 0
+    events.length = 0
+    set.mockClear()
     await sessions.ensure(MASTER_ID, stateDir, 'dsh-superagent orchestrator', 'orchestrator')
     expect(presets.selected).toEqual([ROUTER_PERMISSION_PRESET])
     expect(policyEvent()).toBe('ask')

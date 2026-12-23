@@ -474,6 +474,18 @@ it('lets exactly one of two concurrent different-digest claims win, with one app
     .toBe('approval-in-flight')
 })
 
+it('serializes an approval across two guard instances sharing the durable claim', async () => {
+  const ledgers = openLedgers()
+  const asked = vi.fn(async () => 'allowed' as const)
+  const first = toolGuard({ ledgers, approval: { request: asked } })
+  const second = toolGuard({ ledgers, approval: { request: asked } })
+  await first.call()
+  // The pending claim is written before the approval ask, so the second process never reaches its port.
+  expect((await second.refused(() => second.call()))?.code).toBe('approval-in-flight')
+  expect(asked).toHaveBeenCalledOnce()
+  expect(ledgers.consumption.entry('t1')?.state).toBe('pending')
+})
+
 it('refuses an approval-stale change and releases the claim, while an ambiguous failure leaves it pending and spent', async () => {
   const instance = toolGuard()
   const admitted = await instance.call()
