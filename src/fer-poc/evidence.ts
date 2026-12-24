@@ -4,13 +4,32 @@
  * The bundle is untrusted input to the validator; `manifest.json` detects accidental or partial
  * modification inside it, and is not a root of trust. The trusted `PocTicket` lives in the host
  * store outside this directory.
+ *
+ * Loading is fail-closed and bounded: a manifest path is checked as a string, every entry is
+ * opened without following a symlink, its real path must stay inside the bundle, and file count,
+ * per-file size and total bytes are capped. A violation becomes a recorded problem (a validator
+ * `FAIL`), never an exception and never a read outside the bundle.
  */
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { join, posix } from 'node:path'
+import { lstat, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
+import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import type { RemoteExecutionObservation } from '../remote-execution/backend.ts'
 import { DigestSchema, MvpResponseSchema, decodeStrictBase64, type Digest } from './contracts.ts'
 import { sha256Digest } from './request.ts'
+
+/** Bounds on one untrusted bundle read; overflow is reported as a problem, not thrown. */
+export const EVIDENCE_LIMITS = {
+  /** The manifest itself. */
+  maxManifestBytes: 1024 * 1024,
+  /** Files the manifest may name, including artifacts. */
+  maxFiles: 64,
+  /** One file. */
+  maxFileBytes: 8 * 1024 * 1024,
+  /** All files together. */
+  maxTotalBytes: 32 * 1024 * 1024,
+  /** Artifact ids the manifest may map. */
+  maxArtifacts: 64,
+} as const
 
 export const EvidenceManifestSchema = z.strictObject({
   schemaVersion: z.literal(1),
@@ -22,6 +41,8 @@ export const EvidenceManifestSchema = z.strictObject({
   })),
 })
 export type EvidenceManifest = z.infer<typeof EvidenceManifestSchema>
+
+const EMPTY_MANIFEST: EvidenceManifest = { schemaVersion: 1, files: {}, artifacts: {} }
 
 export interface EvidencePaths {
   readonly dir: string
@@ -35,14 +56,28 @@ export interface EvidencePaths {
 }
 
 const encoder = new TextEncoder()
-const absolute = (dir: string, relative: string): string => join(dir, ...relative.split('/'))
+const decoder = new TextDecoder('utf-8', { fatal: true })
+const absolute = (dir: string, path: string): string => join(dir, ...path.split('/'))
 
-/** Reject a manifest path that could escape the bundle directory. */
+/** Reject a manifest path that could escape the bundle directory by its string form. */
 function assertSafeRelative(path: string): void {
   if (path === '' || path.startsWith('/') || path.includes('\\')) throw new Error(`Unsafe evidence path: ${path}`)
   if (path.split('/').some(segment => segment === '' || segment === '.' || segment === '..')) {
     throw new Error(`Unsafe evidence path: ${path}`)
   }
+}
+
+/** `target` as a bundle-relative POSIX path, or undefined when it is outside `root`. */
+function containedRelative(root: string, target: string): string | undefined {
+  const rel = relative(resolve(root), resolve(target))
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return undefined
+  return rel.split(sep).join('/')
+}
+
+/** True when `real` is at or below `rootReal`; both are absolute, resolved paths. */
+function isContained(rootReal: string, real: string): boolean {
+  const rel = relative(rootReal, real)
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
 }
 
 const artifactFile = (id: string): string =>
@@ -56,7 +91,8 @@ async function writeFileBounded(path: string, bytes: Uint8Array): Promise<void> 
  * Write the observation into `dir`: exact request/response/stderr bytes, exit status, every
  * artifact the response declares, and a manifest over all of them.
  *
- * The caller places FER's lifecycle file in `dir` before calling this; it is included when present.
+ * The caller places FER's lifecycle file in `dir` before calling this; it is included only when
+ * its resolved path is inside `dir` (a sibling with a shared name prefix is not enough).
  */
 export async function writeEvidenceBundle(
   dir: string,
@@ -64,6 +100,7 @@ export async function writeEvidenceBundle(
   options: { lifecyclePath?: string } = {},
 ): Promise<EvidencePaths> {
   await mkdir(join(dir, 'artifacts'), { recursive: true, mode: 0o700 })
+  const lifecycleRelative = options.lifecyclePath ? containedRelative(dir, options.lifecyclePath) : undefined
   const paths = {
     dir,
     request: join(dir, 'request.ndjson'),
@@ -72,12 +109,13 @@ export async function writeEvidenceBundle(
     exitCode: join(dir, 'exit.code'),
     process: join(dir, 'process.json'),
     manifest: join(dir, 'manifest.json'),
-    ...(options.lifecyclePath && options.lifecyclePath.startsWith(dir) ? { lifecycle: options.lifecyclePath } : {}),
+    ...(lifecycleRelative && options.lifecyclePath ? { lifecycle: options.lifecyclePath } : {}),
   }
   await writeFileBounded(paths.request, observation.requestBytes)
   await writeFileBounded(paths.response, observation.responseBytes)
   await writeFileBounded(paths.stderr, observation.stderrBytes)
-  await writeFileBounded(paths.exitCode, encoder.encode(observation.exitCode === null ? 'null' : String(observation.exitCode)))
+  const exitBytes = encoder.encode(observation.exitCode === null ? 'null' : String(observation.exitCode))
+  await writeFileBounded(paths.exitCode, exitBytes)
   const processBytes = encoder.encode(JSON.stringify({ exitCode: observation.exitCode, timedOut: observation.timedOut }))
   await writeFileBounded(paths.process, processBytes)
 
@@ -85,13 +123,13 @@ export async function writeEvidenceBundle(
     'request.ndjson': sha256Digest(observation.requestBytes),
     'response.ndjson': sha256Digest(observation.responseBytes),
     'stderr.log': sha256Digest(observation.stderrBytes),
-    'exit.code': sha256Digest(encoder.encode(observation.exitCode === null ? 'null' : String(observation.exitCode))),
+    'exit.code': sha256Digest(exitBytes),
     'process.json': sha256Digest(processBytes),
   }
   const artifacts: EvidenceManifest['artifacts'] = {}
   let parsed: ReturnType<typeof MvpResponseSchema.safeParse>
   try {
-    parsed = MvpResponseSchema.safeParse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(observation.responseBytes).trim()))
+    parsed = MvpResponseSchema.safeParse(JSON.parse(decoder.decode(observation.responseBytes).trim()))
   } catch {
     parsed = { success: false } as ReturnType<typeof MvpResponseSchema.safeParse>
   }
@@ -110,9 +148,9 @@ export async function writeEvidenceBundle(
       }
     }
   }
-  if (paths.lifecycle) {
+  if (lifecycleRelative && paths.lifecycle) {
     try {
-      files['lifecycle.json'] = sha256Digest(await readFile(paths.lifecycle))
+      files[lifecycleRelative] = sha256Digest(await readFile(paths.lifecycle))
     } catch {
       // FER did not persist a lifecycle file; nothing to include.
     }
@@ -126,12 +164,14 @@ export interface LoadedEvidence {
   readonly dir: string
   readonly manifestBytes: Uint8Array
   readonly manifest: EvidenceManifest
-  /** Every file named by the manifest, by its bundle-relative path. Missing files are absent. */
+  /** Every file named by the manifest, by its bundle-relative path. Missing or refused files are absent. */
   readonly files: ReadonlyMap<string, Uint8Array>
   /** Decoded artifact bytes by artifact id, when the artifact file is present. */
   readonly artifacts: ReadonlyMap<string, Uint8Array>
   /** Bundle-relative files present on disk but not named by the manifest. */
   readonly unlisted: readonly string[]
+  /** Structural or containment problems; any entry forces the bundle check to FAIL. */
+  readonly problems: readonly string[]
 }
 
 async function listFiles(dir: string, prefix = ''): Promise<string[]> {
@@ -145,22 +185,102 @@ async function listFiles(dir: string, prefix = ''): Promise<string[]> {
   return found
 }
 
-/** Read a bundle without trusting it; every path is checked against traversal. */
+/** Open one manifest entry without following a symlink, inside the bundle's real path. */
+async function readContained(rootReal: string, dir: string, path: string): Promise<Uint8Array> {
+  assertSafeRelative(path)
+  const target = absolute(dir, path)
+  const stats = await lstat(target)
+  if (!stats.isFile()) throw new Error('not a regular file')
+  if (stats.size > EVIDENCE_LIMITS.maxFileBytes) {
+    throw new Error(`exceeds the ${EVIDENCE_LIMITS.maxFileBytes}-byte per-file cap`)
+  }
+  const real = await realpath(target)
+  if (!isContained(rootReal, real)) throw new Error('resolves outside the bundle')
+  return Uint8Array.from(await readFile(real))
+}
+
+/**
+ * Read a bundle without trusting it. Structural problems (unreadable manifest, a symlink or an
+ * oversized file, exceeding a read cap) are returned in `problems`; the validator turns any of
+ * them into a `FAIL`. This function does not throw for untrusted input.
+ */
 export async function loadEvidenceBundle(dir: string): Promise<LoadedEvidence> {
-  const manifestBytes = Uint8Array.from(await readFile(join(dir, 'manifest.json')))
-  const manifest = EvidenceManifestSchema.parse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes)))
+  const problems: string[] = []
+  let manifestBytes = new Uint8Array()
+  let manifest: EvidenceManifest = EMPTY_MANIFEST
+  let rootReal: string | undefined
+
+  try {
+    rootReal = await realpath(dir)
+  } catch (error) {
+    problems.push(`bundle directory is unreadable: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  if (rootReal) {
+    try {
+      const manifestPath = join(dir, 'manifest.json')
+      const stats = await lstat(manifestPath)
+      if (!stats.isFile()) problems.push('manifest.json is not a regular file')
+      else if (stats.size > EVIDENCE_LIMITS.maxManifestBytes) {
+        problems.push(`manifest.json exceeds the ${EVIDENCE_LIMITS.maxManifestBytes}-byte cap`)
+      } else {
+        manifestBytes = Uint8Array.from(await readFile(manifestPath))
+        manifest = EvidenceManifestSchema.parse(JSON.parse(decoder.decode(manifestBytes)))
+      }
+    } catch (error) {
+      problems.push(`manifest.json is unreadable: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   const files = new Map<string, Uint8Array>()
-  for (const relative of Object.keys(manifest.files)) {
-    assertSafeRelative(relative)
-    files.set(relative, Uint8Array.from(await readFile(absolute(dir, relative))))
+  const artifactIds = Object.keys(manifest.artifacts)
+  if (rootReal) {
+    if (artifactIds.length > EVIDENCE_LIMITS.maxArtifacts) {
+      problems.push(`manifest maps more than ${EVIDENCE_LIMITS.maxArtifacts} artifacts`)
+    }
+    const paths = Object.keys(manifest.files)
+    if (paths.length > EVIDENCE_LIMITS.maxFiles) {
+      problems.push(`manifest names more than ${EVIDENCE_LIMITS.maxFiles} files`)
+    } else {
+      let total = 0
+      for (const path of paths) {
+        if (total > EVIDENCE_LIMITS.maxTotalBytes) {
+          problems.push(`bundle exceeds the ${EVIDENCE_LIMITS.maxTotalBytes}-byte total cap`)
+          break
+        }
+        try {
+          const bytes = await readContained(rootReal, dir, path)
+          if (total + bytes.length > EVIDENCE_LIMITS.maxTotalBytes) {
+            problems.push(`bundle exceeds the ${EVIDENCE_LIMITS.maxTotalBytes}-byte total cap`)
+            break
+          }
+          total += bytes.length
+          files.set(path, bytes)
+        } catch (error) {
+          problems.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    }
   }
+
   const artifacts = new Map<string, Uint8Array>()
-  for (const [id, entry] of Object.entries(manifest.artifacts)) {
-    assertSafeRelative(entry.file)
-    const bytes = files.get(entry.file)
-    if (bytes) artifacts.set(id, bytes)
+  if (artifactIds.length <= EVIDENCE_LIMITS.maxArtifacts) {
+    for (const id of artifactIds) {
+      const entry = manifest.artifacts[id]!
+      const bytes = files.get(entry.file)
+      if (bytes) artifacts.set(id, bytes)
+      else problems.push(`artifact ${id}: file ${entry.file} is missing or refused`)
+    }
   }
-  const listed = new Set(Object.keys(manifest.files))
-  const unlisted = (await listFiles(dir)).filter(relative => relative !== 'manifest.json' && !listed.has(relative))
-  return { dir, manifestBytes, manifest, files, artifacts, unlisted }
+
+  let unlisted: string[] = []
+  if (rootReal) {
+    try {
+      const listed = new Set(Object.keys(manifest.files))
+      unlisted = (await listFiles(dir)).filter(path => path !== 'manifest.json' && !listed.has(path))
+    } catch (error) {
+      problems.push(`bundle directory listing failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  return { dir, manifestBytes, manifest, files, artifacts, unlisted, problems }
 }

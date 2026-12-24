@@ -296,8 +296,8 @@ export function validateStageAEvidence(
   ]
   let ferReportVerdict: ValidationResult['ferReportVerdict']
 
-  // 1. Bundle integrity: every manifest entry must match the bytes on disk.
-  const integrity: string[] = []
+  // 1. Bundle integrity: loader problems dominate, then every manifest entry must match the bytes on disk.
+  const integrity: string[] = [...evidence.problems]
   for (const [relative, digest] of Object.entries(evidence.manifest.files)) {
     const bytes = evidence.files.get(relative)
     if (!bytes) { integrity.push(`${relative}: listed in the manifest but missing`); continue }

@@ -89,6 +89,9 @@ The committed fixture is one real fake-provider response; the control test rebui
 | Artifact byte changed, manifest updated | `REJECT`, `artifact-integrity` FAIL |
 | Artifact file removed from manifest | `INCOMPLETE` |
 | Corrupted `process.json` with a recomputed manifest | `REJECT`, `process` FAIL (no thrown exception) |
+| Symlink in the bundle pointing outside it | `REJECT`, `bundle` FAIL; the outside file is never read |
+| Manifest entry over the per-file cap, or more files than the cap | `REJECT`, `bundle` FAIL; no exception |
+| Lifecycle path outside the bundle with a matching name prefix | ignored by the writer; not in the manifest |
 | `cleanup_unknown` error with partial evidence | `INCOMPLETE`, termination NOT_EVALUATED |
 | FER `report.verdict` flipped to `FAIL` | decision unchanged: `ACCEPT` |
 | Joint replacement of request and the bundle's `ticket.json` | `REJECT`, host-owned Ticket still disagrees |

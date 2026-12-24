@@ -6,14 +6,14 @@
  * the bindings rather than only the file hashes.
  */
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, test } from 'vitest'
 import { PocTicketSchema, type PocTicket } from '../../src/fer-poc/contracts.ts'
 import { openStageASessions } from '../../src/fer-poc/contexts.ts'
-import { loadEvidenceBundle, writeEvidenceBundle, type LoadedEvidence } from '../../src/fer-poc/evidence.ts'
+import { EVIDENCE_LIMITS, loadEvidenceBundle, writeEvidenceBundle, type LoadedEvidence } from '../../src/fer-poc/evidence.ts'
 import { FerM2aBackend } from '../../src/fer-poc/fer-backend.ts'
 import { encodeStageARequest, sha256Digest } from '../../src/fer-poc/request.ts'
 import { validateStageAEvidence, type ValidationResult } from '../../src/fer-poc/validator.ts'
@@ -206,6 +206,49 @@ describe('Stage A tamper matrix', () => {
     expect(result.checks.find(check => check.id === 'fer-poc.check.process/1')?.detail).toContain('process.json is unreadable')
   })
 
+  test('a symlink in the bundle cannot read a file outside it', async () => {
+    const dir = await writeBundle(tempDir())
+    const outside = join(tempDir(), 'outside.txt')
+    writeFileSync(outside, 'SECRET-OUTSIDE-BUNDLE')
+    symlinkSync(outside, join(dir, 'leak'))
+    const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as { files: Record<string, string> }
+    manifest.files['leak'] = sha256Digest(Uint8Array.from(readFileSync(outside)))
+    writeFileSync(join(dir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
+    const evidence = await load(dir)
+    expect(evidence.files.has('leak')).toBe(false)
+    expect(evidence.problems.join(' ')).toContain('not a regular file')
+    const result = await validate(dir)
+    expect(result.verdict).toBe('REJECT')
+    expect(outcome(result, 'fer-poc.check.bundle/1')).toBe('FAIL')
+  })
+
+  test('a file over the per-file read cap is a controlled REJECT', async () => {
+    const dir = await writeBundle(tempDir())
+    const big = join(dir, 'big.bin')
+    const bytes = Buffer.alloc(EVIDENCE_LIMITS.maxFileBytes + 1)
+    writeFileSync(big, bytes)
+    const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as { files: Record<string, string> }
+    manifest.files['big.bin'] = sha256Digest(Uint8Array.from(bytes))
+    writeFileSync(join(dir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
+    const evidence = await load(dir)
+    expect(evidence.problems.join(' ')).toContain('per-file cap')
+    expect((await validate(dir)).verdict).toBe('REJECT')
+  })
+
+  test('a manifest naming more files than the read cap is a controlled REJECT', async () => {
+    const dir = await writeBundle(tempDir())
+    const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as { files: Record<string, string> }
+    for (let index = 0; index <= EVIDENCE_LIMITS.maxFiles; index += 1) {
+      const name = `extra-${index}.txt`
+      writeFileSync(join(dir, name), 'x')
+      manifest.files[name] = sha256Digest(encoder.encode('x'))
+    }
+    writeFileSync(join(dir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
+    const evidence = await load(dir)
+    expect(evidence.problems.join(' ')).toContain('more than 64 files')
+    expect((await validate(dir)).verdict).toBe('REJECT')
+  })
+
   test('a missing artifact file is INCOMPLETE, never ACCEPT', async () => {
     const dir = await writeBundle(tempDir())
     const evidence = await load(dir)
@@ -270,6 +313,27 @@ describe('Stage A tamper matrix', () => {
     const result = await validate(dir)
     expect(result.verdict).toBe('REJECT')
     expect(outcome(result, 'fer-poc.check.ticket-binding/1')).toBe('FAIL')
+  })
+})
+
+describe('Stage A bundle writer', () => {
+  test('a lifecycle path outside the bundle is not included even when its prefix matches', async () => {
+    const root = tempDir()
+    const dir = join(root, 'run')
+    const sibling = join(root, 'run-other')
+    mkdirSync(dir, { recursive: true })
+    mkdirSync(sibling, { recursive: true })
+    writeFileSync(join(sibling, 'lifecycle.json'), '{}')
+    const paths = await writeEvidenceBundle(dir, {
+      requestBytes: requestFixture(),
+      responseBytes: responseFixture(),
+      stderrBytes: new Uint8Array(),
+      exitCode: 0,
+      timedOut: false,
+    }, { lifecyclePath: join(sibling, 'lifecycle.json') })
+    expect(paths.lifecycle).toBeUndefined()
+    const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as { files: Record<string, string> }
+    expect(Object.keys(manifest.files)).not.toContain('lifecycle.json')
   })
 })
 
