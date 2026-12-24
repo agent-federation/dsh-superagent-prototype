@@ -28,6 +28,13 @@ const useTool = (path: string): void => { process.env.DSH_ACTION_PINS_GH = `${pr
 const SETUP_NODE = '8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce'
 const ACTION_SETUP = '9bbca1e9dc2902adb87e8780fe5c98796985a62d'
 
+/** Every release the valid fixture records, each on the commit the workflow pins. */
+const RECORDED_TAGS: Record<string, Record<string, FakeTag>> = {
+  'actions/checkout': { 'v7.0.1': CHECKOUT },
+  'actions/setup-node': { 'v7.2.0': SETUP_NODE },
+  'pnpm/action-setup': { 'v6.1.1': ACTION_SETUP },
+}
+
 /** The policy the valid fixture is checked against: three actions, each recorded at the release it pins. */
 function validPolicy(): PinPolicy {
   const parsed = parsePolicy(JSON.stringify(POLICIES.valid))
@@ -260,7 +267,7 @@ describe('the resolver reads its facts without a network', () => {
     rmSync(join(root, 'cache'), { recursive: true, force: true })
     // A caller names the tags it moves; every tag the fixture policy records stays on its pinned commit unless the caller
     // moves it, so a test changes exactly the one fact it is about.
-    const recorded: Record<string, Record<string, FakeTag>> = { 'actions/checkout': { 'v7.0.1': CHECKOUT }, 'actions/setup-node': { 'v7.2.0': SETUP_NODE }, 'pnpm/action-setup': { 'v6.1.1': ACTION_SETUP } }
+    const recorded: Record<string, Record<string, FakeTag>> = { ...RECORDED_TAGS }
     const tags = options.tags === undefined ? recorded : options.tags
     const script = `const { appendFileSync } = require('node:fs')
 const args = process.argv.slice(2)
