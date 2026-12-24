@@ -1,8 +1,8 @@
 # The Worker image's smoke build (issue #200). The first fixture release reached the U15 Docker build and failed because
 # scripts/broker/Dockerfile copied `package.json` and the lockfile but not the tracked `.p0-package/...tgz` the lockfile
 # resolves as a `file:` dependency (#196/#197). The `check` jobs run from the checkout and never build the image, so the
-# mistake was invisible until a release run. This workflow builds the image exactly as the release does — same Dockerfile,
-# same repository-root context, after `pnpm install` and `pnpm build` — without logging in anywhere, pushing or signing.
+# mistake was invisible until a release run. This workflow builds the image exactly as the release does, same Dockerfile,
+# same repository-root context, after `pnpm install` and `pnpm build`, without logging in anywhere, pushing or signing.
 # release.yml keeps owning the push/sign path.
 name: Docker smoke
 
@@ -60,6 +60,5 @@ jobs:
         run: |
           set -euo pipefail
           docker build --file scripts/broker/Dockerfile --tag dsh-superagent-worker:smoke .
-      # The build is the assertion: a tarball missing from the context fails the image's warm `pnpm install` here,
-      # before release.yml pays for it. Nothing runs inside the image — the release workflow proves the image's behaviour —
-      # and nothing leaves the runner, so this job ends when the build succeeds.
+      # The build is the assertion: a tarball missing from the context fails the image's warm `pnpm install` here, before
+      # release.yml pays for it. Nothing runs inside the image and nothing leaves the runner, so the job ends with the build.
