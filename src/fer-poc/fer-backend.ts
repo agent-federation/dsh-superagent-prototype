@@ -27,6 +27,8 @@ export interface FerM2aBackendOptions {
   readonly timeoutMs?: number
   /** Extra environment entries, merged over the sanitized base. */
   readonly env?: Readonly<Record<string, string>>
+  /** Test seam: the process to run. Defaults to `bun run src/mvp/m2a/cli.ts` in `ferRoot`. */
+  readonly command?: { readonly bin: string; readonly args: readonly string[] }
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000
@@ -58,8 +60,10 @@ export class FerM2aBackend implements RemoteExecutionBackend {
 
   constructor(options: FerM2aBackendOptions) {
     this.options = options
-    const cli = join(options.ferRoot, 'src/mvp/m2a/cli.ts')
-    if (!existsSync(cli)) throw new Error(`FER M2A CLI not found at ${cli}`)
+    if (!options.command) {
+      const cli = join(options.ferRoot, 'src/mvp/m2a/cli.ts')
+      if (!existsSync(cli)) throw new Error(`FER M2A CLI not found at ${cli}`)
+    }
     this.bunBinary = options.bunBinary ?? 'bun'
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
     this.env = sanitizedEnvironment(process.env, {
@@ -77,29 +81,39 @@ export class FerM2aBackend implements RemoteExecutionBackend {
     let timedOut = false
     let spawnFailure: Error | undefined
 
-    const child = spawn(this.bunBinary, ['run', 'src/mvp/m2a/cli.ts'], {
+    const command = this.options.command ?? { bin: this.bunBinary, args: ['run', 'src/mvp/m2a/cli.ts'] }
+    const child = spawn(command.bin, [...command.args], {
       cwd: this.options.ferRoot,
       env: this.env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      // A new process group lets the deadline kill FER's descendants, not only the direct child.
+      detached: process.platform !== 'win32',
     })
+
+    /** End the whole process group on POSIX; fall back to the direct child elsewhere. */
+    const killTree = (): void => {
+      if (child.pid === undefined) return
+      if (process.platform === 'win32') { child.kill('SIGKILL'); return }
+      try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+    }
 
     const deadline = setTimeout(() => {
       timedOut = true
-      child.kill('SIGKILL')
+      killTree()
     }, timeoutMs)
-    const onAbort = (): void => { child.kill('SIGKILL') }
+    const onAbort = (): void => { killTree() }
     // An already-aborted signal never fires `abort`; end the child now instead of waiting.
     if (options.signal?.aborted) onAbort()
     else options.signal?.addEventListener('abort', onAbort, { once: true })
 
     child.stdout.on('data', (chunk: Buffer) => {
-      if (stdoutBytes >= MAX_STDOUT_BYTES) { child.kill('SIGKILL'); return }
+      if (stdoutBytes >= MAX_STDOUT_BYTES) { killTree(); return }
       const kept = chunk.subarray(0, Math.max(0, MAX_STDOUT_BYTES - stdoutBytes))
       stdoutBytes += kept.length
       stdout.push(Uint8Array.from(kept))
     })
     child.stderr.on('data', (chunk: Buffer) => {
-      if (stderrBytes >= MAX_STDERR_BYTES) { child.kill('SIGKILL'); return }
+      if (stderrBytes >= MAX_STDERR_BYTES) { killTree(); return }
       const kept = chunk.subarray(0, Math.max(0, MAX_STDERR_BYTES - stderrBytes))
       stderrBytes += kept.length
       stderr.push(Uint8Array.from(kept))

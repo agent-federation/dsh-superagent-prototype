@@ -90,10 +90,14 @@ The committed fixture is one real fake-provider response; the control test rebui
 | Artifact file removed from manifest | `INCOMPLETE` |
 | Corrupted `process.json` with a recomputed manifest | `REJECT`, `process` FAIL (no thrown exception) |
 | Symlink in the bundle pointing outside it | `REJECT`, `bundle` FAIL; the outside file is never read |
+| Manifest entry swapped to a symlink after a successful first read | `REJECT`; `O_NOFOLLOW` refuses the reopened path |
+| Duplicate `kind` member in the response, or a duplicate member in the manifest | `REJECT`; duplicate-aware parsing refuses the document |
+| Directory listing above the entry cap | `REJECT`, `bundle` FAIL; the walk stops at the cap |
 | Manifest entry over the per-file cap, or more files than the cap | `REJECT`, `bundle` FAIL; no exception |
 | Lifecycle path outside the bundle with a matching name prefix | ignored by the writer; not in the manifest |
 | `cleanup_unknown` error with partial evidence | `INCOMPLETE`, termination NOT_EVALUATED |
 | FER `report.verdict` flipped to `FAIL` | decision unchanged: `ACCEPT` |
+| FER deadline with a child process that would write after the kill | nothing is written; the process group is killed |
 | Joint replacement of request and the bundle's `ticket.json` | `REJECT`, host-owned Ticket still disagrees |
 | `ticket.json` forged inside the bundle | decision unchanged: `ACCEPT` (bundle copy is not authoritative) |
 | Initiator calls validate; validator calls submit | both refused before any host action |

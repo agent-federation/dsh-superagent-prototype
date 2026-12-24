@@ -6,7 +6,7 @@
  * the bindings rather than only the file hashes.
  */
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -16,6 +16,7 @@ import { openStageASessions } from '../../src/fer-poc/contexts.ts'
 import { EVIDENCE_LIMITS, loadEvidenceBundle, writeEvidenceBundle, type LoadedEvidence } from '../../src/fer-poc/evidence.ts'
 import { FerM2aBackend } from '../../src/fer-poc/fer-backend.ts'
 import { encodeStageARequest, sha256Digest } from '../../src/fer-poc/request.ts'
+import { parseStrictJson } from '../../src/fer-poc/strict-json.ts'
 import { validateStageAEvidence, type ValidationResult } from '../../src/fer-poc/validator.ts'
 import { runStageA } from '../../scripts/fer-poc/stage-a.ts'
 
@@ -216,10 +217,51 @@ describe('Stage A tamper matrix', () => {
     writeFileSync(join(dir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
     const evidence = await load(dir)
     expect(evidence.files.has('leak')).toBe(false)
-    expect(evidence.problems.join(' ')).toContain('not a regular file')
+    expect(evidence.problems.join(' ')).toMatch(/not a regular file|ELOOP|symbolic/i)
     const result = await validate(dir)
     expect(result.verdict).toBe('REJECT')
     expect(outcome(result, 'fer-poc.check.bundle/1')).toBe('FAIL')
+  })
+
+  test('a manifest entry swapped to a symlink after the first read is refused, not followed', async () => {
+    const dir = await writeBundle(tempDir())
+    expect((await load(dir)).problems).toEqual([])
+    const outside = join(tempDir(), 'outside.bin')
+    writeFileSync(outside, 'SECRET-OUTSIDE-BUNDLE')
+    rmSync(join(dir, 'process.json'))
+    symlinkSync(outside, join(dir, 'process.json'))
+    const evidence = await load(dir)
+    expect(evidence.files.has('process.json')).toBe(false)
+    expect(evidence.problems.join(' ')).toMatch(/ELOOP|not a regular file|symbolic/i)
+    expect((await validate(dir)).verdict).toBe('REJECT')
+  })
+
+  test('duplicate JSON members in the response are rejected', async () => {
+    const bytes = encoder.encode(decoder.decode(responseFixture()).replace('"kind":"result"', '"kind":"result","kind":"result"'))
+    const dir = await writeBundle(tempDir(), { response: bytes })
+    const result = await validate(dir)
+    expect(result.verdict).toBe('REJECT')
+    expect(outcome(result, 'fer-poc.check.response-frame/1')).toBe('FAIL')
+  })
+
+  test('duplicate JSON members in the manifest are rejected', async () => {
+    const dir = await writeBundle(tempDir())
+    const manifestPath = join(dir, 'manifest.json')
+    const text = readFileSync(manifestPath, 'utf8')
+    writeFileSync(manifestPath, text.replace('"schemaVersion": 1,', '"schemaVersion": 1,\n  "schemaVersion": 1,'))
+    const evidence = await load(dir)
+    expect(evidence.problems.join(' ')).toContain('duplicate member')
+    expect((await validate(dir)).verdict).toBe('REJECT')
+  })
+
+  test('an oversized directory listing is bounded instead of walked without limit', async () => {
+    const dir = await writeBundle(tempDir())
+    for (let index = 0; index <= EVIDENCE_LIMITS.maxListedEntries; index += 1) {
+      writeFileSync(join(dir, `junk-${index}.txt`), 'x')
+    }
+    const evidence = await load(dir)
+    expect(evidence.problems.join(' ')).toContain('entry cap')
+    expect((await validate(dir)).verdict).toBe('REJECT')
   })
 
   test('a file over the per-file read cap is a controlled REJECT', async () => {
@@ -363,8 +405,37 @@ describe('Stage A context separation', () => {
   })
 })
 
+describe('Stage A strict JSON', () => {
+  test('rejects duplicate members at any depth and accepts a clean document', () => {
+    expect(() => parseStrictJson('{"a":1,"a":2}')).toThrow(/duplicate member/)
+    expect(() => parseStrictJson('{"a":{"b":1,"b":2}}')).toThrow(/duplicate member/)
+    expect(() => parseStrictJson('{"a":1} trailing')).toThrow(/trailing data/)
+    expect(parseStrictJson('{"a":[1,2],"b":null}')).toEqual({ a: [1, 2], b: null })
+  })
+})
+
 describe('Stage A backend', () => {
   const ferRoot = process.env.FER_POC_ROOT
+  test.skipIf(process.platform === 'win32')('a deadline kills the process group, not only the direct child', async () => {
+    const dir = tempDir()
+    const marker = join(dir, 'survived.txt')
+    const backend = new FerM2aBackend({
+      ferRoot: dir,
+      lifecyclePath: join(dir, 'lifecycle.json'),
+      command: { bin: 'sh', args: ['-c', `(sleep 1; printf survived > ${JSON.stringify(marker)}) & sleep 30`] },
+      timeoutMs: 300,
+    })
+    const encoded = encodeStageARequest({ executionId: 'fer-poc-exec-1', taskId: 'fer-poc-task-1' })
+    const observation = await backend.execute({
+      executionId: 'fer-poc-exec-1',
+      taskId: 'fer-poc-task-1',
+      requestBytes: encoded.frameBytes,
+    })
+    expect(observation.timedOut).toBe(true)
+    await new Promise(resolve => setTimeout(resolve, 1_500))
+    expect(existsSync(marker)).toBe(false)
+  }, 15_000)
+
   test.skipIf(!ferRoot)('an already-aborted signal ends the child process instead of running it', async () => {
     const dir = tempDir()
     const backend = new FerM2aBackend({ ferRoot: ferRoot!, lifecyclePath: join(dir, 'lifecycle.json') })

@@ -481,6 +481,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/fer-poc/request.ts` | The fixed Stage A request: exact UTF-8 bytes, one terminating LF, and the SHA-256 over the bytes excluding it; no JSON canonicalization |
 | `src/fer-poc/fer-backend.ts` | Starts the FER M2A CLI with a from-scratch environment, writes the exact request bytes and captures stdout, stderr and the exit code |
 | `src/fer-poc/evidence.ts` | The raw Stage A bundle: request, response, artifacts and lifecycle bytes with a digest manifest; loading rejects a path that escapes the bundle |
+| `src/fer-poc/strict-json.ts` | Duplicate-aware JSON parsing for untrusted evidence: rejects duplicate object member names at any depth, so no member is silently last-wins between a check and the bytes it reads |
 | `src/fer-poc/validator.ts` | The DSH-owned Stage A validator: request/ticket/response bindings, input and artifact digests, egress consistency, workload and teardown consistency, and the ACCEPT/REJECT/INCOMPLETE rule that never reads the FER report verdict |
 | `src/fer-poc/decision.ts` | The recorded Stage A decision: verdict, checks, validator Session, measured evidence digests and the FER report verdict kept as evidence only |
 | `src/fer-poc/contexts.ts` | The two DSH tool contexts of Stage A: the initiator may only submit, the validator may only validate and record, each in its own workspace and scope |

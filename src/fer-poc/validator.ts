@@ -17,6 +17,7 @@ import {
 } from './contracts.ts'
 import type { LoadedEvidence } from './evidence.ts'
 import { requestDigestOf } from './request.ts'
+import { parseStrictJson } from './strict-json.ts'
 
 export interface ValidationOptions {
   /** Adapter id from trusted configuration; a request can only assert it, never select it. */
@@ -66,7 +67,8 @@ function oneJsonLine(bytes: Uint8Array): unknown {
   const text = decodeText(bytes)
   const lines = text.split('\n').filter(line => line.length > 0)
   if (lines.length !== 1) throw new Error(`Expected exactly one terminal frame, found ${lines.length}`)
-  return JSON.parse(lines[0]!)
+  // Duplicate members are rejected, so no member is silently last-wins between checks.
+  return parseStrictJson(lines[0]!)
 }
 
 function requestDigestProblems(ticket: PocTicket, requestBytes: Uint8Array): string[] {
@@ -80,7 +82,7 @@ function lifecycleCleanup(evidence: LoadedEvidence, executionId: string): 'confi
   const bytes = evidence.files.get('lifecycle.json')
   if (!bytes) return undefined
   try {
-    const parsed = JSON.parse(decodeText(bytes)) as { records?: unknown }
+    const parsed = parseStrictJson(decodeText(bytes)) as { records?: unknown }
     if (!Array.isArray(parsed.records)) return undefined
     const record = parsed.records.find(item => typeof item === 'object' && item !== null
       && (item as { executionId?: unknown }).executionId === executionId) as { cleanup?: unknown } | undefined
@@ -349,7 +351,7 @@ export function validateStageAEvidence(
   let request: MvpRequest | undefined
   const requestProblems: string[] = []
   try {
-    const parsed = MvpRequestSchema.safeParse(JSON.parse(decodeText(evidence.files.get('request.ndjson') ?? new Uint8Array())))
+    const parsed = MvpRequestSchema.safeParse(parseStrictJson(decodeText(evidence.files.get('request.ndjson') ?? new Uint8Array())))
     if (parsed.success) request = parsed.data
     else requestProblems.push(...parsed.error.issues.map(issue => `${issue.path.join('.') || '<root>'}: ${issue.message}`))
   } catch (error) {

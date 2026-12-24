@@ -5,17 +5,22 @@
  * modification inside it, and is not a root of trust. The trusted `PocTicket` lives in the host
  * store outside this directory.
  *
- * Loading is fail-closed and bounded: a manifest path is checked as a string, every entry is
- * opened without following a symlink, its real path must stay inside the bundle, and file count,
- * per-file size and total bytes are capped. A violation becomes a recorded problem (a validator
- * `FAIL`), never an exception and never a read outside the bundle.
+ * Loading is fail-closed and bounded:
+ * - every file is opened with `O_NOFOLLOW` and read through that descriptor, so a path swapped to
+ *   a symlink between a check and the read fails at `open` instead of escaping;
+ * - the opened file's real path must stay inside the bundle's real path;
+ * - manifest and files are parsed duplicate-aware, so no value is silently last-wins;
+ * - manifest size, file count, per-file size, total bytes and directory listing are capped.
+ * A violation becomes a recorded problem (a validator `FAIL`), never a read outside the bundle.
  */
-import { lstat, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { mkdir, open, readFile, readdir, realpath, writeFile, type FileHandle } from 'node:fs/promises'
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import type { RemoteExecutionObservation } from '../remote-execution/backend.ts'
 import { DigestSchema, MvpResponseSchema, decodeStrictBase64, type Digest } from './contracts.ts'
 import { sha256Digest } from './request.ts'
+import { parseStrictJson } from './strict-json.ts'
 
 /** Bounds on one untrusted bundle read; overflow is reported as a problem, not thrown. */
 export const EVIDENCE_LIMITS = {
@@ -29,6 +34,10 @@ export const EVIDENCE_LIMITS = {
   maxTotalBytes: 32 * 1024 * 1024,
   /** Artifact ids the manifest may map. */
   maxArtifacts: 64,
+  /** Directory entries the unlisted-file scan may walk. */
+  maxListedEntries: 256,
+  /** Directory depth the unlisted-file scan may walk. */
+  maxDepth: 8,
 } as const
 
 export const EvidenceManifestSchema = z.strictObject({
@@ -58,6 +67,7 @@ export interface EvidencePaths {
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
 const absolute = (dir: string, path: string): string => join(dir, ...path.split('/'))
+const O_NOFOLLOW = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0
 
 /** Reject a manifest path that could escape the bundle directory by its string form. */
 function assertSafeRelative(path: string): void {
@@ -78,6 +88,18 @@ function containedRelative(root: string, target: string): string | undefined {
 function isContained(rootReal: string, real: string): boolean {
   const rel = relative(rootReal, real)
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+const fdPath = (handle: FileHandle): string =>
+  process.platform === 'linux' ? `/proc/self/fd/${handle.fd}` : `/dev/fd/${handle.fd}`
+
+/** The path the opened descriptor really names, so a rename after `open` cannot redirect it. */
+async function openedPath(handle: FileHandle, fallback: string): Promise<string> {
+  try {
+    return await realpath(fdPath(handle))
+  } catch {
+    return await realpath(fallback)
+  }
 }
 
 const artifactFile = (id: string): string =>
@@ -174,29 +196,43 @@ export interface LoadedEvidence {
   readonly problems: readonly string[]
 }
 
-async function listFiles(dir: string, prefix = ''): Promise<string[]> {
+interface ListBudget { entries: number }
+
+async function listFiles(dir: string, budget: ListBudget, prefix = ''): Promise<string[]> {
+  if (prefix.split('/').filter(Boolean).length > EVIDENCE_LIMITS.maxDepth) {
+    throw new Error(`listing exceeds the ${EVIDENCE_LIMITS.maxDepth}-level depth cap`)
+  }
   const entries = await readdir(absolute(dir, prefix), { withFileTypes: true })
   const found: string[] = []
   for (const entry of entries) {
+    budget.entries += 1
+    if (budget.entries > EVIDENCE_LIMITS.maxListedEntries) {
+      throw new Error(`listing exceeds the ${EVIDENCE_LIMITS.maxListedEntries}-entry cap`)
+    }
     const relative = posix.join(prefix, entry.name)
-    if (entry.isDirectory()) found.push(...await listFiles(dir, relative))
+    if (entry.isDirectory()) found.push(...await listFiles(dir, budget, relative))
     else found.push(relative)
   }
   return found
 }
 
-/** Open one manifest entry without following a symlink, inside the bundle's real path. */
-async function readContained(rootReal: string, dir: string, path: string): Promise<Uint8Array> {
-  assertSafeRelative(path)
-  const target = absolute(dir, path)
-  const stats = await lstat(target)
-  if (!stats.isFile()) throw new Error('not a regular file')
-  if (stats.size > EVIDENCE_LIMITS.maxFileBytes) {
-    throw new Error(`exceeds the ${EVIDENCE_LIMITS.maxFileBytes}-byte per-file cap`)
+/**
+ * Open one file without following a symlink, read it through the descriptor, and prove the
+ * descriptor's real path is inside the bundle. The open is the check: a path swapped to a symlink
+ * fails here with `ELOOP` rather than redirecting the read.
+ */
+async function readContained(rootReal: string, target: string, limit: number, label: string): Promise<Uint8Array> {
+  const handle = await open(target, constants.O_RDONLY | O_NOFOLLOW)
+  try {
+    const stats = await handle.stat()
+    if (!stats.isFile()) throw new Error(`${label} is not a regular file`)
+    if (stats.size > limit) throw new Error(`${label} exceeds the ${limit}-byte per-file cap`)
+    const real = await openedPath(handle, target)
+    if (!isContained(rootReal, real)) throw new Error(`${label} resolves outside the bundle`)
+    return Uint8Array.from(await handle.readFile())
+  } finally {
+    await handle.close()
   }
-  const real = await realpath(target)
-  if (!isContained(rootReal, real)) throw new Error('resolves outside the bundle')
-  return Uint8Array.from(await readFile(real))
 }
 
 /**
@@ -206,7 +242,7 @@ async function readContained(rootReal: string, dir: string, path: string): Promi
  */
 export async function loadEvidenceBundle(dir: string): Promise<LoadedEvidence> {
   const problems: string[] = []
-  let manifestBytes = new Uint8Array()
+  let manifestBytes: Uint8Array = new Uint8Array()
   let manifest: EvidenceManifest = EMPTY_MANIFEST
   let rootReal: string | undefined
 
@@ -219,14 +255,9 @@ export async function loadEvidenceBundle(dir: string): Promise<LoadedEvidence> {
   if (rootReal) {
     try {
       const manifestPath = join(dir, 'manifest.json')
-      const stats = await lstat(manifestPath)
-      if (!stats.isFile()) problems.push('manifest.json is not a regular file')
-      else if (stats.size > EVIDENCE_LIMITS.maxManifestBytes) {
-        problems.push(`manifest.json exceeds the ${EVIDENCE_LIMITS.maxManifestBytes}-byte cap`)
-      } else {
-        manifestBytes = Uint8Array.from(await readFile(manifestPath))
-        manifest = EvidenceManifestSchema.parse(JSON.parse(decoder.decode(manifestBytes)))
-      }
+      const bytes = await readContained(rootReal, manifestPath, EVIDENCE_LIMITS.maxManifestBytes, 'manifest.json')
+      manifestBytes = bytes
+      manifest = EvidenceManifestSchema.parse(parseStrictJson(decoder.decode(bytes)))
     } catch (error) {
       problems.push(`manifest.json is unreadable: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -249,7 +280,8 @@ export async function loadEvidenceBundle(dir: string): Promise<LoadedEvidence> {
           break
         }
         try {
-          const bytes = await readContained(rootReal, dir, path)
+          assertSafeRelative(path)
+          const bytes = await readContained(rootReal, absolute(dir, path), EVIDENCE_LIMITS.maxFileBytes, path)
           if (total + bytes.length > EVIDENCE_LIMITS.maxTotalBytes) {
             problems.push(`bundle exceeds the ${EVIDENCE_LIMITS.maxTotalBytes}-byte total cap`)
             break
@@ -274,10 +306,11 @@ export async function loadEvidenceBundle(dir: string): Promise<LoadedEvidence> {
   }
 
   let unlisted: string[] = []
-  if (rootReal) {
+  // A listing cannot say anything useful when the manifest itself was refused; skip the walk.
+  if (rootReal && problems.length === 0) {
     try {
       const listed = new Set(Object.keys(manifest.files))
-      unlisted = (await listFiles(dir)).filter(path => path !== 'manifest.json' && !listed.has(path))
+      unlisted = (await listFiles(dir, { entries: 0 })).filter(path => path !== 'manifest.json' && !listed.has(path))
     } catch (error) {
       problems.push(`bundle directory listing failed: ${error instanceof Error ? error.message : String(error)}`)
     }
