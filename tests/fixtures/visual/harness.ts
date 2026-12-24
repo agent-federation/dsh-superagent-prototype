@@ -159,6 +159,15 @@ export async function buildPage(root: string, entry: string): Promise<string> {
     // React decides between its development and production builds by this flag; the page has no environment of its own.
     define: { [['process', 'env', 'NODE_ENV'].join('.')]: '"production"' },
     plugins: [{
+      // The page runs no Node code: a module the panel imports for its types alone gets a stub, never a resolution.
+      name: 'no-node-builtins',
+      setup(plugin: { onResolve: (options: { filter: RegExp }, callback: (resolution: { path: string }) =>
+        { path: string; namespace: string }) => void
+      onLoad: (options: { filter: RegExp; namespace: string }, callback: () => { contents: string; loader: 'js' }) => void }) {
+        plugin.onResolve({ filter: /^node:/ }, resolution => ({ path: resolution.path, namespace: 'stub' }))
+        plugin.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export default {}', loader: 'js' }))
+      },
+    }, {
       name: 'panel-stylesheet',
       setup(plugin: { onResolve: (options: { filter: RegExp }, callback: (resolution: { resolveDir: string; path: string }) =>
         { path: string; namespace: string }) => void
