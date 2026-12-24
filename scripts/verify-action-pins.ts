@@ -152,7 +152,7 @@ export class FactsReader {
   private readonly tags = new Map<string, CommitFacts & { tags: readonly string[] }>()
   private readonly retired = new Map<string, string[]>()
   private readonly runs = new Map<string, { conclusion: 'success' | 'failure' | null; headSha: string | null }>()
-  private readonly tagLists = new Map<string, Map<string, string>>()
+  private readonly tagLists = new Map<string, Map<string, TagObject>>()
 
   private readonly options: Options
 
@@ -173,14 +173,23 @@ export class FactsReader {
   }
 
   /** The tags of a repository, `name` → what each points at, or `null` when they could not be read. */
-  private repositoryTags(action: string): Map<string, string> | null {
+  /**
+   * Whether the tag list names a repository in which it cannot be trusted to decide anything: every tag shares one object,
+   * which no real repository does, so the list is about as much evidence as an answer of `{}`.
+   */
+  private tagsDiscredited(action: string): boolean {
+    const listed = this.tagLists.get(action)
+    return listed !== undefined && listed.size > 1 && new Set([...listed.values()].map(tag => tag.object)).size === 1
+  }
+
+  private repositoryTags(action: string): Map<string, TagObject> | null {
     // A repair run reads nothing: its point is the pin file's claims, not a repository's answer.
     if (repairMode()) return null
     const known = this.tagLists.get(action)
     if (known !== undefined) return known
     // A repository's tag list changes rarely and answers for every pin of that repository, so one entry serves the run.
     const path = this.cachePath(`tags/${action}`)
-    const cached = readCache<Record<string, string>>(path, TTL.tags)
+    const cached = readCache<Record<string, TagObject>>(path, TTL.tags)
     if (cached !== undefined) return new Map(Object.entries(cached))
     this.note(`reading the tags of ${action} with ${commandLine('git')}`)
     if (localReader('git', this.options)) { this.note(`offline: the tags of ${action} are not in the cache`); return null }
@@ -191,9 +200,10 @@ export class FactsReader {
   }
 
   /**
-   * Whether the SHA is a commit of the action's repository, and the tags that commit carries. A commit with a tag on it is a
-   * commit of that repository, so the tag list answers without an API call. When no tag names it, `git/commits/{sha}` decides:
-   * a 404 or a 422 is a decisive "not here", and any other failure is "unknown", which the policy refuses.
+   * Whether a pinned SHA is an object of the action's repository, and the tags that object carries. The tag list answers first,
+   * because it names both a lightweight tag's commit and an annotated tag object's own SHA with the commit it peels to. Only an
+   * object no tag names is looked up: `git/commits/{sha}` for a commit, `git/tags/{sha}` for an annotated tag object, each
+   * with a 404 or a 422 as a decisive "not here" and any other failure as "unknown", which the policy refuses.
    */
   private commit(action: string, sha: string): void {
     const key = `${action}@${sha}`
@@ -204,21 +214,45 @@ export class FactsReader {
     const fact = cached ?? this.readCommit(action, sha, listed)
     this.commits.set(key, { exists: fact.exists, unknown: fact.unknown, detail: fact.detail, ...(fact.pointed === true ? { pointed: true } : {}) })
     if (cached === undefined && !reparsing) this.store(path, fact)
-    if (listed !== null) this.tags.set(key, { exists: fact.exists, unknown: fact.unknown, detail: fact.detail, tags: [...listed].filter(([, commit]) => commit === sha).map(([name]) => name) })
+    // Only a tag whose own object is the pin lists itself: a lightweight tag's commit is the commit, and the list is read fresh
+    // each run, so the names always come from this run's list and never from a cached commit answer.
+    const names = [...(listed ?? [])].filter(([, tag]) => tag.object === sha).map(([name]) => name)
+    if (listed !== null && !this.tagsDiscredited(action) && (names.length > 0 || cached === undefined || repairMode())) this.tags.set(key, { exists: fact.exists, unknown: fact.unknown, detail: fact.detail, tags: names })
     else if (this.tags.get(key) === undefined && fact.pointed !== true) this.tags.set(key, { exists: fact.exists, unknown: true, detail: 'the tags of the repository could not be read', tags: [] })
   }
 
-  private readCommit(action: string, sha: string, tags: Map<string, string> | null): CommitFacts {
-    // A build that cannot read a repository says so once, and the guard then has no facts about it: the same answer the
-    // workflow's probe gives, so a report built that way names the build rather than every pin.
+  /** An object no tag list named: a commit, or an annotated tag object whose peeled target must itself be a commit here. */
+  private readCommit(action: string, sha: string, tags: Map<string, TagObject> | null): CommitFacts {
     if (repairMode()) return { exists: true, unknown: false, pointed: true, detail: 'repair mode: the recorded answer, not a lookup' }
-    // A commit with a tag on it is a commit of that repository, and the tag list costs nothing more.
-    if (tags !== null && [...tags.values()].includes(sha)) return { exists: true, unknown: false }
+    if (tags !== null && [...tags.values()].some(tag => tag.object === sha || tag.commit === sha) && !this.tagsDiscredited(action)) return { exists: true, unknown: false }
     if (localReader('gh', this.options)) return { exists: false, unknown: true, detail: 'offline and not in the cache' }
     this.note(`asking the API about ${action}@${sha.slice(0, 8)} with ${commandLine('gh')}`)
     const probe = isProbe('gh')
+    // A SHA the tag list knows as an annotated tag object is asked about as a tag first: its commit is what must exist.
+    const annotated = tags !== null && [...tags.values()].some(tag => tag.object === sha && tag.commit !== null)
+    if (annotated) return this.readTagObject(action, sha)
     const answer = retry(() => gh(['api', `repos/${action}/git/commits/${sha}`]))
-    if (answer !== null && answer.ok) return probe ? { exists: false, unknown: true, detail: 'the reader is a probe: it answered \"exists\" without reading the commit' } : { exists: true, unknown: false }
+    if (answer !== null && answer.ok) return probe ? { exists: false, unknown: true, detail: 'the reader is a probe: it answered "exists" without reading the commit' } : { exists: true, unknown: false }
+    if (answer !== null && (answer.status === 404 || answer.status === 422)) return { exists: false, unknown: false }
+    return { exists: false, unknown: true, detail: answer === null ? 'the GitHub API could not be asked twice' : answer.failure }
+  }
+
+  /**
+   * An object no tag list named that the commit endpoint does not know: `git/tags/{sha}` answers with the commit an annotated
+   * tag points at, which must itself be a commit of this repository. A 404 or a 422 is a decisive "no such object here".
+   */
+  private readTagObject(action: string, sha: string): CommitFacts {
+    const probe = isProbe('gh')
+    const answer = retry(() => gh(['api', `repos/${action}/git/tags/${sha}`]))
+    if (answer !== null && answer.ok) {
+      if (probe) return { exists: false, unknown: true, detail: 'the reader is a probe: it answered "exists" without reading the object' }
+      const target = commitOf(answer.stdout)
+      if (target === null) return { exists: false, unknown: true, detail: 'the API answered a tag object without a commit to strip' }
+      const commit = retry(() => gh(['api', `repos/${action}/git/commits/${target}`]))
+      if (commit !== null && commit.ok) return { exists: true, unknown: false }
+      if (commit !== null && (commit.status === 404 || commit.status === 422)) return { exists: false, unknown: false }
+      return { exists: false, unknown: true, detail: commit === null ? 'the GitHub API could not be asked twice' : commit.failure }
+    }
     if (answer !== null && (answer.status === 404 || answer.status === 422)) return { exists: false, unknown: false }
     return { exists: false, unknown: true, detail: answer === null ? 'the GitHub API could not be asked twice' : answer.failure }
   }
@@ -324,6 +358,15 @@ function quoteArgument(value: string): string {
   return `'${value.split("'").join("'\\\\''")}'`
 }
 
+/** The commit a `git/tags/{sha}` answer points at, from its `object` member; `null` when it names none. */
+function commitOf(answer: string): string | null {
+  try {
+    const parsed = JSON.parse(short(answer, LIMIT.text * 10)) as { object?: { type?: unknown; sha?: unknown } }
+    const object = parsed.object
+    return object !== undefined && object !== null && object.type === 'commit' && typeof object.sha === 'string' && /^[0-9a-f]{40}$/.test(object.sha) ? object.sha : null
+  } catch { return null }
+}
+
 /** One read, tried twice: a transient failure must not decide that a pin resolves or that it does not. */
 function retry<T>(read: () => T | null): T | null {
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -387,7 +430,12 @@ function gh(args: readonly string[]): { ok: boolean; status: number | null; stdo
 }
 
 /** `git ls-remote --tags https://github.com/<action>`: the tags a repository publishes, `name` → the commit it points at. */
-export function lsRemote(action: string): Map<string, string> | null {
+/**
+ * `git ls-remote --tags https://github.com/<action>`: for each tag, the object it names — a commit, or an annotated tag
+ * object — and, for an annotated tag, the commit that object peels to (`refs/tags/<name>^{}`). Both are needed: a workflow may
+ * pin either, and an annotated tag object is a real object of the repository, not a missing commit.
+ */
+export function lsRemote(action: string): Map<string, TagObject> | null {
   const output = runCommand(command('git'), ['ls-remote', '--tags', `https://github.com/${action}.git`])
   if (!output.ok) return null
   const tags = new Map<string, { sha: string; peeled: string | null }>()
@@ -398,7 +446,15 @@ export function lsRemote(action: string): Map<string, string> | null {
     if (peeled !== null) { const tag = tags.get(peeled[1] ?? ''); if (tag !== undefined) tag.peeled = sha }
     else if (name.startsWith('refs/tags/')) tags.set(name.slice('refs/tags/'.length), { sha, peeled: null })
   }
-  return new Map([...tags].map(([name, tag]) => [name, tag.peeled ?? tag.sha]))
+  return new Map([...tags].map(([name, tag]) => [name, { object: tag.sha, commit: tag.peeled }]))
+}
+
+/** The object a tag names, and the commit it peels to when that object is an annotated tag. */
+export interface TagObject {
+  /** The object stored under the tag: a commit, or an annotated tag object. */
+  object: string
+  /** The commit an annotated tag object peels to; `null` for a lightweight tag, whose object is already the commit. */
+  commit: string | null
 }
 
 /**

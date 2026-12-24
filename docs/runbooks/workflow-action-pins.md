@@ -49,6 +49,17 @@ pnpm verify:workflow-pins --json          # the same result as `{ pins, refusals
 | `--cache <dir>` | Where the answers are cached (default `.cache/action-pins`, gitignored) |
 | `--offline` | Open no connection; a fact the cache does not hold is a refusal |
 | `--repair` | Run the policy alone, with the pin file's recorded answers instead of a lookup. It never verifies a pin: CI uses it after a refusal to say whether the file or the reader was at fault |
+
+### Annotated tags
+
+A tag can be lightweight (the ref is the commit) or annotated (the ref is its own tag object, which points at a commit, and has
+its own SHA). `git ls-remote --tags` reports both, and for an annotated tag it also reports the commit the ref peels to. A
+workflow may pin either kind, so the guard treats a pin as an object of the repository when it is a commit the tag list names,
+or an annotated tag object the list names — in the annotated case the peeled commit is what must be a commit of that
+repository, which the tag object is asked about directly. A SHA the repository does not hold stays a refusal.
+
+If a reader answers every repository the same way (for example, `git ls-remote` against a stub that prints one line for every
+tag), the guard does not take that list as evidence: it falls back to the commit endpoint and refuses what it cannot read.
 | `--json` | Print `{ pins, refusals }` |
 
 Exit status: `0` every pin verified, `1` at least one pin refused, `2` bad invocation or a directory with no workflow.

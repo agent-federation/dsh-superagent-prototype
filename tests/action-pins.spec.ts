@@ -17,6 +17,9 @@ import { FOREIGN_SHA, INVALID_WORKFLOW, POLICIES, SHORT_SHA_WORKFLOW, UNRESOLVAB
 
 const CHECKOUT = '3d3c42e5aac5ba805825da76410c181273ba90b1'
 
+/** A tag in the fake repositories: the commit a lightweight tag names, or an annotated tag's own object and its commit. */
+type FakeTag = string | { tag: string; commit: string }
+
 /**
  * Point the resolver at one `gh`, so `PATH` — and a Worker that wraps `gh` — cannot answer in its place. The resolver reads
  * the variable once per call, and the fixture tools are plain JavaScript with a header comment, so the running Node runs them.
@@ -247,31 +250,48 @@ describe('the resolver reads its facts without a network', () => {
    * A fake `git` and `gh`: `fetch` records what answered, and the pins verify from the canned tags. It writes its calls to a
    * log so a test can prove what the resolver asked and what it did not.
    */
-  function fakeTools(options: { tags?: Record<string, Record<string, string>>; commitMissing?: string[] }): void {
+  /**
+   * A fake `git` and `gh`. Each repository's tags are either a commit (a lightweight tag) or `{ tag, commit }` for an
+   * annotated one, and `ls-remote` prints both the object and its `^{}` peeled line, as git does. `gh api` answers for the
+   * commits, the tag objects, the retracted versions and the workflow's last run. Its calls go to a log.
+   */
+  function fakeTools(options: { tags?: Record<string, Record<string, FakeTag>>; commitMissing?: string[]; tagMissing?: string[] }): void {
     rmSync(join(root, 'calls.log'), { force: true })
     rmSync(join(root, 'cache'), { recursive: true, force: true })
     // A caller names the tags it moves; every tag the fixture policy records stays on its pinned commit unless the caller
     // moves it, so a test changes exactly the one fact it is about.
-    const recorded: Record<string, Record<string, string>> = { 'actions/checkout': { 'v7.0.1': CHECKOUT }, 'actions/setup-node': { 'v7.2.0': SETUP_NODE }, 'pnpm/action-setup': { 'v6.1.1': ACTION_SETUP } }
+    const recorded: Record<string, Record<string, FakeTag>> = { 'actions/checkout': { 'v7.0.1': CHECKOUT }, 'actions/setup-node': { 'v7.2.0': SETUP_NODE }, 'pnpm/action-setup': { 'v6.1.1': ACTION_SETUP } }
     const tags = options.tags === undefined ? recorded : options.tags
-    // One script answers as both tools: `git ls-remote` prints the repository's tags, `gh api` answers for the commits,
-    // the retracted versions and the workflow's last run. Its calls go to a log, so a test proves what was asked.
     const script = `const { appendFileSync } = require('node:fs')
 const args = process.argv.slice(2)
 appendFileSync(${JSON.stringify(join(root, 'calls.log'))}, args.join(' ') + '\\n')
 const tags = ${JSON.stringify(tags)}
+const objectOf = (tag) => typeof tag === 'string' ? { object: tag, commit: null } : { object: tag.tag, commit: tag.commit }
 if (args[0] === 'ls-remote') {
   const repo = (args[args.length - 1] ?? '').replace(/^https:\\/\\/github\\.com\\//, '').replace(/\\.git$/, '')
-  for (const [name, sha] of Object.entries(tags[repo] ?? {})) process.stdout.write(sha + '\\trefs/tags/' + name + '\\n')
+  for (const [name, tag] of Object.entries(tags[repo] ?? {})) {
+    const object = objectOf(tag)
+    process.stdout.write(object.object + '\\trefs/tags/' + name + '\\n')
+    if (object.commit !== null) process.stdout.write(object.commit + '\\trefs/tags/' + name + '^{}\\n')
+  }
   process.exit(0)
 }
 if (args[0] === 'api') {
   const path = args[args.length - 1] ?? ''
   const missing = ${JSON.stringify(options.commitMissing ?? [])}
+  const tagMissing = ${JSON.stringify(options.tagMissing ?? [])}
   if (path.includes('/git/commits/')) {
     const sha = path.split('/git/commits/')[1] ?? ''
     if (missing.includes(sha)) { process.stderr.write('gh: Not Found (HTTP 422)\\n'); process.exit(1) }
     process.stdout.write(JSON.stringify({ sha }) + '\\n')
+    process.exit(0)
+  }
+  if (path.includes('/git/tags/')) {
+    const sha = path.split('/git/tags/')[1] ?? ''
+    if (tagMissing.includes(sha)) { process.stderr.write('gh: Not Found (HTTP 404)\\n'); process.exit(1) }
+    const annotated = Object.values(tags).flatMap(repo => Object.values(repo)).map(objectOf).find(tag => tag.object === sha && tag.commit !== null)
+    if (annotated === undefined) { process.stderr.write('gh: Not Found (HTTP 404)\\n'); process.exit(1) }
+    process.stdout.write(JSON.stringify({ object: { type: 'commit', sha: annotated.commit } }) + '\\n')
     process.exit(0)
   }
   if (path.includes('/contents/action.yml')) { process.stdout.write('name: action\\nretired:\\n  - v0.0.1\\n'); process.exit(0) }
@@ -354,6 +374,32 @@ process.exit(1)
     expect(verifyMain(['--workflows', '.github/workflows', '--policy', '.github/workflows/action-pins.json', '--cache', 'cache'])).toBe(1)
     // No tag names the SHA, so the commit endpoint is the one that had to answer.
     expect(calls().some(call => call.includes('docker/login-action'))).toBe(true)
+  })
+
+  it('accepts a pin on an annotated tag object whose peeled target is a commit of that repository', () => {
+    // `pnpm/action-setup@9bbca1e9…` is the annotated tag object for v6.1.1, not a commit (issue #199): the repository holds
+    // it, its peeled commit is a commit there, and the guard must not call it a missing commit.
+    const ANNOTATED = '9bbca1e9dc2902adb87e8780fe5c98796985a62d'
+    const PEELED = '73e46992e05b19abd31f2f3c20e0e7370d762115'
+    fakeTools({ tags: {
+      'actions/checkout': { 'v7.0.1': CHECKOUT },
+      'actions/setup-node': { 'v7.2.0': SETUP_NODE },
+      'pnpm/action-setup': { 'v6.1.1': { tag: ANNOTATED, commit: PEELED } },
+    } })
+    writeFileSync(join(root, '.github', 'workflows', 'fixture.yml'), VALID_WORKFLOW)
+    writeFileSync(join(root, '.github', 'workflows', 'action-pins.json'), JSON.stringify(POLICIES.valid))
+    process.chdir(root)
+    const args = ['--workflows', '.github/workflows', '--policy', '.github/workflows/action-pins.json', '--cache', 'cache']
+    // The tag object is a real object of the repository: the pin is verified, and the tag it carries is still the recorded one.
+    expect(verifyMain(args)).toBe(0)
+    // A reader that answers every repository the same way is not evidence: naming every tag the same object is that, and the
+    // guard then decides from the commit endpoint, which has no such object.
+    fakeTools({ tags: {
+      'actions/checkout': { 'v7.0.1': CHECKOUT, 'v7.0.0': CHECKOUT },
+      'actions/setup-node': { 'v7.2.0': SETUP_NODE },
+      'pnpm/action-setup': { 'v6.1.1': { tag: ANNOTATED, commit: PEELED }, 'v6.1.0': ANNOTATED },
+    }, commitMissing: [ANNOTATED] })
+    expect(verifyMain(args)).toBe(1)
   })
 
   it('refuses a recorded release whose tag moved to another commit', () => {
