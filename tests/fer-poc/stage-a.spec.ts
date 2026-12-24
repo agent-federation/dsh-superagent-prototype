@@ -6,14 +6,15 @@
  * the bindings rather than only the file hashes.
  */
 import { createHash } from 'node:crypto'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, test } from 'vitest'
 import { PocTicketSchema, type PocTicket } from '../../src/fer-poc/contracts.ts'
 import { openStageASessions } from '../../src/fer-poc/contexts.ts'
-import { EVIDENCE_LIMITS, loadEvidenceBundle, writeEvidenceBundle, type LoadedEvidence } from '../../src/fer-poc/evidence.ts'
+import { EVIDENCE_LIMITS, loadEvidenceBundle, readBoundedFile, writeEvidenceBundle, type LoadedEvidence } from '../../src/fer-poc/evidence.ts'
 import { FerM2aBackend } from '../../src/fer-poc/fer-backend.ts'
 import { encodeStageARequest, sha256Digest } from '../../src/fer-poc/request.ts'
 import { parseStrictJson } from '../../src/fer-poc/strict-json.ts'
@@ -235,6 +236,20 @@ describe('Stage A tamper matrix', () => {
     expect(evidence.files.has('hard')).toBe(false)
     expect(evidence.problems.join(' ')).toMatch(/hardlink/i)
     expect((await validate(dir)).verdict).toBe('REJECT')
+  })
+
+  test('a file that grows after the size check is reported instead of read to EOF', async () => {
+    const dir = tempDir()
+    const path = join(dir, 'grow.bin')
+    writeFileSync(path, 'one')
+    const handle = await open(path, 'r')
+    try {
+      const stats = await handle.stat()
+      appendFileSync(path, '-and-more-than-checked')
+      await expect(readBoundedFile(handle, stats.size, 'grow.bin')).rejects.toThrow(/changed size while being read/)
+    } finally {
+      await handle.close()
+    }
   })
 
   test.skipIf(process.platform === 'win32')('a symlinked bundle root is refused', async () => {

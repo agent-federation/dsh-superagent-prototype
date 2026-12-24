@@ -217,6 +217,23 @@ async function listFiles(dir: string, budget: ListBudget, prefix = ''): Promise<
 }
 
 /**
+ * Read exactly the size that was checked, through the open descriptor, never to an unbounded EOF.
+ * One extra byte detects a file that grew after `fstat`; a shorter file is returned as-is and
+ * fails the manifest digest later.
+ */
+export async function readBoundedFile(handle: FileHandle, checkedSize: number, label: string): Promise<Uint8Array> {
+  const buffer = Buffer.alloc(checkedSize + 1)
+  let offset = 0
+  while (offset < buffer.length) {
+    const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+    if (bytesRead === 0) break
+    offset += bytesRead
+  }
+  if (offset > checkedSize) throw new Error(`${label} changed size while being read`)
+  return Uint8Array.from(buffer.subarray(0, offset))
+}
+
+/**
  * Open one file without following a symlink, read it through the descriptor, and prove the
  * descriptor's real path is inside the bundle. The open is the check: a path swapped to a symlink
  * fails here with `ELOOP` rather than redirecting the read.
@@ -230,17 +247,7 @@ async function readContained(rootReal: string, target: string, limit: number, la
     if (stats.size > limit) throw new Error(`${label} exceeds the ${limit}-byte per-file cap`)
     const real = await openedPath(handle, target)
     if (!isContained(rootReal, real)) throw new Error(`${label} resolves outside the bundle`)
-    // Read through the descriptor, never past the size checked above: one extra byte detects a
-    // file that grew after the check without reading an unbounded stream.
-    const buffer = Buffer.alloc(stats.size + 1)
-    let offset = 0
-    while (offset < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
-      if (bytesRead === 0) break
-      offset += bytesRead
-    }
-    if (offset > stats.size) throw new Error(`${label} changed size while being read`)
-    return Uint8Array.from(buffer.subarray(0, offset))
+    return await readBoundedFile(handle, stats.size, label)
   } finally {
     await handle.close()
   }
