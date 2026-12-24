@@ -200,12 +200,12 @@ describe('the pin policy file', () => {
 
 describe('the repository workflows', () => {
   /** Pins read from `.github/workflows` itself, and a policy that records every action the workflows use. */
-  const files = ['check.yml', 'release.yml', 'visual.yml']
+  const files = ['check.yml', 'docker-smoke.yml', 'release.yml', 'visual.yml']
   const uses = files.flatMap(file => scanWorkflow(`.github/workflows/${file}`, readFileSync(join(process.cwd(), '.github', 'workflows', file), 'utf8')))
 
   it('reads every step of every workflow, with its job and a name', () => {
-    // check.yml: three (checkout, pnpm, setup-node) plus actions/cache; release.yml and visual.yml: the rest.
-    expect(uses).toHaveLength(17)
+    // check.yml: three (checkout, pnpm, setup-node) plus actions/cache; docker-smoke.yml: the same three; release.yml and visual.yml: the rest.
+    expect(uses).toHaveLength(20)
     for (const use of uses) {
       expect(use.action, use.workflow).toMatch(/^[\w.-]+\/[\w.-]+$/)
       expect(use.job, `${use.workflow}:${use.line}`).not.toBe('unknown job')
@@ -469,9 +469,9 @@ describe('the repository pins, the pin file and the CI lane', () => {
     return parsed.policy
   }
 
-  it('reads the workflows the guard reads: check, release and visual, and nothing else', () => {
+  it('reads the workflows the guard reads: check, docker-smoke, release and visual, and nothing else', () => {
     expect(workflows().map(file => file.slice(process.cwd().length + 1)).sort())
-      .toEqual(['.github/workflows/check.yml', '.github/workflows/release.yml', '.github/workflows/visual.yml'])
+      .toEqual(['.github/workflows/check.yml', '.github/workflows/docker-smoke.yml', '.github/workflows/release.yml', '.github/workflows/visual.yml'])
   })
 
   it('records every pin the workflows use, with the release its own comment claims', () => {
@@ -505,6 +505,29 @@ describe('the repository pins, the pin file and the CI lane', () => {
     expect(lane.indexOf('node scripts/verify-action-pins.ts')).toBeLessThan(lane.indexOf('run: pnpm install'))
     expect(lane).toContain('node scripts/verify-action-pins.ts --repair --offline --verbose')
     expect(lane).toContain('if: failure()')
+  })
+
+  // The smoke of issue #200: the image is built before a release, and the image's warm install reads only what the Dockerfile
+  // COPYs. Its pins are the lane's own, so a new action there is a new recorded pin like any other.
+  it('runs the Worker-image smoke only for changes that can change the image, and never pushes or signs', () => {
+    const smoke = workflow('docker-smoke.yml')
+    // Path triggers: the package files and lockfile the warm stage installs, its file: tarball, every broker file the image
+    // copies, and the workflow itself.
+    expect(smoke).toMatch(/^  pull_request:$/m)
+    for (const trigger of ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.p0-package/**', 'scripts/broker/Dockerfile', 'scripts/broker/**', '.github/workflows/docker-smoke.yml']) {
+      expect(smoke.includes(`\n      - ${trigger}\n`), trigger).toBe(true)
+    }
+    expect(smoke).toMatch(/^  workflow_dispatch:$/m)
+    // Same Dockerfile and the same repository-root context as release.yml, after the same install and build.
+    expect(smoke).toContain('pnpm install --frozen-lockfile')
+    expect(smoke).toContain('pnpm build')
+    expect(smoke).toContain('docker build --file scripts/broker/Dockerfile')
+    // The static half runs first, so a context regression is named before any layer is built. Both are body lines of their
+    // steps, so each is matched with the indentation it has.
+    expect(smoke.indexOf('\n          node scripts/verify-docker-context.ts\n')).toBeLessThan(smoke.indexOf('\n          pnpm install'))
+    // No registry login, push or sign: release.yml keeps that path, and the smoke only reads the repository.
+    expect(smoke).not.toMatch(/^\s+(?:--push\s*$|--push\b|uses: docker\/login-action|uses: sigstore\/cosign-installer|packages: write|id-token: write)/m)
+    expect(smoke).toContain("permissions:\n  contents: read")
   })
 
   it('keeps the resolver cache out of the repository', () => {

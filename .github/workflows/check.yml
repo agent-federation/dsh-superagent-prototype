@@ -52,6 +52,11 @@ jobs:
       # refuses, rather than skips, a pin it cannot read. This is also what proves the cached answers are complete.
       - name: Verify the workflow action pins offline
         run: node scripts/verify-action-pins.ts --offline --verbose
+      # The Worker image copies only part of the repository into its build, and its warm `pnpm install` reads only that copy:
+      # a tracked `file:` dependency the Dockerfile does not COPY is invisible here and fatal during a release (#196/#197,
+      # #200). The check needs neither the dependencies nor Docker, so it runs before the install and names the path fast.
+      - name: Verify file dependencies are inside the Worker image context
+        run: node scripts/verify-docker-context.ts
       # After a run that refused a pin, the policy alone runs again with the repository's recorded answers (--repair): a pinned
       # commit exists, an action retracts nothing. This verifies nothing and does not soften the refusal above — an unpinned
       # ref is still refused here. It says which refusal was the file's and which a reader's or a credential's, so the failed

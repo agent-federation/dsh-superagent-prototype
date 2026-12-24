@@ -1,0 +1,65 @@
+# The Worker image's smoke build (issue #200). The first fixture release reached the U15 Docker build and failed because
+# scripts/broker/Dockerfile copied `package.json` and the lockfile but not the tracked `.p0-package/...tgz` the lockfile
+# resolves as a `file:` dependency (#196/#197). The `check` jobs run from the checkout and never build the image, so the
+# mistake was invisible until a release run. This workflow builds the image exactly as the release does, same Dockerfile,
+# same repository-root context, after `pnpm install` and `pnpm build`, without logging in anywhere, pushing or signing.
+# release.yml keeps owning the push/sign path.
+name: Docker smoke
+
+on:
+  # Only what can change the image: the package files and lockfile the warm stage installs and its `file:` tarball, the
+  # toolchain pieces the Dockerfile copies, and this workflow itself. An unrelated pull request does not pay for a build.
+  pull_request:
+    paths:
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - .p0-package/**
+      - scripts/broker/Dockerfile
+      - scripts/broker/**
+      - .github/workflows/docker-smoke.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  smoke:
+    name: Build the U15 Worker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # The Node line the image's base is (scripts/broker/Dockerfile: FROM node:26.15.1-bookworm-slim).
+          node-version: 26.15.1
+          cache: pnpm
+      # The static half of this guard, first: it reads pnpm-lock.yaml and scripts/broker/Dockerfile and names every `file:`
+      # dependency the COPY set does not bring into the context, in the first seconds rather than after a build. Docker
+      # alone compiles the whole image before refusing a missing COPY source.
+      - name: Check file dependencies are inside the image context
+        run: |
+          set -euo pipefail
+          node scripts/verify-docker-context.ts
+      - name: Install and build
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+      # Docker is preinstalled on the runner; no Buildx action is needed because nothing is pushed. No login, no push flag and
+      # no signing step: the image is built into the runner's local store and nothing leaves the machine.
+      - name: Build the Worker image
+        # The Dockerfile is built from the repository root, the context release.yml builds it from.
+        run: |
+          set -euo pipefail
+          docker build --file scripts/broker/Dockerfile --tag dsh-superagent-worker:smoke .
+      # The build is the assertion: a tarball missing from the context fails the image's warm `pnpm install` here, before
+      # release.yml pays for it. Nothing runs inside the image and nothing leaves the runner, so the job ends with the build.
