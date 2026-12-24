@@ -14,7 +14,7 @@
  * A violation becomes a recorded problem (a validator `FAIL`), never a read outside the bundle.
  */
 import { constants } from 'node:fs'
-import { mkdir, open, readFile, readdir, realpath, writeFile, type FileHandle } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, readdir, realpath, writeFile, type FileHandle } from 'node:fs/promises'
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import type { RemoteExecutionObservation } from '../remote-execution/backend.ts'
@@ -151,7 +151,7 @@ export async function writeEvidenceBundle(
   const artifacts: EvidenceManifest['artifacts'] = {}
   let parsed: ReturnType<typeof MvpResponseSchema.safeParse>
   try {
-    parsed = MvpResponseSchema.safeParse(JSON.parse(decoder.decode(observation.responseBytes).trim()))
+    parsed = MvpResponseSchema.safeParse(parseStrictJson(decoder.decode(observation.responseBytes).trim()))
   } catch {
     parsed = { success: false } as ReturnType<typeof MvpResponseSchema.safeParse>
   }
@@ -226,10 +226,21 @@ async function readContained(rootReal: string, target: string, limit: number, la
   try {
     const stats = await handle.stat()
     if (!stats.isFile()) throw new Error(`${label} is not a regular file`)
+    if (stats.nlink !== 1) throw new Error(`${label} has ${stats.nlink} links; hardlinks are not accepted`)
     if (stats.size > limit) throw new Error(`${label} exceeds the ${limit}-byte per-file cap`)
     const real = await openedPath(handle, target)
     if (!isContained(rootReal, real)) throw new Error(`${label} resolves outside the bundle`)
-    return Uint8Array.from(await handle.readFile())
+    // Read through the descriptor, never past the size checked above: one extra byte detects a
+    // file that grew after the check without reading an unbounded stream.
+    const buffer = Buffer.alloc(stats.size + 1)
+    let offset = 0
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    if (offset > stats.size) throw new Error(`${label} changed size while being read`)
+    return Uint8Array.from(buffer.subarray(0, offset))
   } finally {
     await handle.close()
   }
@@ -247,6 +258,9 @@ export async function loadEvidenceBundle(dir: string): Promise<LoadedEvidence> {
   let rootReal: string | undefined
 
   try {
+    const rootStats = await lstat(dir)
+    if (rootStats.isSymbolicLink()) throw new Error('bundle root is a symlink')
+    if (!rootStats.isDirectory()) throw new Error('bundle root is not a directory')
     rootReal = await realpath(dir)
   } catch (error) {
     problems.push(`bundle directory is unreadable: ${error instanceof Error ? error.message : String(error)}`)

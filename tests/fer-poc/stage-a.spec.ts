@@ -6,7 +6,7 @@
  * the bindings rather than only the file hashes.
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -221,6 +221,29 @@ describe('Stage A tamper matrix', () => {
     const result = await validate(dir)
     expect(result.verdict).toBe('REJECT')
     expect(outcome(result, 'fer-poc.check.bundle/1')).toBe('FAIL')
+  })
+
+  test.skipIf(process.platform === 'win32')('a hardlink in the bundle is refused even though it is not a symlink', async () => {
+    const dir = await writeBundle(tempDir())
+    const outside = join(tempDir(), 'outside-hard.txt')
+    writeFileSync(outside, 'SECRET-HARDLINK')
+    linkSync(outside, join(dir, 'hard'))
+    const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as { files: Record<string, string> }
+    manifest.files['hard'] = sha256Digest(Uint8Array.from(readFileSync(outside)))
+    writeFileSync(join(dir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
+    const evidence = await load(dir)
+    expect(evidence.files.has('hard')).toBe(false)
+    expect(evidence.problems.join(' ')).toMatch(/hardlink/i)
+    expect((await validate(dir)).verdict).toBe('REJECT')
+  })
+
+  test.skipIf(process.platform === 'win32')('a symlinked bundle root is refused', async () => {
+    const real = await writeBundle(tempDir())
+    const link = join(tempDir(), 'root-link')
+    symlinkSync(real, link)
+    const evidence = await load(link)
+    expect(evidence.problems.join(' ')).toContain('bundle root is a symlink')
+    expect((await validate(link)).verdict).toBe('REJECT')
   })
 
   test('a manifest entry swapped to a symlink after the first read is refused, not followed', async () => {

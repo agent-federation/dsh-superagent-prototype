@@ -93,6 +93,8 @@ The committed fixture is one real fake-provider response; the control test rebui
 | Manifest entry swapped to a symlink after a successful first read | `REJECT`; `O_NOFOLLOW` refuses the reopened path |
 | Duplicate `kind` member in the response, or a duplicate member in the manifest | `REJECT`; duplicate-aware parsing refuses the document |
 | Directory listing above the entry cap | `REJECT`, `bundle` FAIL; the walk stops at the cap |
+| Hardlink to a file outside the bundle | `REJECT`, `bundle` FAIL; `nlink != 1` is refused |
+| Bundle root replaced by a symlink | `REJECT`, `bundle` FAIL; the root must be a real directory |
 | Manifest entry over the per-file cap, or more files than the cap | `REJECT`, `bundle` FAIL; no exception |
 | Lifecycle path outside the bundle with a matching name prefix | ignored by the writer; not in the manifest |
 | `cleanup_unknown` error with partial evidence | `INCOMPLETE`, termination NOT_EVALUATED |
@@ -125,6 +127,8 @@ The committed fixture is one real fake-provider response; the control test rebui
 - FER can fabricate internally consistent evidence. Stage A tests protocol and consistency, not a malicious FER.
 - No signature, key distribution or third-party witness is part of Stage A.
 - FER's lifecycle file is used as a cross-check for teardown claims; an attacker rewriting both the response and the lifecycle file consistently would not be detected by this check alone.
+- The evidence reader opens each file without following a symlink, refuses a hardlink (`nlink != 1`), checks the opened descriptor's real path against the bundle, and reads no more than the size it checked plus one detection byte. A bundle root that is itself a symlink is refused; symlinked ancestors of the run directory are environmental and outside the bundle's control.
+- A file that grows after the size check is detected by that extra byte and fails the entry; a file that shrinks fails the manifest digest.
 
 ## 8. Reproduction and tests
 
