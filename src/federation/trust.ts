@@ -590,6 +590,8 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
   const acceptedKeys: Record<string, ProposedKey> = {}
   const acceptedRevocations: Record<string, Revocation> = {}
   let acceptedTransition: TrustTransition | undefined
+  /** The receipts that carried an effect and the documents behind them, so the final pass can review and rebuild them. */
+  const carried: { index: number; signer: string; document: TrustDocument }[] = []
 
   const refuse: Refuse = (kind, digest, signer, failure, detail) => {
     receipts.push({ kind, acceptable: false, effect: 'none', checkedAgainst, signer, digest, failure, detail })
@@ -650,6 +652,7 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
       acceptedTransition = transition
       // the receipt states the epoch the acceptance would install, so a later acceptance can record it without re-deriving it
       accept(kind, digest, signerId, 'accept_transition', `epoch ${accepted.epoch} closes and ${accepted.epoch + 1} is installed by ${binding.next.keyId}`)
+      carried.push({ index: receipts.length - 1, signer: signerId, document: transition })
       continue
     }
 
@@ -658,13 +661,10 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
     const problems = reviewUpdate(pin, update, instant, acceptedKeys, acceptedRevocations)
     if (problems.length > 0) { refuse(kind, digest, signerId, problems[0]!.failure, problems[0]!.detail); continue }
 
-    // one review must not both promote a key and retire it: the two receipts would describe different pins
-    if (acceptedTransition !== undefined && update.revoked.some(entry => entry.keyId === acceptedTransition!.transition.next.keyId)) {
-      refuse(kind, digest, signerId, 'transition_mismatch', `${acceptedTransition.transition.next.keyId} is promoted by the accepted transition and revoked by this proposal`)
-      continue
-    }
     const added = update.keys.filter(key => !pin.keys.some(known => known.keyId === key.keyId))
-    const appended = update.revoked.filter(entry => !pin.revoked.some(known => known.keyId === entry.keyId))
+    // every proposed revocation of a key the proposal carries is appended, including one an earlier receipt of this review made: the pin refuses
+    // a revocation earlier than the key's `acceptedAt`, and a key the review itself imports is accepted at the review instant
+    const appended = update.revoked.filter(entry => update.keys.some(key => key.keyId === entry.keyId))
     if (added.length === 0 && appended.length === 0) {
       accept(kind, digest, signerId, 'none', 'the pin already contains this key set and these revocations', 'already_accepted')
       continue
@@ -678,8 +678,48 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
     for (const key of added) acceptedKeys[key.keyId] = { keyId: key.keyId, publicKey: key.publicKey, from: key.from, until: key.until }
     for (const entry of appended) acceptedRevocations[entry.keyId] = { ...entry }
     accept(kind, digest, signerId, added.length > 0 ? 'add_keys' : 'revoke_key')
+    carried.push({ index: receipts.length - 1, signer: signerId, document })
   }
 
+  // Final consistency pass. Delivery order is the publisher's choice, so no batch rule may depend on it: once the whole review is read, a
+  // receipt whose signer this review retires, or a transition whose successor it also retires, is refused and its effect withdrawn. Withdrawing
+  // an effect only removes keys and revocations, which can retire nothing else, so one pass settles the review.
+  const withdrawn = new Set<number>()
+  for (const applied of carried) {
+    const receipt = receipts[applied.index]!
+    if (!receipt.acceptable) continue
+    // Only what *this review* appends can overturn a receipt: a revocation the accepted pin already carried was weighed when the key signed.
+    // A key that ends at or before the review instant is retired at that moment — the compromised-owner case; a key that ends later is simply
+    // being retired, which is the ordinary ending every rotation writes.
+    const finalRevocation = (keyId: string): Revocation | undefined => acceptedRevocations[keyId]
+    const revokedAt = (keyId: string): number => {
+      const entry = finalRevocation(keyId)
+      return entry === undefined ? Number.POSITIVE_INFINITY : Date.parse(entry.effectiveAt)
+    }
+    const promoted = applied.document.kind === 'trust-transition' ? applied.document.transition.next.keyId : undefined
+    const retiredByTheReview = revokedAt(applied.signer) <= instant
+    const promotionRetired = promoted !== undefined && revokedAt(promoted) <= instant
+    if (!retiredByTheReview && !promotionRetired) continue
+    withdrawn.add(applied.index)
+    receipts[applied.index] = { ...receipt, acceptable: false, effect: 'none',
+      detail: promotionRetired
+        ? `${promoted} is promoted by this transition and retired by the same review`
+        : `${applied.signer} is retired by the same review` }
+  }
+  if (withdrawn.size > 0) {
+    // rebuild the effects from the receipts that stand, so the review describes one pin again
+    for (const key of Object.keys(acceptedKeys)) delete acceptedKeys[key]
+    for (const key of Object.keys(acceptedRevocations)) delete acceptedRevocations[key]
+    acceptedTransition = undefined
+    for (const applied of carried) {
+      if (withdrawn.has(applied.index)) continue
+      if (applied.document.kind === 'trust-transition') { acceptedTransition = applied.document; continue }
+      for (const key of applied.document.keys.filter(key => !pin.keys.some(known => known.keyId === key.keyId)))
+        acceptedKeys[key.keyId] = { keyId: key.keyId, publicKey: key.publicKey, from: key.from, until: key.until }
+      for (const entry of applied.document.revoked.filter(entry => !pin.revoked.some(known => known.keyId === entry.keyId)))
+        acceptedRevocations[entry.keyId] = { ...entry }
+    }
+  }
   return {
     receipts,
     pinVersion: pin.version,
@@ -757,6 +797,7 @@ function reviewUpdate(pin: Pin, update: TrustUpdate, now: number, earlierKeys: R
     const existing = known(proposed.keyId)
     if (existing === undefined || existing.until === proposed.until) continue
     const revokedHere = update.revoked.some(entry => entry.keyId === existing.keyId && Date.parse(entry.effectiveAt) <= Date.parse(update.publishedAt))
+      || (earlierRevocations[existing.keyId] !== undefined && Date.parse(earlierRevocations[existing.keyId]!.effectiveAt) <= Date.parse(update.publishedAt))
     if (!revokedHere) problem('key_set_conflict', `${proposed.keyId} changes its validity end without an effective revocation`)
   }
   // The review as a whole: the pin the acceptance would produce must be one the verifier reads back. So every pair of keys that would stay

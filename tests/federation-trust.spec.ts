@@ -341,7 +341,7 @@ describe('verifyProposal: key sets', () => {
     expect(verifyProposal({ pin: noEnd, now: REVIEW_NOW, documents: [JSON.stringify(sameDates)] }).receipts[0])
       .toMatchObject({ acceptable: false, failure: 'overlap_unbounded', detail: expect.stringContaining('beyond the 72 h bound') })
     // the proposal that also retires the predecessor at its own publication keeps the overlap bounded and is acceptable
-    const retiring = signedBy<TrustUpdate>({ ...base, keys: [{ ...base.keys[0]!, until: null }, base.keys[1]!], revoked: [{ keyId: 'k-2026-a', effectiveAt: '2026-12-24T04:00:00.000Z', reason: 'rotation', supersededBy: 'k-2027-b' }] }, K1)
+    const retiring = signedBy<TrustUpdate>({ ...base, keys: [{ ...base.keys[0]!, until: null }, base.keys[1]!], revoked: [{ keyId: 'k-2026-a', effectiveAt: '2026-12-24T20:00:00.000Z', reason: 'rotation', supersededBy: 'k-2027-b' }] }, K1)
     expect(verifyProposal({ pin: noEnd, now: REVIEW_NOW, documents: [JSON.stringify(retiring)] }).receipts[0])
       .toMatchObject({ acceptable: true, effect: 'add_keys' })
     // a short-lived new key overlaps nobody for longer than it lives, even next to a predecessor accepted until 2027-01-10
@@ -661,15 +661,18 @@ describe('review gates added after the second pre-review', () => {
     expect(['revocation_conflict', 'overlap_unbounded']).toContain(receipt.failure)
   })
 
-  it('refuses one review that promotes a key and retires it', () => {
+  it('refuses one review that promotes a key and retires it, in either document order', () => {
     const keys = (base().keys as Record<string, unknown>[])
-    const revokingSuccessor = signedBy<TrustUpdate>({ ...unsigned(json('V-REV')), publishedAt: '2026-12-24T06:00:00.000Z',
-      keys: [ (unsigned(json('V-REV')).keys as Record<string, unknown>[])[0], keys[1] ],
-      revoked: [{ keyId: 'k-2027-b', effectiveAt: '2026-12-28T00:00:00.000Z', reason: 'retired' }] }, K1)
-    const review = verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [read('V-TRANS'), JSON.stringify(revokingSuccessor)], accepted: acceptedE1 })
-    expect(review.receipts.map(receipt => [receipt.kind, receipt.acceptable, receipt.failure ?? null]))
-      .toEqual([['trust-transition', true, null], ['trust-update', false, 'transition_mismatch']])
-    expect(review.acceptedRevocations).toEqual({})
+    // the successor is retired at or before the review instant: importing it and promoting it in one review is contradictory, whichever the order
+    const retiredBefore = (effectiveAt: string) => JSON.stringify(signedBy<TrustUpdate>({ ...unsigned(json('V-REV')), publishedAt: '2026-12-24T06:00:00.000Z',
+      keys: [(unsigned(json('V-REV')).keys as Record<string, unknown>[])[0], keys[1]],
+      revoked: [{ keyId: 'k-2027-b', effectiveAt, reason: 'retired' }] }, K1))
+    for (const documents of [[read('V-TRANS'), retiredBefore('2026-12-24T17:00:00.000Z')], [retiredBefore('2026-12-24T17:00:00.000Z'), read('V-TRANS')]]) {
+      const review = verifyProposal({ pin: P2, now: REVIEW_NOW, documents, accepted: acceptedE1 })
+      expect(review.receipts.filter(receipt => receipt.kind === 'trust-transition').map(receipt => receipt.acceptable)).toEqual([false])
+      // a review that retires a promoted successor promotes nobody
+      expect(review.acceptedTransition).toBeUndefined()
+    }
   })
 })
 
@@ -721,5 +724,36 @@ describe('one review is one acceptance', () => {
     const review = verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [adding([c]), adding([c, d])] })
     expect(review.receipts.map(receipt => receipt.acceptable)).toEqual([true, false])
     expect(review.receipts[1]!.detail).toContain('two keys start')
+  })
+})
+
+describe('delivery order never decides a review (the publisher picks it)', () => {
+  const revokeOwner = JSON.stringify(signedBy<TrustUpdate>({ ...(unsigned(json('V-REV')) as Record<string, unknown>),
+    publishedAt: '2026-12-24T05:00:00.000Z', revoked: [{ keyId: 'k-2026-a', effectiveAt: '2026-12-24T05:30:00.000Z', reason: 'rotation', supersededBy: 'k-2027-b' }] }, K2))
+
+  it('refuses the compromised owner\'s transition before or after the revocation that retires it', () => {
+    for (const documents of [[revokeOwner, read('V-TRANS')], [read('V-TRANS'), revokeOwner]]) {
+      const review = verifyProposal({ pin: P2, now: REVIEW_NOW, documents, accepted: acceptedE1 })
+      const transitions = review.receipts.filter(receipt => receipt.kind === 'trust-transition')
+      expect(transitions.map(receipt => receipt.acceptable)).toEqual([false])
+      expect(review.acceptedTransition).toBeUndefined()
+    }
+  })
+
+  it('refuses an owner\'s attacker-key update that arrives before the honest revocation', () => {
+    // the compromised owner imports an open-ended attacker key and retires its successor, backdated; the honest update retires the owner
+    const attack = JSON.stringify(signedBy<TrustUpdate>({ ...(unsigned(json('V-REV')) as Record<string, unknown>),
+      publishedAt: '2026-12-24T04:00:00.000Z',
+      keys: [(unsigned(json('V-REV')).keys as Record<string, unknown>[])[0], (unsigned(json('V-REV')).keys as Record<string, unknown>[])[1],
+        { keyId: 'k-attacker', publicKey: newPublicKey(), from: '2026-12-24T04:00:00.000Z', until: null }],
+      revoked: [{ keyId: 'k-2027-b', effectiveAt: '2026-12-24T17:00:00.000Z', reason: 'retired' }] }, K2))
+    for (const documents of [[attack, revokeOwner], [revokeOwner, attack]]) {
+      const review = verifyProposal({ pin: P2, now: REVIEW_NOW, documents, accepted: acceptedE1 })
+      // the attacker key is refused either way (it would start before the pin that accepts it, and its owner is retired by the review); the honest
+      // revocation stands either way, so the review describes exactly one pin
+      expect(review.newKeys).not.toContain('k-attacker')
+      expect(review.receipts.filter(receipt => receipt.acceptable)).toHaveLength(1)
+      expect(review.acceptedRevocations).toEqual({ 'k-2026-a': expect.objectContaining({ effectiveAt: '2026-12-24T05:30:00.000Z' }) })
+    }
   })
 })
