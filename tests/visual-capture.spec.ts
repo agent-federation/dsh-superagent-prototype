@@ -69,7 +69,9 @@ it('builds the page from the checkout under capture, so a PR base and a PR head 
   expect(harness).toContain("readFileSync(join(root, 'src/client/client.css'), 'utf8')")
   expect(harness).toContain("createRequire(join(root, 'package.json'))")
   // A checkout without the fixture page falls back to the version the capture command ships.
-  expect(harness).toContain("join(root, 'tests/fixtures/visual/entry.ts')")
+  expect(harness).toContain("const own = join(root, 'tests/fixtures/visual/entry.ts')")
+  // The older side still needs a page to build: the command's own entry is built against that checkout's components.
+  expect(harness).toContain('{ entry: join(shipped, \'entry.ts\'), page: shipped }')
 })
 
 it('reproduces both captures with one documented local command', () => {

@@ -12,6 +12,7 @@ checked-in fake management API.
 | Part | Where | What it decides |
 | --- | --- | --- |
 | Scenario | `tests/fixtures/visual/harness.ts` (`SCENARIO`) | English; light theme, 1440×900 viewport, default state, no interaction |
+| Sides | `.github/workflows/visual.yml` | Before is the pull request's base commit; After is its head. A base from before this fixture existed is still captured: the command's own entry is built against that base's panel components, so both sides differ only in the code under review |
 | Page | `tests/fixtures/visual/entry.ts` → `view.tsx` | The real `App`, `SettingsPage` and `SourceCard`, opened on Settings → Sources in a fresh page |
 | Data | `tests/fixtures/visual/api.ts`, `records.ts` | The panel's management API answered by fixtures: one GitHub Source card, a read-only service principal, empty Ticket/Thread pages. Writes are refused, and a request to any other origin fails the capture |
 | Theme | `tests/fixtures/visual/theme.ts` | A light-theme stand-in for DeepSeek Harness's `--dsw-alias-*` tokens, which the host normally serves |

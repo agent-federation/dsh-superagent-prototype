@@ -102,9 +102,9 @@ export async function capture(request: CaptureRequest): Promise<CaptureResult> {
   const { root, browser, out, log = false, verbose = false, locale = SCENARIO.locale } = request
   const scenario = { ...SCENARIO, locale }
   assertCheckout(root)
-  const entry = entryOf(root)
-  const page = await buildPage(root, entry, jsxMode(root))
-  const { server, url } = await serve(page)
+  const { entry, page } = entryOf(root)
+  const html = await buildPage(root, entry, jsxMode(root), page)
+  const { server, url } = await serve(html)
   let point: CapturePoint | undefined
   try {
     point = await launch(browser, { verbose })
@@ -124,10 +124,11 @@ export async function capture(request: CaptureRequest): Promise<CaptureResult> {
     }
     mkdirSync(dirname(out), { recursive: true })
     await writeFile(out, png)
+    const described = { entry: join(page, 'entry.ts'), root }
     if (log) {
-      await writeFile(`${out}.json`, `${JSON.stringify({ ...scenario, root, entry: relative(root, entry), requests: state.requests }, null, 2)}\n`)
+      await writeFile(`${out}.json`, `${JSON.stringify({ ...scenario, ...described, requests: state.requests }, null, 2)}\n`)
     }
-    return { out, bytes: png.byteLength, requests: log ? state.requests : undefined, entry: relative(root, entry) }
+    return { out, bytes: png.byteLength, requests: log ? state.requests : undefined, entry: described.entry }
   } finally {
     if (point) await point.close()
     await new Promise<void>(done => server.close(() => done()))
@@ -159,7 +160,7 @@ function serve(page: string): Promise<{ server: Server; url: string }> {
  * Bundle the panel and the fixture page into one self-contained HTML document: the panel's stylesheet is inlined (`?raw`
  * imports resolve to its text, as tsdown and vitest do) and the theme tokens are written into the head.
  */
-export async function buildPage(root: string, entry: string, jsx = 'automatic'): Promise<string> {
+export async function buildPage(root: string, entry: string, jsx = 'automatic', page = join(root, 'tests/fixtures/visual')): Promise<string> {
   // NOSONAR: root is a git worktree created by the local capture command, not model-supplied input.
   const require = createRequire(join(root, 'package.json')) // NOSONAR
   const esbuild = require('esbuild')
@@ -225,11 +226,15 @@ function jsxMode(root: string): 'automatic' | 'transform' {
   try { createRequire(join(root, 'package.json')).resolve('react/jsx-runtime'); return 'automatic' } catch { return 'transform' }
 }
 
-/** The fixture's entry module: the checkout's own when it carries one, else the copy this script ships beside itself. */
-function entryOf(root: string): string {
+/**
+ * The fixture's entry module and the page it belongs to. A checkout that carries the fixture builds its own page; a
+ * checkout from before the fixture existed (a pull request's base) builds the page this command ships, against that
+ * checkout's own panel components, so both sides are captured the same way.
+ */
+function entryOf(root: string): { entry: string; page: string } {
+  const shipped = dirname(fileURLToPath(import.meta.url))
   const own = join(root, 'tests/fixtures/visual/entry.ts')
-  const shipped = join(dirname(fileURLToPath(import.meta.url)), 'entry.ts')
-  return existsSync(own) ? own : shipped
+  return existsSync(own) ? { entry: own, page: join(root, 'tests/fixtures/visual') } : { entry: join(shipped, 'entry.ts'), page: shipped }
 }
 
 /** A checkout of this project: the panel sources and installed dependencies. */
