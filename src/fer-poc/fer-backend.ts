@@ -88,16 +88,18 @@ export class FerM2aBackend implements RemoteExecutionBackend {
       child.kill('SIGKILL')
     }, timeoutMs)
     const onAbort = (): void => { child.kill('SIGKILL') }
-    options.signal?.addEventListener('abort', onAbort, { once: true })
+    // An already-aborted signal never fires `abort`; end the child now instead of waiting.
+    if (options.signal?.aborted) onAbort()
+    else options.signal?.addEventListener('abort', onAbort, { once: true })
 
     child.stdout.on('data', (chunk: Buffer) => {
-      if (stdoutBytes >= MAX_STDOUT_BYTES) return
+      if (stdoutBytes >= MAX_STDOUT_BYTES) { child.kill('SIGKILL'); return }
       const kept = chunk.subarray(0, Math.max(0, MAX_STDOUT_BYTES - stdoutBytes))
       stdoutBytes += kept.length
       stdout.push(Uint8Array.from(kept))
     })
     child.stderr.on('data', (chunk: Buffer) => {
-      if (stderrBytes >= MAX_STDERR_BYTES) return
+      if (stderrBytes >= MAX_STDERR_BYTES) { child.kill('SIGKILL'); return }
       const kept = chunk.subarray(0, Math.max(0, MAX_STDERR_BYTES - stderrBytes))
       stderrBytes += kept.length
       stderr.push(Uint8Array.from(kept))

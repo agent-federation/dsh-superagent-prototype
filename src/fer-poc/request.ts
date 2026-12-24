@@ -9,6 +9,8 @@ import { createHash } from 'node:crypto'
 import type { Digest } from './contracts.ts'
 import { MvpRequestSchema, type MvpRequest } from './contracts.ts'
 
+const encoder = new TextEncoder()
+
 /** The synthetic input every Stage A run uses; content, not a credential. */
 export const STAGE_A_INPUT_TEXT = 'hello\n'
 export const STAGE_A_INPUT_BASE64 = Buffer.from(STAGE_A_INPUT_TEXT, 'utf8').toString('base64')
@@ -45,7 +47,7 @@ export interface StageARequestOptions {
  * reproducible byte for byte; `executionId`/`taskId` are the only inputs a caller may choose.
  */
 export function stageARequestObject(options: StageARequestOptions): MvpRequest {
-  const inputText = new TextEncoder().encode(STAGE_A_INPUT_TEXT)
+  const inputText = encoder.encode(STAGE_A_INPUT_TEXT)
   return {
     mvpVersion: 'fer.mvp/0',
     kind: 'execute',
@@ -91,7 +93,7 @@ export interface EncodedStageARequest {
 export function encodeStageARequest(options: StageARequestOptions): EncodedStageARequest {
   const request = MvpRequestSchema.parse(stageARequestObject(options))
   const line = JSON.stringify(request)
-  const lineBytes = new TextEncoder().encode(line)
+  const lineBytes = encoder.encode(line)
   const frameBytes = new Uint8Array(lineBytes.length + 1)
   frameBytes.set(lineBytes)
   frameBytes[lineBytes.length] = 0x0a

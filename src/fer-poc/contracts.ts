@@ -62,6 +62,7 @@ export const ExecutionPlacementSchema = z.strictObject({
   slug: z.string().trim().min(1).max(64).optional(),
   providers: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
 })
+export type ExecutionPlacement = z.infer<typeof ExecutionPlacementSchema>
 
 /** The v0.1 task envelope nested inside `fer.mvp/0`; only the Stage A fields are required. */
 export const ExecutionRequestSchema = z.strictObject({
@@ -323,5 +324,6 @@ export function decodeStrictBase64(text: string): Uint8Array {
   if (!BASE64_PATTERN.test(text)) throw new Error('Expected standard base64 with padding')
   const decoded = Buffer.from(text, 'base64')
   if (decoded.toString('base64') !== text) throw new Error('Base64 is not canonical')
-  return Uint8Array.from(decoded)
+  // A view over the Buffer's bytes, not an element-by-element copy.
+  return new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength)
 }

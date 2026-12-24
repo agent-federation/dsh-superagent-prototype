@@ -14,6 +14,7 @@ import { afterEach, describe, expect, test } from 'vitest'
 import { PocTicketSchema, type PocTicket } from '../../src/fer-poc/contracts.ts'
 import { openStageASessions } from '../../src/fer-poc/contexts.ts'
 import { loadEvidenceBundle, writeEvidenceBundle, type LoadedEvidence } from '../../src/fer-poc/evidence.ts'
+import { FerM2aBackend } from '../../src/fer-poc/fer-backend.ts'
 import { encodeStageARequest, sha256Digest } from '../../src/fer-poc/request.ts'
 import { validateStageAEvidence, type ValidationResult } from '../../src/fer-poc/validator.ts'
 import { runStageA } from '../../scripts/fer-poc/stage-a.ts'
@@ -286,6 +287,23 @@ describe('Stage A context separation', () => {
       await sessions.dispose()
     }
   })
+})
+
+describe('Stage A backend', () => {
+  const ferRoot = process.env.FER_POC_ROOT
+  test.skipIf(!ferRoot)('an already-aborted signal ends the child process instead of running it', async () => {
+    const dir = tempDir()
+    const backend = new FerM2aBackend({ ferRoot: ferRoot!, lifecyclePath: join(dir, 'lifecycle.json') })
+    const encoded = encodeStageARequest({ executionId: 'fer-poc-exec-1', taskId: 'fer-poc-task-1' })
+    const controller = new AbortController()
+    controller.abort()
+    const observation = await backend.execute({
+      executionId: 'fer-poc-exec-1',
+      taskId: 'fer-poc-task-1',
+      requestBytes: encoded.frameBytes,
+    }, { signal: controller.signal, timeoutMs: 30_000 })
+    expect(observation.exitCode === null || observation.exitCode !== 0).toBe(true)
+  }, 60_000)
 })
 
 describe('Stage A end to end', () => {

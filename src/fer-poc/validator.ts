@@ -6,7 +6,7 @@
  * request; it does not mean the execution was correct, isolated or executed by a trusted provider.
  */
 import { createHash } from 'node:crypto'
-import type { Digest, PocTicket, ValidationCheck, Verdict } from './contracts.ts'
+import type { Digest, EgressPolicy, ExecutionPlacement, MvpRequest, MvpResponse, PocTicket, ValidationCheck, Verdict } from './contracts.ts'
 import {
   MvpRequestSchema,
   MvpResponseSchema,
@@ -35,6 +35,23 @@ const sha256 = (bytes: Uint8Array): Digest =>
 
 const bounded = (text: string): string => text.length > 1900 ? `${text.slice(0, 1886)}...[truncated]` : text
 const detailOf = (problems: readonly string[]): string | undefined => problems.length ? bounded(problems.join('; ')) : undefined
+
+/** Structural equality for the closed egress vocabulary; key order never matters. */
+function sameEgress(left: EgressPolicy, right: EgressPolicy): boolean {
+  if (left.mode !== right.mode) return false
+  if (left.mode !== 'allowlist' || right.mode !== 'allowlist') return true
+  return left.destinations.length === right.destinations.length
+    && left.destinations.every((destination, index) => destination === right.destinations[index])
+}
+
+/** Structural equality for placement; an absent list equals an empty one. */
+function samePlacement(left: ExecutionPlacement, right: ExecutionPlacement): boolean {
+  if (left.slug !== right.slug) return false
+  const leftProviders = left.providers ?? []
+  const rightProviders = right.providers ?? []
+  return leftProviders.length === rightProviders.length
+    && leftProviders.every((provider, index) => provider === rightProviders[index])
+}
 
 const verdictOf = (checks: readonly ValidationCheck[]): Verdict =>
   checks.some(check => check.outcome === 'FAIL') ? 'REJECT'
@@ -110,7 +127,7 @@ function errorTerminationCheck(error: MvpError, evidence: LoadedEvidence, execut
   return { id, outcome: 'FAIL', detail: `Execution ended with ${error.code}: ${bounded(error.message)}` }
 }
 
-function artifactChecks(result: MvpResult, request: ReturnType<typeof MvpRequestSchema.parse>, evidence: LoadedEvidence): ValidationCheck[] {
+function artifactChecks(result: MvpResult, request: MvpRequest, evidence: LoadedEvidence): ValidationCheck[] {
   const checks: ValidationCheck[] = []
   const problems: string[] = []
   const incomplete: string[] = []
@@ -169,7 +186,7 @@ function artifactChecks(result: MvpResult, request: ReturnType<typeof MvpRequest
 
 function resultChecks(
   result: MvpResult,
-  request: ReturnType<typeof MvpRequestSchema.parse> | undefined,
+  request: MvpRequest | undefined,
   ticket: PocTicket,
   evidence: LoadedEvidence,
   options: ValidationOptions,
@@ -224,8 +241,8 @@ function resultChecks(
   if (!request) egress.push('request bytes did not parse')
   else {
     if (request.request.egress.mode !== 'deny_all') egress.push(`request egress is ${request.request.egress.mode}, not deny_all`)
-    if (JSON.stringify(result.receipt.execution.egress) !== JSON.stringify(request.request.egress)) egress.push('receipt egress differs from the request')
-    if (JSON.stringify(result.receipt.identity.placement) !== JSON.stringify(request.request.placement ?? {})) egress.push('receipt placement differs from the request')
+    if (!sameEgress(result.receipt.execution.egress, request.request.egress)) egress.push('receipt egress differs from the request')
+    if (!samePlacement(result.receipt.identity.placement, request.request.placement ?? {})) egress.push('receipt placement differs from the request')
   }
   checks.push({ id: 'fer-poc.check.egress/1', outcome: egress.length ? 'FAIL' : 'PASS', ...(detailOf(egress) ? { detail: detailOf(egress)! } : {}) })
 
@@ -241,7 +258,7 @@ function resultChecks(
 
 function errorChecks(
   error: MvpError,
-  request: ReturnType<typeof MvpRequestSchema.parse> | undefined,
+  request: MvpRequest | undefined,
   ticket: PocTicket,
   evidence: LoadedEvidence,
 ): ValidationCheck[] {
@@ -312,7 +329,7 @@ export function validateStageAEvidence(
   checks.push({ id: 'fer-poc.check.process/1', outcome: processProblems.length ? 'FAIL' : 'PASS', ...(detailOf(processProblems) ? { detail: detailOf(processProblems)! } : {}) })
 
   // 3. Response frame and request bytes.
-  let response: ReturnType<typeof MvpResponseSchema.parse> | undefined
+  let response: MvpResponse | undefined
   const frameProblems: string[] = []
   try {
     const parsed = MvpResponseSchema.safeParse(oneJsonLine(evidence.files.get('response.ndjson') ?? new Uint8Array()))
@@ -323,7 +340,7 @@ export function validateStageAEvidence(
   }
   checks.push({ id: 'fer-poc.check.response-frame/1', outcome: frameProblems.length ? 'FAIL' : 'PASS', ...(detailOf(frameProblems) ? { detail: detailOf(frameProblems)! } : {}) })
 
-  let request: ReturnType<typeof MvpRequestSchema.parse> | undefined
+  let request: MvpRequest | undefined
   const requestProblems: string[] = []
   try {
     const parsed = MvpRequestSchema.safeParse(JSON.parse(decodeText(evidence.files.get('request.ndjson') ?? new Uint8Array())))
