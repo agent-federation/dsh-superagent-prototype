@@ -335,25 +335,29 @@ jobs:
         if: needs.plan.outputs.channel == 'production'
         env:
           IMAGE: ${{ steps.build.outputs.image }}
-        # The attestation assets are the DSSE envelopes a member reads. Each is downloaded with the predicate type that selects it, so
-        # each asset holds exactly one attestation: the SLSA provenance and the SPDX SBOM, as `cosign attest --type slsaprovenance1` and
-        # `--type spdxjson` wrote them.
+        # The attestation assets are the DSSE envelopes a member reads. Download the set once, then select each
+        # envelope by the predicateType inside its decoded payload: `download attestation --predicate-type` did not
+        # return the attestations that `verify-attestation` had just verified on this registry/image combination.
         run: |
           set -euo pipefail
           for attempt in 1 2 3 4 5 6; do
-            if cosign download attestation --platform=linux/amd64 --predicate-type https://slsa.dev/provenance/v1 "$IMAGE" > provenance.attestation.json; then break; fi
-            [ "$attempt" = 6 ] && { echo "::error::the provenance attestation does not read back"; exit 1; }
+            if cosign download attestation --platform=linux/amd64 "$IMAGE" > attestations.json; then break; fi
+            [ "$attempt" = 6 ] && { echo "::error::the image attestations do not read back"; exit 1; }
             sleep 15
           done
-          for attempt in 1 2 3 4 5 6; do
-            if cosign download attestation --platform=linux/amd64 --predicate-type https://spdx.dev/Document "$IMAGE" > sbom.attestation.json; then break; fi
-            [ "$attempt" = 6 ] && { echo "::error::the SBOM attestation does not read back"; exit 1; }
-            sleep 15
-          done
-          # Both downloads are lists of DSSE envelopes; an empty file is not evidence.
-          for asset in provenance.attestation.json sbom.attestation.json; do
-            [ -s "$asset" ] || { echo "::error::$asset is empty"; exit 1; }
-          done
+          node -e '
+            const fs = require("node:fs")
+            const lines = fs.readFileSync("attestations.json", "utf8").split("\n").filter(line => line.trim() !== "")
+            const predicateType = (line) => JSON.parse(Buffer.from(JSON.parse(line).payload, "base64").toString("utf8")).predicateType
+            const provenance = lines.find(line => predicateType(line) === "https://slsa.dev/provenance/v1")
+            const sbom = lines.find(line => predicateType(line) === "https://spdx.dev/Document")
+            if (provenance === undefined || sbom === undefined) {
+              console.error("the downloaded DSSE set is missing the SLSA provenance or SPDX attestation")
+              process.exit(1)
+            }
+            fs.writeFileSync("provenance.attestation.json", provenance + "\n")
+            fs.writeFileSync("sbom.attestation.json", sbom + "\n")
+          '
       - name: Write the release manifest
         env:
           CHANNEL: ${{ needs.plan.outputs.channel }}
