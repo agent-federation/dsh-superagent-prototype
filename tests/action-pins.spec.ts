@@ -4,7 +4,7 @@
  * (#192/#193). These tests read workflows and pin files as text and hand the policy fixture facts, so they prove the
  * refusals themselves; the resolver's own readers are probed with a fake `git`/`gh` on `PATH`.
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -269,7 +269,7 @@ describe('the resolver reads its facts without a network', () => {
     // moves it, so a test changes exactly the one fact it is about.
     const recorded: Record<string, Record<string, FakeTag>> = { ...RECORDED_TAGS }
     const tags = options.tags === undefined ? recorded : options.tags
-    const script = `const { appendFileSync } = require('node:fs')
+    const script = `#!/usr/bin/env node\nconst { appendFileSync } = require('node:fs')
 const args = process.argv.slice(2)
 appendFileSync(${JSON.stringify(join(root, 'calls.log'))}, args.join(' ') + '\\n')
 const tags = ${JSON.stringify(tags)}
@@ -309,6 +309,8 @@ process.exit(1)
 `
     writeFileSync(join(bin, 'git'), script)
     writeFileSync(join(bin, 'gh'), script)
+    chmodSync(join(bin, 'git'), 0o755)
+    chmodSync(join(bin, 'gh'), 0o755)
     process.env.PATH = `${bin}${delimiter}${originalPath ?? ''}`
     // The two fakes are named directly: a Worker on this fleet wraps `gh` behind a grant broker, and the resolver must run
     // the `gh` the environment names rather than whichever one `PATH` finds.
