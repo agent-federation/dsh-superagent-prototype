@@ -70,13 +70,22 @@ export function listen(options: BindOptions, admit: (request: DeliveryRequest) =
     }
     const declared = Number(request.headers['content-length'] ?? '')
     if (Number.isFinite(declared) && declared > READ_LIMIT) { answer(response, 413, { reason: 'tooLarge' }); request.destroy(); return }
+    // A client that disconnects mid-body aborts the stream: that is a refused delivery, never a thrown error that could
+    // reach the process, so the read is contained and the request is destroyed.
     const chunks: Buffer[] = []
     let size = 0
-    for await (const chunk of request) {
-      const buffer = chunk as Buffer
-      size += buffer.length
-      if (size > READ_LIMIT) { answer(response, 413, { reason: 'tooLarge' }); request.destroy(); return }
-      chunks.push(buffer)
+    try {
+      for await (const chunk of request) {
+        const buffer = chunk as Buffer
+        size += buffer.length
+        if (size > READ_LIMIT) { answer(response, 413, { reason: 'tooLarge' }); request.destroy(); return }
+        chunks.push(buffer)
+      }
+    } catch (error) {
+      request.destroy()
+      answer(response, 400, { reason: 'truncated' })
+      onError(Object.assign(new Error(String(error)), { code: 'ETRUNCATED' }) as NodeJS.ErrnoException)
+      return
     }
     const header = (name: string): string => { const value = request.headers[name]; return typeof value === 'string' ? value : '' }
     try {

@@ -123,7 +123,8 @@ export function verifySignature(body: Buffer, header: string, secrets: readonly 
   // Every configured secret is compared, so the time taken does not say which slot matched.
   for (const secret of secrets) {
     const expected = createHmac('sha256', secret).update(body).digest()
-    accepted = expected.length === presented.length && timingSafeEqual(expected, presented) || accepted
+    // Parenthesised so the precedence is explicit: an earlier match is not undone by a later non-match.
+    accepted = (expected.length === presented.length && timingSafeEqual(expected, presented)) || accepted
   }
   return accepted
 }
@@ -286,15 +287,18 @@ export class WebhookIngress {
   }
   /** True when the family holds its cap in unexpired records, after the expiry cleanup had its chance. */
   atCapacity(now = Date.now(), cap = DELIVERY_MAX_RECORDS): boolean {
-    // A family below its cap is the common case and reads no record.
-    if (this.pruneTracked().length < cap) return false
-    // Only expired records are dropped to make room, so an accepted delivery is never evicted by a new one.
-    this.keep(now, cap, false)
-    return new Set(this.tracked()).size >= cap
+    // The check and the expiry it may trigger commit together with the listing they read.
+    return this.ctx.atomic(() => {
+      // A family below its cap is the common case and reads no record.
+      if (this.pruneTracked().length < cap) return false
+      // Only expired records are dropped to make room, so an accepted delivery is never evicted by a new one.
+      this.keepNow(now, cap, false)
+      return new Set(this.tracked()).size >= cap
+    })
   }
   /** Reports a refusal at the cap as a visible health error, with the instant after which a retry can succeed. */
   private throttled(now: number): void {
-    const retryAt = this.records().map(record => parseInstant(record.retentionUntil) ?? 0).sort()[0] ?? now + DELIVERY_RETENTION_MS
+    const retryAt = Math.min(...this.records().map(record => parseInstant(record.retentionUntil) ?? 0), now + DELIVERY_RETENTION_MS)
     this.report('error', 'atCapacity', 'webhookAtCapacity', { cap: String(DELIVERY_MAX_RECORDS), retryAt: new Date(retryAt).toISOString() })
   }
   /**
@@ -304,13 +308,20 @@ export class WebhookIngress {
    * @returns how many records were dropped.
    */
   keep(now = Date.now(), cap = DELIVERY_MAX_RECORDS, reportRetention = true): number {
+    // One transaction for the expiry pass and its write-back: a claim that commits meanwhile can never be overwritten
+    // by a listing read before it, because the store serializes the two.
+    return this.ctx.atomic(() => this.keepNow(now, cap, reportRetention))
+  }
+  /** The expiry pass itself; its caller owns the transaction. */
+  private keepNow(now: number, cap: number, reportRetention: boolean): number {
     // The tracked listing holds the ids this process saw, bounded to the cap; records it does not track are found by
     // the periodic full expiry sweep. A claim writes into the tracked list before the record itself, so no record is
     // ever in flight without its id here, and the listing bounds the memory a flood can cost.
     const tracked = this.tracked()
     let deleted = 0
     const kept: DeliveryRecord[] = []
-    for (const key of tracked.map(digest => KV.webhook.delivery(digest))) {
+    for (const digest of tracked) {
+      const key = KV.webhook.delivery(digest)
       const record = this.ctx.state.get(key)
       if (!record) continue
       const inFlight = record.state === 'in_flight' && (parseInstant(record.expiresAt) ?? 0) > now
@@ -322,7 +333,7 @@ export class WebhookIngress {
     if (!reportRetention) return deleted
     observers.cleaned?.(kept.length)
     const status = this.status()
-    this.save({ ...status, retention: { records: kept.length, oldest: kept.map(record => record.claimedAt).sort()[0] ?? '',
+    this.save({ ...status, retention: { records: kept.length, oldest: kept.map(record => record.claimedAt).reduce((a, b) => a < b ? a : b, ''),
       deleted: status.retention.deleted + deleted, lastAt: new Date(now).toISOString(), cap } })
     return deleted
   }
@@ -349,10 +360,12 @@ export class WebhookIngress {
    * oldest unexpired claim dropped to make room, so memory stays bounded and the family's own cap is what refuses.
    */
   private pruneTracked(): string[] {
-    const tracked = this.tracked().filter(digest => this.ctx.state.get(KV.webhook.delivery(digest)) !== undefined)
-    const kept = tracked.length > TRACKED_RECORDS ? tracked.slice(-TRACKED_RECORDS) : tracked
-    if (kept.length !== this.tracked().length) this.setClaims({ ...this.claims(), digests: kept })
-    return kept
+    return this.ctx.atomic(() => {
+      const tracked = this.tracked().filter(digest => this.ctx.state.get(KV.webhook.delivery(digest)) !== undefined)
+      const kept = tracked.length > TRACKED_RECORDS ? tracked.slice(-TRACKED_RECORDS) : tracked
+      if (kept.length !== this.tracked().length) this.setClaims({ ...this.claims(), digests: kept })
+      return kept
+    })
   }
   /**
    * The periodic full expiry sweep, run by the keeper on the GitHub poller's own round: it lists every record in the
@@ -360,7 +373,11 @@ export class WebhookIngress {
    * @returns how many records it dropped.
    */
   sweep(now = Date.now()): number {
-    const deleted = this.keep(now, DELIVERY_MAX_RECORDS, false)
+    return this.ctx.atomic(() => this.sweepNow(now))
+  }
+  /** The full sweep; its caller owns the transaction. */
+  private sweepNow(now: number): number {
+    const deleted = this.keepNow(now, DELIVERY_MAX_RECORDS, false)
     const known = this.ledger()
     let untracked = 0
     for (const key of this.ctx.state.keys(KV.webhook.delivery)) {
