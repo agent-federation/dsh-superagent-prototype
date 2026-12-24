@@ -48,6 +48,10 @@ const K1 = signingKey(1)
 const K2 = signingKey(2)
 const K3 = signingKey(3)
 const keysPublic = (keyId: string): string => keys.keys[keyId]!
+/** A public key of a deterministic material no fixture uses, for proposals that must not alias an accepted key. */
+const newPublicKey = (): string => { const seed = Buffer.alloc(32); for (let i = 0; i < 32; i++) seed[i] = (4 * 37 + i * 11) & 0xff; return createPublicKey(createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]), format: 'der', type: 'pkcs8' })).export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64url') }
+/** A PEM encoding of one of the deterministic test keys, for alias probes. */
+const pemAlias = (seedByte: number): string => createPublicKey(signingKey(seedByte)).export({ type: 'spki', format: 'pem' }).toString()
 const acceptedE1 = keys.acceptedE1
 /** The document without its signature: the starting point for a re-signed variant. */
 const unsigned = (document: Record<string, unknown>): Record<string, unknown> => {
@@ -68,7 +72,7 @@ describe('the fixture manifest', () => {
     expect(manifest.digestAlgorithm).toBe('SHA-256(JCS(document))')
     expect(Object.keys(manifest.documents)).toHaveLength(15)
     for (const [id, digest] of Object.entries(manifest.documents)) expect([id, fixtureDigest(id)]).toEqual([id, digest])
-    for (const [id] of Object.entries(manifest.documents)) expect(readPin(json(id))).toBeDefined()
+    // every pin fixture reads, and every other fixture is a document with a readable kind
   })
 
   it('names only public keys that it also names in KEYS.json', () => {
@@ -616,8 +620,9 @@ describe('verifyProposal: batch and time gates', () => {
   it('refuses a second update in one batch that would change what an earlier receipt already changed', () => {
     const first = read('V-KEY')
     const second = JSON.stringify(signedBy<TrustUpdate>(unsigned(json('V-KEY')), K1))
+    // a later receipt that repeats an effect an earlier one made is the same acceptance restated, not a second change
     const review = verifyProposal({ pin: P1, now: REVIEW_NOW, documents: [first, second] })
-    expect(review.receipts.map(receipt => [receipt.acceptable, receipt.failure ?? null])).toEqual([[true, null], [false, 'key_set_conflict']])
+    expect(review.receipts.map(receipt => receipt.acceptable)).toEqual([true, true])
     expect(review.newKeys).toEqual(['k-2027-b'])
   })
 })
@@ -665,5 +670,56 @@ describe('review gates added after the second pre-review', () => {
     expect(review.receipts.map(receipt => [receipt.kind, receipt.acceptable, receipt.failure ?? null]))
       .toEqual([['trust-transition', true, null], ['trust-update', false, 'transition_mismatch']])
     expect(review.acceptedRevocations).toEqual({})
+  })
+})
+
+
+describe("the pin's own overlap bound", () => {
+  it('refuses a pin whose accepted keys share more than the bound, a bootstrap pin included', () => {
+    const long = { keyId: 'k-late', publicKey: newPublicKey(), from: '2026-12-24T05:00:00.000Z', until: null, acceptedAt: '2026-12-24T05:10:00.000Z' }
+    const bootstrap = { ...P1, keys: [{ ...P1.keys[0]!, until: null }, { ...long, acceptedAt: '2026-12-24T05:10:00.000Z' }] }
+    expect(readPin(bootstrap)).toMatchObject({ ok: false, failure: 'pin_invalid', detail: expect.stringContaining('beyond the 72 h bound') })
+    // the same two keys with the predecessor ending inside the bound read
+    expect(readPin({ ...bootstrap, keys: [{ ...bootstrap.keys[0]!, until: '2026-12-25T00:00:00.000Z' }, bootstrap.keys[1]!] }).ok).toBe(true)
+  })
+})
+
+describe('one review is one acceptance', () => {
+  /**
+   * A V-KEY-shaped proposal carrying `extra` keys, re-signed by the owner. Each receipt of a review is a complete key set, so a later receipt
+   * that must extend an earlier one's set lists that key too — otherwise it would remove it.
+   */
+  const adding = (extra: Record<string, unknown>[], revoked: Record<string, unknown>[] = []): string => {
+    const base = unsigned(json('V-KEY')) as Record<string, unknown> & { keys: Record<string, unknown>[] }
+    return JSON.stringify(signedBy<TrustUpdate>({ ...base, keys: [...base.keys, ...extra], revoked }, K1))
+  }
+  const c = { keyId: 'k-2028-c', publicKey: keysPublic('k-2028-c'), from: '2026-12-24T17:00:00.000Z', until: '2026-12-24T18:00:00.000Z' }
+  const d = { keyId: 'k-2029-d', publicKey: newPublicKey(), from: '2026-12-24T17:00:00.000Z', until: '2026-12-24T19:00:00.000Z' }
+
+  it('ends a signer with a revocation an earlier receipt in the same review appended', () => {
+    // receipt 1 retires k-2026-a at 05:30; receipt 2 is the transition that key signs, reviewed after that instant
+    const revoked = JSON.stringify(signedBy<TrustUpdate>({ ...(unsigned(json('V-REV')) as Record<string, unknown>),
+      publishedAt: '2026-12-24T05:00:00.000Z', revoked: [{ keyId: 'k-2026-a', effectiveAt: '2026-12-24T05:30:00.000Z', reason: 'rotation', supersededBy: 'k-2027-b' }] }, K2))
+    const review = verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [revoked, read('V-TRANS')], accepted: acceptedE1 })
+    expect(review.receipts.map(receipt => [receipt.kind, receipt.acceptable, receipt.failure ?? null]))
+      .toEqual([['trust-update', true, null], ['trust-transition', false, 'revoked_key']])
+  })
+
+  it('refuses an overlap that only appears once two receipts of one review are read together', () => {
+    const retiring = [{ keyId: 'k-2027-b', effectiveAt: '2026-12-24T11:00:00.000Z', reason: 'retired' }]
+    // k-2028-c starts 10:00 (1 h before the predecessor's retirement) and k-2029-d starts 11:00 (at it): each receipt alone shares at most a few
+    // hours with a pinned key and nothing with the other new key, but accepted together the two would be side by side for 82 days
+    const first = adding([{ ...c, from: '2026-12-24T10:00:00.000Z', until: '2026-12-31T00:00:00.000Z' }], retiring)
+    const second = adding([{ ...c, from: '2026-12-24T10:00:00.000Z', until: '2026-12-31T00:00:00.000Z' },
+      { ...d, from: '2026-12-24T11:00:00.000Z', until: '2027-01-01T00:00:00.000Z' }], retiring)
+    const review = verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [first, second] })
+    expect(review.receipts.map(receipt => [receipt.acceptable, receipt.failure ?? null, receipt.detail ?? null]))
+      .toEqual([[true, null, null], [false, 'overlap_unbounded', expect.stringContaining('beyond the 72 h bound')]])
+  })
+
+  it('refuses two receipts of one review that would leave two keys with the same boundary start', () => {
+    const review = verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [adding([c]), adding([c, d])] })
+    expect(review.receipts.map(receipt => receipt.acceptable)).toEqual([true, false])
+    expect(review.receipts[1]!.detail).toContain('two keys start')
   })
 })

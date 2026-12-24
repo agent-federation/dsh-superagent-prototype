@@ -366,6 +366,10 @@ export function readPin(value: string | unknown, options: ReadPinOptions = {}): 
   if (chain) return chain
   const semantic = checkSemantics(pin)
   if (semantic) return semantic
+  // the accepted keys of one pin may share at most OVERLAP_MAX_MS: a longer overlap is a pin no publisher could have produced acceptably, and it
+  // holds for a bootstrap pin too, which has no acceptance to check it
+  if (overlaps(pin, Date.parse(pin.updatedAt)).expired.length > 0)
+    return refuse('pin_invalid', `two accepted keys overlap beyond the ${OVERLAP_MAX_MS / 3_600_000} h bound`)
   const previous = options.previous
   if (previous) {
     if (pin.version !== previous.version + 1) return refuse('pin_stale', `pin version ${pin.version} does not replace version ${previous.version}`)
@@ -609,7 +613,9 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
     const signer = signingKey(pin, document)
     if (signer === undefined) { refuse(kind, digest, '', 'untrusted_key', 'no accepted key verifies the signature'); continue }
     const signerId = signer.keyId
-    if (isRevoked(pin, signerId, instant)) { refuse(kind, digest, signerId, 'revoked_key', `${signerId} is revoked`); continue }
+    // a revocation an earlier receipt of this review already appended ends the signer for the rest of the review
+    const batchRevocation = acceptedRevocations[signerId] ?? pin.revoked.find(entry => entry.keyId === signerId)
+    if (batchRevocation !== undefined && Date.parse(batchRevocation.effectiveAt) <= instant) { refuse(kind, digest, signerId, 'revoked_key', `${signerId} is revoked`); continue }
     if (ended(signer, instant)) { refuse(kind, digest, signerId, 'expired_key', `${signerId} ended at ${String(signer.until)}`); continue }
     if (!started(signer, instant)) { refuse(kind, digest, signerId, 'untrusted_key', `${signerId} starts at ${signer.from}`); continue }
 
@@ -649,7 +655,7 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
 
     const update = document as TrustUpdate
     if (Date.parse(update.publishedAt) > instant + ISSUED_SKEW_MS) { refuse(kind, digest, signerId, 'issued_in_future', 'publishedAt is in the future'); continue }
-    const problems = reviewUpdate(pin, update, instant)
+    const problems = reviewUpdate(pin, update, instant, acceptedKeys, acceptedRevocations)
     if (problems.length > 0) { refuse(kind, digest, signerId, problems[0]!.failure, problems[0]!.detail); continue }
 
     // one review must not both promote a key and retire it: the two receipts would describe different pins
@@ -667,14 +673,8 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
       accept(kind, digest, signerId, 'none', 'the pin already accepted this trust update', 'stale_proposal')
       continue
     }
-    // one effect per object in the batch: a second update that would add a key or append a revocation an earlier receipt already holds would
-    // make the review describe two different pins, so it is refused rather than merged silently
-    const duplicate = added.find(key => key.keyId in acceptedKeys) ?? appended.find(entry => entry.keyId in acceptedRevocations)
-    if (duplicate !== undefined) {
-      const clash = added.some(key => key.keyId === duplicate.keyId) ? 'key_set_conflict' : 'revocation_conflict'
-      refuse(kind, digest, signerId, clash, `${duplicate.keyId} is already changed by an earlier receipt in this review`)
-      continue
-    }
+    // A later receipt that repeats an effect an earlier one made is the same acceptance restated, not a second change: the review models one
+    // pin, so the accumulated effects are what the earlier receipts already produced.
     for (const key of added) acceptedKeys[key.keyId] = { keyId: key.keyId, publicKey: key.publicKey, from: key.from, until: key.until }
     for (const entry of appended) acceptedRevocations[entry.keyId] = { ...entry }
     accept(kind, digest, signerId, added.length > 0 ? 'add_keys' : 'revoke_key')
@@ -694,32 +694,40 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
 }
 
 /** Every semantic problem a `trust-update` raises against the accepted pin, in the order 018 section 7.2 states them. */
-function reviewUpdate(pin: Pin, update: TrustUpdate, now: number): { failure: TrustFailure; detail: string }[] {
+function reviewUpdate(pin: Pin, update: TrustUpdate, now: number, earlierKeys: Readonly<Record<string, ProposedKey>>,
+  earlierRevocations: Readonly<Record<string, Revocation>>): { failure: TrustFailure; detail: string }[] {
   const problems: { failure: TrustFailure; detail: string }[] = []
   const problem = (failure: TrustFailure, detail: string): void => { if (problems.length < 8) problems.push({ failure, detail }) }
+  // the effects earlier receipts of this review already accepted: one review describes one acceptance, so they count as the pin's
+  // an earlier receipt of this review accepted its key at the review instant, exactly as this update would
+  const known = (keyId: string): { keyId: string; publicKey: string; from: string; until: string | null; acceptedAt: string } | undefined =>
+    pin.keys.find(key => key.keyId === keyId) ?? (earlierKeys[keyId] === undefined ? undefined : { ...earlierKeys[keyId]!, acceptedAt: new Date(now).toISOString() })
+  const registered = (keyId: string): Revocation | undefined =>
+    pin.revoked.find(entry => entry.keyId === keyId) ?? earlierRevocations[keyId]
   const keyIds = new Set<string>()
   const publicKeys = new Set<string>()
-  const acceptedPublicKeys = new Set(pin.keys.map(key => keyMaterial(key.publicKey)!))
+  const knownMaterials = new Set([...pin.keys.map(key => keyMaterial(key.publicKey)!), ...Object.values(earlierKeys).map(key => keyMaterial(key.publicKey)!)])
   for (const proposed of update.keys) {
     const material = keyMaterial(proposed.publicKey)!
     if (keyIds.has(proposed.keyId) || publicKeys.has(material)) { problem('key_set_conflict', `${proposed.keyId} is registered twice or reuses a public key`); continue }
     keyIds.add(proposed.keyId)
     publicKeys.add(material)
-    const known = pin.keys.find(key => key.keyId === proposed.keyId)
-    if (known !== undefined) {
-      if (known.publicKey !== proposed.publicKey || known.from !== proposed.from) problem('key_set_conflict', `${proposed.keyId} changes an accepted key`)
-    } else if (acceptedPublicKeys.has(material)) {
+    const existing = known(proposed.keyId)
+    if (existing !== undefined) {
+      if (existing.publicKey !== proposed.publicKey || existing.from !== proposed.from) problem('key_set_conflict', `${proposed.keyId} changes an accepted key`)
+    } else if (knownMaterials.has(material)) {
       problem('key_set_conflict', `${proposed.keyId} reuses an accepted public key`)
     }
     if (proposed.until !== null && Date.parse(proposed.until) <= Date.parse(proposed.from)) problem('key_set_conflict', `${proposed.keyId} ends before it starts`)
-    if (known === undefined && Date.parse(proposed.from) < Date.parse(pin.updatedAt) - ISSUED_SKEW_MS)
+    if (existing === undefined && Date.parse(proposed.from) < Date.parse(pin.updatedAt) - ISSUED_SKEW_MS)
       problem('key_set_conflict', `${proposed.keyId} would start before it could be accepted`)
     // the pin records `acceptedAt` at acceptance, so a key that starts after the review could only be accepted a moment before it starts,
     // which `readPin` refuses as a malformed pin
-    if (known === undefined && Date.parse(proposed.from) > now + ISSUED_SKEW_MS)
+    if (existing === undefined && Date.parse(proposed.from) > now + ISSUED_SKEW_MS)
       problem('key_set_conflict', `${proposed.keyId} starts after the review, so it could not be accepted yet`)
   }
-  for (const key of pin.keys) if (!keyIds.has(key.keyId)) problem('key_set_conflict', `${key.keyId} is removed from the pin`)
+  for (const keyId of [...pin.keys.map(key => key.keyId), ...Object.keys(earlierKeys)])
+    if (!keyIds.has(keyId)) problem('key_set_conflict', `${keyId} is removed from the pin`)
   for (const entry of pin.revoked) {
     const proposed = update.revoked.find(candidate => candidate.keyId === entry.keyId)
     if (proposed === undefined) problem('revocation_conflict', `${entry.keyId} would be unrevoked`)
@@ -731,54 +739,53 @@ function reviewUpdate(pin: Pin, update: TrustUpdate, now: number): { failure: Tr
     revocationIds.add(entry.keyId)
     if (!keyIds.has(entry.keyId)) { problem('revocation_conflict', `the revocation names ${entry.keyId}, which the proposal does not carry`); continue }
     // A revocation must leave a pin `readPin` accepts: never effective before the key starts, and never before the acceptance that writes
-    // `acceptedAt`. An accepted key's dates are the pin's; a key the proposal adds is accepted now, so its revocation may take effect at or
-    // after the review instant. The same date bounds also feed the overlap gate, so a backdated revocation cannot buy a longer overlap.
-    const known = pin.keys.find(key => key.keyId === entry.keyId)
-    const from = known?.from ?? update.keys.find(key => key.keyId === entry.keyId)!.from
+    // `acceptedAt`. An accepted key's dates are the pin's or an earlier receipt's; a key this update adds is accepted now, so its revocation
+    // may take effect at or after the review instant. The same bounds feed the overlap gate, so a backdated revocation cannot buy a longer overlap.
+    const existing = known(entry.keyId)
+    const from = existing?.from ?? update.keys.find(key => key.keyId === entry.keyId)!.from
     if (Date.parse(entry.effectiveAt) < Date.parse(from))
       problem('revocation_conflict', `${entry.keyId} cannot be revoked before it starts`)
-    else if (known === undefined && Date.parse(entry.effectiveAt) < now)
+    else if (existing === undefined && Date.parse(entry.effectiveAt) < now)
       problem('revocation_conflict', `${entry.keyId} would be accepted now, so it cannot be revoked in the past`)
-    else if (known !== undefined && Date.parse(entry.effectiveAt) < Date.parse(known.acceptedAt))
+    else if (existing !== undefined && Date.parse(entry.effectiveAt) < Date.parse(existing.acceptedAt))
       problem('revocation_conflict', `${entry.keyId} cannot be revoked before it was accepted`)
+    else if (registered(entry.keyId) !== undefined && !sameRevocation(registered(entry.keyId)!, entry))
+      problem('revocation_conflict', `${entry.keyId} is already revoked by an earlier receipt in this review`)
   }
   // the overlap policy (018 section 11): an accepted key ends by its own revocation or its own `until`, never by a trim made to room a successor
   for (const proposed of update.keys) {
-    const known = pin.keys.find(key => key.keyId === proposed.keyId)
-    if (known === undefined || known.until === proposed.until) continue
-    const revokedHere = update.revoked.some(entry => entry.keyId === known.keyId && Date.parse(entry.effectiveAt) <= Date.parse(update.publishedAt))
+    const existing = known(proposed.keyId)
+    if (existing === undefined || existing.until === proposed.until) continue
+    const revokedHere = update.revoked.some(entry => entry.keyId === existing.keyId && Date.parse(entry.effectiveAt) <= Date.parse(update.publishedAt))
     if (!revokedHere) problem('key_set_conflict', `${proposed.keyId} changes its validity end without an effective revocation`)
   }
-  // The batch as a whole: the pin an acceptance would produce must be one the verifier reads back. So the proposed key set is checked for what
-  // `readPin` refuses (a repeated boundary start, two keyIds for one key material — checked above), and every pair of keys the acceptance would
-  // leave accepted, proposed or pinned, must share at most OVERLAP_MAX_MS. Checking a proposed key only against the pin would let one proposal
-  // add two mutually open-ended keys, or two that outlive the bound together once the predecessor retires.
-  const pinKeys = new Map(pin.keys.map(key => [key.keyId, key]))
+  // The review as a whole: the pin the acceptance would produce must be one the verifier reads back. So every pair of keys that would stay
+  // accepted — of this update, of an earlier receipt, or of the pin — must share at most OVERLAP_MAX_MS, and no two of them may start at one
+  // instant. Checking a proposed key only against the pin would let two receipts of one review add two mutually open-ended keys.
   const ending = (keyId: string, until: string | null): number => Math.min(
     until === null ? Number.POSITIVE_INFINITY : Date.parse(until),
     earliest(pin.revoked.filter(entry => entry.keyId === keyId).map(entry => entry.effectiveAt)),
+    earliest(earlierRevocations[keyId] === undefined ? [] : [earlierRevocations[keyId]!.effectiveAt]),
     earliest(update.revoked.filter(entry => entry.keyId === keyId).map(entry => entry.effectiveAt)),
   )
-  for (const [index, left] of update.keys.entries()) {
+  const resulting: { keyId: string; from: string; until: string | null }[] = [...update.keys]
+  for (const keyId of Object.keys(earlierKeys)) {
+    const earlier = earlierKeys[keyId]!
+    if (update.keys.some(key => key.keyId === keyId)) continue
+    resulting.push({ keyId, from: earlier.from, until: earlier.until })
+  }
+  const presented = new Set(resulting.map(key => key.keyId))
+  for (const key of pin.keys) if (!presented.has(key.keyId)) resulting.push({ keyId: key.keyId, from: key.from, until: key.until })
+  for (const [index, left] of resulting.entries()) {
     // two accepted keys starting at one instant leave no unique current key, so the pin an acceptance would produce is one readPin refuses
-    if (update.keys.findIndex(other => other.from === left.from) !== index)
+    if (resulting.findIndex(other => other.from === left.from) !== index)
       problem('key_set_conflict', `two keys start at ${left.from}, so no key is uniquely current`)
-    for (const right of update.keys.slice(index + 1)) {
+    for (const right of resulting.slice(index + 1)) {
       const start = Math.max(Date.parse(left.from), Date.parse(right.from))
       const end = Math.min(ending(left.keyId, left.until), ending(right.keyId, right.until))
       if (end <= start) continue
       if (!Number.isFinite(end) || end - start > OVERLAP_MAX_MS)
         problem('overlap_unbounded', `${left.keyId} and ${right.keyId} would overlap beyond the ${OVERLAP_MAX_MS / 3_600_000} h bound`)
-    }
-    // pairs where the other end is a pinned key the acceptance keeps
-    if (pinKeys.has(left.keyId)) continue
-    for (const other of pin.keys) {
-      if (!keyIds.has(other.keyId)) continue
-      const pairStart = Math.max(Date.parse(left.from), Date.parse(other.from))
-      const pairEnd = Math.min(ending(left.keyId, left.until), ending(other.keyId, other.until))
-      if (pairEnd <= pairStart) continue
-      if (!Number.isFinite(pairEnd) || pairEnd - pairStart > OVERLAP_MAX_MS)
-        problem('overlap_unbounded', `${left.keyId} would overlap ${other.keyId} beyond the ${OVERLAP_MAX_MS / 3_600_000} h bound`)
     }
   }
   return problems
