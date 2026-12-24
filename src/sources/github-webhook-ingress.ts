@@ -150,7 +150,9 @@ export function apply(ctx: Context): void {
 export function serve(ctx: Context): () => Promise<void> {
   const controller = new AbortController()
   let serving: Listener | undefined
-  let mounted: { port: number; path: string } | undefined
+  // The admission is built from the port, path and both credential references; a save that changes any of them
+  // must rebuild the listener instead of leaving the old secret set in memory.
+  let mounted: { port: number; path: string; secretRef: string; secretPreviousRef: string } | undefined
   let stopped = false
   const stopListener = async (): Promise<void> => {
     const current = serving
@@ -187,7 +189,7 @@ export function serve(ctx: Context): () => Promise<void> {
     const ingress = new Delivery(source, webhookAdmission(ctx.orchestrator.sources, secrets))
     serving = await listen({ host: '127.0.0.1', port: settings.port, path: settings.path }, request => ingress.admit(request),
       error => report('bindFailed', `${error.code ?? ''} ${error.message}`.trim(), { port: String(settings.port), error: error.code ?? error.message }))
-    mounted = serving ? { port: settings.port, path: settings.path } : undefined
+    mounted = serving ? { port: settings.port, path: settings.path, secretRef: settings.secretRef, secretPreviousRef: settings.secretPreviousRef } : undefined
     if (serving) report('bound', `listening on ${serving.address}`)
   }
   /** Reports \`Off\` without a host context, which would mean the plugin has no Webhook entry to write. */
@@ -208,7 +210,8 @@ export function serve(ctx: Context): () => Promise<void> {
       return
     }
     if (!serving) { await start(); return }
-    if (mounted && (mounted.port !== settings.port || mounted.path !== settings.path)) {
+    if (mounted && (mounted.port !== settings.port || mounted.path !== settings.path
+      || mounted.secretRef !== settings.secretRef || mounted.secretPreviousRef !== settings.secretPreviousRef)) {
       await stopListener()
       await start()
     }

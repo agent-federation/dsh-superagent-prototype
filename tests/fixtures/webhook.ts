@@ -22,6 +22,12 @@ import type { SourceContext } from '../../src/sources/host.ts'
 export const APP_IDS = { app: 1234, other: 4321, installation: 77 }
 /** The secret values the fixture resolves for its two slots. */
 export const SECRETS = { secretRef: 'first-secret', secretPreviousRef: 'second-secret' } as const
+const openStores = new Set<Store>()
+/** Close stores a test host opened; a test may close its own store first, so closing is idempotent here. */
+export function closeTestHosts(): void {
+  for (const store of openStores) { try { store.close() } catch { /* already closed */ } }
+  openStores.clear()
+}
 /** The admission instant every test works from. */
 export const NOW = Date.parse('2026-10-01T00:00:00Z')
 /** GitHub Source settings: repository mode on `acme/widgets`, the App's ids, the ingress on, fixed port. */
@@ -69,6 +75,7 @@ function webhookSource(store: Store, sources: SourceRegistry, health: { value?: 
 /** A webhook test host over one store: the registry, the admission, the Webhook context, and helpers over the family. */
 export function testHost(options: { config?: Record<string, unknown>; secrets?: Partial<Record<'secretRef' | 'secretPreviousRef', string>> } = {}) {
   const store = new Store(join(mkdtempSync(join(tmpdir(), 'webhook-')), 'db.sqlite'))
+  openStores.add(store)
   store.set(KV.migration.watermark, '2026-09-01T00:00:00.000Z')
   store.saveSettings(SettingsSchema.parse({ sources: { github: { enabled: true, config: options.config ?? config() } } }))
   const sources = new SourceRegistry(() => store.settings())
@@ -86,14 +93,19 @@ export function testHost(options: { config?: Record<string, unknown>; secrets?: 
   const commands = { run: vi.fn(empty), api: vi.fn(empty), apiAccount: vi.fn(empty),
     withSignal: vi.fn(function (this: unknown) { return this }) }
   const ring = (): void => { for (const listener of wakeListeners) listener() }
+  let settingsChanged: (() => void) | undefined
   const source = webhookSource(store, sources, health, commands, ring)
   const secrets = options.secrets ?? SECRETS
   const ingress = new WebhookIngress(source, webhookAdmission(sources, secrets))
   // DSH's context shape: `get('credentials')` answers the fixture's credential store, which the ingress resolves into.
-  const dsh = { orchestrator: { sources, webhookContext: () => source }, get: (name: string) => name === 'credentials' ? credentials : undefined,
+  const dsh = { orchestrator: { sources, webhookContext: () => source,
+    onWebhookSettings: (listener: () => void) => { settingsChanged = listener; return () => { if (settingsChanged === listener) settingsChanged = undefined } } },
+    get: (name: string) => name === 'credentials' ? credentials : undefined,
     logger: { warn: vi.fn(), info: vi.fn() } }
   return {
     sources, source, ingress, store, dsh: dsh as never, values, commands, wakeListeners,
+    /** Rings the settings notification the host sends after a save, as the real settings service does. */
+    settingsChanged: (): void => { settingsChanged?.() },
     records: (): DeliveryRecord[] => store.keys(KV.webhook.delivery).flatMap(key => { const record = store.get(key); return record ? [record] : [] }),
     stored: <V,>(key: Key<V>) => store.get(key),
     keep: (now: number, cap: number) => ingress.keep(now, cap),
@@ -109,11 +121,10 @@ export function testHost(options: { config?: Record<string, unknown>; secrets?: 
     /** The in-process claim ledger, which bounds itself at the stored listing's cap. */
     ledger: () => ingress.ledger().size,
     /** One admission through the production path against a family capped small, as the contract tests drive it. */
-    ingest: (request: DeliveryRequest, now: number, cap: number) => {
-      const listed = (): number => store.keys(KV.webhook.delivery).length
-      while (listed() >= cap) ingress.keep(now, cap)
-      return ingress.admit(request, now)
-    },
+    // The production admission uses its fixed 4096 cap; this seam applies the small test cap without retrying an
+    // unexpired full family forever.
+    ingest: (request: DeliveryRequest, now: number, cap: number) =>
+      ingress.atCapacity(now, cap) ? { status: 429, reason: 'atCapacity' as const } : ingress.admit(request, now),
     /** Serves the ingress on an ephemeral loopback port, as a test listener does instead of a fixed one. */
     ephemeral: () => listen({ host: '127.0.0.1', port: 0, path: '/github/webhook' }, request => ingress.admit(request), () => {}),
     /** The Webhook health entry as the plugin wrote it. */

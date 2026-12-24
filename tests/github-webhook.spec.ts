@@ -12,10 +12,10 @@ import { join } from 'node:path'
 import { KV } from '../src/kv.ts'
 import { CLAIM_LEASE_MS, DELIVERY_MAX_RECORDS, DELIVERY_RETENTION_MS, deliveryDigest, MAX_BODY_BYTES, observers, takeWake, type DeliveryRequest,
   TRACKED_RECORDS, verifySignature, WAKE_EVENTS } from '../src/sources/github-webhook.ts'
-import { acceptWebhookSave, listen, READ_LIMIT, rotationExpired, serve, webhookSaveRule, WebhookSettingsSchema } from '../src/sources/github-webhook-ingress.ts'
+import { acceptWebhookSave, listen as listenRaw, READ_LIMIT, rotationExpired, serve as serveRaw, webhookSaveRule, WebhookSettingsSchema } from '../src/sources/github-webhook-ingress.ts'
 import { pollRound, ROUND_STEPS, WAKE_POLL_MS, watch, WEBHOOK_BLOCK_DEFAULTS, WEBHOOK_FIELDS, type RoundStep } from '../src/sources/github.ts'
 import { ROTATION_GRACE_MS } from '../src/sources/github-webhook.ts'
-import { body, config, delivery, NOW, SECRETS, sign, testHost } from './fixtures/webhook.ts'
+import { body, closeTestHosts, config, delivery, NOW, SECRETS, sign, testHost } from './fixtures/webhook.ts'
 import { SettingsSchema } from '../src/policy.ts'
 
 const GUID = '0f8fad5b-d9cb-469f-a165-70867728950e'
@@ -29,7 +29,31 @@ const steps = (order: string[]): RoundStep[] => ROUND_STEPS.map(step => ({ ...st
 const save = (store: { saveSettings: (value: ReturnType<typeof SettingsSchema.parse>) => void }, value: Record<string, unknown>): void => {
   store.saveSettings(SettingsSchema.parse({ sources: { github: { enabled: true, config: value } } }))
 }
-afterEach(() => { vi.restoreAllMocks() })
+const openListeners: { close: () => Promise<void> }[] = []
+const openStops = new Set<() => Promise<void>>()
+/** Track servers/stops so a test failure cannot leave a listener holding the worker open. */
+const listen = (...args: Parameters<typeof listenRaw>): ReturnType<typeof listenRaw> => {
+  const pending = listenRaw(...args)
+  void pending.then(listener => { if (listener) openListeners.push(listener) })
+  return pending
+}
+const serve = (...args: Parameters<typeof serveRaw>): ReturnType<typeof serveRaw> => {
+  const stop = serveRaw(...args)
+  const tracked = async (): Promise<void> => {
+    openStops.delete(tracked)
+    await stop()
+  }
+  openStops.add(tracked)
+  return tracked
+}
+afterEach(async () => {
+  closeTestHosts()
+  for (const stop of openStops) await stop().catch(() => {})
+  openStops.clear()
+  for (const listener of openListeners) await listener.close().catch(() => {})
+  openListeners.length = 0
+  vi.restoreAllMocks()
+})
 
 /** Sends one delivery to a listener on the loopback interface and reads its JSON answer. */
 function post(port: number, path: string, value: { body: Buffer; signature: string; event?: string; delivery?: string }): Promise<{ status: number; body: unknown }> {
@@ -283,7 +307,7 @@ describe('signature rotation', () => {
 })
 describe('the two enable switches', () => {
   it('starts no socket while webhooks.enabled is off, even with the plugin row active', async () => {
-    const h = testHost({ config: config({ webhooks: { enabled: false, port: 0, appId: 1234, installationId: 77 } }) })
+    const h = testHost({ config: config({ webhooks: { enabled: false, port: 65000, appId: 1234, installationId: 77 } }) })
     // A port in use by this test: the ingress must not report a bind failure, because it must not try to bind at all.
     const held = await listen({ host: '127.0.0.1', port: 0, path: '/held' }, () => ({ status: 204 }), () => {})
     const port = Number(held!.address.split(':')[1])
@@ -320,6 +344,36 @@ describe('the two enable switches', () => {
     await vi.waitFor(() => expect(h.health?.state).toBe('error'))
     expect(h.health).toMatchObject({ code: 'webhookSecretUnset' })
     await stop()
+  })
+  it('rebuilds the admission when a settings save rotates the secret reference', async () => {
+    const h = testHost()
+    h.values.WEBHOOK_NEXT = 'next-secret'
+    const stop = serve(h.dsh)
+    try {
+      await vi.waitFor(() => expect(h.health?.state).toBe('ready'))
+      const signed = (secret: string, deliveryId: string) =>
+        ({ body: delivery().body, signature: sign(delivery().body.toString('utf8'), secret), delivery: deliveryId })
+      expect((await post(8137, '/github/webhook', signed('first-secret', `${GUID}-before`))).status).toBe(202)
+      h.values.WEBHOOK_PREVIOUS = 'first-secret'
+      save(h.store, config({ webhooks: { ...(config().webhooks as Record<string, unknown>), secretRef: 'WEBHOOK_NEXT',
+        secretPreviousRef: 'WEBHOOK_PREVIOUS', secretPreviousUntil: '2026-10-02T00:00:00.000Z' } }))
+      h.settingsChanged()
+      // During the overlap the new and the old secret are both accepted; then the previous slot is cleared.
+      let probe = 0
+      await vi.waitFor(async () => {
+        const next = await post(8137, '/github/webhook', signed('next-secret', `${GUID}-next-${probe++}`)).catch(() => undefined)
+        const old = await post(8137, '/github/webhook', signed('first-secret', `${GUID}-previous-${probe++}`)).catch(() => undefined)
+        expect(next?.status).toBe(202)
+        expect(old?.status).toBe(202)
+      }, { timeout: 5_000 })
+      save(h.store, config({ webhooks: { ...(config().webhooks as Record<string, unknown>), secretRef: 'WEBHOOK_NEXT', secretPreviousRef: '' } }))
+      h.settingsChanged()
+      await vi.waitFor(async () => {
+        const answer = await post(8137, '/github/webhook', signed('first-secret', `${GUID}-probe-clear-${probe++}`)).catch(() => undefined)
+        expect(answer?.status).toBe(401)
+      }, { timeout: 5_000 })
+      expect((await post(8137, '/github/webhook', signed('next-secret', `${GUID}-after`))).status).toBe(202)
+    } finally { await stop() }
   })
   it('reports a bind conflict as a visible error without touching polling', async () => {
     const h = testHost()
