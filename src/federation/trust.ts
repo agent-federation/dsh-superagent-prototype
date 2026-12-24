@@ -32,6 +32,7 @@ import { z } from 'zod'
 import { canonicalBytes, canonicalJson } from '../packs/jcs.ts'
 import { announcementEpochKey } from './announcement.ts'
 import { duplicateMembers } from './dupjson.ts'
+import type { FederationInstanceState } from './state.ts'
 
 /** The schema version of the `federation-pin` document this module reads. */
 export const PIN_SCHEMA_VERSION = 1 as const
@@ -873,6 +874,8 @@ export interface AcceptRecordState {
   readonly pinVersion: number
   /** The only content a transition's `from` may name; `epoch` is the epoch whose key holds revision authority. */
   readonly lastAccepted: Pick<AcceptedContent, 'keyId' | 'generation' | 'contentDigest' | 'epoch'>
+    & Partial<Pick<AcceptedContent, 'epochKey' | 'nextKeyId' | 'transition'>>
+    & { readonly acceptedAt?: string; readonly windowOpenedAt?: string; readonly closedAt?: string }
 }
 
 /** An operator acceptance: the accepted pin and its state, the review produced against them, and the acceptance instant. */
@@ -891,6 +894,7 @@ export interface AcceptedPinState {
   readonly pinVersion: number
   readonly lastAccepted: Pick<AcceptedContent, 'keyId' | 'generation' | 'contentDigest' | 'epoch'>
     & Partial<Pick<AcceptedContent, 'epochKey' | 'nextKeyId' | 'transition'>>
+    & { readonly acceptedAt: string; readonly windowOpenedAt?: string; readonly closedAt?: string }
 }
 
 /** What an acceptance installs: the successor pin and the state that records it. Both are plain values; the caller persists them. */
@@ -936,19 +940,32 @@ export const pinText = (pin: Pin): string => canonicalJson(pinDocument(pin))
  */
 function buildState(state: AcceptRecordState, pin: Pin, now: number, transition: TrustTransition | undefined): AcceptedPinState {
   const previous = state.lastAccepted
+  const acceptedAt = previous.acceptedAt ?? new Date(now).toISOString()
   const unchanged: AcceptedPinState['lastAccepted'] = { keyId: previous.keyId, generation: previous.generation, contentDigest: previous.contentDigest,
-    epoch: previous.epoch }
+    epoch: previous.epoch, acceptedAt,
+    ...(previous.epochKey === undefined ? {} : { epochKey: previous.epochKey }),
+    ...(previous.nextKeyId === undefined ? {} : { nextKeyId: previous.nextKeyId }),
+    ...(previous.transition === undefined ? {} : { transition: previous.transition }),
+    ...(previous.windowOpenedAt === undefined ? {} : { windowOpenedAt: previous.windowOpenedAt }),
+    ...(previous.closedAt === undefined ? {} : { closedAt: previous.closedAt }) }
   if (transition === undefined) return { pinVersion: pin.version, lastAccepted: unchanged }
+  const { closedAt: _closedAt, ...open } = unchanged
   return {
     pinVersion: pin.version,
     lastAccepted: {
-      ...unchanged,
+      ...open,
       nextKeyId: transition.transition.next.keyId,
       transition: transitionDigest(transition),
       epochKey: announcementEpochKey({ instanceId: pin.instanceId, keyId: previous.keyId, generation: previous.generation, schemaVersion: 1,
         scope: { mode: 'repository', repositories: { include: pin.scope.include, exclude: pin.scope.exclude } } }, previous.epoch + 1),
+      windowOpenedAt: new Date(now).toISOString(),
     },
   }
+}
+
+/** Merges an acceptance's state into the stored instance, preserving the content and evidence the caller holds. */
+export function applyAcceptedPinState(instance: FederationInstanceState, accepted: AcceptedPinState): FederationInstanceState {
+  return { ...instance, pinVersion: accepted.pinVersion, lastAccepted: accepted.lastAccepted }
 }
 
 /**

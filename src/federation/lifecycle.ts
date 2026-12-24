@@ -274,6 +274,12 @@ function accept(evidence: Evidence, instance: FederationInstanceState, accepted:
   rotation: boolean): LifecycleObservation {
   const { announcement, contentDigest } = evidence
   const epoch = rotation ? accepted.epoch + 1 : accepted.epoch
+  const preservedWindow = {
+    ...(accepted.epochKey === undefined ? {} : { epochKey: accepted.epochKey }),
+    ...(accepted.nextKeyId === undefined ? {} : { nextKeyId: accepted.nextKeyId }),
+    ...(accepted.transition === undefined ? {} : { transition: accepted.transition }),
+    ...(accepted.windowOpenedAt === undefined ? {} : { windowOpenedAt: accepted.windowOpenedAt }),
+  }
   const lastAccepted: NonNullable<FederationInstanceState['lastAccepted']> = {
     generation: announcement.generation,
     contentDigest,
@@ -281,7 +287,8 @@ function accept(evidence: Evidence, instance: FederationInstanceState, accepted:
     epoch,
     acceptedAt: evidence.observedAt,
     ...(rotation ? { ...(accepted.epochKey === undefined ? {} : { epochKey: accepted.epochKey }), nextKeyId: null,
-      transition: accepted.transition ?? null, closedAt: evidence.observedAt } : {}),
+      transition: accepted.transition ?? null, ...(accepted.windowOpenedAt === undefined ? {} : { windowOpenedAt: accepted.windowOpenedAt }),
+      closedAt: evidence.observedAt } : preservedWindow),
   }
   return {
     announcement,

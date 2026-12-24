@@ -18,7 +18,7 @@ import { canonicalBytes } from '../src/packs/jcs.ts'
 import { announcementContentDigest, announcementEpochKey, boundContent, parseAnnouncement, signatureBytes, type Announcement } from '../src/federation/announcement.ts'
 import { duplicateMembers } from '../src/federation/dupjson.ts'
 import {
-  acceptPin, pinDigest, pinText, readPin, transitionDigest, trustUpdateDigest, verifyProposal, type Pin, type ProposalReview,
+  acceptPin, applyAcceptedPinState, pinDigest, pinText, readPin, transitionDigest, trustUpdateDigest, verifyProposal, type Pin, type ProposalReview,
 } from '../src/federation/trust.ts'
 import {
   SEEN_STATEMENTS_MAX, TrustStateSchema, checkPinVersion, emptyTrustState, readInstanceState, readState, rebootstrappedState, stateDigest, stateText,
@@ -68,7 +68,12 @@ const record = (state: FederationInstanceState): Parameters<typeof verifyProposa
 const acceptState = (state: FederationInstanceState, pinVersion = state.pinVersion): Parameters<typeof acceptPin>[0]['state'] => ({
   pinVersion,
   lastAccepted: { keyId: state.lastAccepted!.keyId, generation: state.lastAccepted!.generation, contentDigest: state.lastAccepted!.contentDigest,
-    epoch: state.lastAccepted!.epoch },
+    epoch: state.lastAccepted!.epoch, acceptedAt: state.lastAccepted!.acceptedAt,
+    ...(state.lastAccepted!.epochKey === undefined ? {} : { epochKey: state.lastAccepted!.epochKey }),
+    ...(state.lastAccepted!.nextKeyId === undefined ? {} : { nextKeyId: state.lastAccepted!.nextKeyId }),
+    ...(state.lastAccepted!.transition === undefined ? {} : { transition: state.lastAccepted!.transition }),
+    ...(state.lastAccepted!.windowOpenedAt === undefined ? {} : { windowOpenedAt: state.lastAccepted!.windowOpenedAt }),
+    ...(state.lastAccepted!.closedAt === undefined ? {} : { closedAt: state.lastAccepted!.closedAt }) },
 })
 /** A private key rebuilt from its seed, so a case can sign a variant document. */
 const signingKey = (seedByte: number): KeyObject => {
@@ -241,6 +246,15 @@ describe('acceptance writes pin n + 1', () => {
     expect(accepted.accepted.pin.keys.map(key => key.keyId)).toEqual(P2.keys.map(key => key.keyId))
     expect(accepted.accepted.pin.keys.map(key => key.publicKey)).toEqual(P2.keys.map(key => key.publicKey))
     expect(readPin(pinText(accepted.accepted.pin), { previous: P2 }).ok).toBe(true)
+    // the accepted state is usable by the lifecycle: the window starts at the acceptance, and the promoted
+    // successor's closing revision is a rotation, not a permanently lapsed window
+    const next = applyAcceptedPinState(open, accepted.accepted.state)
+    expect(next.lastAccepted!.windowOpenedAt).toBe(new Date(REVIEW_NOW).toISOString())
+    expect(evaluateAnnouncement({ pin: accepted.accepted.pin, state: next, raw: read('A-4'), now: at('2026-12-24T09:30:00.000Z') }).receipt)
+      .toMatchObject({ decision: 'rotation', suggested: true })
+    // a content update while the window is open must keep the transition and its window
+    const updated = evaluateAnnouncement({ pin: accepted.accepted.pin, state: next, raw: read('A-5'), now: at('2026-12-24T09:35:00.000Z') })
+    expect(updated.next?.lastAccepted).toMatchObject({ nextKeyId: 'k-2027-b', windowOpenedAt: new Date(REVIEW_NOW).toISOString() })
   })
 
   it('changes neither input, and leaves the accepted pin byte-identical on every refusal', () => {
@@ -359,6 +373,11 @@ describe('the rebootstrap witness', () => {
     // the window is the verifier's own configuration: a wider one admits the statement the default rejects
     expect(verifyRebootstrapWitness({ accepted: R1, raw: read('W-OLD'), now: at('2026-12-24T05:30:00.000Z'),
       policy: { maxAgeMs: 48 * 3_600_000, maxFutureMs: 300_000 } }).ok).toBe(true)
+  })
+
+  it('refuses the generated malformed, duplicate, chain and revocation witness vectors', () => {
+    for (const id of ['W-21', 'W-DUP-PIN', 'W-NOHISTORY', 'W-REVOKING', 'W-EXTRA'])
+      expect(verify(id), id).toMatchObject({ ok: false })
   })
 
   it('refuses an artifact checked against the wrong pin', () => {

@@ -193,7 +193,7 @@ const escaped = (text, member) => {
 }
 write('W-21', escaped(canonicalJson(W(['k-2026-a', 'k-2027-b'], '2026-12-24T05:20:00.000Z')), 'pinDigest'))
 // an escaped duplicate member name inside the replacement pin
-write('W-DUP-PIN', canonicalJson(W(['k-2026-a', 'k-2027-b'], '2026-12-24T05:20:00.000Z')).replace('"version":2,', '"ver\\u0073ion":2,'))
+write('W-DUP-PIN', canonicalJson(W(['k-2026-a', 'k-2027-b'], '2026-12-24T05:20:00.000Z')).replace('"instanceId":"ci-trust-lifecycle",', '"instanceId":"ci-trust-lifecycle","inst\\u0061nceId":"ci-trust-lifecycle",'))
 // a replacement whose retained history does not close: pins refuse it before a witness is read
 const BROKEN = JSON.parse(pinText(JSON.parse(JSON.stringify(ROOT))))
 BROKEN.history = [BROKEN.history[0], { ...BROKEN.history[0], version: 2, digest: pinDigest(ROOT) }]
