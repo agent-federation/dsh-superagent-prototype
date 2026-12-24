@@ -4,9 +4,13 @@
  * This module verifies a signed announcement against one out-of-band trust anchor and one local last-seen record. It never
  * calls the peer, opens a socket, creates a Ticket, changes Policy or transfers authority. The receipt says `suggested`, not
  * `authorized`; a human decides whether to follow it and the destination performs its own admission.
+ *
+ * This module is #162 exactly as it shipped: the anchor, the receipt and `observeAnnouncement` are unchanged, so the trust files that predate the
+ * pin keep their reader. The lifecycle of #171 decides the same announcement against an accepted pin and a state store in
+ * [`lifecycle.ts`](./lifecycle.ts).
  */
-import type { Announcement, AnnouncementFailure } from './announcement.ts'
-import { announcementContentDigest, observedAnnouncementDigest, parseAnnouncement, verifyAnnouncementSignature } from './announcement.ts'
+import { announcementContentDigest, observedAnnouncementDigest, parseAnnouncement, verifyAnnouncementSignature, type Announcement,
+  type AnnouncementFailure } from './announcement.ts'
 
 /** The A-side trust anchor: an expected instance, key and repository, pinned out of band. */
 export interface FederationTrust {
@@ -163,4 +167,3 @@ export function observeAnnouncement(value: unknown, trust: FederationTrust, stat
   state.set(announcement.instanceId, { generation: announcement.generation, contentDigest })
   return { receipt: base, announcement }
 }
-
