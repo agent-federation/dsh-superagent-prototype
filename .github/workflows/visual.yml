@@ -54,6 +54,9 @@ jobs:
       # added here — apart from the workspace's lockfile and package.json, which keep the check job's image and every
       # Worker checkout free of a tool only a capture uses. A root workspace gains no dependency from it.
       - name: Install
+        env:
+          # Read by the capture, which points every checkout it makes at these installed dependencies.
+          DSH_VISUAL_DEPENDENCIES: ${{ github.workspace }}/node_modules
         run: |
           pnpm install --frozen-lockfile
           # Its build script links the platform binary; a separate install keeps the workspace's lockfile untouched.
@@ -117,6 +120,7 @@ jobs:
         # The browser is the one installed above, whatever the runner image carries.
         env:
           DSH_VISUAL_BROWSER: ${{ env.DSH_VISUAL_BROWSER }}
+          DSH_VISUAL_DEPENDENCIES: ${{ github.workspace }}/node_modules
         run: |
           # The capture links each side into this checkout's dependencies; it must not re-resolve them.
           pnpm --config.verify-deps-before-run=false visual:capture -- --base "${{ steps.sides.outputs.base }}" \

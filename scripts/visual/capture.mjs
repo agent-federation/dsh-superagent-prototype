@@ -76,10 +76,13 @@ function prepare(revision, directory, verbose) {
   }
   const modules = join(directory, 'node_modules')
   if (!existsSync(modules)) {
-    if (!existsSync(join(ROOT, 'node_modules', 'esbuild')) || !existsSync(join(ROOT, 'node_modules', 'react-dom'))) {
+    // A workspace root keeps its packages under node_modules/.pnpm, so the dependencies to link are either those installed
+    // here or the ones DSH_VISUAL_DEPENDENCIES names.
+    const dependencies = process.env.DSH_VISUAL_DEPENDENCIES ?? join(ROOT, 'node_modules')
+    if (!existsSync(join(dependencies, 'esbuild')) || !existsSync(join(dependencies, 'react-dom'))) {
       throw new Error(`${ROOT} has no installed dependencies: run pnpm install there first`)
     }
-    symlinkSync(join(ROOT, 'node_modules'), modules, 'dir')
+    symlinkSync(dependencies, modules, 'dir')
   }
   if (verbose) process.stdout.write(`prepared ${directory} at ${revision}\n`)
   return directory

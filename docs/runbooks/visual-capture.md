@@ -43,6 +43,10 @@ a throwaway `git worktree` under `$TMPDIR` and removes it afterwards.
 | `--keep-worktree` | Keep the checkouts the capture used |
 | `--describe` | Print the resolved scenario and browser candidates as JSON |
 
+Every checkout the command makes links the dependencies it needs — React, React DOM and esbuild — from the checkout you run
+it in, or from the directory `DSH_VISUAL_DEPENDENCIES` names (the CI job names the workspace's own `node_modules`, where
+pnpm keeps them under `.pnpm`).
+
 Exit status is `0` when every capture was written and, with both sides, the two PNGs are byte-identical; `1` when a
 capture failed or the two differ. The difference is the finding, not a failure of the tool: compare the images.
 
@@ -51,8 +55,9 @@ capture failed or the two differ. The difference is the finding, not a failure o
 `.github/workflows/visual.yml` runs the same command on every pull request and on `main`:
 
 1. checks out the commit with full history (`fetch-depth: 0`; a fork PR is checked out at its head, not the merge commit);
-2. installs the workspace, esbuild for the harness (`pnpm add --ignore-workspace-root-check --lockfile=false --save-dev esbuild@…`, so
-   the lockfile and Worker checkouts stay without it) and a Chromium build on the runner
+2. installs the workspace, esbuild for the harness (`pnpm add --ignore-workspace-root-check --lockfile=false --save-dev esbuild@…`,
+   so the lockfile and Worker checkouts stay without it) and a Chromium build on the runner, then passes that checkout's
+   `node_modules` as `DSH_VISUAL_DEPENDENCIES`
    (`npx --yes playwright@<pinned> install --no-shell chromium`, falling back to `--with-deps`);
 3. resolves the base (`pull_request.base.sha`, or the previous push for `main`, or `--base` on a manual run) and the head
    (`pull_request.head.sha`, `github.sha`, or `--head`);
@@ -81,5 +86,6 @@ to a Worker's sandbox, and the capture never talks to a DSH host or to productio
 | --- | --- |
 | `No Chrome/Chromium to capture with` | None of the candidate paths exists. Install one (`npx playwright install chromium`) or set `DSH_VISUAL_BROWSER`. |
 | `esbuild could not build …` | The checkout under capture does not compile, or its `node_modules` is missing: that side of the comparison is broken, which is itself the finding. |
+| `Cannot read properties of null (reading 'useCallback')` in the page | The bundle has no React: the dependencies it was linked to are incomplete, or `DSH_VISUAL_DEPENDENCIES` names a directory without React. |
 | `timed out … waiting for the Source settings card` | The panel threw while rendering. The message carries the page's error; run the capture locally with `--keep-worktree` and `--verbose` to inspect. |
 | `the page tried to change state during a read-only capture` | The fixture mounted a page that issues a write. Widen `tests/fixtures/visual/api.ts` only for the reads the captured page needs. |
