@@ -36,11 +36,11 @@ export const MANIFEST_BUNDLE_ASSET = 'dsh-runtime-release.sigstore.json' as cons
 export const MANIFEST_DIGEST_DOMAIN = 'dsh-runtime-release-manifest:v1' as const
 /** The exact file the manifest's Sigstore bundle covers: the canonical signed body, not the published document. */
 export const MANIFEST_SIGNED_ASSET = 'dsh-runtime-release.signed.json' as const
-/** The published evidence assets: the verified in-toto attestation statements. */
+/** The published evidence assets: the DSSE attestation envelopes returned by verify-attestation. */
 export const PROVENANCE_ASSET = 'provenance.attestation.json' as const
 export const SBOM_ASSET = 'sbom.attestation.json' as const
-/** The SBOM an attestation carries: an in-toto statement with an SPDX predicate. */
-export const SBOM_FORMAT = 'in-toto-spdx' as const
+/** The SBOM an attestation carries: a DSSE envelope whose in-toto statement holds an SPDX predicate. */
+export const SBOM_FORMAT = 'dsse-in-toto' as const
 
 /** A refusal to read a manifest. The code is closed; the message names the offending path where there is one. */
 export class ManifestError extends Error {
@@ -281,16 +281,16 @@ export const ArtifactsSchema = z.object({
   attestation: z.object({
     predicate_type: z.literal('https://slsa.dev/provenance/v1'),
     subject_digest: Sha256,
-    // The verified in-toto provenance statements, as the release publishes them.
+    // The DSSE envelope the registry serves for the image's provenance, as the release publishes it.
     asset: AssetName,
-    media_type: z.literal('application/vnd.in-toto+json'),
+    media_type: z.literal('application/vnd.dsse.envelope.v1+json'),
   }).strict().nullable(),
   sbom: z.object({
-    // The SBOM travels as an in-toto attestation statement, not as a bare SPDX document, so a member reads the same statement the release publishes.
+    // The SBOM travels as an attestation, not as a bare SPDX document, so a member reads the same envelope the release publishes.
     format: z.literal(SBOM_FORMAT),
     subject_digest: Sha256,
     asset: AssetName,
-    media_type: z.literal('application/vnd.in-toto+json'),
+    media_type: z.literal('application/vnd.dsse.envelope.v1+json'),
   }).strict().nullable(),
 }).strict()
 

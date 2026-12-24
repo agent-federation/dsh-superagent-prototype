@@ -246,7 +246,7 @@ describe('release.yml, the release workflow', () => {
     expect(release.includes('id-token: write')).toBe(true)
     expect(workflow.includes('pull_request_target')).toBe(false)
   })
-  it('collects the verified in-toto attestations when registry download is unavailable', () => {
+  it('collects the verified DSSE envelopes when registry download is unavailable', () => {
     const step = release.split('      - name: ').find(candidate => candidate.startsWith('Collect the verified attestations'))
     expect(step).toBeDefined()
     const body = flatten(step!)
