@@ -341,9 +341,9 @@ jobs:
         if: needs.plan.outputs.channel == 'production'
         env:
           IMAGE: ${{ steps.build.outputs.image }}
-        # The attestation assets are the DSSE envelopes a member reads, read back from the registry. The provenance asset is exactly
-        # the provenance attestation; the SBOM asset is the SPDX attestation's envelope — cosign download can filter the first, and
-        # the second is selected from the downloaded set so the two assets never contain each other.
+        # The attestation assets are the DSSE envelopes a member reads. Each is downloaded with the predicate type that selects it, so
+        # each asset holds exactly one attestation: the SLSA provenance and the SPDX SBOM, as `cosign attest --type slsaprovenance1` and
+        # `--type spdxjson` wrote them.
         run: |
           set -euo pipefail
           for attempt in 1 2 3 4 5 6; do
@@ -352,17 +352,13 @@ jobs:
             sleep 15
           done
           for attempt in 1 2 3 4 5 6; do
-            if cosign download attestation --platform=linux/amd64 "$IMAGE" | node -e '
-              let text = ""
-              process.stdin.on("data", part => { text += part }).on("end", () => {
-                const lines = text.split("\n").filter(line => line.trim() !== "")
-                const spdx = lines.find(line => JSON.parse(line).predicateType === "https://spdx.dev/Documents/2.2")
-                if (!spdx) process.exit(1)
-                process.stdout.write(spdx + "\n")
-              })
-            ' > sbom.attestation.json; then [ -s sbom.attestation.json ] && break; fi
+            if cosign download attestation --platform=linux/amd64 --predicate-type https://spdx.dev/Document "$IMAGE" > sbom.attestation.json; then break; fi
             [ "$attempt" = 6 ] && { echo "::error::the SBOM attestation does not read back"; exit 1; }
             sleep 15
+          done
+          # Both downloads are lists of DSSE envelopes; an empty file is not evidence.
+          for asset in provenance.attestation.json sbom.attestation.json; do
+            [ -s "$asset" ] || { echo "::error::$asset is empty"; exit 1; }
           done
       - name: Write the release manifest
         env:

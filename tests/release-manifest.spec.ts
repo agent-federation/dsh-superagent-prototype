@@ -246,6 +246,16 @@ describe('release.yml, the release workflow', () => {
     expect(release.includes('id-token: write')).toBe(true)
     expect(workflow.includes('pull_request_target')).toBe(false)
   })
+  it('selects each attestation asset by its predicate type, as DSSE envelopes', () => {
+    const step = release.split('      - name: ').find(candidate => candidate.startsWith('Download the attested evidence'))
+    expect(step).toBeDefined()
+    const body = flatten(step!)
+    // cosign download emits DSSE envelopes: the predicate type selects the attestation, and nothing parses a top-level predicateType.
+    expect(body.includes('--predicate-type https://slsa.dev/provenance/v1')).toBe(true)
+    expect(body.includes('--predicate-type https://spdx.dev/Document')).toBe(true)
+    expect(body.includes('predicateType ===')).toBe(false)
+    for (const asset of ['provenance.attestation.json', 'sbom.attestation.json']) expect(body.includes(asset), asset).toBe(true)
+  })
   it('declares every variable a step reads, so no step fails under set -u', () => {
     // A step only sees the env its own block declares plus the runner's variables; a name it reads and does not declare is a
     // production failure the first time the step runs.
