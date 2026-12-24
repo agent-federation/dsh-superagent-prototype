@@ -59,20 +59,23 @@ jobs:
       # The browser is installed here, on the CI runner, and nowhere else: Worker sandboxes get no browser from this job.
       #
       # A browser dependency in package.json would land in the lockfile the check job installs and in every Worker
-      # checkout, so Playwright is fetched for this job alone. An install that only checks whether the browser is present
-      # succeeds even on a runner image its platform list does not know; the download below is what matters.
+      # checkout, so Playwright is fetched for this job alone. The pinned Playwright predates this runner image and skips a
+      # browser there, so it is pointed at the image's Ubuntu release it knows; the binary is then checked for libraries.
       - name: Install Chromium
         env:
           # The Playwright used only for this workflow's browser.
           PLAYWRIGHT_VERSION: 1.58.0
         run: |
           set -euo pipefail
-          npx --yes playwright@"$PLAYWRIGHT_VERSION" install --dry-run chromium-headless-shell | sed -n '/Install location/p'
-          npx --yes playwright@"$PLAYWRIGHT_VERSION" install --no-shell chromium-headless-shell ||
-            npx --yes playwright@"$PLAYWRIGHT_VERSION" install --no-shell --with-deps chromium-headless-shell
+          # The nearest distribution the pinned Playwright's download platform has fixes the archive it fetches; the
+          # binary itself is what runs here.
+          PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 \
+            npx --yes playwright@"$PLAYWRIGHT_VERSION" install --no-shell chromium-headless-shell ||
+            PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 \
+              npx --yes playwright@"$PLAYWRIGHT_VERSION" install --no-shell --with-deps chromium-headless-shell
           browser=$(find "$HOME/.cache/ms-playwright" \( -path '*chrome-headless-shell-linux64/chrome-headless-shell' -o -path '*chrome-linux/chrome' \) -type f | head -n 1)
           if [ -z "$browser" ]; then
-            echo "::error::Playwright downloaded no browser; the runner needs one it supports."
+            echo "::error::Playwright downloaded no browser for this runner."
             exit 1
           fi
           chmod +x "$browser"
