@@ -7,3 +7,4 @@ docs/acceptance/evidence/
 
 # Local test scratch: this sandbox mounts /tmp noexec, so fixtures run with TMPDIR here.
 .tmp-exec/
+tmp/
