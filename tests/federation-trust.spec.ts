@@ -190,6 +190,9 @@ describe('the pin as an artifact', () => {
     expect(readPin({ ...P2, previous: { version: 1, digest: '0'.repeat(64) } })).toMatchObject({ ok: false, failure: 'pin_history_unavailable' })
     expect(readPin({ ...P2, history: [] })).toMatchObject({ ok: false, failure: 'pin_history_unavailable' })
     expect(readPin({ ...P3, history: [{ ...P3.history[0]!, previousDigest: 'f'.repeat(64) }, P3.history[1]!] })).toMatchObject({ ok: false, failure: 'pin_history_unavailable' })
+    // a bootstrap pin has nothing behind it: a predecessor or a source is a malformed artifact, not a version 1
+    expect(readPin({ ...P1, previous: { version: 0, digest: '0'.repeat(64) } })).toMatchObject({ ok: false, failure: 'pin_invalid' })
+    expect(readPin({ ...P1, source: { trustUpdate: 'a'.repeat(64) } })).toMatchObject({ ok: false, failure: 'pin_invalid' })
     expect(readPin({ ...P3, history: [P3.history[1]!, P3.history[0]!] })).toMatchObject({ ok: false, failure: 'pin_history_unavailable' })
     expect(readPin({ ...P3, history: [P3.history[0]!, { ...P3.history[1]!, updatedAt: '2026-12-28T00:00:00.000Z' }] })).toMatchObject({ ok: false, failure: 'pin_history_unavailable' })
     expect(readPin({ ...P1, history: [P3.history[0]!] })).toMatchObject({ ok: false, failure: 'pin_history_unavailable' })
@@ -357,6 +360,10 @@ describe('verifyProposal: revocations', () => {
       .toMatchObject({ acceptable: false, failure: 'revocation_conflict', detail: expect.stringContaining('revoked twice') })
     expect(verifyProposal({ pin: P3, now: REVIEW_NOW, documents: [read('V-KEY-REPLAY')] }).receipts[0])
       .toMatchObject({ acceptable: false, failure: 'revocation_conflict', detail: expect.stringContaining('unrevoked') })
+    // a revocation may only name a key the proposal itself carries: a third key the pin would never hold is refused
+    const foreignRevocation = signedBy<TrustUpdate>({ ...unsigned(json('V-REV')), revoked: [{ keyId: 'k-2028-c', effectiveAt: '2026-12-27T00:00:00.000Z', reason: 'retired' }] }, K2)
+    expect(verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [JSON.stringify(foreignRevocation)] }).receipts[0])
+      .toMatchObject({ acceptable: false, failure: 'revocation_conflict', detail: expect.stringContaining('which the proposal does not carry') })
     // a revocation dated before the key was accepted is refused, never applied retroactively
     const backdated = signedBy<TrustUpdate>({ ...unsigned(json('V-REV')), revoked: [{ keyId: 'k-2026-a', effectiveAt: '2026-11-01T00:00:00.000Z', reason: 'retired' }] }, K2)
     expect(verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [JSON.stringify(backdated)] }).receipts[0])
@@ -394,9 +401,13 @@ describe('verifyProposal: transitions', () => {
   it('refuses a transition whose successor is not in the pin yet (transition_order)', () => {
     expect(verifyProposal({ pin: P1, now, documents: [read('V-TRANS')], accepted: acceptedE1 }).receipts[0])
       .toMatchObject({ kind: 'trust-transition', acceptable: false, failure: 'transition_order', signer: 'k-2026-a' })
-    // a successor accepted in the same batch is not enough: one review never accepts a key and its transition together
-    const sameBatch = verifyProposal({ pin: P1, now, documents: [read('V-TRANS'), read('V-KEY')], accepted: acceptedE1 })
-    expect(sameBatch.receipts.map(receipt => [receipt.acceptable, receipt.failure ?? null])).toEqual([[false, 'transition_order'], [true, null]])
+    // a successor accepted in the same batch is not enough in either order: one review never accepts a key and its transition together
+    for (const documents of [[read('V-TRANS'), read('V-KEY')], [read('V-KEY'), read('V-TRANS')]]) {
+      const sameBatch = verifyProposal({ pin: P1, now, documents, accepted: acceptedE1 })
+      // receipts keep the delivery order, so the sequence follows the documents: the outcome is the same either way
+      expect(sameBatch.receipts.map(receipt => [receipt.kind, receipt.acceptable, receipt.failure ?? null]).sort())
+        .toEqual([['trust-transition', false, 'transition_order'], ['trust-update', true, null]].sort())
+    }
   })
 
   it('reports the transition against the pin holding both keys, and who may sign one there', () => {

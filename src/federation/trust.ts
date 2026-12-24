@@ -279,6 +279,8 @@ export function overlaps(pin: Pin, instant: number): { open: KeyOverlap[]; expir
 function checkChain(pin: Pin): TrustRefusal | undefined {
   if (pin.version === 1) {
     if (pin.history.length > 0) return refuse('pin_history_unavailable', 'a bootstrap pin has an empty history')
+    if (pin.previous !== null) return refuse('pin_invalid', 'a bootstrap pin has no previous pin')
+    if (pin.source !== null) return refuse('pin_invalid', 'a bootstrap pin has no source')
     return undefined
   }
   if (pin.previous === null || pin.previous.version !== pin.version - 1)
@@ -374,15 +376,16 @@ const instanceOf = (text: string): string | undefined => {
  */
 export function readPinDirectory(files: readonly { readonly name: string; readonly text: string }[], instanceId: string,
   options: ReadPinOptions = {}): TrustRead<{ pin: Pin; file: string; duplicates: number }> {
-  let found: { pin: Pin; file: string } | undefined
+  let found: { pin: Pin; file: string; hash: string } | undefined
   let duplicates = 0
   for (const file of files) {
     const named = instanceOf(file.text)
     if (named !== instanceId) return refuse('pin_invalid', `${file.name} pins ${named ?? 'nothing readable'}, not ${instanceId}`)
     const read = readPin(file.text)
     if (!read.ok) return refuse(read.failure, `${file.name}: ${read.detail}`)
-    if (!found) { found = { pin: read.pin, file: file.name }; continue }
-    if (sha256(file.text) === sha256(files.find(candidate => candidate.name === found!.file)!.text)) { duplicates += 1; continue }
+    const hash = sha256(file.text)
+    if (found === undefined) { found = { pin: read.pin, file: file.name, hash }; continue }
+    if (hash === found.hash) { duplicates += 1; continue }
     return refuse('pin_duplicate', `${file.name} and ${found.file} are two different pins for ${instanceId}; keep one accepted pin per instance`)
   }
   if (!found) return refuse('pin_invalid', `no pin for ${instanceId}`)
@@ -606,7 +609,9 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
           { refuse(kind, digest, signerId, 'already_accepted', 'this transition already closed the accepted epoch'); continue }
       }
       if (acceptedTransition !== undefined) { refuse(kind, digest, signerId, 'transition_accepted', 'one accepted transition per review'); continue }
-      if (!pin.keys.some(key => key.keyId === binding.next.keyId) && !(binding.next.keyId in acceptedKeys))
+      // the successor must already be an accepted key of the pin: a key proposed earlier in this same batch does not count, so a review
+      // never accepts a key and its transition together however the documents are ordered
+      if (!pin.keys.some(key => key.keyId === binding.next.keyId))
         { refuse(kind, digest, signerId, 'transition_order', `${binding.next.keyId} is not in the accepted pin yet`); continue }
       acceptedTransition = transition
       accept(kind, digest, signerId, 'accept_transition')
@@ -677,6 +682,7 @@ function reviewUpdate(pin: Pin, update: TrustUpdate): { failure: TrustFailure; d
   for (const entry of update.revoked) {
     if (revocationIds.has(entry.keyId)) { problem('revocation_conflict', `${entry.keyId} is revoked twice`); continue }
     revocationIds.add(entry.keyId)
+    if (!keyIds.has(entry.keyId)) { problem('revocation_conflict', `the revocation names ${entry.keyId}, which the proposal does not carry`); continue }
     const known = pin.keys.find(key => key.keyId === entry.keyId)
     if (known !== undefined && (Date.parse(entry.effectiveAt) < Date.parse(known.from) || Date.parse(entry.effectiveAt) < Date.parse(known.acceptedAt)))
       problem('revocation_conflict', `${entry.keyId} cannot be revoked before it was accepted`)
