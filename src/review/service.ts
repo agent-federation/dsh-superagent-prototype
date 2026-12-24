@@ -135,7 +135,7 @@ export class ReviewService {
     const selected = engine.version === undefined && sameEngine ? configured : engine
     // A read of the configured engine stays on its exact line even when neither side has a version. Only a name-only
     // read of another engine is a family read across versions.
-    const exact = engine.version !== undefined || selected.version !== undefined || sameEngine
+    const exact = selected.version !== undefined || sameEngine
     const fingerprint = exact ? reviewEngineFingerprint(engineOf(selected)) : undefined
     const records = fingerprint === undefined
       ? reviewsOfEngine(this.host.store, this.host.records, repository, prNumber, selected.name)
