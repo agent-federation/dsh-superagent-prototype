@@ -195,6 +195,17 @@ describe('review micro-agent G-spike', () => {
     expect(verdict.checks.find(item => item.id === 'budget/usage')).toMatchObject({ ok: false })
   })
 
+  it('fails when only the result representation lowers the usage', () => {
+    const tampered = clone(result.bundle)
+    if (!tampered.result.usage) throw new Error('the fixture has usage')
+    // Replace the object rather than mutate it: the in-memory bundle shares the usage object with the record,
+    // and the point of this test is a result-only divergence.
+    tampered.result.usage = { promptTokens: 0, completionTokens: 1, totalTokens: 1 }
+    const verdict = verifyReviewBundle(tampered)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.checks.find(item => item.id === 'budget/usage-consistency')).toMatchObject({ ok: false })
+  })
+
   it('makes a denial attributable to the issuer, delegation and reason', () => {
     const denial = denialOf(result.bundle.delegation, { reason: 'evidence_unavailable', message: 'a missing artifact' }, result.bundle.generatedAt)
     expect(denial).toMatchObject({

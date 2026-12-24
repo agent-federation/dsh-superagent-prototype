@@ -70,8 +70,15 @@ export function verifyReviewBundle(bundle: ReviewEvidenceBundle, options: { now?
 
   check('job/budget', bundle.job.budget.timeoutMs === payload.budget.timeoutMs && bundle.job.budget.maxTokens === payload.budget.maxTokens,
     'the job budget is the delegated budget')
-  // The record is the authoritative stored copy; the normalized result is the fallback for a hand-built bundle.
-  const usedTokens = bundle.record.usage?.totalTokens ?? bundle.result.usage?.totalTokens
+  // The record is the authoritative stored copy; the normalized result must carry exactly the same usage.
+  const recordUsage = bundle.record.usage
+  const resultUsage = bundle.result.usage
+  const sameUsage = recordUsage !== undefined && resultUsage !== undefined
+    && recordUsage.promptTokens === resultUsage.promptTokens
+    && recordUsage.completionTokens === resultUsage.completionTokens
+    && recordUsage.totalTokens === resultUsage.totalTokens
+  check('budget/usage-consistency', sameUsage, 'the record and the normalized result carry the same usage')
+  const usedTokens = recordUsage?.totalTokens
   check('budget/usage', usedTokens !== undefined && Number.isInteger(usedTokens) && usedTokens >= 0
     && usedTokens <= bundle.job.budget.maxTokens,
   usedTokens === undefined ? 'the engine reported no usage; an unknown spend is refused'

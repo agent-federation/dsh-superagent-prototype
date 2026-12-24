@@ -32,7 +32,7 @@ protocol; the spike still proves bounded delegation and offline evidence, not au
 | `scripts/review-spike/fake-pr-agent.mjs` | Fake PR-Agent executable; writes the captured v0.51.0 response and records the child environment |
 | `scripts/review-spike/verify.ts` | Offline bundle verifier: delegation, prototype, source, job, budget, producer claim, record, anchors, secrets |
 | `scripts/review-spike/run.sh` | One-command run from a clean checkout |
-| `tests/review-spike.spec.ts` | 20 tests: chain, env boundary, record tamper, anchor widening, envelope tamper, expiry, scope widening, replay, receipt/re-verification, secrets, actual denial, record provenance, nonce/scope, self-review, outside-change finding, budget, no write operations |
+| `tests/review-spike.spec.ts` | 21 tests: chain, env boundary, record tamper, anchor widening, envelope tamper, expiry, scope widening, replay, receipt/re-verification, secrets, actual denial, record provenance, nonce/scope, self-review, outside-change finding, budget, usage binding, no write operations |
 | `tests/pr-agent-engine.spec.ts` | The ported adapter tests (12), green on the current `main` contract |
 
 The adapter (`src/review/engines/pr-agent.ts`) is copied from the earlier spike branch; it is not wired into
@@ -103,6 +103,7 @@ The rule is explicit, not implied by acceptance criteria.
 | P1-8 | The receipt records the verifier clock and can be re-verified offline with `--as-of` semantics |
 | P1-9 | A real refusal is captured as an attributable denial with the delegation digest, not discarded |
 | P1-10 | Unknown engine usage is refused, and cancellation is explicitly marked unavailable (`uncancellable: true`) |
+| P1-11 | The record usage and the normalized result usage are exactly equal, so a lower result-only value cannot bypass the budget check |
 
 **Decision:** all P0 checks pass and the clean rerun reproduces → **G**; any P0 fails → **D**. P1 failures are explicit
 cuts and block a "demo-ready" label; they do not get hidden inside a green acceptance checklist.
@@ -156,7 +157,7 @@ Result from the run in this revision:
 
 | Field | Value |
 | --- | --- |
-| Verdict | **PASS**, 29/29 checks (clean-state rerun, P0-7) |
+| Verdict | **PASS**, 30/30 checks (clean-state rerun, P0-7) |
 | Findings | 1 (`src/math.ts:1`, `major`, confidence 90) |
 | Base / head | `71587ff0f58bc4b79b315ccff7b7828b2db8a24c` / `3c62bff974fcb9dad1bcf1b1fa1138e7009b2fa1` |
 | Record key | `acme/widgets#42@71587ff0f58bc4b79b315ccff7b7828b2db8a24c..3c62bff974fcb9dad1bcf1b1fa1138e7009b2fa1:43d3ab00c5f7a42b` |
@@ -176,7 +177,7 @@ produced different digests because the engine-reported duration and the per-run 
 record key and `reviewFingerprint` were identical. `reviewFingerprint` is the hash of the raw producer JSON.
 
 The receipt records `verifiedAt`; re-running the verifier with `now: new Date(receipt.verifiedAt)` reproduces the same
-29/29 after the envelope has expired. The receipt also carries `producedAt` and `uncancellable: true`: the first real
+30/30 after the envelope has expired. The receipt also carries `producedAt` and `uncancellable: true`: the first real
 run still needs the `ReviewEngine` stop/abort path (#198), so this spike refuses to claim cancellation.
 
 ## Child environment observed
@@ -206,7 +207,7 @@ The offline verifier reads only the bundle and checks:
   and scope;
 - the job's repository, PR, base and head equal the delegated scope;
 - the job's engine name, version and model equal the delegated subject;
-- the job budget equals the delegated budget, the reported usage is present, and it does not exceed the budget;
+- the job budget equals the delegated budget, the record and result usage are equal and present, and the usage does not exceed the budget;
 - the job's changed paths (from `git diff`) equal the delegated paths;
 - the record names the delegated comparison and engine, and its key and fingerprint match the job;
 - `record.findingsDigest` recomputes from the normalized result;
@@ -222,7 +223,7 @@ It also imports the same contract code as the producer: this is a chain verifier
 
 ## Tamper and scope evidence
 
-`tests/review-spike.spec.ts` (20 tests) proves:
+`tests/review-spike.spec.ts` (21 tests) proves:
 
 - changing a stored finding after the review fails `record/findings-digest`;
 - moving a finding outside the delegated scope, even after recomputing the findings digest, fails `findings/anchors`;
@@ -232,6 +233,7 @@ It also imports the same contract code as the producer: this is a chain verifier
 - an old delegation replayed against another head fails `job/scope`;
 - a producer finding outside the reviewed change is refused by the adapter, not accepted;
 - a result over the delegated token budget is refused after the run;
+- lowering only the normalized result's usage fails `budget/usage-consistency`;
 - a supplied secret appearing in the bundle fails `bundle/no-secrets`;
 - the denial receipt names the actor, delegation id, subject and reason;
 - a real refusal is captured as a denial with the delegation digest, not thrown away;
@@ -267,7 +269,7 @@ verifier path; keep the same P0/P1 checks. If that does not fit the hackathon wi
 
 - The reviewed change is one file; the adapter sees only changed files, not the full repository.
 - PR-Agent severity is `major` for every finding; strict severity is not a meaningful score yet.
-- The 12 adapter tests and 20 spike tests are green; the full repository suite is the CI gate.
+- The 12 adapter tests and 21 spike tests are green; the full repository suite is the CI gate.
 - The review is explicitly `uncancellable: true`: `ReviewEngine` has no stop/abort path yet (#198).
 - The token-budget guard is post-run: the adapter cannot stop a provider-side spend, it only refuses an over-budget
   result.
