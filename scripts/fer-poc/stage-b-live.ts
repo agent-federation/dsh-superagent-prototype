@@ -92,9 +92,10 @@ PY
 const COMMAND = `cd /tmp/fer
 tsc --noEmit -p . > /tmp/tsc.log 2>&1
 rc=$?
-printf 'tsc_exit=%s\n' "$rc" > /tmp/out.txt
+mkdir -p /tmp/out
+printf 'tsc_exit=%s\n' "$rc" > /tmp/out/result.txt
 ${EGRESS_PROBE}
-cat /tmp/fer/egress.json >> /tmp/out.txt
+cat /tmp/fer/egress.json >> /tmp/out/result.txt
 exit $rc
 `
 
@@ -139,7 +140,7 @@ export async function runStageBLive(options: StageBLiveOptions) {
       limits: { ttlSeconds: 300, commandTimeoutSeconds: 120, maxOutputBytes: 65_536 },
       egress: { mode: 'deny_all' },
       placement: { slug: options.slug },
-      expectedOutput: { paths: ['/tmp/out.txt'] },
+      expectedOutput: { paths: ['/tmp/out/result.txt'] },
     },
     experiment: { profile: 'synthetic-public-v1', provider: 'sandcovery' },
     inputData: files.map(([id, file]) => ({

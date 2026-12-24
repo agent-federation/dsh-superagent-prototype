@@ -481,6 +481,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/remote-execution/backend.ts` | The one-shot `RemoteExecutionBackend` boundary of the worker-runtime ADR: a bounded request in, raw response, stderr and exit status out; no session, credentials or acceptance decision |
 | `src/fer-poc/contracts.ts` | The DSH-owned Stage A contracts: `PocTicket` and the `fer.mvp/0` request, response, receipt and decision shapes, reimplemented from the wire without a FER import |
 | `src/fer-poc/request.ts` | The fixed Stage A request: exact UTF-8 bytes, one terminating LF, and the SHA-256 over the bytes excluding it; no JSON canonicalization |
+| `src/fer-poc/fer-cli-runner.ts` | The shared FER subprocess transport: exact request bytes on stdin, bounded stdout/stderr capture, process-group kill on the deadline, no parsing and no judgement |
 | `src/fer-poc/fer-backend.ts` | Starts the FER M2A CLI with a from-scratch environment, writes the exact request bytes and captures stdout, stderr and the exit code |
 | `src/fer-poc/live-backend.ts` | The live M2b variant: starts the FER M2b CLI with a from-scratch environment and trusted live configuration (slug, template or image, key file path, spend cap), writes the exact request bytes and captures the raw observation |
 | `src/fer-poc/evidence.ts` | The raw Stage A bundle: request, response, artifacts and lifecycle bytes with a digest manifest; loading rejects a path that escapes the bundle |

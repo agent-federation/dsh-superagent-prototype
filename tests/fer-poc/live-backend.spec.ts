@@ -4,7 +4,8 @@
  * The subprocess is a Node one-liner, so these tests exercise request delivery, environment
  * sanitization, the trusted live configuration and the deadline without touching any provider.
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
@@ -33,7 +34,7 @@ const ECHO_SCRIPT = `let data=''; process.stdin.on('data', chunk => { data += ch
       keyFile: process.env.FER_MVP_SANDCOVERY_KEY_FILE,
       spendCap: process.env.FER_MVP_SANDCOVERY_SPEND_CAP_MICRO_USD,
       lifecycle: process.env.FER_MVP_LIFECYCLE,
-      leaked: process.env.DSH_TEST_SECRET ?? null,
+      leaked: process.env.DSH_PARENT_ONLY_MARKER ?? null,
     },
     stdin: Buffer.from(data).toString('base64'),
   }))
@@ -42,7 +43,7 @@ const ECHO_SCRIPT = `let data=''; process.stdin.on('data', chunk => { data += ch
 function options(overrides: Partial<FerM2bLiveBackendOptions> = {}): FerM2bLiveBackendOptions {
   const dir = tempDir()
   const keyFile = join(dir, 'key')
-  writeFileSync(keyFile, 'test-key-never-printed', { mode: 0o600 })
+  writeFileSync(keyFile, randomBytes(16).toString('hex'), { mode: 0o600 })
   return {
     ferRoot: dir,
     slug: 'e2b/2x4',
@@ -57,7 +58,7 @@ function options(overrides: Partial<FerM2bLiveBackendOptions> = {}): FerM2bLiveB
 
 describe('FerM2bLiveBackend', () => {
   test('delivers the exact request bytes and builds the trusted live environment', async () => {
-    process.env.DSH_TEST_SECRET = 'must-not-reach-fer'
+    process.env.DSH_PARENT_ONLY_MARKER = 'parent-only'
     try {
       const backend = new FerM2bLiveBackend(options())
       const requestBytes = utf8('{"mvpVersion":"fer.mvp/0"}\n')
@@ -76,17 +77,18 @@ describe('FerM2bLiveBackend', () => {
       expect(parsed.env.keyFile).toMatch(/\/key$/)
       expect(parsed.env.leaked).toBe(null)
     } finally {
-      delete process.env.DSH_TEST_SECRET
+      delete process.env.DSH_PARENT_ONLY_MARKER
     }
   })
 
   test('passes the key as a path and never as a value', async () => {
-    const backend = new FerM2bLiveBackend(options())
+    const opts = options()
+    const backend = new FerM2bLiveBackend(opts)
     const observation = await backend.execute({
       executionId: 'exec', taskId: 'task', requestBytes: utf8('{}\n'),
     })
     const parsed = JSON.parse(new TextDecoder().decode(observation.responseBytes))
-    expect(JSON.stringify(parsed.env)).not.toContain('test-key-never-printed')
+    expect(JSON.stringify(parsed.env)).not.toContain(readFileSync(opts.keyFile, 'utf8'))
   })
 
   test('accepts an image instead of a template and rejects both together', () => {
