@@ -58,9 +58,9 @@ jobs:
           pnpm add --ignore-workspace-root-check --lockfile=false --allow-build=esbuild --save-dev esbuild@0.25.12
       # The browser is installed here, on the CI runner, and nowhere else: Worker sandboxes get no browser from this job.
       #
-      # Playwright skips downloading a browser whose platform its pinned host-platforms list does not know, and the runner
-      # image is newer than that list. The browser is a plain archive, so its revision is read from the pinned Playwright
-      # package below and downloaded directly; the runner image already carries the shared libraries it links.
+      # Playwright skips downloading a browser whose platform its pinned browser registry does not list, and the runner
+      # image is newer than that list. The browser is a plain archive, so its revision and build are read from the pinned
+      # Playwright package below and downloaded directly; the runner image carries the shared libraries it links.
       - name: Install Chromium
         env:
           # The Playwright used only for this workflow's browser. A dependency in package.json would land in the lockfile
@@ -70,13 +70,25 @@ jobs:
           set -euo pipefail
           registry=https://registry.npmjs.org
           pack=$(curl -fsSL "$registry/playwright-core/-/playwright-core-$PLAYWRIGHT_VERSION.tgz" | tar -xzO package/browsers.json)
-          revision=$(node -e "const p=JSON.parse(process.argv[1]);console.log(p.browsers.find(b=>b.name==='chromium').revision)" "$pack")
+          field() { node -e "const p=JSON.parse(process.argv[1]);console.log(p.browsers.find(b=>b.name===process.argv[2])[process.argv[3]])" "$pack" "$1" "$2"; }
           root="$HOME/.cache/ms-playwright"
-          curl -fsSL "$registry/-/binary/playwright/builds/chromium/$revision/chromium-linux.zip" -o chromium.zip
-          unzip -q chromium.zip -d "$root"
-          touch "$root/chromium-$revision/INSTALLATION_COMPLETE"
-          rm -f chromium.zip
-          browser=$(find "$root" -path '*chrome-linux/chrome' -type f | head -n 1)
+          download() {
+            local name=$1 archive=$2 revision=$3
+            echo "playwright $PLAYWRIGHT_VERSION · $name ($archive)"
+            curl -fsSL "$registry/-/binary/playwright/$archive" -o "$name.zip" || { echo "::error::$name is not published at $registry/-/binary/playwright/$archive"; return 1; }
+            unzip -q "$name.zip" -d "$root"
+            mkdir -p "$root/$name-$revision"
+            touch "$root/$name-$revision/INSTALLATION_COMPLETE"
+            rm -f "$name.zip"
+          }
+          # The headless-only build is enough for a capture; the full browser is the fallback.
+          download chromium_headless_shell \
+            "$(field chromium-headless-shell relativePath)/$(field chromium-headless-shell revision)/chromium-headless-shell-linux.zip" \
+            "$(field chromium-headless-shell revision)" ||
+            download chromium \
+              "builds/chromium/$(field chromium revision)/chromium-linux.zip" \
+              "$(field chromium revision)"
+          browser=$(find "$root" \( -path '*chrome-headless-shell-linux64/chrome-headless-shell' -o -path '*chrome-linux/chrome' \) -type f | head -n 1)
           chmod +x "$browser"
           missing=$(ldd "$browser" | grep -c 'not found' || true)
           if [ "$missing" != "0" ]; then
@@ -84,7 +96,7 @@ jobs:
             exit 1
           fi
           echo "DSH_VISUAL_BROWSER=$browser" >> "$GITHUB_ENV"
-          echo "Chromium revision $revision at $browser"
+          echo "Capturing with $browser"
       - name: Resolve the two sides
         id: sides
         env:
