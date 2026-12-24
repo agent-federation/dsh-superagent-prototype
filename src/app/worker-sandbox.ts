@@ -28,6 +28,7 @@ import { SandboxClis } from '../sandbox/commands.ts'
 import { allowlistedWorkerEnvironment, sandboxGeneration, type ShellTarget, type WorkerSandboxShellHost } from '../sandbox/worker.ts'
 import { randomToken, readCapability } from '../sandbox/protocol.ts'
 import { GrantAuthorityStore, GrantReplayCache, grantRecordFor, type AssignmentGrantPolicy, type GrantRecord } from '../sandbox/grant.ts'
+import { DispatchAuthority, WatermarkFileProbe, type FreshnessProbe } from '../sandbox/dispatch.ts'
 import type { SandboxConfig } from '../sandbox/config.ts'
 import type { HostCredentials } from '../sandbox/environment.ts'
 
@@ -54,6 +55,11 @@ export interface WorkerSandboxesOptions {
   systemdAvailable?: () => boolean
   /** Test hook: replaces DockerSandbox construction. */
   createSandbox?: (options: ConstructorParameters<typeof DockerSandbox>[0]) => Pick<DockerSandbox, 'start' | 'stop'>
+  /** Test hook: the freshness source the dispatch authority reads under the revocation barrier. */
+  freshness?: FreshnessProbe
+  /** Test hook: the key that signs the watermark; the credential account owns it in production (D9). */
+  watermarkKey?: Buffer
+  now?: () => number
 }
 
 interface ActiveAssignment {
@@ -66,6 +72,19 @@ interface ActiveAssignment {
   ticketId: string
   environment: Record<string, string>
   services?: AssignmentServices
+}
+
+/**
+ * The key that signs the freshness watermark. It is provisioned once under the state directory (0600) and
+ * reused by every later start: a fresh key would make the published watermark unverifiable, and with it
+ * every credential-bearing operation, for as long as the stale file exists.
+ */
+const provisionWatermarkKey = (path: string): void => {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  try {
+    if (readFileSync(path).length === 32) return
+  } catch { /* absent: provisioned below */ }
+  writeFileSync(path, randomBytes(32), { mode: 0o600 })
 }
 
 /** The deployment repository a Ticket's broker services are pinned to (grant policy input). */
@@ -113,6 +132,10 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
   private readonly grants: GrantAuthorityStore
   /** The host-owned replay cache of request nonces, shared by every Assignment broker. */
   private readonly replay = new GrantReplayCache()
+  /** The signed monotonic freshness watermark of ADR §6.2.2 (D9), owned by the credential account. */
+  private readonly watermark: WatermarkFileProbe
+  /** The dispatch authority (K-11.4): mints, linearizes and settles single-use dispatch tickets. */
+  private readonly dispatch: DispatchAuthority
   private readonly capacity: SandboxCapacity
   private readonly defaultReport: (message: string) => void
   private readonly active = new Map<string, ActiveAssignment>()
@@ -133,6 +156,26 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     })
     this.audit = new BrokerAudit(this.layout.operations, error => this.report(`audit write failed: ${String(error)}`))
     this.grants = new GrantAuthorityStore(options.store)
+    this.watermark = new WatermarkFileProbe(join(options.machine.stateDir, 'credentials', 'freshness-watermark.json'),
+      options.watermarkKey ?? randomBytes(32))
+    // The dispatch authority reads the authorization revision from the grant authority and the watermark
+    // under the same barrier every revocation passes, so a revocation and a start are serialized.
+    this.dispatch = new DispatchAuthority({
+      current: () => this.grants.authorization(),
+      freshness: options.freshness ?? this.watermark,
+      record: entry => { void this.audit.append({
+        at: new Date(this.options.now?.() ?? Date.now()).toISOString(), op: 'dispatch', result: entry.event === 'refused' ? 'deny' : 'allow',
+        ticketId: entry.ticket.grantId, detail: entry.event,
+        dispatchTicketId: entry.ticket.ticketId, operationDigest: entry.ticket.operationDigest,
+        grantId: entry.ticket.grantId, grantGeneration: entry.ticket.grantGeneration,
+        authorizationRevision: entry.ticket.revision,
+        ...entry.ticket.linearizedAt !== undefined ? { linearizedAt: new Date(entry.ticket.linearizedAt).toISOString() } : {},
+        ...entry.ticket.fencedBy !== undefined ? { fencedBy: entry.ticket.fencedBy } : {},
+        ...entry.code !== undefined ? { code: entry.code } : {},
+      }) },
+      ...options.now ? { now: options.now } : {},
+    })
+    this.grants.dispatch = this.dispatch
     this.capacity = new SandboxCapacity(SandboxCapacity.hostProbes(this.layout.brokerFs, () => this.mirrorFuture()))
   }
 
@@ -198,6 +241,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     if (!this.enabled || this.started) return
     const config = this.options.machine.sandbox
     this.verifyBrokerFs(config)
+    provisionWatermarkKey(join(this.options.machine.stateDir, 'credentials', 'freshness-watermark.key'))
     for (const [what, path] of [['helper', config.helperPath], ['gate', config.gatePath], ['git', config.gitPath],
       ['docker', config.dockerBinary], ['bootstrap', config.bootstrapPath]] as const) {
       if (!existsSync(path)) throw new Error(`U16-C sandbox is enabled but the ${what} path does not exist: ${path}`)
@@ -319,6 +363,9 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     const grant = grantRecordFor(this.grantPolicyOf(ticket, generation, environment, config.branchPrefix, deploymentRepositoryOf(this.options, ticket)),
       Date.now(), { instanceId: this.instanceId, capabilityExpiresAt: Date.now() + (config.capabilityTtlSeconds ?? DEFAULT_CAPABILITY_TTL_SECONDS) * 1000 })
     this.grants.issue(grant)
+    // A new Assignment generation is an event that matters (ADR §6.2.2): advance the authorization
+    // revision and publish the watermark before the container's first request can be decided.
+    this.advanceAuthorization(grant)
     const broker = new SandboxBroker({
       layout, instanceId: this.instanceId, secret, helperPath: config.helperPath,
       host: {
@@ -326,6 +373,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
         audit: this.audit,
         grants: this.grants,
         replay: this.replay,
+        dispatch: () => this.dispatch,
         report: message => this.report(message),
       },
     })
@@ -389,6 +437,55 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
   /** Stops every running sandbox (host shutdown). */
   async stopAll(): Promise<void> {
     for (const assignmentId of [...this.active.keys()]) await this.stopForAssignment(assignmentId, 'dsh-superagent stopped')
+  }
+
+  /**
+   * Revokes a grant through the revocation barrier (ADR §6.2.2, K-11.4): under the same barrier every
+   * start passes, the grant record is revoked, every outstanding dispatch ticket of it is revoked (or
+   * fenced, when it already started), and the new revision is published. An operation whose start got
+   * through first is observed as started; every later start is refused.
+   */
+  revoke(grantId: string, reason: string): { revision: number; revoked: string[]; fenced: string[] } | undefined {
+    const grant = this.grants.grant(grantId)
+    if (!grant) return undefined
+    const at = Date.now()
+    const revision = this.grants.authorization().revision + 1
+    const tuple = this.tupleOf(grant, this.grants.authorization().s.revocationEpoch + 1)
+    // Publishing the new watermark is part of the revocation's transaction inside the barrier: if it fails,
+    // the revocation is refused rather than applied under a revision the dispatch authority cannot verify.
+    return this.dispatch.revoke({ grantId, reason, next: { revision, s: tuple },
+      publish: () => {
+        this.watermark.publish({ revision, revocationEpoch: tuple.revocationEpoch }, at)
+        this.grants.advance(tuple)
+        this.grants.revoke(grantId, at, reason)
+      } })
+  }
+
+  /** The authorization state of a grant after an event that matters (ADR §6.2.2). */
+  private tupleOf(grant: GrantRecord, revocationEpoch: number) {
+    return {
+      ticketGeneration: grant.ticketGeneration, assignmentGeneration: grant.assignmentGeneration,
+      grantId: grant.grantId, grantGeneration: grant.grantGeneration,
+      mandateGeneration: 0, policyVersion: grant.basis?.policyVersion ?? '', revocationEpoch,
+    }
+  }
+
+  /**
+   * Advances the authorization revision for an event that matters and publishes the watermark for it. The
+   * watermark is written first: if that fails the revision never moves and nothing pretends otherwise, so
+   * every later decision refuses with `authorization_stale` until the file is written again.
+   */
+  private advanceAuthorization(grant: GrantRecord): void {
+    const revision = this.grants.authorization().revision + 1
+    const tuple = this.tupleOf(grant, this.grants.authorization().s.revocationEpoch)
+    try {
+      this.watermark.publish({ revision, revocationEpoch: tuple.revocationEpoch }, Date.now())
+      this.grants.advance(tuple)
+    } catch (error) {
+      // The revision stays where it was, so nothing pretends the assignment advanced: every later decision
+      // refuses with authorization_stale until the watermark can be written again.
+      this.report(`could not publish the authorization watermark at ${revision}: ${String(error)}`)
+    }
   }
 
   private async stopForAssignment(assignmentId: string, reason: string): Promise<void> {

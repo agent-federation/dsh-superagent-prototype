@@ -149,7 +149,13 @@ export class OperationRecords {
   }
 }
 
-/** One audit row. It never contains secret contents. */
+/** The authenticated caller principal, as the audit row records it (never a claimed value). */
+export interface AuditPrincipal { kind: string; accountId: string }
+
+/**
+ * One audit row. It never contains secret contents: the capability, the request nonce, the dispatch
+ * ticket nonce and every payload are absent, and an operation payload appears only as its digest.
+ */
 export interface AuditEntry {
   at: string
   op: string
@@ -161,6 +167,26 @@ export interface AuditEntry {
   exitCode?: number | null
   bytes?: number
   detail?: string
+  /** The derived principal the request was accepted for (§6.2.1 step 2). */
+  principal?: AuditPrincipal
+  ticketGeneration?: number
+  assignmentGeneration?: number
+  grantId?: string
+  grantGeneration?: number
+  role?: string
+  /** The grant record's revision the decision was made against. */
+  grantRevision?: number
+  /** The coordinator's authorization revision the decision was made against (§6.2.2 rule 8). */
+  authorizationRevision?: number
+  /** The single-use dispatch ticket and the operation it covers (§6.2.2). */
+  dispatchTicketId?: string
+  operationDigest?: string
+  /** When the started commit happened: the linearization point. */
+  linearizedAt?: string
+  /** When an already-started operation reported its outcome; absent while it is unresolved. */
+  settledAt?: string
+  /** The event that fenced an in-flight call. */
+  fencedBy?: string
 }
 
 /** Append-only JSON-lines audit under `<BROKER_FS>/operations/audit.jsonl` (0600). */

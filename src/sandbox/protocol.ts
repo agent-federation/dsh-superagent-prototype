@@ -275,7 +275,11 @@ export interface BrokerResponse {
   exitCode?: number | null
   stdout?: string
   stderr?: string
-  error?: { code: string; message: string }
+  /**
+   * The refusal. `outcome: 'unknown'` marks an operation that had already linearized (its dispatch ticket
+   * was started) when the broker could not establish whether it ran: it is never retried silently.
+   */
+  error?: { code: string; message: string; outcome?: 'unknown' }
 }
 
 /** Encodes a broker response as a length-prefixed JSON frame. */

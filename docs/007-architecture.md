@@ -353,6 +353,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sandbox/commands.ts` | `SandboxClis`: `gh`/`lark-cli` argument allowlists and sanitized host execution with bounded output |
 | `src/sandbox/broker.ts` | `SandboxBroker`: the ordered point-of-use validation of ADR section 6.2.1 (helper authentication, the derived caller principal against the claimed one, capability, current Ticket/Assignment generations, the grant with its identity, generation, revocation, expiry, principal, role, operation and scope, the replay cache and the scope derived from the payload), one-request-per-connection dispatch, and an allow/deny audit naming caller, binding and grant (see `docs/design/c3-host-plugin-trust-boundary-adr.md`) |
 | `src/sandbox/grant.ts` | K-11.1 Ticket/Assignment grant: the immutable grant record and its validation, scope evaluation of a payload, the host-owned replay cache, the host grant authority store that re-reads current Ticket state, and the grant policy to record mapping |
+| `src/sandbox/dispatch.ts` | K-11.4 authorization freshness and the dispatch linearization point: the single-use dispatch ticket bound to the authorization revision and the operation digest, its states and ledger, the revocation barrier that serializes a revocation commit and a ticket start, the signed monotonic watermark probe (`WatermarkFileProbe`) with its fail-closed refusals, and the `authorization_stale` / `outcome_unknown` codes (ADR section 6.2.2) |
 | `src/sandbox/client.ts` | Worker-side broker client: one framed request over the Assignment's broker socket, one framed response |
 | `src/sandbox/worker.ts` | Contracts between the runtime and the container shell: `WORKER_ENV_ALLOWLIST`/`allowlistedWorkerEnvironment`, `ShellTarget`, `WorkerSandboxShellHost`, `WORKER_SUBAGENT_PRESET` and `sandboxGeneration` |
 | `src/sandbox/worker-shell.ts` | `ContainerBashExecutor` extending DSH's `ShellExecutor`: container `docker exec` execution with in-container PID tracking and kill, plus the host bash fallback when the sandbox is disabled |
@@ -525,6 +526,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/sandbox-environment.spec.ts` | Sanitized host Git and CLI environments; the host Git child reads the deployment's CLI config through `GH_CONFIG_DIR`, never its temp `HOME`; hostile parent variables do not reach real Git |
 | `tests/sandbox-protocol.spec.ts` | Capability tokens, request/response framing, streaming payloads, malformed frames and limits, and the protocol version 2 envelope with its refusals |
 | `tests/sandbox-grant.spec.ts` | K-11.1 grants: record validation, point-of-use binding refusals, scope evaluation and the host grant authority |
+| `tests/sandbox-dispatch.spec.ts` | K-11.4 dispatch tickets and freshness: single use and replay, decision/revocation/start ordering in both directions, the unknown outcome of an unsettled start, the watermark's fail-closed reads, rollback refusal, clock independence and the ledger's copy semantics |
 | `tests/sandbox-gate.spec.ts` | systemd scope argv, limit verification, cgroup classification, termination predicate, gate handshake and a real gate under a real systemd user scope |
 | `tests/sandbox-capacity.spec.ts` | Admission formula, exact boundaries, reservation lifetimes and live `/proc/meminfo` values |
 | `tests/sandbox-records.spec.ts` | Atomic operation records, audit log, quarantine and startup-sweep recovery cases |
@@ -748,7 +750,7 @@ The same validation, as a list:
 - **Step 6.** The grant exists with that generation, is not revoked, not expired, and belongs to this principal, Ticket and Assignment.
 - **Step 7.** The role is in the grant audience, the operation is in the operation set, and the payload's derived scope is inside the grant's scopes.
 - **Step 8.** The request nonce was not seen for this Assignment generation.
-- **Step 9.** Dispatch, and one audit row naming the caller, the binding, the grant and the result.
+- **Step 9.** The dispatch ticket minted for this decision is accepted by the dispatch authority, which linearizes the operation (`started`), and one audit row names the caller, the binding, the grant, the decision revision and that linearization.
 
 The grant record, as a list:
 
@@ -793,10 +795,112 @@ token or capability value is ever written.
   residual in the federation-boundary baseline document); K-11.3 (a per-Assignment installation token) is
   required before the residual can be called closed. A grant filter over the deployment session still
   lets a broker bug spend the whole session.
-- **Not authorization freshness (section 6.2.2) or a dispatch linearization point (K-11.4).** The
-  broker re-reads the Ticket state and the grant record on every request, so a revocation or
-  generation change takes effect on the next request; there is no coordinator-owned revision
-  watermark, no dispatch ticket and no fencing of an in-flight call yet.
+- **Not the whole of section 6.2.2's deployment shape.** Authorization freshness and the dispatch
+  linearization point exist at the code level (K-11.4, the next section). The dispatch authority is
+  still the same process as the coordinator — one lockfile-scoped SQLite store and one revocation
+  barrier, not a separate `dsh-creds` service over the watermark channel (D1/D9) — and K-11.3 remains
+  absent.
+
+### Authorization freshness and dispatch linearization (K-11.4)
+
+**Status: implemented at the code level (C-3e.2, #120). Not an OS or UID boundary, and not a separate
+credential-broker service.**
+
+This section describes how a broker decision stays current and when an operation becomes irrevocably
+started. It implements section 6.2.2 of the host/plugin trust-boundary ADR and the watermark decision
+D9 ([#121](https://github.com/agent-federation/dsh-superagent-prototype/issues/121)). It does not
+change the K-11.2 operation allowlist, the grant record or the protocol version.
+
+#### The dispatch ticket and the linearization point
+
+An allowed decision does not dispatch. It **mints a single-use dispatch ticket**, and the operation
+starts only when the dispatch authority accepts that ticket:
+
+1. **Decide** (`bindGrant`, inside the barrier). After every section 6.2.1 step passed, the broker asks
+   the dispatch authority for a ticket bound to the current authorization revision, the current state
+   tuple `s` and the **operation digest** — a digest over the operation kind, the Assignment generation
+   and the payload (for a `git push`: its refspecs and the bundle size, because the payload streams in
+   after the header). A freshness failure, an unresolved earlier start or a replayed ticket refuses
+   here, before the request nonce is consumed.
+2. **Start** (after the payload is complete, before any external command). The dispatch authority
+   reloads the current revision and `s` under the revocation barrier and refuses when the ticket is
+   unknown, already started (single use), revoked, expired, issued for another digest, or when the
+   revision or the tuple moved. Only then does it consume the ticket's nonce, mark it `started` and
+   record `linearizedAt`. **That commit is the linearization point**, deliberately before the call.
+3. **Act.** The broker performs exactly one external operation, never retried under the same ticket.
+4. **Settle.** The ticket is recorded `settled` or `failed`. A revocation that arrived meanwhile stays
+   recorded as `fencedBy`, so an operator sees which in-flight calls it interrupted.
+
+The ticket's secret nonce never leaves the host: the ledger keeps it, and the audit row records only
+the ticket id and the operation digest.
+
+#### Revocation and start are serialized
+
+`DispatchAuthority` holds one synchronous **revocation barrier**; `issue`, `start`, `settle`, `revoke`
+and `cancel` all run inside it, and a nested acquisition joins the held one. So exactly one of these
+holds for a revocation and a start:
+
+- **The revocation commits first.** It bumps the revision, marks every `issued` ticket of the grant
+  `revoked` and publishes the watermark. The start that arrives afterwards finds its ticket revoked —
+  or, when the decision has not been made yet, finds it refused as `authorization_stale` — and the
+  operation **never runs**. This is the ordering section 6.2.2 names: decide at `N`, revoke at `N+1`,
+  start — refused.
+- **The start commits first.** It consumed the ticket at revision `N`; the revocation then observes it
+  as already started, records `fencedBy` and cannot deny it retroactively. The operation **started
+  before** the revocation in the observable order.
+
+The runtime drives a revocation through `WorkerSandboxes.revoke`: it publishes the next watermark
+revision first (a failed publish refuses the revocation rather than applying it invisibly), then fences
+and revokes the grant's tickets, advances the authorization revision and revokes the grant record. A
+new Assignment advances the revision the same way when its grant is issued.
+
+#### A crash between the start and the call
+
+A `started` ledger entry with no `settled` one is **unresolved**. The authority refuses every new
+ticket for that grant (`outcome_unknown`) until an operator reconciles it — including after the
+started ticket's own expiry — because there is no automatic "assume it did not run". An operation that
+threw after its start settles as `failed`, and the broker answers with its own code plus
+`"outcome": "unknown"`, so a caller never mistakes it for a refusal that can simply be retried. The
+ledger and the audit row (`operations/audit.jsonl`) carry the decision basis — `authorizationRevision`,
+`s`, `grantId`/`grantGeneration` — the ticket id, the operation digest and `linearizedAt`, so both the
+decision and the exact point at which the operation became irrevocably started can be reconstructed.
+
+#### The freshness watermark
+
+The freshness source is a **host-owned, signed, monotonic watermark file**, the decision D9 makes:
+
+| Property | Value |
+| --- | --- |
+| Path | `<stateDir>/credentials/freshness-watermark.json` |
+| Owner and modes | The credential account owns the file (0600) and its directory (0700); this deployment runs the dispatch authority under that account |
+| Content | `{body: {v: 1, revision, revocationEpoch, updatedAt}, signature, previous}` |
+| Signature | `hmac-sha256:` over the compact JSON of `body` |
+| Commit | fsync a temp file, then rename it into place, under the revocation barrier |
+| Read | Under the revocation barrier, before every decision and every start |
+
+The probe is fail-closed. It refuses — `authorization_stale`, never an extension — when the file is
+missing, is not a regular file, is not owned by the service user, is readable or writable by another
+user, is not valid JSON, is incomplete, does not verify, is **older than the highest revision this
+authority already accepted**, or **does not match the coordinator's current revision**. Only an absent
+file may be created by a first publish; a damaged one is never silently replaced. Ordering is decided
+by `revision` alone, never by wall-clock time, and `expiresAt` is checked in addition, so a skewed clock
+can neither revive nor extend a ticket.
+
+**Failure mode.** A failed freshness probe refuses every credential-bearing operation of the instance
+(`authorization_stale`) and appends the refusal to the audit trail. There is no path that starts an
+operation without a verified watermark.
+
+#### What this does not do
+
+- **Not a separate dispatch-authority service.** The dispatch authority, the coordinator state and the
+  watermark live in one process and one lockfile-scoped store. D1/D9's separate `dsh-creds` account and
+  service are not provisioned, so the barrier is a process barrier, not an OS one: a same-UID process
+  can write the watermark and the store, which is the K-1/K-2 gap this ADR keeps open.
+- **Not a transparency log.** The signature detects a rollback of a version this authority already
+  accepted, not a forged file from a holder of the key; that is the credential-domain residual D9
+  accepts.
+- **Not K-11.3.** The broker still acts with the deployment credential: the ticket orders and fences an
+  operation, it does not narrow what that operation could reach.
 
 #### Migration from protocol version 1
 

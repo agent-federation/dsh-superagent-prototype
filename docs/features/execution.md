@@ -41,6 +41,10 @@ The U16-C worker sandbox is **disabled by default**. When enabled with `sandbox.
 
 Enabling it is host provisioning: a dedicated fixed-size `brokerFs`, a pinned Worker image, the host helper and gate binaries, and a working systemd user bus. Startup fails closed when a prerequisite is missing. The exact keys and provisioning steps are in [006 Deployment](../006-deployment.md); the boundary and the acceptance rows are in [007 Architecture](../007-architecture.md) and the [worker runtime ADR](../design/worker-runtime-adr.md).
 
+## Broker authorization and freshness
+
+Every broker-mediated `git`, `gh` and `lark-cli` operation is checked at the point of use against the Assignment's grant, and it starts only under a single-use **dispatch ticket** accepted by the dispatch authority at an explicit linearization point ([007 Architecture](../007-architecture.md#authorization-freshness-and-dispatch-linearization-k-114)). A revocation therefore either precedes the start and refuses it, or observes it as already started; a crash between the start and the call is reported as an unknown outcome and blocks new operations for that grant rather than retrying silently. The freshness source is a signed monotonic watermark at `<stateDir>/credentials/freshness-watermark.json`, and a failed freshness probe refuses.
+
 ## Limits
 
 - Without the sandbox, Workers run with the `danger-full-access` preset as the operator's OS user. A Worker can execute a program by absolute path and read the operator's home directory; the tool-surface guards are not an OS boundary ([006 Deployment](../006-deployment.md), [012 Federation boundary](../012-federation-boundary.md)).
@@ -52,6 +56,6 @@ Enabling it is host provisioning: a dedicated fixed-size `brokerFs`, a pinned Wo
 
 - `src/executor/dsh.ts`, `src/app/sessions.ts`, `src/app/capabilities.ts` — the Executor Session, presets and capability guard.
 - `src/core/stage.ts`, `src/core/tickets.ts` — stages and Ticket lifecycle.
-- `src/sandbox/` — broker, gate, layout, git and worker-shell implementation.
+- `src/sandbox/` — broker, gate, layout, git, dispatch and worker-shell implementation.
 - `tests/runtime.spec.ts`, `tests/runtime-concurrency.spec.ts`, `tests/stage.spec.ts`, `tests/worker-sandbox.spec.ts`, `tests/sandbox-*.spec.ts`, `tests/capabilities.spec.ts`, `tests/tool-dispatch.integration.spec.ts`.
 - [003 Execution](../003-execution.md), [006 Deployment](../006-deployment.md), [007 Architecture](../007-architecture.md), [worker runtime ADR](../design/worker-runtime-adr.md).

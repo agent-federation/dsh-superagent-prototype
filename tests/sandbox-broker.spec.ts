@@ -14,6 +14,7 @@ import { ghRequestScope, parsePullRequestView,
 import { brokerRequest } from '../src/sandbox/client.ts'
 import { issueCapability, PROTOCOL_VERSION, requestNonce, type BrokerRequestEnvelope, type BrokerRequestHeader, type BrokerResponse } from '../src/sandbox/protocol.ts'
 import { GrantAuthorityStore, GrantReplayCache, grantRecordFor, type AssignmentGrantPolicy, type GrantTicketSource } from '../src/sandbox/grant.ts'
+import { DispatchAuthority, DispatchRefusal, WatermarkFileProbe, type DispatchLedgerEntry } from '../src/sandbox/dispatch.ts'
 import type { SandboxGit } from '../src/sandbox/git.ts'
 import { runWorkerGh } from '../src/sandbox/worker-cli.ts'
 
@@ -296,6 +297,11 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
     grant: ReturnType<typeof grantRecordFor>
     containerId: string
     request: (fields: Record<string, unknown>, payload?: Uint8Array) => Promise<BrokerResponse>
+    dispatch: DispatchAuthority
+    ledger: DispatchLedgerEntry[]
+    watermark: WatermarkFileProbe
+    watermarkKey: Buffer
+    revoke: (grantId: string, reason: string) => { revision: number; revoked: string[]; fenced: string[] }
   }
 
 /** A Ticket with one running Assignment, as the grant authority reads current state. */
@@ -381,7 +387,7 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
   async function harness(options: { readFile?: (path: string) => string; fakeGit?: Partial<SandboxGit>; containerId?: string; expireInMs?: number
     ticket?: { assignments?: number; ended?: boolean }; revokeBeforeStart?: boolean; repository?: string
     grantRecord?: ReturnType<typeof grantRecordFor>; clock?: () => number; mode?: 'worker' | 'control-plane'
-    helperPid?: number; replay?: GrantReplayCache } = {}): Promise<Harness> {
+    helperPid?: number; replay?: GrantReplayCache; watermark?: Buffer; dispatch?: (grants: GrantAuthorityStore) => { authority: DispatchAuthority; ledger: DispatchLedgerEntry[] } } = {}): Promise<Harness> {
     const root = mkdtempSync(join(tmpdir(), 'sandbox-broker-'))
     tempDirs.push(root)
     const brokerFs = join(root, 'broker-fs')
@@ -420,15 +426,38 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
     const grants = new GrantAuthorityStore(ticketSource(options.ticket ?? {}))
     const grant = grants.issue(options.grantRecord ?? grantRecordFor(grantPolicy(options), Date.now(), { instanceId: 'instance-1' }))
     if (options.revokeBeforeStart) grants.revoke(grant.grantId, Date.now(), 'operator test')
+    // K-11.4: the signed monotonic watermark the dispatch authority reads under the revocation barrier,
+    // advanced once for the Assignment this harness creates.
+    const watermarkKey = options.watermark ?? Buffer.alloc(32, 7)
+    const watermark = new WatermarkFileProbe(join(root, 'state', 'credentials', 'freshness-watermark.json'), watermarkKey)
+    mkdirSync(join(root, 'state', 'credentials'), { recursive: true, mode: 0o700 })
+    grants.advance({ ticketGeneration: 1, assignmentGeneration: 1, grantId: grant.grantId, grantGeneration: grant.grantGeneration,
+      mandateGeneration: 0, policyVersion: 'v1', revocationEpoch: 0 })
+    watermark.publish({ revision: grants.authorization().revision, revocationEpoch: 0 }, Date.now())
+    const ledger: DispatchLedgerEntry[] = []
+    const dispatch = options.dispatch?.(grants) ?? { authority: new DispatchAuthority({
+      current: () => grants.authorization(), freshness: watermark, record: entry => { ledger.push(entry) },
+    }), ledger }
+    grants.dispatch = dispatch.authority
     const broker = new SandboxBroker({ layout, instanceId: 'instance-1', secret: SECRET, helperPath: join(root, 'dsh-peer-helper'),
       host: { assignment: id => id === 'assignment-1' ? assignment : undefined, audit, grants, replay: options.replay ?? new GrantReplayCache(),
+        dispatch: () => dispatch.authority,
         ...options.mode ? { mode: options.mode } : {}, readFile: options.readFile ?? defaultReadFile },
       // A Node stand-in for the C peer helper: same argv, same header format, forwarding both directions.
       spawnHelper: (argv) => fakeHelper(argv, SECRET.toString('hex'), options.helperPid ?? process.pid) })
     await broker.start()
     const capability = broker.issueCapability({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1, containerId,
       expiresAt: Date.now() + (options.expireInMs ?? 3600_000), grant: { grantId: grant.grantId, grantGeneration: grant.grantGeneration } })
-    const h = { root, layout, broker, audit, assignment, calls, capability, socketPath: layout.socketPath, grants, grant, containerId } as unknown as Harness
+    const h = { root, layout, broker, audit, assignment, calls, capability, socketPath: layout.socketPath, grants, grant, containerId,
+      dispatch: dispatch.authority, ledger, watermark, watermarkKey, revoke: (grantId: string, reason: string) => {
+        const revision = grants.authorization().revision + 1
+        const tuple = { ...grants.authorization().s, revocationEpoch: grants.authorization().s.revocationEpoch + 1 }
+        watermark.publish({ revision, revocationEpoch: tuple.revocationEpoch }, Date.now())
+        const result = dispatch.authority.revoke({ grantId, reason, next: { revision, s: tuple }, publish: () => undefined })
+        grants.advance(tuple)
+        grants.revoke(grantId, Date.now(), reason)
+        return result
+      } } as unknown as Harness
     // Every request the tests send carries the full v2 envelope bound to this harness's grant.
     // One credential per Assignment, exactly as the real runtime delivers it: every request reuses the
     // capability issued once at start-up.
@@ -437,6 +466,99 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
       brokerRequest({ socketPath: h.socketPath }, { ...envelopeOf(h), ...options2 } as BrokerRequestHeader, payload)
     return h
   }
+
+  describe('dispatch linearization (K-11.4, ADR section 6.2.2)', () => {
+  const GH_REQUEST = { op: 'gh', argv: ['pr', 'view', '1'], scope: { repository: 'owner/name' } }
+  const rows = (h: { root: string }): Record<string, unknown>[] =>
+    readFileSync(join(h.root, 'broker-fs', 'operations', 'audit.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+
+    it('mints and starts exactly one dispatch ticket per operation and audits the linearization', async () => {
+      const h = await harness()
+      try {
+        expect(await h.request(GH_REQUEST)).toEqual({ ok: true, exitCode: 0, stdout: 'gh-ok', stderr: '' })
+        expect(await h.request({ op: 'gh', argv: ['pr', 'view', '2'], scope: { repository: 'owner/name' } }))
+          .toEqual({ ok: true, exitCode: 0, stdout: 'gh-ok', stderr: '' })
+        const issued = h.ledger.filter(entry => entry.event === 'issued')
+        const started = h.ledger.filter(entry => entry.event === 'started')
+        const settled = h.ledger.filter(entry => entry.event === 'settled')
+        expect([issued.length, started.length, settled.length]).toEqual([2, 2, 2])
+        // Every start is its ticket's first and only start, and its digest is the operation's.
+        expect(new Set(issued.map(entry => entry.ticket.ticketId)).size).toBe(2)
+        expect(new Set(issued.map(entry => entry.ticket.operationDigest)).size).toBe(2)
+        expect(started.every(entry => entry.ticket.linearizedAt !== undefined)).toBe(true)
+        // The audit row names the decision basis and the linearization point, never the ticket's secret.
+        const row = rows(h).at(-1)!
+        expect(row).toMatchObject({ op: 'gh', result: 'allow', authorizationRevision: h.grants.authorization().revision })
+        expect(row.dispatchTicketId).toBe(issued.at(-1)!.ticket.ticketId)
+        expect(row.operationDigest).toBe(issued.at(-1)!.ticket.operationDigest)
+        expect(typeof row.linearizedAt).toBe('string')
+        expect(JSON.stringify(row)).not.toContain(issued.at(-1)!.ticket.nonce)
+      } finally { await h.broker.stop() }
+    })
+
+    it('refuses a start that a revocation preceded, and never runs the operation', async () => {
+      const h = await harness()
+      try {
+        // The decision is made at the current revision and its ticket minted; then the revocation commits,
+        // revoking that ticket before the start reaches the barrier.
+        const grant = h.grants.grant(h.grant.grantId)!
+        const revision = h.grants.authorization().revision
+        const ticket = h.dispatch.issue({ ticketId: 't-testrevoke', nonce: 'nonce-test-revoke-0001', revision,
+          s: { ...h.grants.authorization().s, grantId: grant.grantId, grantGeneration: grant.grantGeneration },
+          operationDigest: 'c'.repeat(64), expiresAt: Date.now() + 60_000 })
+        expect(ticket.state).toBe('issued')
+        const outcome = h.revoke(h.grant.grantId, 'operator revoked the grant')
+        expect(outcome.revoked).toEqual(['t-testrevoke'])
+        // The operation itself is refused earlier now (the grant is revoked), and no gh command ran.
+        expect(await h.request(GH_REQUEST)).toMatchObject({ ok: false, error: { code: 'grant_revoked' } })
+        expect(h.calls.gh).toHaveLength(0)
+        // The dispatch authority refuses the revoked ticket even when presented directly.
+        expect(() => h.dispatch.start({ nonce: ticket.nonce, operationDigest: 'c'.repeat(64) })).toThrow(/revoked/)
+      } finally { await h.broker.stop() }
+    })
+
+    it('refuses every operation as authorization_stale when freshness cannot be established', async () => {
+      // The watermark is damaged after the harness published it: the probe cannot verify it.
+      const h = await harness({ dispatch: grants => ({
+        authority: new DispatchAuthority({ current: () => grants.authorization(),
+          freshness: { read: () => ({ ok: false, code: 'authorization_stale', message: 'the freshness watermark is unreadable' }) },
+          record: () => undefined }),
+        ledger: [],
+      }) })
+      try {
+        expect(await h.request(GH_REQUEST)).toMatchObject({ ok: false, error: { code: 'authorization_stale' } })
+        expect(h.calls.gh).toHaveLength(0)
+        expect(rows(h).at(-1)).toMatchObject({ result: 'deny', code: 'authorization_stale' })
+        expect(h.ledger).toEqual([])
+      } finally { await h.broker.stop() }
+    })
+
+    it('reports a started operation that never settled as outcome unknown and refuses new tickets for its grant', async () => {
+      const h = await harness()
+      try {
+        // A crash after the started commit: the ledger holds a started ticket with no settled one.
+        const revision = h.grants.authorization().revision
+        const grant = h.grants.grant(h.grant.grantId)!
+        const crashed = h.dispatch.issue({ ticketId: 't-crashed', nonce: 'nonce-crashed-000001', revision,
+          s: { ...h.grants.authorization().s, grantId: grant.grantId, grantGeneration: grant.grantGeneration },
+          operationDigest: 'd'.repeat(64), expiresAt: Date.now() + 60_000 })
+        h.dispatch.start({ nonce: crashed.nonce, operationDigest: crashed.operationDigest })
+        expect(h.dispatch.unresolved(grant.grantId)?.ticketId).toBe('t-crashed')
+        // There is no silent retry: the next request for this grant is refused and nothing runs.
+        expect(await h.request(GH_REQUEST)).toMatchObject({ ok: false, error: { code: 'outcome_unknown' } })
+        expect(h.calls.gh).toHaveLength(0)
+        expect(rows(h).at(-1)).toMatchObject({ result: 'deny', code: 'outcome_unknown' })
+        // An operation that had already linearized and then threw is reported with an unknown outcome.
+        const h2 = await harness()
+        try {
+          h2.assignment.runGh = async () => { throw new Error('the CLI died mid-call') }
+          expect(await h2.request(GH_REQUEST)).toMatchObject({ ok: false, error: { code: 'broker_error', outcome: 'unknown' } })
+          expect(rows(h2).at(-1)).toMatchObject({ result: 'allow', code: 'broker_error' })
+          expect(h2.dispatch.unresolved(h2.grant.grantId)).toBeUndefined()
+        } finally { await h2.broker.stop() }
+      } finally { await h.broker.stop() }
+    })
+  })
 
   describe.skipIf(!hasCompiler)('broker with the real peer-identity helper', () => {
   let binaryDirectory: string

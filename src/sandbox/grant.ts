@@ -15,6 +15,8 @@
  */
 import { createHash, randomBytes } from 'node:crypto'
 import { liveTicket, type Ticket } from '../core/index.ts'
+import { DEFAULT_TICKET_TTL_MS, newDispatchNonce, newDispatchTicketId } from './dispatch.ts'
+import type { AuthorizationTuple, DispatchAuthority, DispatchTicketRecord } from './dispatch.ts'
 
 /**
  * The caller principal kinds. `worker` is an Assignment container; `coordinator` is the DSH
@@ -204,7 +206,7 @@ export function grantScopeRefusal(scopes: GrantScopes, op: 'git.fetch' | 'git.pu
 /** One refuse-and-record answer of the point-of-use check. */
 export interface GrantRefusal { ok: false; code: string; message: string }
 /** The accepted grant decision, with everything the audit record and the dispatch need. */
-export interface GrantAcceptance { ok: true; grant: GrantRecord }
+export interface GrantAcceptance { ok: true; grant: GrantRecord; ticket?: DispatchTicketRecord }
 
 /** The request fields the binding is checked against; the broker fills them from the parsed envelope. */
 export interface GrantRequest {
@@ -309,6 +311,16 @@ export interface BindGrantOptions {
   capabilityGrant?: { grantId: string; grantGeneration: number }
   /** The operation scope derived from the request payload (repository, refs, head, destination). */
   scope: GrantScopeInput
+  /**
+   * When the host holds a dispatch authority (K-11.4), the decision also mints a single-use dispatch
+   * ticket bound to the current authorization revision and records its nonce. The operation then starts
+   * only when the dispatch authority accepts that ticket.
+   */
+  dispatch?: DispatchAuthority
+  /** The operation identity the ticket covers (operation, Assignment generation and payload digest). */
+  operationDigest?: string
+  /** How long the minted ticket may wait for its start. */
+  ticketTtlMs?: number
 }
 
 const deny = (code: string, message: string): GrantRefusal => ({ ok: false, code, message })
@@ -368,13 +380,34 @@ export function bindGrant(request: GrantRequest, options: BindGrantOptions): Gra
   // long-lived for its Assignment (the container holds one credential file), so its own nonce is not a
   // replay key — it is a one-time-by-construction transport credential whose grant this options record
   // names, which is what binds a capability to the one grant it was issued for.
+  // Step 8 of §6.2.2: at the revision this decision reads, mint the dispatch ticket the operation must
+  // present before it starts. A freshness failure refuses the request here (§6.2.2 rule 1).
+  let ticket: DispatchTicketRecord | undefined
+  if (options.dispatch) {
+    const { revision, s } = options.dispatch.options.current()
+    try {
+      ticket = options.dispatch.issue({
+        ticketId: newDispatchTicketId(), nonce: newDispatchNonce(), revision,
+        s: { ...s, grantId: grant.grantId, grantGeneration: grant.grantGeneration }, operationDigest: options.operationDigest ?? '',
+        expiresAt: options.now + (options.ticketTtlMs ?? DEFAULT_TICKET_TTL_MS),
+      })
+    } catch (error) {
+      // A freshness failure, an unresolved earlier start or a replayed ticket refuses the request here
+      // (ADR §6.2.2 rule 1): a failed freshness probe is a refusal, never an extension.
+      const code = (error as { code?: unknown } | null)?.code
+      const message = error instanceof Error ? error.message : String(error)
+      return deny(typeof code === 'string' ? code : 'authorization_stale', message)
+    }
+  }
+  // The request nonce is recorded only after every check, and only for a request that earned a ticket.
   const admission = options.replay.admit([{ key: replayKey(request.assignmentId, request.assignmentGeneration), nonce: request.nonce }], options.now)
   if (!admission.ok) {
+    if (ticket && options.dispatch) options.dispatch.cancel(ticket.ticketId, 'the request nonce was refused')
     return admission.reason === 'replay'
       ? deny('replay_detected', 'The request nonce has already been used for this Assignment generation')
       : deny('replay_cache_exhausted', 'The replay cache for this Assignment generation is full; no request is admitted rather than forgetting an accepted nonce')
   }
-  return { ok: true, grant }
+  return ticket ? { ok: true, grant, ticket } : { ok: true, grant }
 }
 
 /**
@@ -438,11 +471,23 @@ export function copyGrant(record: GrantRecord): GrantRecord {
  * The store keeps its own copy of every record and never returns a reference to it: `issue`, `grant`
  * and `list` all return copies, so host code that mutates a returned object changes its own view and
  * nothing the next authorization decision reads.
+ *
+ * It also holds the coordinator's authorization revision and state tuple `s` (ADR §6.2.2, K-11.4): the
+ * revision advances on exactly the events that matter (revocation, Assignment end/recreate, Ticket
+ * end/resume/revise, Mandate or Policy change), a decision is made at the revision it reads, and the
+ * dispatch authority refuses a ticket whose revision or tuple has since moved. The revision is the only
+ * ordering primitive; wall-clock time is never used to order two events.
  */
 export class GrantAuthorityStore implements GrantAuthority {
   private readonly records = new Map<string, GrantRecord>()
   /** The grant each live capability was issued for, keyed by the capability nonce the container holds. */
   private readonly capabilities = new Map<string, { grantId: string; grantGeneration: number; assignmentId: string }>()
+  /** The coordinator's authorization revision; 0 until the first event that matters. */
+  private revision = 0
+  /** The authorization state tuple `s` of the last advance, by Revision. */
+  private tuple: AuthorizationTuple | undefined
+  /** The dispatch authority (K-11.4); without one, no ticket is minted and no operation starts. */
+  dispatch: DispatchAuthority | undefined
   constructor(private readonly tickets: GrantTicketSource) {}
 
   /** Issues (or replaces with a newer generation/revision) a grant after validating it. */
@@ -474,6 +519,22 @@ export class GrantAuthorityStore implements GrantAuthority {
     const next: GrantRecord = { ...current, revision: current.revision + 1, revokedAt: at, revocationReason: reason }
     this.records.set(grantId, next)
     return copyGrant(next)
+  }
+
+  /** The current authorization revision and state tuple a decision is made against (ADR §6.2.2). */
+  authorization(): { revision: number; s: AuthorizationTuple } {
+    if (this.tuple) return { revision: this.revision, s: { ...this.tuple } }
+    return { revision: 0, s: { ticketGeneration: 0, assignmentGeneration: 0, grantId: '', grantGeneration: 0, mandateGeneration: 0, policyVersion: '', revocationEpoch: 0 } }
+  }
+
+  /**
+   * Advances the authorization revision, in the same commit as the change that caused it, to the tuple
+   * `s` that describes the state after it; the revision is the only ordering primitive.
+   */
+  advance(tuple: AuthorizationTuple): { revision: number; s: AuthorizationTuple } {
+    this.revision += 1
+    this.tuple = { ...tuple }
+    return { revision: this.revision, s: { ...this.tuple } }
   }
 
   /** The current Ticket/Assignment authorization state, re-read from the store on every call. */
