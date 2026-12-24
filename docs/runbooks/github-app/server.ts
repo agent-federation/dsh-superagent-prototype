@@ -32,7 +32,7 @@ function manifestFor(requestUrl: URL): unknown {
 
 function page(requestUrl: URL): Response {
   const body = readFileSync(join(ROOT, 'index.html'), 'utf8').replaceAll('agent-federation', ORG)
-  return html(body.replace('https://fleet.zae.life/github/webhook', PUBLIC_WEBHOOK).replace('__REDIRECT_URL__', `${requestUrl.protocol}//${requestUrl.host}/callback`))
+  return html(body.replace('https://fleet.zae.life/github/webhook', PUBLIC_WEBHOOK))
 }
 
 function credentialsPage(payload: Record<string, unknown>): Response {
@@ -59,7 +59,12 @@ async function exchange(code: string): Promise<Response> {
   })
   const text = await response.text()
   if (!response.ok) return html(`<p>GitHub refused the manifest conversion (${response.status}).</p><pre>${esc(text.slice(0, 4000))}</pre>`, 502)
-  const payload = JSON.parse(text) as Record<string, unknown>
+  let payload: Record<string, unknown>
+  try {
+    payload = JSON.parse(text) as Record<string, unknown>
+  } catch {
+    return html(`<p>Failed to parse GitHub's response as JSON.</p><pre>${esc(text.slice(0, 4000))}</pre>`, 502)
+  }
   return credentialsPage(payload)
 }
 

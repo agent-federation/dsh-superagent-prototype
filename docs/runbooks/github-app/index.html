@@ -71,10 +71,16 @@
   const input = document.querySelector('#manifest');
   const button = document.querySelector('#create');
   const status = document.querySelector('#status');
-  const manifest = await fetch('/manifest.json', { cache: 'no-store' }).then(async response => {
-    if (!response.ok) throw new Error(`manifest ${response.status}`);
-    return response.json();
-  });
+  let manifest;
+  try {
+    manifest = await fetch('/manifest.json', { cache: 'no-store' }).then(async response => {
+      if (!response.ok) throw new Error(`manifest ${response.status}`);
+      return response.json();
+    });
+  } catch (error) {
+    status.textContent = `Error loading manifest: ${error instanceof Error ? error.message : String(error)}`;
+    throw error;
+  }
   const state = crypto.randomUUID();
   input.value = JSON.stringify(manifest);
   form.action = `https://github.com/organizations/${encodeURIComponent(org)}/settings/apps/new?state=${encodeURIComponent(state)}`;
