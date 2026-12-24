@@ -1,0 +1,9 @@
+{
+  "schema": "dsh-runtime-release-trust/v1",
+  "publisher": "agent-federation",
+  "repository": "agent-federation/dsh-superagent-prototype",
+  "workflow": ".github/workflows/release.yml",
+  "identity": null,
+  "pinned_version": null,
+  "issuer": "https://token.actions.githubusercontent.com"
+}

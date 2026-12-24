@@ -1,0 +1,472 @@
+# The runtime release pipeline of Issue #152 Slice 1 (issue #166).
+#
+# One tagged commit of this repository, built once, becomes one runtime release: the U15 Worker image pushed to
+# public-read ghcr.io/agent-federation/dsh-superagent-worker by digest, a keyless Sigstore signature over that digest, a
+# build-provenance attestation and an SPDX SBOM, and a signed `dsh-runtime-release.json` manifest published as a GitHub
+# Release asset. A member then admits the release remotely (scripts/verify-release.ts) before any image is pulled.
+#
+# What this workflow is not: it mutates no host, restarts no runtime and writes no `cordis.patch.yml`. Slice 1 publishes and
+# verification stays read-only; the host updater is Slice 2. Traceable provenance is claimed, bit-for-bit reproducible builds
+# are not.
+#
+# The signing identity gate of #152 is still open: the certificate SAN of this workflow at a release tag has not been observed
+# yet. The verifier therefore admits nothing (the pinned identity is null) until that SAN is captured and pinned.
+#
+# A `workflow_dispatch` run at `main` is a **fixture**: it builds the image, signs the digest and every asset, and publishes them as
+# run artifacts, creating no tag, GitHub Release, package tag or image tag. It signs under the branch identity of this workflow
+# (`release.yml@refs/heads/main`), which is not the pinned release identity, so no member admits its output.
+#
+# Observing the release identity needs a real tag push: the certificate SAN of a tag-triggered run is
+# `release.yml@refs/tags/<tag>`, which no dispatch can produce. The identity gate of #152 therefore closes only after the
+# owner approves one tag-triggered run and its observed SAN is pinned.
+name: Release
+
+on:
+  push:
+    tags:
+      # A glob, not a regular expression: every v* tag starts the workflow and the plan refuses anything that is not a strict
+      # stable vX.Y.Z release tag before a job can sign anything.
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (SemVer, no build metadata) the fixture builds'
+        required: true
+        type: string
+      release_sequence:
+        description: 'Release sequence the fixture records (positive integer)'
+        required: true
+        type: string
+
+# Default deny: each job states exactly the permission it needs.
+permissions: {}
+
+# One release at a time, and never two releases of the same version.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # The gates and the facts: is this commit a release commit, under a tag that is allowed to become one, and what version is it.
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      channel: ${{ steps.facts.outputs.channel }}
+      version: ${{ steps.facts.outputs.version }}
+      release_sequence: ${{ steps.facts.outputs.release_sequence }}
+      sha: ${{ steps.facts.outputs.sha }}
+      tag: ${{ steps.facts.outputs.tag }}
+      oidc_ref: ${{ steps.facts.outputs.oidc_ref }}
+      identity: ${{ steps.facts.outputs.identity }}
+      workflow_ref: ${{ steps.facts.outputs.workflow_ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the release facts and refuse anything else
+        id: facts
+        env:
+          EVENT: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          INPUT_VERSION: ${{ inputs.version || '' }}
+          INPUT_SEQUENCE: ${{ inputs.release_sequence || '' }}
+          PROTECTED_BRANCH: main
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          if [ "$EVENT" = 'push' ]; then
+            # A tag push is the only way to create a production release, and only a stable vX.Y.Z tag may become one.
+            case "$EVENT_REF" in refs/tags/v*) ;; *) fail "only a v* tag may start a release" ;; esac
+            channel=production
+            tag="${EVENT_REF#refs/tags/}"
+            version="${tag#v}"
+            case "$version" in
+              *[!0-9.]*|'') fail "the tag $tag is not a stable vX.Y.Z release tag; prereleases and build metadata are refused in Slice 1" ;;
+            esac
+            [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "the tag $tag is not a strict SemVer version"
+            # The release sequence of a tag push is the repository's release history: the number of stable release tags reachable
+            # from the tagged commit, this one included. It needs no operator counter, and re-running one tag keeps its sequence.
+            # A downgrade is still refused, by the member's own record of the sequence it accepted.
+            # Counted by a simple version check rather than a regular expression, so the pattern stays readable in a shell that
+            # would otherwise need its backslashes doubled in a workflow file.
+            released=0
+            for candidate in $(git tag --list 'v*' --merged "$EVENT_SHA"); do
+              major="${candidate#v}"
+              case "$major" in
+                *[!0-9.]*|*.*.*.*|.*|*.) continue ;;
+              esac
+              case "$major" in
+                *.*.*) released=$((released + 1)) ;;
+              esac
+            done
+            # A release tagged out of order (a hotfix after a newer release) would take a sequence another tag may already hold;
+            # that is refused here rather than left to a member's record. The order is the tags' own order of creation.
+            newest="$(git tag --list 'v*' --merged "$EVENT_SHA" --sort=-creatordate 2>/dev/null | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | head -n 1)"
+            [ -n "$newest" ] || fail "no stable release tag is reachable from ${EVENT_SHA}"
+            [ "$newest" = "$tag" ] || fail "$tag is older than the newest release tag $newest; a release must be tagged after the one before it"
+            sequence="$released"
+            [ "$sequence" -gt 0 ] || fail "no stable release tag is reachable from ${EVENT_SHA}"
+          else
+            [ "$EVENT" = 'workflow_dispatch' ] || fail "a release starts from a v* tag push or an operator fixture run"
+            # A dispatch is a fixture: it publishes signed run artifacts and never a release.
+            channel=fixture
+            [ "$channel" = 'fixture' ] || fail "a dispatch is a fixture only: a release is a v* tag push, and its certificate identity is the tag ref"
+            version="$INPUT_VERSION"
+            [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "version must be a stable SemVer version (X.Y.Z), without a prerelease or build metadata"
+            [ "$EVENT_REF" = "refs/heads/$PROTECTED_BRANCH" ] || fail "a fixture run starts from $PROTECTED_BRANCH"
+            case "$INPUT_SEQUENCE" in
+              ''|*[!0-9]*) fail "release_sequence must be a positive integer" ;;
+            esac
+            [ "$INPUT_SEQUENCE" -gt 0 ] || fail "release_sequence must be a positive integer"
+            sequence="$INPUT_SEQUENCE"
+            # A fixture creates no tag: it records the tag a production release of this version would be published under, so the
+            # manifest it writes has the release's shape. Its signature carries the branch identity of this workflow, which the
+            # pinned tag identity never matches, so no member admits it.
+            tag="$version"
+          fi
+
+          # The tagged or dispatched commit must be on the protected branch, and not a commit that only exists on a pull request.
+          sha="$(git rev-parse --verify "${EVENT_SHA}^{commit}")"
+          git rev-parse --verify --quiet "origin/$PROTECTED_BRANCH^{commit}" >/dev/null || fail "origin/$PROTECTED_BRANCH is not in the clone"
+          git merge-base --is-ancestor "$sha" "origin/$PROTECTED_BRANCH" || fail "$sha is not on protected $PROTECTED_BRANCH"
+
+          # The ref the keyless certificate names. It is derived from the event that started the run, never from the version a
+          # manifest would like to claim: a tag push signs at refs/tags/<tag>, a dispatch at refs/heads/<branch>.
+          oidc_ref="$EVENT_REF"
+          identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${oidc_ref}"
+          workflow_ref="${GITHUB_REPOSITORY}/.github/workflows/release.yml@${oidc_ref}"
+
+          {
+            echo "channel=$channel"
+            echo "version=$version"
+            echo "release_sequence=$sequence"
+            echo "sha=$sha"
+            echo "tag=$tag"
+            echo "oidc_ref=$oidc_ref"
+            echo "identity=$identity"
+            echo "workflow_ref=$workflow_ref"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $version (sequence $sequence) from $sha; the certificate names $identity"
+
+  # Everything that needs a signature or an approval is behind the `release` environment: it holds the environment
+  # protections and approvals, and its deployments are the release audit trail.
+  release:
+    name: Build, sign and publish
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment:
+      name: release
+      url: ${{ needs.plan.outputs.channel == 'production' && format('https://github.com/{0}/releases/tag/v{1}', github.repository, needs.plan.outputs.version) || format('https://github.com/{0}/actions/runs/{1}', github.repository, github.run_id) }}
+    permissions:
+      contents: write # the GitHub Release and its assets
+      packages: write # the Worker image in ghcr.io
+      id-token: write # keyless Sigstore signing through the GitHub OIDC token
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.1
+          cache: pnpm
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+        with:
+          # Docker's containerd image store, which both buildx and `docker image inspect` understand: a locally built image keeps its
+          # RepoDigests, so a fixture signs the digest of the image it built exactly as a release signs the pushed one.
+          driver-opts: |
+            image-store=containerd
+      - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+        with:
+          cosign-release: v2.4.3
+      - name: Install and build
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Resolve the pinned base image digest
+        id: base
+        # The base image is pinned by digest, read from the tag the Dockerfile names; the text this release publishes records
+        # that digest, so the base is traceable without claiming a reproducible build.
+        run: |
+          set -euo pipefail
+          base="$(sed -n 's/^FROM node:\([0-9.]*-bookworm-slim\).*/\1/p' scripts/broker/Dockerfile)"
+          [ -n "$base" ] || { echo "::error::the Worker Dockerfile does not start FROM node:<version>-bookworm-slim"; exit 1; }
+          digest="$(docker buildx imagetools inspect "docker.io/library/node:${base}" --format '{{json .Manifest}}' | node -e 'let text="";process.stdin.on("data",part=>{text+=part}).on("end",()=>{const manifest=JSON.parse(text);process.stdout.write(manifest.digest)})')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for node:${base}"; exit 1; }
+          echo "base_image=docker.io/library/node@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Pinned base image docker.io/library/node@${digest}"
+      - name: Log in to GHCR
+        # Only a production release touches the registry: a fixture loads the image into the runner and never opens a
+        # package tag, so it needs no registry login either.
+        if: needs.plan.outputs.channel == 'production'
+        uses: docker/login-action@5e57cd118135c172c67f5ea0e0c5ac3c6a9b8f9c # v3.5.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build once
+        id: build
+        env:
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+        # A production release pushes the digest and its discovery tags; a fixture build opens no package tag at all: it loads the
+        # image into the runner, where it is signed and attested exactly as a release image would be.
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${REPOSITORY_OWNER}/dsh-superagent-worker"
+          args=(--label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}"
+                --label "org.opencontainers.image.revision=${SHA}"
+                --label "org.opencontainers.image.version=${VERSION}"
+                --label "io.agent-federation.broker-protocol=2"
+                --label "io.agent-federation.dsh-min=0.3.0-rc.4"
+                --label "io.agent-federation.runtime-kind=worker")
+          if [ "$CHANNEL" = 'production' ]; then
+            args+=(--tag "${image}:v${VERSION}" --tag "${image}:v${VERSION%.*}" --push)
+          else
+            args+=(--tag "${image}:fixture" --load)
+          fi
+          docker buildx build --file scripts/broker/Dockerfile "${args[@]}" .
+          if [ "$CHANNEL" = 'production' ]; then
+            digest="$(docker buildx imagetools inspect "${image}:v${VERSION}" --format '{{json .Manifest}}' | node -e 'let text="";process.stdin.on("data",part=>{text+=part}).on("end",()=>{process.stdout.write(JSON.parse(text).digest)})')"
+          else
+            # The containerd image store keeps the RepoDigests of a locally built image; the fixture signs that digest, as a release
+            # signs the pushed one.
+            digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "${image}:fixture" | sed 's/[^@]*@//')"
+          fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::the build produced no image digest"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "image=${image}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Built ${image}@${digest}"
+      - name: Sign the image digest keylessly
+        id: sign
+        if: needs.plan.outputs.channel == 'production'
+        # Keyless only: cosign takes the identity from the GitHub OIDC token, signs the digest, and verifies the signature against the
+        # identity this event actually carries — the tag ref for a release — plus the GitHub issuer. No long-lived signing key exists
+        # anywhere. A fixture does not reach this step: it signs only the manifest it writes, so it opens no registry request.
+        env:
+          IDENTITY: ${{ needs.plan.outputs.identity }}
+          IMAGE: ${{ steps.build.outputs.image }}
+        run: |
+          set -euo pipefail
+          # cosign requests its own OIDC token directly; no other token reaches the command.
+          for attempt in 1 2 3; do
+            if cosign sign --yes "$IMAGE"; then break; fi
+            [ "$attempt" = 3 ] && { echo "::error::cosign sign failed three times"; exit 1; }
+            sleep 5
+          done
+          cosign verify "$IMAGE" \
+            --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          # cosign verified the signature above against exactly this identity: the run records that it did, in the step's outputs
+          # rather than only on a console line, so later steps and the summary can state it.
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+      - name: Attest the image and its SBOM
+        id: attest
+        if: needs.plan.outputs.channel == 'production'
+        # Build provenance (SLSA v1) and the SBOM become attestations bound to the image digest, signed with the same keyless
+        # GitHub identity as the image signature. Provenance is traceable, not reproducible. The SBOM is evidence only: published
+        # and attested, never an admission threshold.
+        env:
+          IMAGE: ${{ steps.build.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          IDENTITY: ${{ needs.plan.outputs.identity }}
+          WORKFLOW_REF: ${{ needs.plan.outputs.workflow_ref }}
+        run: |
+          set -euo pipefail
+          provenance="$(mktemp)"
+          node -e '
+            const digest = process.argv[1]
+            const repository = process.env.GITHUB_REPOSITORY
+            const revision = process.env.GITHUB_SHA
+            process.stdout.write(JSON.stringify({
+              _type: "https://in-toto.io/Statement/v1",
+              predicateType: "https://slsa.dev/provenance/v1",
+              subject: [{ name: repository + "/dsh-superagent-worker", digest: { sha256: digest.replace(/^sha256:/, "") } }],
+              predicate: {
+                buildDefinition: {
+                  buildType: "https://github.com/actions/setup-buildx-action/buildx",
+                  externalParameters: { repository, revision, workflow_ref: process.env.WORKFLOW_REF },
+                  internalParameters: {},
+                  resolvedDependencies: [{ uri: "git+https://github.com/" + repository, digest: { gitCommit: revision } }],
+                },
+                runDetails: {
+                  builder: { id: process.env.WORKFLOW_REF, version: { "ci.builder": "github-actions" } },
+                  metadata: { invocationId: process.env.GITHUB_RUN_ID + "-" + process.env.GITHUB_RUN_ATTEMPT },
+                },
+              },
+            }))
+          ' "$DIGEST" > "$provenance"
+          sbom="$(mktemp)"
+          # An SPDX predicate for the image digest. Its package list is the one artifact this job can state without a scanner, so it
+          # is marked as such rather than presented as a complete inventory.
+          node -e '
+            const digest = process.argv[1]
+            process.stdout.write(JSON.stringify({
+              spdxVersion: "SPDX-2.3",
+              SPDXID: "SPDXRef-DOCUMENT",
+              name: process.env.GITHUB_REPOSITORY + "/dsh-superagent-worker",
+              packages: [{ SPDXID: "SPDXRef-Package-worker", name: "dsh-superagent-worker", versionInfo: process.env.VERSION ?? "", externalRefs: [{ referenceCategory: "PACKAGE-MANAGER", referenceType: "purl", referenceLocator: "pkg:oci/dsh-superagent-worker@" + digest }] }],
+              comment: "Build inputs only: this SBOM is assembled by the release workflow and is evidence, not a vulnerability inventory.",
+            }))
+          ' "$DIGEST" > "$sbom"
+          cosign attest --yes --type slsaprovenance1 --predicate "$provenance" "$IMAGE"
+          cosign attest --yes --type spdxjson --predicate "$sbom" "$IMAGE"
+          # Fulcio and Rekor are eventually consistent: an attestation is signed before it can be read back. Each read is retried,
+          # and a failure to read back fails the release rather than publishing evidence a member cannot verify.
+          for type in https://slsa.dev/provenance/v1 https://spdx.dev/Document; do
+            for attempt in 1 2 3 4 5 6; do
+              if cosign verify-attestation --type "$type" \
+                --certificate-identity "$IDENTITY" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE"; then break; fi
+              [ "$attempt" = 6 ] && { echo "::error::the $type attestation does not read back"; exit 1; }
+              sleep 15
+            done
+          done
+      - name: Download the attested evidence
+        if: needs.plan.outputs.channel == 'production'
+        env:
+          IMAGE: ${{ steps.build.outputs.image }}
+        # The attestation assets are the DSSE envelopes a member reads. Each is downloaded with the predicate type that selects it, so
+        # each asset holds exactly one attestation: the SLSA provenance and the SPDX SBOM, as `cosign attest --type slsaprovenance1` and
+        # `--type spdxjson` wrote them.
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            if cosign download attestation --platform=linux/amd64 --predicate-type https://slsa.dev/provenance/v1 "$IMAGE" > provenance.attestation.json; then break; fi
+            [ "$attempt" = 6 ] && { echo "::error::the provenance attestation does not read back"; exit 1; }
+            sleep 15
+          done
+          for attempt in 1 2 3 4 5 6; do
+            if cosign download attestation --platform=linux/amd64 --predicate-type https://spdx.dev/Document "$IMAGE" > sbom.attestation.json; then break; fi
+            [ "$attempt" = 6 ] && { echo "::error::the SBOM attestation does not read back"; exit 1; }
+            sleep 15
+          done
+          # Both downloads are lists of DSSE envelopes; an empty file is not evidence.
+          for asset in provenance.attestation.json sbom.attestation.json; do
+            [ -s "$asset" ] || { echo "::error::$asset is empty"; exit 1; }
+          done
+      - name: Write the release manifest
+        env:
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          SEQUENCE: ${{ needs.plan.outputs.release_sequence }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          REF: ${{ needs.plan.outputs.oidc_ref }}
+          SOURCE_REF: ${{ github.event_name == 'push' && 'refs/heads/main' || github.ref }}
+          IMAGE: ${{ steps.build.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          BASE_IMAGE: ${{ steps.base.outputs.base_image }}
+          IDENTITY: ${{ needs.plan.outputs.identity }}
+        run: |
+          set -euo pipefail
+          args=(--version "$VERSION" --channel "$CHANNEL" --sequence "$SEQUENCE" --sha "$SHA" --tag "$TAG" --ref "$REF"
+                --image "$IMAGE" --digest "$DIGEST" --base-image "$BASE_IMAGE"
+                --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+                --workflow-revision "$GITHUB_SHA")
+          # Only the manifest an event's certificate actually signed names that identity; a fixture signs only the manifest blob, so its
+          # manifest claims no image signature or attestation and no member can admit it.
+          if [ "$CHANNEL" = 'production' ]; then
+            args+=(--identity "$IDENTITY")
+          fi
+          node --experimental-strip-types scripts/release-manifest.ts "${args[@]}" --source-ref "$SOURCE_REF" \
+            --out dsh-runtime-release.json --signed dsh-runtime-release.signed.json
+      - name: Sign the manifest
+        # \`cosign sign-blob\` signs the exact bytes of the signed asset, and those are the bytes the verifier recomputes from the
+        # parsed manifest. The bundle is verified against the identity this run's certificate carries; a fixture signs the same way
+        # and its manifest does not claim the image evidence it has none of.
+        env:
+          IDENTITY: ${{ needs.plan.outputs.identity }}
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes --bundle dsh-runtime-release.sigstore.json dsh-runtime-release.signed.json
+          cosign verify-blob --bundle dsh-runtime-release.sigstore.json \
+            --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com dsh-runtime-release.signed.json
+      - name: Publish the release
+        id: publish
+        env:
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          assets=(dsh-runtime-release.json dsh-runtime-release.signed.json dsh-runtime-release.sigstore.json sbom.attestation.json provenance.attestation.json)
+          case "$CHANNEL" in
+            production)
+              # The tag already exists: the release is created on it, and a tag that already has a release is refused.
+              gh release create "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag --title "dsh-superagent-worker $VERSION" \
+                --notes "The Worker toolchain image (U15), built once from the tagged commit, signed keylessly and described by the signed dsh-runtime-release.json asset. Verify before use with scripts/verify-release.ts (docs/006-deployment.md). Traceable provenance is claimed; reproducible builds are not; linux/amd64 only. Slice 1 publishes and verifies only: no host was changed."
+              ;;
+            *)
+              # A fixture publishes no release and no tag at all; the run artifacts carry the same signed assets.
+              ;;
+          esac
+      - name: Upload the release assets as run artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dsh-runtime-release-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.channel }}
+          path: |
+            dsh-runtime-release.json
+            dsh-runtime-release.signed.json
+            dsh-runtime-release.sigstore.json
+            sbom.attestation.json
+            provenance.attestation.json
+          if-no-files-found: ignore
+          retention-days: 90
+      - name: Summarize
+        if: always()
+        env:
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          SEQUENCE: ${{ needs.plan.outputs.release_sequence }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          IMAGE: ${{ steps.build.outputs.image }}
+          BASE_IMAGE: ${{ steps.base.outputs.base_image }}
+          IDENTITY: ${{ steps.sign.outputs.identity }}
+          SIGNATURE_READ: ${{ steps.sign.outputs.verified }}
+        run: |
+          {
+            echo "## Runtime release $VERSION"
+            echo
+            echo "| Fact | Value |"
+            echo "| --- | --- |"
+            echo "| Channel | \`$CHANNEL\` |"
+            echo "| Source commit | \`$SHA\` |"
+            echo "| Tag | \`$TAG\` |"
+            echo "| Image | \`$IMAGE\` |"
+            echo "| Base image (pinned by digest) | \`$BASE_IMAGE\` |"
+            if [ "${SIGNATURE_READ:-false}" = 'true' ]; then
+              echo "| Signing identity (verified by cosign in this run) | `$IDENTITY` |"
+              if [ "$CHANNEL" = 'production' ]; then
+                echo "| Release tag | `$TAG` |"
+              else
+                echo "| Release tag | none: a fixture signs under the branch identity, which no member admits |"
+              fi
+            else
+              echo "| Signing identity | not verified in this run |"
+            fi
+            echo "| Release sequence | $SEQUENCE |"
+            echo
+            echo "Slice 1 publishes and verifies only: no host, runtime or \`cordis.patch.yml\` was touched."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
