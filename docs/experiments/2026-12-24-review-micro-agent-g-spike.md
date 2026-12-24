@@ -122,9 +122,8 @@ bundle. This proves the chain and the checks, not a production trust anchor: a d
 
 ## Evidence and reproducibility
 
-The bundle records `source { branch, commit, dirty }`; a clean rerun records `dirty: false`. The recorded run below was
-produced while the owner-review delta was being edited, so its `source.dirty` is `true` and its commit is `a2efbd6`.
-The clean rerun is the P0-7 gate and is recorded after the delta commit; it is not claimed here.
+The bundle records `source { branch, commit, dirty }`. The first delta run was produced while the tree was dirty; the
+P0-7 clean rerun is `feat/221-review-micro-agent-spike@50f9cc8` with `dirty: false`, and it is the run recorded below.
 
 One command from the repository root:
 
@@ -153,21 +152,22 @@ Result from the run in this revision:
 
 | Field | Value |
 | --- | --- |
-| Verdict | **PASS**, 27/27 checks |
+| Verdict | **PASS**, 27/27 checks (clean-state rerun, P0-7) |
 | Findings | 1 (`src/math.ts:1`, `major`, confidence 90) |
 | Base / head | `71587ff0f58bc4b79b315ccff7b7828b2db8a24c` / `3c62bff974fcb9dad1bcf1b1fa1138e7009b2fa1` |
 | Record key | `acme/widgets#42@71587ff0f58bc4b79b315ccff7b7828b2db8a24c..3c62bff974fcb9dad1bcf1b1fa1138e7009b2fa1:43d3ab00c5f7a42b` |
 | Engine fingerprint | `43d3ab00c5f7a42b` |
 | `engine` / `engineVersion` / `engineName` | `pr-agent` / `0.51.0` / `pr-agent@0.51.0` |
-| `findingsDigest` | `f31bee121bd104c44967010890fb56958fc3a9688251d6dcd9852a44be00bd0b` |
+| `findingsDigest` | `bc45978e6a4e5bd5e7df8bd7a4489bf40b3088085acc4f6cc17f79e05081b756` |
 | `reviewFingerprint` | `sha256:9456ab9e5c4cd5ada1ff71e74ef79094e4bd34066c1bbaa6066b2e89108957fb` |
-| Delegation digest | `sha256:dd784b438c0c25c5238bde03379dd61024630011a3d7cd061fa3b5690a8e792e` |
-| Source | `feat/221-review-micro-agent-spike@a2efbd6`, `dirty: true` (delta under edit) |
+| Delegation digest | `sha256:f7b256efeffdf505b1377d7f663ac1aca90db6667c3b36647a14341c3be77e21` |
+| Source | `feat/221-review-micro-agent-spike@50f9cc8`, `dirty: false` |
 | `publishable` / `status` | `true` / `findings` |
 
 The finding was mapped to the contract's `major` severity; PR-Agent has no per-finding severity. `findingsDigest` is an
-integrity value for the stored result, not a claim that two runs produce identical bytes; `reviewFingerprint` is the
-hash of the raw producer JSON.
+integrity value for the stored result, not a claim that two runs produce identical bytes: the delta and clean runs
+produced different digests because the engine-reported duration and the per-run delegation timestamp differ, while the
+record key and `reviewFingerprint` were identical. `reviewFingerprint` is the hash of the raw producer JSON.
 
 ## Child environment observed
 
@@ -262,9 +262,8 @@ verifier path; keep the same P0/P1 checks. If that does not fit the hackathon wi
 
 ## Next steps
 
-1. Commit the review delta, run `bash scripts/review-spike/run.sh` on a clean tree, and record the P0-7 clean rerun.
-2. Have an independent reviewer (not the implementer) re-run and verify the evidence.
-3. #198 — wire the adapter into `Runtime` with config, checkout, allowlisted env and version probe.
-4. #222 — model-backed one-shot execution boundary and the raw producer claim / isolation fields.
-5. #220 — reviewer identity and dossier above the engine, with behavioural conformance.
-6. #216 — PAP adapter / independent verifier path.
+1. Have an independent reviewer (not the implementer) re-run and verify the evidence; this is the remaining P1 gate.
+2. #198 — wire the adapter into `Runtime` with config, checkout, allowlisted env and version probe.
+3. #222 — model-backed one-shot execution boundary and the raw producer claim / isolation fields.
+4. #220 — reviewer identity and dossier above the engine, with behavioural conformance.
+5. #216 — PAP adapter / independent verifier path.
