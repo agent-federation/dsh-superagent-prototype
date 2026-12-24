@@ -57,17 +57,34 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm add --ignore-workspace-root-check --lockfile=false --allow-build=esbuild --save-dev esbuild@0.25.12
       # The browser is installed here, on the CI runner, and nowhere else: Worker sandboxes get no browser from this job.
-      # A browser Playwright does not support the runner's distribution for is used as it ships, which a headless capture
-      # with a private profile supports.
+      #
+      # Playwright skips downloading a browser whose platform its pinned host-platforms list does not know, and the runner
+      # image is newer than that list. The browser is a plain archive, so its revision is read from the pinned Playwright
+      # package below and downloaded directly; the runner image already carries the shared libraries it links.
       - name: Install Chromium
         env:
-          # The version is pinned here rather than in package.json: it is tooling of this workflow only, and a dependency
-          # there would land in the lockfile the check job installs and in every Worker checkout.
+          # The Playwright used only for this workflow's browser. A dependency in package.json would land in the lockfile
+          # the check job installs and in every Worker checkout.
           PLAYWRIGHT_VERSION: 1.58.0
         run: |
-          npx --yes playwright@"$PLAYWRIGHT_VERSION" install --no-shell chromium \
-            || npx --yes playwright@"$PLAYWRIGHT_VERSION" install --with-deps --no-shell chromium
-          echo "DSH_VISUAL_BROWSER=$(find "$HOME/.cache/ms-playwright" -path '*chrome-headless-shell-linux64/chrome-headless-shell' -o -path '*chrome-linux/chrome' | head -n 1)" >> "$GITHUB_ENV"
+          set -euo pipefail
+          registry=https://registry.npmjs.org
+          pack=$(curl -fsSL "$registry/playwright-core/-/playwright-core-$PLAYWRIGHT_VERSION.tgz" | tar -xzO package/browsers.json)
+          revision=$(node -e "const p=JSON.parse(process.argv[1]);console.log(p.browsers.find(b=>b.name==='chromium').revision)" "$pack")
+          root="$HOME/.cache/ms-playwright"
+          curl -fsSL "$registry/-/binary/playwright/builds/chromium/$revision/chromium-linux.zip" -o chromium.zip
+          unzip -q chromium.zip -d "$root"
+          touch "$root/chromium-$revision/INSTALLATION_COMPLETE"
+          rm -f chromium.zip
+          browser=$(find "$root" -path '*chrome-linux/chrome' -type f | head -n 1)
+          chmod +x "$browser"
+          missing=$(ldd "$browser" | grep -c 'not found' || true)
+          if [ "$missing" != "0" ]; then
+            echo "::error::The downloaded browser is missing $missing shared libraries; the runner image needs them."
+            exit 1
+          fi
+          echo "DSH_VISUAL_BROWSER=$browser" >> "$GITHUB_ENV"
+          echo "Chromium revision $revision at $browser"
       - name: Resolve the two sides
         id: sides
         env:
