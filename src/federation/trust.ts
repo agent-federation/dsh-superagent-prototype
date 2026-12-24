@@ -631,6 +631,9 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
       // when the accept record carries the epoch binding, the transition must introduce it: an epochKey for another epoch is a different rotation
       if (accepted.epochKey !== undefined && binding.epochKey !== accepted.epochKey)
         { refuse(kind, digest, signerId, 'transition_mismatch', 'epochKey does not name the accepted epoch binding'); continue }
+      // the transition that closes an epoch introduces the next one, never a skipped or repeated count
+      if (!Number.isInteger(accepted.epoch) || accepted.epoch < 1)
+        { refuse(kind, digest, signerId, 'invalid_schema', 'the accepted record carries no usable epoch'); continue }
       if (accepted.nextKeyId === binding.next.keyId && accepted.transition === digest)
         { refuse(kind, digest, signerId, 'already_accepted', 'this transition already closed the accepted epoch'); continue }
       if (acceptedTransition !== undefined) { refuse(kind, digest, signerId, 'transition_accepted', 'one accepted transition per review'); continue }
@@ -639,7 +642,8 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
       if (!pin.keys.some(key => key.keyId === binding.next.keyId))
         { refuse(kind, digest, signerId, 'transition_order', `${binding.next.keyId} is not in the accepted pin yet`); continue }
       acceptedTransition = transition
-      accept(kind, digest, signerId, 'accept_transition')
+      // the receipt states the epoch the acceptance would install, so a later acceptance can record it without re-deriving it
+      accept(kind, digest, signerId, 'accept_transition', `epoch ${accepted.epoch} closes and ${accepted.epoch + 1} is installed by ${binding.next.keyId}`)
       continue
     }
 
@@ -648,6 +652,11 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
     const problems = reviewUpdate(pin, update, instant)
     if (problems.length > 0) { refuse(kind, digest, signerId, problems[0]!.failure, problems[0]!.detail); continue }
 
+    // one review must not both promote a key and retire it: the two receipts would describe different pins
+    if (acceptedTransition !== undefined && update.revoked.some(entry => entry.keyId === acceptedTransition!.transition.next.keyId)) {
+      refuse(kind, digest, signerId, 'transition_mismatch', `${acceptedTransition.transition.next.keyId} is promoted by the accepted transition and revoked by this proposal`)
+      continue
+    }
     const added = update.keys.filter(key => !pin.keys.some(known => known.keyId === key.keyId))
     const appended = update.revoked.filter(entry => !pin.revoked.some(known => known.keyId === entry.keyId))
     if (added.length === 0 && appended.length === 0) {
@@ -721,8 +730,16 @@ function reviewUpdate(pin: Pin, update: TrustUpdate, now: number): { failure: Tr
     if (revocationIds.has(entry.keyId)) { problem('revocation_conflict', `${entry.keyId} is revoked twice`); continue }
     revocationIds.add(entry.keyId)
     if (!keyIds.has(entry.keyId)) { problem('revocation_conflict', `the revocation names ${entry.keyId}, which the proposal does not carry`); continue }
+    // A revocation must leave a pin `readPin` accepts: never effective before the key starts, and never before the acceptance that writes
+    // `acceptedAt`. An accepted key's dates are the pin's; a key the proposal adds is accepted now, so its revocation may take effect at or
+    // after the review instant. The same date bounds also feed the overlap gate, so a backdated revocation cannot buy a longer overlap.
     const known = pin.keys.find(key => key.keyId === entry.keyId)
-    if (known !== undefined && (Date.parse(entry.effectiveAt) < Date.parse(known.from) || Date.parse(entry.effectiveAt) < Date.parse(known.acceptedAt)))
+    const from = known?.from ?? update.keys.find(key => key.keyId === entry.keyId)!.from
+    if (Date.parse(entry.effectiveAt) < Date.parse(from))
+      problem('revocation_conflict', `${entry.keyId} cannot be revoked before it starts`)
+    else if (known === undefined && Date.parse(entry.effectiveAt) < now)
+      problem('revocation_conflict', `${entry.keyId} would be accepted now, so it cannot be revoked in the past`)
+    else if (known !== undefined && Date.parse(entry.effectiveAt) < Date.parse(known.acceptedAt))
       problem('revocation_conflict', `${entry.keyId} cannot be revoked before it was accepted`)
   }
   // the overlap policy (018 section 11): an accepted key ends by its own revocation or its own `until`, never by a trim made to room a successor

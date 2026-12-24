@@ -47,6 +47,7 @@ const signingKey = (seedByte: number): ReturnType<typeof createPrivateKey> => {
 const K1 = signingKey(1)
 const K2 = signingKey(2)
 const K3 = signingKey(3)
+const keysPublic = (keyId: string): string => keys.keys[keyId]!
 const acceptedE1 = keys.acceptedE1
 /** The document without its signature: the starting point for a re-signed variant. */
 const unsigned = (document: Record<string, unknown>): Record<string, unknown> => {
@@ -379,8 +380,10 @@ describe('verifyProposal: revocations', () => {
     expect(verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [JSON.stringify(foreignRevocation)] }).receipts[0])
       .toMatchObject({ acceptable: false, failure: 'revocation_conflict', detail: expect.stringContaining('which the proposal does not carry') })
     // a revocation dated before the key was accepted is refused, never applied retroactively
-    const backdated = signedBy<TrustUpdate>({ ...unsigned(json('V-REV')), revoked: [{ keyId: 'k-2026-a', effectiveAt: '2026-11-01T00:00:00.000Z', reason: 'retired' }] }, K2)
-    expect(verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [JSON.stringify(backdated)] }).receipts[0])
+    // effective after the key's own start but before the operator accepted it: `acceptedAt` is the line the pin draws
+    const acceptedPin = { ...P2, keys: [P2.keys[0]!, { ...P2.keys[1]!, acceptedAt: '2026-12-24T06:20:00.000Z' }] }
+    const beforeAcceptance = signedBy<TrustUpdate>({ ...unsigned(json('V-REV')), revoked: [{ keyId: 'k-2027-b', effectiveAt: '2026-12-24T05:30:00.000Z', reason: 'retired' }] }, K2)
+    expect(verifyProposal({ pin: acceptedPin, now: REVIEW_NOW, documents: [JSON.stringify(beforeAcceptance)] }).receipts[0])
       .toMatchObject({ acceptable: false, failure: 'revocation_conflict', detail: expect.stringContaining('before it was accepted') })
   })
 
@@ -616,5 +619,51 @@ describe('verifyProposal: batch and time gates', () => {
     const review = verifyProposal({ pin: P1, now: REVIEW_NOW, documents: [first, second] })
     expect(review.receipts.map(receipt => [receipt.acceptable, receipt.failure ?? null])).toEqual([[true, null], [false, 'key_set_conflict']])
     expect(review.newKeys).toEqual(['k-2027-b'])
+  })
+})
+
+describe('review gates added after the second pre-review', () => {
+  const base = (): Record<string, unknown> => unsigned(json('V-KEY'))
+
+  it('refuses a new key revoked before it starts or before any possible acceptance', () => {
+    const keys = (base().keys as Record<string, unknown>[])
+    // a key added and retired at once is fine while the revocation follows its start and the review
+    // the new key starts before the review (so it could be accepted) and is retired after it: a coherent add-then-retire
+    const coherent = signedBy<TrustUpdate>({ ...base(), keys: [...keys, { keyId: 'k-2028-c', publicKey: keysPublic('k-2028-c'), from: '2026-12-24T17:00:00.000Z', until: null }],
+      revoked: [{ keyId: 'k-2028-c', effectiveAt: '2026-12-24T20:00:00.000Z', reason: 'retired' }] }, K1)
+    expect(verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [JSON.stringify(coherent)] }).receipts[0])
+      .toMatchObject({ acceptable: true, effect: 'add_keys' })
+    // revoked before it starts: readPin would refuse the pin this acceptance writes
+    const beforeStart = signedBy<TrustUpdate>({ ...base(), keys: [...keys, { keyId: 'k-2028-c', publicKey: keysPublic('k-2028-c'), from: '2026-12-24T06:00:00.000Z', until: null }],
+      revoked: [{ keyId: 'k-2028-c', effectiveAt: '2026-12-24T05:00:00.000Z', reason: 'retired' }] }, K1)
+    expect(verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [JSON.stringify(beforeStart)] }).receipts[0])
+      .toMatchObject({ acceptable: false, failure: 'revocation_conflict', detail: expect.stringContaining('cannot be revoked before it starts') })
+    // revoked after it starts but before the review that would accept it
+    const beforeReview = signedBy<TrustUpdate>({ ...base(), keys: [...keys, { keyId: 'k-2028-c', publicKey: keysPublic('k-2028-c'), from: '2026-12-24T07:00:00.000Z', until: null }],
+      revoked: [{ keyId: 'k-2028-c', effectiveAt: '2026-12-24T08:00:00.000Z', reason: 'retired' }] }, K1)
+    expect(verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [JSON.stringify(beforeReview)] }).receipts[0])
+      .toMatchObject({ acceptable: false, failure: 'revocation_conflict', detail: expect.stringContaining('revoked in the past') })
+  })
+
+  it('does not let a backdated revocation buy a longer overlap', () => {
+    // without the revocation the two open-ended keys are refused; a backdated one must not turn that into an acceptance
+    const keys = (base().keys as Record<string, unknown>[])
+    const pair = signedBy<TrustUpdate>({ ...base(), keys: [...keys, { keyId: 'k-2028-c', publicKey: keysPublic('k-2028-c'), from: '2026-12-24T06:00:00.000Z', until: null }],
+      revoked: [{ keyId: 'k-2028-c', effectiveAt: '2026-12-24T06:30:00.000Z', reason: 'retired' }] }, K1)
+    const receipt = verifyProposal({ pin: P1, now: REVIEW_NOW, documents: [JSON.stringify(pair)] }).receipts[0]!
+    expect(receipt.acceptable).toBe(false)
+    // either gate may speak first; both refuse the backdated version
+    expect(['revocation_conflict', 'overlap_unbounded']).toContain(receipt.failure)
+  })
+
+  it('refuses one review that promotes a key and retires it', () => {
+    const keys = (base().keys as Record<string, unknown>[])
+    const revokingSuccessor = signedBy<TrustUpdate>({ ...unsigned(json('V-REV')), publishedAt: '2026-12-24T06:00:00.000Z',
+      keys: [ (unsigned(json('V-REV')).keys as Record<string, unknown>[])[0], keys[1] ],
+      revoked: [{ keyId: 'k-2027-b', effectiveAt: '2026-12-28T00:00:00.000Z', reason: 'retired' }] }, K1)
+    const review = verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [read('V-TRANS'), JSON.stringify(revokingSuccessor)], accepted: acceptedE1 })
+    expect(review.receipts.map(receipt => [receipt.kind, receipt.acceptable, receipt.failure ?? null]))
+      .toEqual([['trust-transition', true, null], ['trust-update', false, 'transition_mismatch']])
+    expect(review.acceptedRevocations).toEqual({})
   })
 })
