@@ -132,7 +132,7 @@ bundle. This proves the chain and the checks, not a production trust anchor: a d
 ## Evidence and reproducibility
 
 The bundle records `source { branch, commit, dirty }`. The first delta run was produced while the tree was dirty; the
-P0-7 clean rerun is `feat/221-review-micro-agent-spike@57255be` with `dirty: false`, and it is the run recorded below.
+P0-7 clean rerun is `feat/221-review-micro-agent-spike@3344615` with `dirty: false`, and it is the run recorded below.
 
 One command from the repository root:
 
@@ -167,10 +167,10 @@ Result from the run in this revision:
 | Record key | `acme/widgets#42@71587ff0f58bc4b79b315ccff7b7828b2db8a24c..3c62bff974fcb9dad1bcf1b1fa1138e7009b2fa1:43d3ab00c5f7a42b` |
 | Engine fingerprint | `43d3ab00c5f7a42b` |
 | `engine` / `engineVersion` / `engineName` | `pr-agent` / `0.51.0` / `pr-agent@0.51.0` |
-| `findingsDigest` | `bc45978e6a4e5bd5e7df8bd7a4489bf40b3088085acc4f6cc17f79e05081b756` |
+| `findingsDigest` | `f31bee121bd104c44967010890fb56958fc3a9688251d6dcd9852a44be00bd0b` |
 | `reviewFingerprint` | `sha256:9456ab9e5c4cd5ada1ff71e74ef79094e4bd34066c1bbaa6066b2e89108957fb` |
-| Delegation digest | `sha256:3c6a7b8a34cc9126c51701b2cfc5505924352c24025e35d6c3092c7c0181550e` |
-| Source | `feat/221-review-micro-agent-spike@57255be`, `dirty: false` |
+| Delegation digest | `sha256:f630275f8f53fb9cc94941b0f3c84745d4364535acbb433f6fd8e637c1e41446` |
+| Source | `feat/221-review-micro-agent-spike@3344615`, `dirty: false` |
 | Receipt clock | `verifiedAt` recorded; re-verification at that clock passes |
 | Cancellation | `uncancellable: true` (no engine stop yet; #198) |
 | `publishable` / `status` | `true` / `findings` |
