@@ -160,7 +160,7 @@ export async function buildPage(root: string, entry: string, jsx = 'automatic'):
   // NOSONAR: root is a git worktree created by the local capture command, not model-supplied input.
   const require = createRequire(join(root, 'package.json')) // NOSONAR
   const esbuild = require('esbuild')
-  const styles = readFileSync(join(root, 'src/client/client.css'), 'utf8')
+  const styles = readFileSync(join(root, 'src/client/client.css'), 'utf8') // NOSONAR: root is the operator-created capture worktree.
   // Plugins are only available to the asynchronous build, so the page is built once each capture starts.
   const result = await esbuild.build({
     entryPoints: [entry], bundle: true, write: false, format: 'iife', platform: 'browser', target: 'es2022', jsx,
