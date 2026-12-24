@@ -14,8 +14,8 @@ import {
   ReviewRefusal, authorsOwnRequest, bounded, independentReviewer, readPullEvidence, type Requester, type ReviewCommands, type ReviewOutcome,
 } from './evidence.ts'
 import { ReviewGitError, checkoutHead, commitDiff, releaseHead, type CheckoutSource } from './head.ts'
-import { normalized, readReviewRecord, recordIntact, reviewDigest, reviewKeyText, reviewsOf, reviewsOfEngine, writeReview, type ReviewKeyFamily,
-  type ReviewRecord, type ReviewRecordStore } from './records.ts'
+import { ReviewReadConflict, normalized, readReviewRecord, recordIntact, reviewDigest, reviewKeyText, reviewsOf, reviewsOfEngine, writeReview,
+  type ReviewKeyFamily, type ReviewRecord, type ReviewRecordStore } from './records.ts'
 import { headGeneration } from './heads.ts'
 import { currentReview, reviewView, type ReviewView } from './view.ts'
 
@@ -116,6 +116,9 @@ export class ReviewService {
       return { ok: true, review: await this.request(input) }
     } catch (error) {
       if (error instanceof ReviewRefusal) return { ok: false, refusal: { reason: error.reason, message: error.message } }
+      // A read that meets a value this version cannot parse is a conflict, not a missing review: fail the request closed
+      // with the same reason a write conflict uses, and leave the stored value untouched.
+      if (error instanceof ReviewReadConflict) return { ok: false, refusal: { reason: 'record_conflict', message: error.message } }
       throw error
     }
   }

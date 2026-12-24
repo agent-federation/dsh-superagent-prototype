@@ -143,6 +143,10 @@ working.
 A value at a review key that this version cannot parse is not treated as a missing review. It stays where it is and
 `writeReview` reports the conflict (`unreadable`) instead of writing, because replacing it would destroy a review this
 version cannot read. A request that would have produced a review for that comparison is refused with `record_conflict`
-rather than presenting a review that was never stored. Such records are readable again once a version whose schema accepts
+rather than presenting a review that was never stored. The same rule applies to reads: `reviewsOf` and the engine-family
+read `reviewsOfEngine` fail with `ReviewReadConflict` if they meet an unreadable record, instead of omitting it and
+reporting the line as empty. An unreadable value cannot prove which engine or version wrote it, so a family read fails
+closed rather than assuming it is irrelevant. A request that meets `ReviewReadConflict` is refused with
+`record_conflict`, the same closed reason a write conflict uses. Such records are readable again once a version whose schema accepts
 them runs.
 

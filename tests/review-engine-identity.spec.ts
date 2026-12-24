@@ -8,7 +8,7 @@ import {
   type ReviewEngineName, type ReviewJob,
 } from '../src/review/contracts.ts'
 import {
-  ReviewRecordSchema, reviewDigest, resultOf, reviewKeyText, reviewsOf, reviewsOfEngine, writeReview, type ReviewKeyFamily, type ReviewRecord,
+  ReviewReadConflict, ReviewRecordSchema, reviewDigest, resultOf, reviewKeyText, reviewsOf, reviewsOfEngine, writeReview, type ReviewKeyFamily, type ReviewRecord,
 } from '../src/review/records.ts'
 import { ReviewService, type ReviewEngineConfig, type ReviewServiceHost } from '../src/review/service.ts'
 
@@ -121,6 +121,24 @@ describe('persisted engine identity', () => {
     expect(reviewsOfEngine(store, store.family, REPOSITORY, PR, 'guardian').map(record => record.key).sort()).toEqual([guardianV1.key, guardianV2.key].sort())
     expect(reviewsOfEngine(store, store.family, REPOSITORY, PR, 'pr-agent')).toEqual([prAgent])
     expect(reviewsOf(store, store.family, REPOSITORY, PR, prAgent.engineFingerprint)).toEqual([prAgent])
+  })
+})
+
+describe('unreadable records on a read path', () => {
+  it('fails a family read instead of reporting the line as empty', () => {
+    const store = memoryStore()
+    const record = recordFor({ engine: 'pr-agent', version: '0.51.0', engineName: 'pr-agent@0.51.0' })
+    expect(writeReview(store, store.family, record).state).toBe('written')
+    // A value written by a later schema: valid JSON, but not a record this version can read.
+    const key = `${REPOSITORY.toLowerCase()}#${PR}@${BASE}..${HEAD}:${record.engineFingerprint}`
+    store.set(store.family(key), { engine: 'pr-agent', format: 'later' })
+    expect(() => reviewsOfEngine(store, store.family, REPOSITORY, PR, 'pr-agent')).toThrow(ReviewReadConflict)
+    expect(() => reviewsOf(store, store.family, REPOSITORY, PR, record.engineFingerprint)).toThrow(ReviewReadConflict)
+    const service = new ReviewService(hostOf(store, { name: 'pr-agent', version: '0.51.0' }))
+    expect(() => service.storedOf(REPOSITORY, PR, HEAD, { name: 'pr-agent' })).toThrow(ReviewReadConflict)
+    try { reviewsOfEngine(store, store.family, REPOSITORY, PR, 'pr-agent') } catch (error) {
+      expect(error).toMatchObject({ name: 'ReviewReadConflict', keys: [key] })
+    }
   })
 })
 

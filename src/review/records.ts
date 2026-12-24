@@ -141,6 +141,16 @@ export function storedReview(store: ReviewRecordStore, family: ReviewKeyFamily, 
   return parsed.success ? { state: 'record', record: parsed.data } : { state: 'unreadable', raw }
 }
 
+/** A read that met a value this version cannot parse: it is refused as a conflict, never silently treated as absent. */
+export class ReviewReadConflict extends Error {
+  readonly keys: readonly string[]
+  constructor(keys: readonly string[]) {
+    super(`A stored review on this line cannot be read by this version; it was not treated as missing (${keys.length} key${keys.length === 1 ? '' : 's'}: ${keys.slice(0, 5).join(', ')})`)
+    this.name = 'ReviewReadConflict'
+    this.keys = [...keys]
+  }
+}
+
 /** Whether a stored review's findings still serialize to its digest, the proof a re-read is the review that was stored. */
 export function recordIntact(record: ReviewRecord): boolean {
   return reviewDigest(resultOf(record)) === record.findingsDigest
@@ -180,13 +190,18 @@ export function resultOf(record: ReviewRecord): ReviewResult {
 /** The stored reviews of one pull request under one engine, newest head generation first. */
 export function reviewsOf(store: ReviewRecordStore, family: ReviewKeyFamily, repository: string, prNumber: number, engineFingerprint: string): ReviewRecord[] {
   const prefix = `${repository.toLowerCase()}#${prNumber}@`
+  const records: ReviewRecord[] = []
+  const unreadable: string[] = []
   // The store scans only this pull request's keys; the engine suffix then narrows them in memory.
-  return store.keys(`${family.prefix}${prefix}`).flatMap(name => {
+  for (const name of store.keys(`${family.prefix}${prefix}`)) {
     const key = name.slice(family.prefix.length)
-    if (!key.endsWith(`:${engineFingerprint}`)) return []
-    const record = readReviewRecord(store, family, key)
-    return record ? [record] : []
-  }).sort((a, b) => b.baseSequence - a.baseSequence || a.headSha.localeCompare(b.headSha))
+    if (!key.endsWith(`:${engineFingerprint}`)) continue
+    const stored = storedReview(store, family, key)
+    if (stored.state === 'unreadable') unreadable.push(key)
+    else if (stored.state === 'record') records.push(stored.record)
+  }
+  if (unreadable.length) throw new ReviewReadConflict(unreadable)
+  return records.sort((a, b) => b.baseSequence - a.baseSequence || a.headSha.localeCompare(b.headSha))
 }
 
 /**
@@ -197,11 +212,18 @@ export function reviewsOf(store: ReviewRecordStore, family: ReviewKeyFamily, rep
 export function reviewsOfEngine(store: ReviewRecordStore, family: ReviewKeyFamily, repository: string, prNumber: number,
   engine: ReviewEngineName): ReviewRecord[] {
   const prefix = `${repository.toLowerCase()}#${prNumber}@`
-  return store.keys(`${family.prefix}${prefix}`).flatMap(name => {
+  const records: ReviewRecord[] = []
+  const unreadable: string[] = []
+  for (const name of store.keys(`${family.prefix}${prefix}`)) {
     const key = name.slice(family.prefix.length)
-    const record = readReviewRecord(store, family, key)
-    return record && record.engine === engine ? [record] : []
-  }).sort((a, b) => b.baseSequence - a.baseSequence || a.headSha.localeCompare(b.headSha))
+    const stored = storedReview(store, family, key)
+    // An unreadable value cannot prove which engine or version wrote it, so a family read fails closed instead of
+    // dropping it and reporting the line as empty.
+    if (stored.state === 'unreadable') unreadable.push(key)
+    else if (stored.state === 'record' && stored.record.engine === engine) records.push(stored.record)
+  }
+  if (unreadable.length) throw new ReviewReadConflict(unreadable)
+  return records.sort((a, b) => b.baseSequence - a.baseSequence || a.headSha.localeCompare(b.headSha))
 }
 
 /**
