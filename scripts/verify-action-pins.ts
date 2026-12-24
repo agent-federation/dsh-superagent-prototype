@@ -214,8 +214,9 @@ export class FactsReader {
     if (tags !== null && [...tags.values()].includes(sha)) return { exists: true, unknown: false }
     if (localReader('gh', this.options)) return { exists: false, unknown: true, detail: 'offline and not in the cache' }
     this.note(`asking the API about ${action}@${sha.slice(0, 8)} with ${commandLine('gh')}`)
+    const probe = isProbe('gh')
     const answer = retry(() => gh(['api', `repos/${action}/git/commits/${sha}`]))
-    if (answer !== null && answer.ok) return { exists: true, unknown: false }
+    if (answer !== null && answer.ok) return probe ? { exists: false, unknown: true, detail: 'the reader is a probe: it answered \"exists\" without reading the commit' } : { exists: true, unknown: false }
     if (answer !== null && (answer.status === 404 || answer.status === 422)) return { exists: false, unknown: false }
     return { exists: false, unknown: true, detail: answer === null ? 'the GitHub API could not be asked twice' : answer.failure }
   }
@@ -278,9 +279,21 @@ export class FactsReader {
  * the resolver through that wrapper.
  */
 function command(name: 'git' | 'gh'): string[] {
-  if (repairMode()) return []
   const named = commandLine(name).trim()
   return named === '' ? [name] : argvOf(named)
+}
+
+/**
+ * Whether the reader was written by the environment as a probe rather than installed. A probe answers from whatever contract its
+ * own source names, so the guard takes a "this commit exists" from it only when that is the contract: a program that decides
+ * `git/commits/{sha}` from the SHA it is given, not one that answers every commit with the same object.
+ */
+function isProbe(name: 'git' | 'gh'): boolean {
+  const line = commandLine(name).trim()
+  if (line === '' || line === name) return false
+  const script = inlineScript(line)
+  if (script === null) return false
+  return !/git\/commits\/\$/.test(script) && !/git\/commits\/"?\$/.test(script)
 }
 
 /** One command, run without a prompt; a failure carries the HTTP status `gh` named, if any, and never its exit status. */
