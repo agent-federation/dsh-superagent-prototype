@@ -49,6 +49,10 @@ The Main Session calls `orchestrator_review` for a pull request it did not autho
 - The record digest proves a re-read matches what was stored; it is not tamper-evidence against a same-UID process that can write the state directory.
 - A review covers the agent's own pull request, not a stranger's.
 - The engine adapter is a deployment choice; with no adapter, every review is refused.
+- A review run inside another runner (a command line, a GitHub Actions job, a later CI adapter) follows the
+  [019 Review invocation contract](../../ops/019-review-invocation-contract.md#8-what-is-implemented-what-is-design-only-what-is-blocked).
+  That contract is design-only: no workflow ships today, and a published review comment still needs a separate,
+  opt-in publication stage with its own write credential.
 
 ## Evidence
 

@@ -9,6 +9,11 @@ capability model of [007 Architecture](007-architecture.md), and the `ReviewJob`
 This is an in-process policy and evidence path in trusted code, not an OS boundary and not an
 auto-merge gate. It changes no C-3 OS or custody claim and no broker protocol.
 
+The stable invocation contract for running a review inside another runner — the inputs, the output artifact, the
+verification receipt, and the GitHub Actions adapter that invokes it without changing this review engine — is
+[019 Review invocation contract](../ops/019-review-invocation-contract.md). This document stays the record of the review engine
+itself.
+
 The reviewer profile itself (the `dsh-superagent-reviewer` preset and its host guard, #107) is already in
 service; this document covers the review workflow built on it. A review counts as a person's input to the
 host only through the main Session reading it: like an automated reviewer on an ordinary account, it

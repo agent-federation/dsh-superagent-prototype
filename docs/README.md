@@ -82,6 +82,7 @@ These files do not need a number, but they are part of the record and are linked
 | [GitHub App manifest flow](runbooks/github-app/README.md) | Runbook | Registering the private org App, its read-only permissions/events, the local manifest flow and the fleet webhook route. |
 | [Visual capture](runbooks/visual-capture.md) | Runbook | Capturing the Source settings page Before/After in CI, and the one local command that reproduces it. |
 | [Workflow action pins](runbooks/workflow-action-pins.md) | Runbook | Verifying that every `uses:` pin in `.github/workflows/*.yml` names a commit of its repository, in CI and locally. |
+| [Review invocation contract](../ops/019-review-invocation-contract.md) | Contract | The CI-independent inputs, output artifact and verification receipt of one review, and the GitHub Actions adapter that invokes it; the operational contract of [016](016-reviewer-workflow.md), design-only. |
 
 ## Adding or changing a document
 
