@@ -11,8 +11,7 @@ auto-merge gate. It changes no C-3 OS or custody claim and no broker protocol.
 
 The stable invocation contract for running a review inside another runner — the inputs, the output artifact, the
 verification receipt, and the GitHub Actions adapter that invokes it without changing this review engine — is
-[019 Review invocation contract](../ops/019-review-invocation-contract.md). This document stays the record of the review engine
-itself.
+`ops/019-review-invocation-contract.md`. This document stays the record of the review engine itself.
 
 The reviewer profile itself (the `dsh-superagent-reviewer` preset and its host guard, #107) is already in
 service; this document covers the review workflow built on it. A review counts as a person's input to the
@@ -155,4 +154,3 @@ closed rather than assuming it is irrelevant. A request that meets `ReviewReadCo
 `record_conflict`, the same closed reason a write conflict uses; the stored-review tool maps the same conflict to a
 `record_conflict` refusal at its boundary rather than a raw exception. Such records are readable again once a version whose schema accepts
 them runs.
-
