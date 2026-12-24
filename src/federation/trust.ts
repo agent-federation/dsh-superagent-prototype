@@ -675,7 +675,7 @@ function reviewUpdate(pin: Pin, update: TrustUpdate, now: number): { failure: Tr
       problem('key_set_conflict', `${proposed.keyId} would start before it could be accepted`)
     // the pin records `acceptedAt` at acceptance, so a key that starts after the review could only be accepted a moment before it starts,
     // which `readPin` refuses as a malformed pin
-    if (known === undefined && Date.parse(proposed.from) > Date.parse(now) + ISSUED_SKEW_MS)
+    if (known === undefined && Date.parse(proposed.from) > now + ISSUED_SKEW_MS)
       problem('key_set_conflict', `${proposed.keyId} starts after the review, so it could not be accepted yet`)
   }
   for (const key of pin.keys) if (!keyIds.has(key.keyId)) problem('key_set_conflict', `${key.keyId} is removed from the pin`)
