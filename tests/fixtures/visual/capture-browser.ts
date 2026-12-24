@@ -9,12 +9,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { webcrypto } from 'node:crypto'
 
-/** The Web Crypto object, or undefined where the running Node has none. */
-const webCrypto: Crypto | undefined = (globalThis as { crypto?: Crypto }).crypto
-
 // Node's WebSocket client reads a global `crypto` for its handshake mask; a jsdom test environment does not provide one.
-// Only a missing global is filled here, so importing this module never changes a real one.
-if (typeof webCrypto === 'undefined') {
+// A crypto whose `subtle` is usable is left alone; one without it (or none at all) is replaced by Node's Web Crypto, so a
+// page driver started in such an environment keeps working.
+const subtleDigest = (globalThis as { crypto?: { subtle?: { digest?: unknown } } }).crypto?.subtle?.digest
+if (typeof subtleDigest !== 'function') {
   Object.defineProperty(globalThis, 'crypto', { value: (webcrypto as unknown as Crypto), configurable: true, writable: true })
 }
 

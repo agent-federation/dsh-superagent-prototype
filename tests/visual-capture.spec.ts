@@ -157,18 +157,18 @@ it('captures the page in a real browser when one is available', async () => {
   expect(pngHeader(readFileSync(out))).toMatchObject({ width: 1440, height: 900 })
 }, 120_000)
 
-it('loads the DevTools client without a global crypto, as a jsdom environment has none', async () => {
-  // The WebSocket client needs a global crypto for its handshake; the driver fills a missing one and never replaces a real
-  // one, so loading it is safe under any test environment.
+it('loads the DevTools client where a test environment provides no usable crypto', async () => {
+  // A jsdom environment can leave a `crypto` without `subtle` (or none at all), which Node's WebSocket client needs for its
+  // handshake. The driver replaces such a global with Node's Web Crypto, so importing it is safe under any environment.
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto')
-  if (descriptor && descriptor.configurable) delete (globalThis as { crypto?: unknown }).crypto
-  expect(globalThis.crypto).toBeUndefined()
-  const driver = await import('./fixtures/visual/capture-browser.ts')
-  expect(typeof driver.launch).toBe('function')
-  const filled = globalThis.crypto
-  expect(typeof filled?.subtle?.digest).toBe('function')
-  // Importing it again, with a crypto object already in place, is safe too: the module only fills a missing global.
-  Object.defineProperty(globalThis, 'crypto', { value: filled, configurable: true, writable: true })
-  await import('./fixtures/visual/capture-browser.ts')
-  expect(globalThis.crypto).toBe(filled)
+  Object.defineProperty(globalThis, 'crypto', { value: {}, configurable: true, writable: true })
+  try {
+    const driver = await import('./fixtures/visual/capture-browser.ts')
+    expect(typeof driver.launch).toBe('function')
+    const filled = (globalThis as { crypto?: { subtle?: { digest?: unknown } } }).crypto
+    expect(typeof filled?.subtle?.digest).toBe('function')
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'crypto', descriptor)
+    else delete (globalThis as { crypto?: unknown }).crypto
+  }
 })
