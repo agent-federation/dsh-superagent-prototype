@@ -511,9 +511,10 @@ describe('the repository pins, the pin file and the CI lane', () => {
   // COPYs. Its pins are the lane's own, so a new action there is a new recorded pin like any other.
   it('runs the Worker-image smoke only for changes that can change the image, and never pushes or signs', () => {
     const smoke = workflow('docker-smoke.yml')
-    // Path triggers: the package files and lockfile the warm stage installs, its file: tarball, the Dockerfile and the workflow.
+    // Path triggers: the package files and lockfile the warm stage installs, its file: tarball, every broker file the image
+    // copies, and the workflow itself.
     expect(smoke).toMatch(/^  pull_request:$/m)
-    for (const trigger of ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.p0-package/**', 'scripts/broker/Dockerfile', '.github/workflows/docker-smoke.yml']) {
+    for (const trigger of ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.p0-package/**', 'scripts/broker/Dockerfile', 'scripts/broker/**', '.github/workflows/docker-smoke.yml']) {
       expect(smoke.includes(`\n      - ${trigger}\n`), trigger).toBe(true)
     }
     expect(smoke).toMatch(/^  workflow_dispatch:$/m)
