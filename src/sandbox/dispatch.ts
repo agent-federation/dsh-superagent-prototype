@@ -429,7 +429,13 @@ export class DispatchAuthority {
         if (error instanceof DispatchRefusal) return refuse(error.code, error.message)
         throw error
       }
-      if (currentRevision !== ticket.revision || !sameTuple(current, ticket.s))
+      // A decision's tuple carries the grant it was made for. Another Assignment's advance moves the coordinator's
+      // revision and the current tuple to that other grant, but it must not invalidate this ticket; only a change to
+      // this grant, or to policy/revocation state shared by every grant, does.
+      const sameGrant = current.grantId === ticket.s.grantId
+      const sharedFresh = current.mandateGeneration === ticket.s.mandateGeneration
+        && current.policyVersion === ticket.s.policyVersion && current.revocationEpoch === ticket.s.revocationEpoch
+      if (sameGrant ? currentRevision !== ticket.revision || !sameTuple(current, ticket.s) : !sharedFresh)
         return refuse('authorization_stale', 'The authorization state changed between the decision and the start; a revocation precedes this start')
       const started: DispatchTicketRecord = { ...ticket, state: 'started', linearizedAt: at }
       this.store(started, 'started')

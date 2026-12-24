@@ -79,12 +79,15 @@ interface ActiveAssignment {
  * reused by every later start: a fresh key would make the published watermark unverifiable, and with it
  * every credential-bearing operation, for as long as the stale file exists.
  */
-const provisionWatermarkKey = (path: string): void => {
+const provisionWatermarkKey = (path: string): Buffer => {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   try {
-    if (readFileSync(path).length === 32) return
+    const key = readFileSync(path)
+    if (key.length === 32) return key
   } catch { /* absent: provisioned below */ }
-  writeFileSync(path, randomBytes(32), { mode: 0o600 })
+  const key = randomBytes(32)
+  writeFileSync(path, key, { mode: 0o600 })
+  return key
 }
 
 /** The deployment repository a Ticket's broker services are pinned to (grant policy input). */
@@ -157,7 +160,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     this.audit = new BrokerAudit(this.layout.operations, error => this.report(`audit write failed: ${String(error)}`))
     this.grants = new GrantAuthorityStore(options.store)
     this.watermark = new WatermarkFileProbe(join(options.machine.stateDir, 'credentials', 'freshness-watermark.json'),
-      options.watermarkKey ?? randomBytes(32))
+      options.watermarkKey ?? provisionWatermarkKey(join(options.machine.stateDir, 'credentials', 'freshness-watermark.key')))
     // The dispatch authority reads the authorization revision from the grant authority and the watermark
     // under the same barrier every revocation passes, so a revocation and a start are serialized.
     this.dispatch = new DispatchAuthority({
@@ -165,7 +168,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       freshness: options.freshness ?? this.watermark,
       record: entry => { void this.audit.append({
         at: new Date(this.options.now?.() ?? Date.now()).toISOString(), op: 'dispatch', result: entry.event === 'refused' ? 'deny' : 'allow',
-        ticketId: entry.ticket.grantId, detail: entry.event,
+        detail: entry.event,
         dispatchTicketId: entry.ticket.ticketId, operationDigest: entry.ticket.operationDigest,
         grantId: entry.ticket.grantId, grantGeneration: entry.ticket.grantGeneration,
         authorizationRevision: entry.ticket.revision,

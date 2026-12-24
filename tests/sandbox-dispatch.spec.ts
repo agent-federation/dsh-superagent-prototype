@@ -183,6 +183,16 @@ describe('revocation and start ordering', () => {
     expect(refusalOf(() => w.authority.revoke({ grantId: 'g-1', reason: 'no-op', next: { revision: w.state.revision, s: { ...w.state.s, revocationEpoch: 1 } }, publish: () => undefined }))).toBe('authorization_stale')
   })
 
+  it('does not invalidate one grant when another Assignment advances the coordinator', () => {
+    const w = world()
+    const a = w.decide()
+    // Another Assignment's authorization event moves the coordinator tuple and revision to another grant; the ticket
+    // for grant A was minted against A's state and must still start.
+    w.advance({ grantId: 'g-2', grantGeneration: 2, ticketGeneration: 2, assignmentGeneration: 2 })
+    expect(w.revision()).toBe(1)
+    expect(w.authority.start({ nonce: a.nonce, operationDigest: a.operationDigest }).ok).toBe(true)
+  })
+
   it('refuses a start whose authorization state changed under an unchanged revision', () => {
     const w = world()
     const ticket = w.decide()
