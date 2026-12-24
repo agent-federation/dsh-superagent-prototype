@@ -156,3 +156,20 @@ it('captures the page in a real browser when one is available', async () => {
   expect(result.bytes).toBeGreaterThan(0)
   expect(pngHeader(readFileSync(out))).toMatchObject({ width: 1440, height: 900 })
 }, 120_000)
+
+it('loads the DevTools client without a global crypto, as a jsdom environment has none', async () => {
+  // The WebSocket client needs a global crypto for its handshake; the driver fills a missing one and never replaces a real
+  // one, so loading it is safe under any test environment.
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto')
+  if (descriptor && descriptor.configurable) delete (globalThis as { crypto?: unknown }).crypto
+  expect(globalThis.crypto).toBeUndefined()
+  const driver = await import('./fixtures/visual/capture-browser.ts')
+  expect(typeof driver.launch).toBe('function')
+  const filled = globalThis.crypto
+  expect(typeof filled?.subtle?.digest).toBe('function')
+  // A crypto object that is already there is left alone: only a missing global is filled.
+  const real = { subtle: { digest: () => undefined } }
+  Object.defineProperty(globalThis, 'crypto', { value: real, configurable: true, writable: true })
+  await import('./fixtures/visual/capture-browser.ts?again')
+  expect(globalThis.crypto).toBe(real)
+})
