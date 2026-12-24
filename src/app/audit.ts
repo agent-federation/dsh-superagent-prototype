@@ -155,6 +155,11 @@ export const AUDIT_UNAVAILABLE = 'The management audit cannot record this change
 export const UNDURABLE = 'not-durably-recorded'
 /** An action whose audit record could not be durably appended: the record is in memory only, and the caller must not act. */
 export class UndurableAuditError extends Error {}
+/**
+ * An action whose audit record would not fit one trail line, refused before it is numbered or written: the record names a field
+ * longer than the trail can hold, and a record that had to be rewritten to fit would no longer match its own chain digest.
+ */
+export class AuditRecordTooLargeError extends Error {}
 /** The `newDigest` of a credential that was revoked: it no longer names a credential any request could date. */
 const REVOKED = 'revoked'
 
@@ -272,7 +277,10 @@ export class ManagementAudit {
     }
   }
 
-  /** Record one action by `actor`, through the credential it presented, numbering it and appending it to the trail. */
+  /**
+   * Record one action by `actor`, through the credential it presented, numbering it and appending it to the trail.
+   * @throws AuditRecordTooLargeError when the record would not fit one trail line; nothing is numbered or written.
+   */
   record(actor: AuditActor, entry: AuditEntry): AuditRecord {
     const record = this.numbered(actor, entry)
     this.append(record, false)
@@ -286,8 +294,14 @@ export class ManagementAudit {
   private numbered(actor: AuditActor, entry: AuditEntry): AuditRecord {
     // Only a person gets its name digest: the instance and a deployment acting in code are not people to trace.
     const actorDigest = entry.actor === 'deployment' || entry.actor === 'service' ? {} : { actorDigest: this.credentialDigest(entry.actor) }
-    const unchained = { seq: ++this.sequence, at: new Date(this.now()).toISOString(), ...entry, ...actorDigest,
-      via: { credentialId: actor.credentialId, credential: this.credentialDigest(actor.credentialId) } } as const
+    const body = { at: new Date(this.now()).toISOString(), ...entry, ...actorDigest,
+      via: { credentialId: actor.credentialId, credential: this.credentialDigest(actor.credentialId) } }
+    // The line the trail will hold is this record and no other bytes, so a record that would not fit is refused here, before it
+    // has a number or a place in the chain: shortening it to fit would write a line its own digest does not describe.
+    if (Buffer.byteLength(JSON.stringify({ seq: this.sequence + 1, ...body, prevHash: GENESIS_HASH, hash: GENESIS_HASH })) > LINE_LIMIT) {
+      throw new AuditRecordTooLargeError(`The audit record does not fit one trail line of ${LINE_LIMIT} bytes`)
+    }
+    const unchained = { seq: ++this.sequence, ...body } as const
     // Every record this instance makes is chained: the link is computed at numbering time, so the record in memory and the line
     // on disk hash the same, and the head moves only once the record exists. An instance that cannot continue the chain keeps the
     // record without a link rather than naming a predecessor it does not have.
@@ -305,6 +319,7 @@ export class ManagementAudit {
    * returns only once all three succeeded. A change that could not be recorded durably is refused before it happens, so a
    * credential never comes into existence, or stops existing, without a record that outlives a crash.
    * @throws UndurableAuditError when the trail could not be written or synchronized; the caller must not act on it.
+   * @throws AuditRecordTooLargeError when the record would not fit one trail line; nothing is numbered or written.
    */
   recordDurably(actor: AuditActor, entry: AuditEntry): AuditRecord {
     return this.durable(actor, entry)
@@ -326,6 +341,9 @@ export class ManagementAudit {
     const record = this.numbered(actor, entry)
     this.append(record, true)
     if (this.stateDir === undefined || this.unwritable === undefined) return record
+    // The record is in memory only, so it is not part of the chain on storage either: the next record must not name a head that
+    // was never written, and nothing more is appended to this trail.
+    this.unchained = this.unwritable
     // The in-memory record says so plainly, so a reader of `GET audit` never mistakes it for a durable one.
     this.records.splice(this.records.findIndex(item => item.seq === record.seq), 1, { ...record, error: UNDURABLE })
     throw new UndurableAuditError(AUDIT_UNAVAILABLE)
@@ -372,12 +390,12 @@ export class ManagementAudit {
   private append(record: AuditRecord, durable: boolean): void {
     if (this.stateDir === undefined) return
     if (this.unchained !== undefined) return
+    // The bytes written are the record's own: the chain digest was taken over exactly this record, so the line is never
+    // rewritten here. A record that would not fit the line limit is refused before it is numbered (see `numbered`).
     const line = `${JSON.stringify(record)}\n`
-    // A record over the line limit drops its reason rather than its identity, actor, target and result.
-    const written = Buffer.byteLength(line) > LINE_LIMIT ? `${JSON.stringify({ ...record, error: 'truncated' })}\n` : line
     try {
       const fd = this.fd ?? this.open(this.stateDir)
-      writeSync(fd, written)
+      writeSync(fd, line)
       // Every byte of the line is in the file, but possibly only in the page cache: a durable append waits for the device.
       if (durable) this.sync(fd)
       this.unwritable = undefined

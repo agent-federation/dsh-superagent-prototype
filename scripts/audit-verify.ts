@@ -100,7 +100,9 @@ function verdictOf(trailText: string, checkpointText: string, keys: ReadonlyMap<
   // A line is read as JSON data, not as a class instance: whatever a caller passed in may come from another realm.
   const trail: TrailLine[] = jsonLines(trailText).map(({ line, value }) => ({ line, record: isPlainRecord(value) ? JSON.parse(JSON.stringify(value)) as Record<string, unknown> : undefined }))
   const records = trail.filter(entry => entry.record !== undefined)
-  const chain = verifyChain(trail, start)
+  // A line the chain cannot hold — not JSON, or a value RFC 8785 cannot encode, such as a lone surrogate — is a break the chain
+  // reports, never an exception: the verifier answers "does not verify" rather than "could not read".
+  const chain: ChainResult = verifyChain(trail, start)
   const checkpointLines = jsonLines(checkpointText) as CheckpointLine[]
   const checkpoints = verifyCheckpoints(checkpointLines, keys)
   const failures: string[] = []
@@ -122,10 +124,13 @@ function verdictOf(trailText: string, checkpointText: string, keys: ReadonlyMap<
     const hash = atSeq !== undefined && isChained(atSeq.record) ? atSeq.record.hash : undefined
     if (hash === undefined) failures.push('trail:checkpointed_record_missing')
     else if (hash !== latest.headHash) failures.push('trail:checkpointed_record_changed')
+    // The checkpoint attests the record at its sequence *and* that it is where the trail ends: a record chained after it, even
+    // one that reuses its number, is outside what the operator signed, and a trail that stops short of it was truncated.
     const head = chain.head
     if (head === undefined) failures.push('trail:no_chain_head')
     else if (head.seq > latest.seq) failures.push('trail:records_after_checkpoint')
     else if (head.seq < latest.seq) failures.push('trail:truncated_before_checkpoint')
+    else if (hash !== undefined && head.hash !== latest.headHash) failures.push('trail:checkpointed_record_changed')
   }
   return {
     verdict: failures.length === 0 ? 'verified' : 'failed',

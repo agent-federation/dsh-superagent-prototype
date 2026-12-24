@@ -35,6 +35,8 @@ export const AUDIT_CHAIN_START_FILE = 'management-audit.chain-start.json'
 /** The only checkpoint schema this verifier understands. */
 export const CHECKPOINT_SCHEMA_VERSION = 1 as const
 const LOWER_HEX_64 = /^[0-9a-f]{64}$/
+/** The one form a checkpoint instant takes: an ISO-8601 UTC timestamp with millisecond precision. */
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 
 /** The two fields a chained record adds to the record `ManagementAudit` already writes. */
 export interface AuditChainLink {
@@ -97,6 +99,7 @@ export type LineState = 'chained' | 'unchained' | 'legacy' | 'broken' | 'unparsa
 export interface ChainBreak {
   readonly line: number
   readonly reason: 'hash_mismatch' | 'link_mismatch' | 'unnamed_genesis' | 'unexpected_chain_start' | 'unparsable'
+    | 'sequence_order' | 'sequence_missing'
   readonly seq?: number
   readonly expected?: string
   readonly found?: string
@@ -134,6 +137,8 @@ export function verifyChain(lines: readonly TrailLine[], start: ChainStart | und
   let chained = 0
   let unchained = 0
   let legacy = 0
+  /** The `seq` of the last chained record: the chain holds each number once, in increasing order. */
+  let lastSeq: number | undefined
   const breakAt = (entry: ChainBreak): void => { breakage ??= entry }
   for (const { line, record } of lines) {
     if (record === undefined) {
@@ -169,7 +174,15 @@ export function verifyChain(lines: readonly TrailLine[], start: ChainStart | und
       breakAt({ line, reason: 'link_mismatch', ...seqOf(record), expected: previous, found: record.prevHash })
       continue
     }
-    const recomputed = recordHash(record)
+    // The digest is over RFC 8785 canonical bytes, and a value RFC 8785 cannot encode — a lone surrogate in a string, say — is a
+    // record the chain cannot hold: it breaks the chain rather than throwing past the verifier.
+    let recomputed: string
+    try { recomputed = recordHash(record) }
+    catch {
+      states.push('broken')
+      breakAt({ line, reason: 'unparsable', ...seqOf(record), found: record.hash })
+      continue
+    }
     if (recomputed !== record.hash) {
       states.push('broken')
       // A record whose link holds but whose digest does not was changed after it was written; a record whose link does not
@@ -177,10 +190,21 @@ export function verifyChain(lines: readonly TrailLine[], start: ChainStart | und
       breakAt({ line, reason: 'hash_mismatch', ...seqOf(record), expected: recomputed, found: record.hash })
       continue
     }
+    // A chain holds each number once, in order: a record that repeats a number — or carries none — is a second record where the
+    // trail holds one, and one that skips a number is a record removed from the middle with the gap closed over. A checkpoint
+    // names its head by `seq`, so either would let a later record pass for the one the operator attested.
+    const seq = typeof record.seq === 'number' ? record.seq : undefined
+    if (seq === undefined || !Number.isInteger(seq) || (lastSeq !== undefined && seq !== lastSeq + 1)) {
+      states.push('broken')
+      breakAt({ line, reason: seq === undefined ? 'sequence_missing' : 'sequence_order', ...seqOf(record),
+        ...lastSeq === undefined ? {} : { expected: String(lastSeq + 1) } })
+      continue
+    }
     states.push('chained')
     chained += 1
     previous = record.hash
-    head = { seq: typeof record.seq === 'number' ? record.seq : 0, hash: record.hash }
+    lastSeq = seq
+    head = { seq, hash: record.hash }
   }
   return { states, chained, unchained, legacy, head, firstBreak: breakage }
 }
@@ -262,7 +286,7 @@ export function parseCheckpoint(value: unknown): Checkpoint | CheckpointProblem 
   if (typeof record.seq !== 'number' || !Number.isInteger(record.seq) || record.seq < 1) return 'malformed'
   if (typeof record.headHash !== 'string' || !LOWER_HEX_64.test(record.headHash)) return 'invalid_head_hash'
   if (typeof record.previousCheckpoint !== 'string' || !LOWER_HEX_64.test(record.previousCheckpoint)) return 'invalid_previous_digest'
-  if (typeof record.at !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(record.at) || !Number.isFinite(Date.parse(record.at))) return 'invalid_instant'
+  if (typeof record.at !== 'string' || !ISO_INSTANT.test(record.at) || !Number.isFinite(Date.parse(record.at))) return 'invalid_instant'
   if (typeof record.keyId !== 'string' || record.keyId.trim() === '') return 'missing_key_id'
   if (typeof record.signature !== 'string' || record.signature === '') return 'malformed'
   return record as unknown as Checkpoint
@@ -329,6 +353,7 @@ export function verifyCheckpoints(lines: readonly CheckpointLine[], keys: Truste
 /** Why a checkpoint cannot be signed: no key given, a key that is not an Ed25519 private key, a trail with nothing chained to
  * name, or a chain or checkpoint set that does not verify — signing on top of either would only add to something broken. */
 export type SignRefusal = 'missing_key' | 'unusable_key' | 'empty_chain' | 'broken_chain' | 'broken_checkpoints'
+  | 'not_advanced' | 'invalid_instant'
 
 /** What the signer is given, and what it decides: the trail, the checkpoints so far, the key and the instant to name. */
 export interface SignRequest {
@@ -362,6 +387,10 @@ export type SignResult =
  */
 export function signNextCheckpoint(request: SignRequest): SignResult {
   if (request.privateKey === undefined || request.privateKey.length === 0) return { refusal: 'missing_key', detail: 'no signing key was given' }
+  // The instant is what the checkpoint says it was signed at, in the one form the verifier accepts.
+  if (!ISO_INSTANT.test(request.at) || !Number.isFinite(Date.parse(request.at))) {
+    return { refusal: 'invalid_instant', detail: 'the instant must be an ISO-8601 UTC timestamp' }
+  }
   let key: KeyObject
   try { key = createPrivateKey(request.privateKey) }
   catch { return { refusal: 'unusable_key', detail: 'the key is not a private key this process can load' } }
@@ -376,6 +405,12 @@ export function signNextCheckpoint(request: SignRequest): SignResult {
   if (request.checkpoints.length > 0) {
     const prior = verifyCheckpoints(request.checkpoints.map((checkpoint, index) => ({ line: index + 1, value: checkpoint })), request.keys)
     if (prior.firstBreak !== undefined) return { refusal: 'broken_checkpoints', detail: `the checkpoints so far do not verify: ${prior.firstBreak.reason}` }
+  }
+  // A checkpoint attests a point of the chain, and the operator's set has to move forward: signing a head at or below the last
+  // checkpoint would either re-attest records already covered or — after a truncated copy of the trail — bless a shorter trail
+  // as though it were the one the previous checkpoint named.
+  if (previous !== undefined && chain.head.seq <= previous.seq) {
+    return { refusal: 'not_advanced', detail: `the trail's head is at seq ${chain.head.seq}, not past checkpoint revision ${previous.revision} at seq ${previous.seq}` }
   }
   const body: Omit<Checkpoint, 'signature'> = { schemaVersion: CHECKPOINT_SCHEMA_VERSION, revision: (previous?.revision ?? 0) + 1,
     seq: chain.head.seq, headHash: chain.head.hash, at: request.at,

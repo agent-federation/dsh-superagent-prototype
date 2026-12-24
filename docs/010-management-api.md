@@ -380,11 +380,21 @@ every digest after it, because the next record names it.
   records before `n` as a **legacy prefix** — verified only indirectly, through the chain the checkpoint
   covers, and never reported as chained — while a verifier that does not read it reports them as an
   **unchained trail**. Records are never rewritten to add hashes.
+- **The chain holds each record once, in order.** Every record after the first of the chain must
+  name the digest of the one before it, recompute to its own digest, and carry the sequence that
+  follows: a repeated, skipped or missing `seq` is a break, because a checkpoint names its head by
+  sequence and a second record under that number would pass for the one the operator attested.
+- **The bytes written are the bytes hashed.** A record whose line would exceed 64 KiB is refused with
+  `AuditRecordTooLargeError` (`400`, before it is numbered) rather than shortened to fit, so a line on
+  disk always describes itself. The lifecycle request bounds `operator_id`, `credential_id` and scope
+  names at 256 characters and 64 scopes, well inside one line.
 - **Fail closed.** An instance that finds a complete chained record that is not the last complete
-  line, an unchained record after a chained one, or a chain field that does not verify, does not
-  append to that trail at all: `ManagementAudit.problem` says why, `recordDurably`/`durable` refuse
-  the change with `UndurableAuditError` (`500`), and routine records stay in memory so `GET audit`
-  keeps working.
+  line, an unchained record after a chained one, a chain field that does not verify, or a link or
+  sequence that does not follow, does not append to that trail at all: `ManagementAudit.problem` says
+  why, `recordDurably`/`durable` refuse the change with `UndurableAuditError` (`500`), and routine
+  records stay in memory so `GET audit` keeps working. A durable append that cannot be synchronized
+  closes the trail the same way, so the record after it never names a head that may not be on
+  storage.
 - **Checkpoints.** The service holds no signing key. An operator signs **checkpoints** out of band
   with an Ed25519 key — one JSON object per line:
 
@@ -396,14 +406,17 @@ every digest after it, because the next record names it.
 
   `previousCheckpoint` is `0…0` for the first checkpoint and otherwise the domain-separated SHA-256 of
   the previous checkpoint's body, and `revision` strictly increases, so a replayed or reordered
-  checkpoint fails. The checkpoint file lives beside the trail the operator is told to keep — not in
+  checkpoint fails. A checkpoint attests that its record `seq` is where the chain **ends**: a copy of
+  the trail that grew past it, or stopped short of it, does not verify against it. The checkpoint file lives beside the trail the operator is told to keep — not in
   the state directory the instance writes — and its custody and cadence are the operator's.
 
   **Signing.** `signNextCheckpoint` (`src/app/audit-chain.ts`) builds that body so the recipe is not got
   wrong by hand: it takes the trail, the checkpoints so far, the operator's key id and Ed25519 private
   key and the instant, verifies the trail's chain and the checkpoint set first, and returns the signed
   checkpoint or a refusal (`missing_key`, `unusable_key`, `empty_chain`, `broken_chain`,
-  `broken_checkpoints`). The private key is used once inside it and is never stored, logged or returned.
+  `broken_checkpoints`, `not_advanced`, `invalid_instant`). It refuses a head at or below the previous
+  checkpoint's sequence, so a truncated copy of the trail cannot be signed as the attested one, and it
+  refuses an instant that is not an ISO-8601 UTC timestamp. The private key is used once inside it and is never stored, logged or returned.
   A tool that reads the trail, keeps the checkpoint file, calls it on the operator's cadence and hands
   the result back to the operator is deployment-specific and out of this slice; the helper and the
   format above are the stable procedure.

@@ -11,7 +11,8 @@ import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type JsonLines, type RouteParams } from './api.ts'
 import { CredentialError, READ_SCOPES, bearerToken, validCredential, type CredentialStatus, type ManagementPrincipals,
   type ManagementScope, type ManagementToken, type Principal } from './token.ts'
-import { PartialEffect, UndurableAuditError, type AuditActor, type IssueRequest, type ManagementAudit, type OperatorLifecycle }
+import { AuditRecordTooLargeError, PartialEffect, UndurableAuditError, type AuditActor, type IssueRequest, type ManagementAudit,
+  type OperatorLifecycle }
   from './audit.ts'
 import { NOT_APPLICABLE, attributed, mutationSnapshot, type Attribution, type AttributionHost, type MutationTarget, type Snapshot }
   from './attribution.ts'
@@ -181,6 +182,8 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   // A lifecycle change that cannot be recorded durably was refused rather than applied: the instance cannot honour the
   // attributable-audit contract, so the caller is told that, and the change did not happen.
   if (error instanceof UndurableAuditError) return [500, { error: error.message }]
+  // A record too large for one trail line is refused for the request alone, and nothing was numbered or written.
+  if (error instanceof AuditRecordTooLargeError) return [400, { error: error.message }]
   // A guarded tool call refused before its path ran: the reason is the host's, not a request parse, so it answers 400.
   if (error instanceof ConfigurationRefusal) return [400, { error: error.message, code: error.code }]
   // A reviewed change that cited no approval reason is refused for that reason alone, with the field the caller must fill.
@@ -443,12 +446,16 @@ function operatorRequired(route: { key: string }, access: Record<string, Access>
   return access[route.key]?.operator === true
 }
 
+/** The longest identifier a lifecycle request may carry, and how many scopes: the trail line has room for far more than these. */
+const IDENTIFIER_LIMIT = 256
+const SCOPE_LIMIT = 64
 /**
  * The issue and rotate request body: the operator the credential is for, the id the caller gives it and the scopes it holds.
  * The expiry is a bounded, explicit lifetime: a non-positive one would issue a credential that is already expired, and the
  * principal refuses one beyond `MAX_OPERATOR_TTL_MS`, so the route does not repeat those bounds.
  */
-const IssueBody = z.object({ operator_id: z.string(), credential_id: z.string(), scopes: z.array(z.string()), ttl_ms: z.number().optional() })
+const IssueBody = z.object({ operator_id: z.string().max(IDENTIFIER_LIMIT), credential_id: z.string().max(IDENTIFIER_LIMIT),
+  scopes: z.array(z.string().max(IDENTIFIER_LIMIT)).max(SCOPE_LIMIT), ttl_ms: z.number().optional() })
 /** The audit page query: records newer than `after` and at most `limit` of them. */
 const AuditQuery = z.object({ after: count.optional(), limit: limit(100, 500) })
 /**

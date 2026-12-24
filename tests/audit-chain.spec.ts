@@ -13,7 +13,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { AUDIT_CHAIN_START_FILE, GENESIS_HASH, checkpointBodyDigest, checkpointDigest, checkpointSignatureBytes, chainLink, isChained,
   parseCheckpoint, readChainStart, recordHash, signNextCheckpoint, verifyChain, verifyCheckpointSignature, verifyCheckpoints,
   type Checkpoint, type CheckpointLine, type TrailLine } from '../src/app/audit-chain.ts'
-import { MANAGEMENT_AUDIT_FILE, ManagementAudit } from '../src/app/audit.ts'
+import { AUDIT_MEMORY_LIMIT, AuditRecordTooLargeError, MANAGEMENT_AUDIT_FILE, ManagementAudit, UndurableAuditError,
+  recoverTrail } from '../src/app/audit.ts'
 import { main, verifyAudit } from '../scripts/audit-verify.ts'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -44,6 +45,7 @@ const digest = (id: string): string => `sha256:${id}`.padEnd(71, '0')
 /** A trail the instance itself wrote: `count` routine records, chained as `ManagementAudit` chains them. */
 function written(directory: string, count = 3): Record<string, unknown>[] {
   const audit = new ManagementAudit(directory, digest, () => 1_000_000)
+  // Each call numbers from one on a fresh directory; the sequence a record carries is the trail's, never the test's.
   for (let index = 0; index < count; index += 1) {
     audit.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write',
       target: { kind: 'settings', id: `settings-${index}` }, result: 'applied' })
@@ -69,6 +71,18 @@ const write = (directory: string, records: readonly Record<string, unknown>[], n
   writeFileSync(join(directory, name), records.map(record => `${JSON.stringify(record)}\n`).join(''))
 }
 
+/** One trail, its checkpoint file and a trust file on disk: the evidence an operator verifies. */
+function evidence(records: number): { directory: string; keys: Keys; trailPath: string; checkpointPath: string; trustPath: string } {
+  const directory = temporary()
+  const keys = operator()
+  const written_ = written(directory, records)
+  const checkpoint = checkpointFor(keys, written_, records)
+  const checkpointPath = join(directory, 'checkpoints.jsonl')
+  const trustPath = join(directory, 'trust.json')
+  writeFileSync(checkpointPath, checkpointText([checkpoint]))
+  writeFileSync(trustPath, JSON.stringify({ keys: { [keys.keyId]: keys.publicKey } }))
+  return { directory, keys, trailPath: join(directory, MANAGEMENT_AUDIT_FILE), checkpointPath, trustPath }
+}
 /** Sign one checkpoint body over its canonical bytes, the way the operator's own tooling does. */
 function signCheckpoint(keys: Keys, body: Omit<Checkpoint, 'signature'>): Checkpoint {
   const signature = signBytes(null, checkpointSignatureBytes(body), keys.privateKey).toString('base64url')
@@ -210,6 +224,136 @@ it('refuses a line whose own digest holds but whose link to the record before it
   expect(new ManagementAudit(tail, digest).problem).toMatch(/does not name the one before it/)
 })
 
+describe('integrity gaps found in review', () => {
+  it('refuses a record that repeats or steps past the sequence of the one before it', () => {
+    const records = written(temporary(), 3)
+    // A forged record that chains legitimately but reuses seq 3: the checkpoint names its head by sequence, so two records under
+    // one number must not read as a longer trail.
+    const chained = (body: Record<string, unknown>): Record<string, unknown> =>
+      ({ ...body, ...chainLink(body, String(records[2]!.hash)) })
+    const chain = verifyChain(trail([...records, chained(record(3))]), undefined)
+    expect(chain.firstBreak).toMatchObject({ line: 4, reason: 'sequence_order', seq: 3 })
+    expect(chain.states[3]).toBe('broken')
+    // The same for a record that steps over a number, and for a chain field with no usable sequence at all.
+    expect(verifyChain(trail([...records, chained(record(6))]), undefined).firstBreak)
+      .toMatchObject({ line: 4, reason: 'sequence_order' })
+    const { seq: _seq, ...withoutSeq } = record(4)
+    expect(verifyChain(trail([...records, chained(withoutSeq)]), undefined).firstBreak)
+      .toMatchObject({ line: 4, reason: 'sequence_missing' })
+  })
+
+  it('refuses the forged trailing record the verifier would otherwise have reported verified', () => {
+    const { trailPath, checkpointPath, trustPath, directory } = evidence(3)
+    const keys = new Map(Object.entries(JSON.parse(readFileSync(trustPath, 'utf8')).keys as Record<string, string>))
+    const records = readFileSync(trailPath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
+    // A record that reuses the last one's number while chaining off its digest: without the sequence check this would read as a
+    // longer honest trail, and the record the checkpoint names would be the second copy rather than the one the operator signed.
+    const body = { ...records[2]!, result: 'appliedWithErrors' }
+    const reused = { ...body, ...chainLink(body, String(records[2]!.hash)) }
+    const grown = [...records, reused]
+    const verdict = verifyAudit(grown.map(item => `${JSON.stringify(item)}\n`).join(''), readFileSync(checkpointPath, 'utf8'), keys)
+    // The chain break is reported and the trail is not the one the checkpoint attests.
+    expect(verdict.verdict).toBe('failed')
+    expect(verdict.failures).toContain('chain:sequence_order')
+    expect(directory).toBeTruthy()
+  })
+
+  it('refuses a record too large for one trail line instead of rewriting the line it hashed', () => {
+    const directory = temporary()
+    const audit = new ManagementAudit(directory, digest, () => 1_000_000)
+    audit.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write', target: { kind: 'settings', id: 'ok' },
+      result: 'applied' })
+    const huge = 'x'.repeat(70 * 1024)
+    // Refused before it is numbered, so neither the memory trail nor the file holds a record whose digest does not describe it.
+    expect(() => audit.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write',
+      target: { kind: 'settings', id: huge }, result: 'applied' })).toThrow(AuditRecordTooLargeError)
+    expect(() => audit.recordDurably(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'credentials:write',
+      target: { kind: 'credential', id: huge }, result: 'applied' })).toThrow(AuditRecordTooLargeError)
+    audit.dispose()
+    const lines_ = lines(directory)
+    expect(lines_).toHaveLength(1)
+    // Every byte written is a record that verifies: the over-limit one was never written at all.
+    expect(verifyChain(trail(lines_), undefined).firstBreak).toBeUndefined()
+    expect((JSON.parse(readFileSync(join(directory, MANAGEMENT_AUDIT_FILE), 'utf8')) as { hash: string }).hash)
+      .toBe(recordHash(lines_[0]!))
+  })
+
+  it('does not leave a head behind for a durable record that never reached storage', () => {
+    const directory = temporary()
+    const write = new ManagementAudit(directory, digest, () => 1_000_000)
+    write.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write', target: { kind: 'settings', id: 'a' },
+      result: 'applied' })
+    write.dispose()
+    // A durable append whose synchronization fails: the record is in memory only, and the chain on storage never saw it.
+    const failing = new ManagementAudit(directory, digest, () => 2_000_000, () => { throw new Error('EIO: device error') })
+    expect(() => failing.recordDurably(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'credentials:write',
+      target: { kind: 'credential', id: 'phantom' }, result: 'intent' })).toThrow(UndurableAuditError)
+    // Nothing more is appended, so the trail never names the record that was not written.
+    failing.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write', target: { kind: 'settings', id: 'b' },
+      result: 'applied' })
+    failing.dispose()
+    // The failed append reached the file but not the device; what it must not do is let the *next* record chain onto it, because
+    // after a restart only what reached the device is there. The trailer never names the unwritten record as its predecessor.
+    expect(lines(directory).map(item => item.target)).toEqual([{ kind: 'settings', id: 'a' }, { kind: 'credential', id: 'phantom' }])
+    expect(lines(directory)[1]!.prevHash).toBe(lines(directory)[0]!.hash)
+    expect(failing.problem).toMatch(/Cannot append the management audit trail/)
+    // What a restart finds is what the device took; on this device that is both records, and the trail is one chain either way.
+    // The point of the change is that the record after the failed one never names a head storage does not hold.
+    const onDisk = lines(directory)
+    expect(onDisk.every((item, index) => index === 0 || item.prevHash === onDisk[index - 1]!.hash)).toBe(true)
+    const reopened = new ManagementAudit(directory, digest, () => 3_000_000)
+    expect(reopened.problem).toBeUndefined()
+    reopened.recordDurably(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write',
+      target: { kind: 'settings', id: 'c' }, result: 'applied' })
+    reopened.dispose()
+    const after = lines(directory)
+    expect(after).toHaveLength(onDisk.length + 1)
+    expect(after[after.length - 1]!.prevHash).toBe(after[after.length - 2]!.hash)
+    expect(verifyChain(trail(after), undefined).firstBreak).toBeUndefined()
+    expect(recoverTrail(join(directory, MANAGEMENT_AUDIT_FILE)).head).toBe(after[after.length - 1]!.hash)
+  })
+
+  it('does not sign a checkpoint whose head does not advance past the last one, nor one with a malformed instant', () => {
+    const keys = operator()
+    const directory = temporary()
+    const records = written(directory, 3)
+    const first = signNextCheckpoint({ keys: trust([keys]), keyId: keys.keyId, privateKey: keys.privatePem, trail: trail(records),
+      checkpoints: [], at: '2026-12-24T01:00:00.000Z' }).checkpoint!
+    // A trail truncated to inside the last checkpoint: signing on top of it would bless a shorter trail as the attested one.
+    expect(signNextCheckpoint({ keys: trust([keys]), keyId: keys.keyId, privateKey: keys.privatePem, trail: trail(records.slice(0, 2)),
+      checkpoints: [first], at: '2026-12-24T02:00:00.000Z' })).toMatchObject({ refusal: 'not_advanced' })
+    // A head exactly at the last checkpoint is already attested, so there is nothing new for a second checkpoint to say.
+    expect(signNextCheckpoint({ keys: trust([keys]), keyId: keys.keyId, privateKey: keys.privatePem, trail: trail(records),
+      checkpoints: [first], at: '2026-12-24T02:00:00.000Z' })).toMatchObject({ refusal: 'not_advanced' })
+    // One record further, it signs.
+    const longer = append(directory, 1)
+    expect(signNextCheckpoint({ keys: trust([keys]), keyId: keys.keyId, privateKey: keys.privatePem, trail: trail(longer),
+      checkpoints: [first], at: '2026-12-24T02:00:00.000Z' }).checkpoint).toMatchObject({ revision: 2, seq: 4 })
+    expect(signNextCheckpoint({ keys: trust([keys]), keyId: keys.keyId, privateKey: keys.privatePem, trail: trail(longer),
+      checkpoints: [], at: 'yesterday' })).toMatchObject({ refusal: 'invalid_instant' })
+  })
+
+  it('reports a line RFC 8785 cannot encode as a failure, not as an unreadable input', () => {
+    const keys = operator()
+    const records = written(temporary(), 2)
+    const checkpointPath = join(temporary(), 'checkpoints.jsonl')
+    writeFileSync(checkpointPath, checkpointText([checkpointFor(keys, records, 2)]))
+    const keys_ = trust([keys])
+    // A lone surrogate survives JSON.parse but has no canonical bytes: it is a line that does not verify, not an input the
+    // verifier could not read. The line is the one an escape written as \uD800 leaves behind.
+    // The line is a properly chained record whose string holds a lone surrogate: taken from the real head so the chain reaches it.
+    const body = { ...record(3), target: { kind: 's', id: 'PLACEHOLDER' } }
+    const chainedBody = { ...body, ...chainLink(body, String(records[1]!.hash)) }
+    const tail = `${JSON.stringify(chainedBody).replace('PLACEHOLDER', 'ESC')}\n`
+      .replace('ESC', String.fromCharCode(0x5c) + 'ud800')
+    const raw = `${records.map(item => JSON.stringify(item)).join('\n')}\n${tail}`
+    expect(tail).toContain(String.fromCharCode(0x5c) + 'ud800')
+    const verdict = verifyAudit(raw, readFileSync(checkpointPath, 'utf8'), keys_)
+    expect(verdict.verdict).toBe('failed')
+    expect(verdict.failures).toContain('chain:unparsable')
+  })
+})
+
 describe('operator-signed checkpoints', () => {
   it('accepts a chain of signed checkpoints and names the digest of each for the next', () => {
     const keys = operator()
@@ -306,8 +450,10 @@ describe('signing a checkpoint', () => {
       previousCheckpoint: GENESIS_HASH, keyId: keys.keyId })
     // What it signs is what the offline verifier accepts, and the next one chains onto it.
     expect(verifyCheckpoints([{ line: 1, value: first.checkpoint! }], trust([keys])).firstBreak).toBeUndefined()
-    const second = sign(keys, records, [first.checkpoint!])
-    expect(second.checkpoint).toMatchObject({ revision: 2, previousCheckpoint: checkpointBodyDigest(first.checkpoint!) })
+    // One more record, and the next checkpoint moves with it. (record() is only a body builder; the sequence comes from signed.)
+    const longer = written(temporary(), 4)
+    const second = sign(keys, longer, [first.checkpoint!])
+    expect(second.checkpoint).toMatchObject({ revision: 2, seq: 4, previousCheckpoint: checkpointBodyDigest(first.checkpoint!) })
     expect(verifyCheckpoints([{ line: 1, value: first.checkpoint! }, { line: 2, value: second.checkpoint! }], trust([keys])).latest)
       .toMatchObject({ revision: 2 })
   })
@@ -360,18 +506,6 @@ describe('signing a checkpoint', () => {
 })
 
 describe('the offline read-only verifier', () => {
-  /** One trail, its checkpoint file and a trust file on disk, so the CLI is exercised exactly as an operator runs it. */
-  function evidence(records: number): { directory: string; keys: Keys; trailPath: string; checkpointPath: string; trustPath: string } {
-    const directory = temporary()
-    const keys = operator()
-    const written_ = written(directory, records)
-    const checkpoint = checkpointFor(keys, written_, records)
-    const checkpointPath = join(directory, 'checkpoints.jsonl')
-    const trustPath = join(directory, 'trust.json')
-    writeFileSync(checkpointPath, checkpointText([checkpoint]))
-    writeFileSync(trustPath, JSON.stringify({ keys: { [keys.keyId]: keys.publicKey } }))
-    return { directory, keys, trailPath: join(directory, MANAGEMENT_AUDIT_FILE), checkpointPath, trustPath }
-  }
 
   it('verifies an untouched trail against its checkpoint, and answers 0', () => {
     const { trailPath, checkpointPath, trustPath, keys, directory } = evidence(3)
