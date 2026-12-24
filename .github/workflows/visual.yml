@@ -50,12 +50,13 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      # The harness bundles the panel with esbuild. It is installed here, apart from the workspace's lockfile, so neither
-      # the check job's image nor a Worker checkout gains a tool only a capture uses.
+      # The harness bundles the panel with esbuild. The capture's worktrees link this job's node_modules, so esbuild is
+      # added here — apart from the workspace's lockfile and package.json, which keep the check job's image and every
+      # Worker checkout free of a tool only a capture uses. A root workspace gains no dependency from it.
       - name: Install
         run: |
           pnpm install --frozen-lockfile
-          pnpm add --ignore-workspace-root-check --lockfile=false --allow-build=esbuild --save-dev esbuild@0.25.12
+          pnpm add --ignore-workspace-root-check --lockfile=false --save-dev esbuild@0.25.12
       # The browser is installed here, on the CI runner, and nowhere else: Worker sandboxes get no browser from this job.
       #
       # A browser dependency in package.json would land in the lockfile the check job installs and in every Worker
@@ -115,8 +116,10 @@ jobs:
         env:
           DSH_VISUAL_BROWSER: ${{ env.DSH_VISUAL_BROWSER }}
         run: |
-          pnpm visual:capture -- --base "${{ steps.sides.outputs.base }}" --head "${{ steps.sides.outputs.head }}" \
-            --base-label "base ${{ steps.sides.outputs.base }}" --head-label "head ${{ steps.sides.outputs.head }}" --log --out artifacts
+          # The capture links each side into this checkout's dependencies; it must not re-resolve them.
+          pnpm --config.verify-deps-before-run=false visual:capture -- --base "${{ steps.sides.outputs.base }}" \
+            --head "${{ steps.sides.outputs.head }}" --base-label "base ${{ steps.sides.outputs.base }}" \
+            --head-label "head ${{ steps.sides.outputs.head }}" --log --out artifacts
       - name: Upload the captures
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

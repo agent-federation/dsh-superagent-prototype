@@ -102,7 +102,7 @@ it('runs a workflow job that captures both sides, keeps both as artifacts and ap
   expect(workflow).toContain('github.event.before')
   expect(workflow).toContain('github.event.pull_request.head.sha')
   // One command captures both sides and the PNGs are uploaded.
-  expect(workflow).toContain('pnpm visual:capture --')
+  expect(workflow).toContain('visual:capture -- --base')
   expect(workflow).toContain('uses: actions/upload-artifact@')
   expect(workflow).toContain('path: artifacts/')
   // The comparison is linked from the pull request, and the job reads the repository only besides that comment.
