@@ -473,6 +473,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/marks.ts` | The marks of the states the views classify: a Ticket's or a Thread's stage, a Source's state and a Decision's outcome, each as a dot, an icon, a tone and a label |
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
+| `src/federation/announcement.ts` | A federation discovery announcement: its strict schema, RFC 8785 signed bytes, freshness-independent content digest and Ed25519 signature check |
+| `src/federation/verify.ts` | A-side discovery verification: one out-of-band trust anchor, scope and freshness checks, last-seen generation/rollback/conflict state, and a `suggested, not authorized` receipt |
 
 `src/sources/github.ts`, `src/sources/feishu.ts` and `src/sources/telegram.ts` are also the entries of the three Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./feishu-watch` and `./telegram-watch`; `src/sandbox-shell.ts` is the entry of the container-backed Worker shell plugin exported as `./sandbox-shell`. The bundle's `cordis.patch.yml` inserts the four plugins, with Feishu and Telegram disabled, and defines the Worker, Worker-subagent and router presets.
 
@@ -540,6 +542,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/operator-attribution.spec.ts` | Attribution of every operator mutation: the route table agrees with `ATTRIBUTED`, each mutation records its concrete target and the digests of that object around it, two objects of one route stay distinguishable, the undigested routes are stated, and a mutation refused for want of authority records its target without digests |
 | `tests/operator-lifecycle.spec.ts` | The code-level operator credential lifecycle: identity, scopes, the default and maximum TTL, expiry and revocation failing closed, rotation retiring the old secret, the service credential never admitted as an operator, one attributable audit record per lifecycle change and refusal with the caller as actor and both digests, the JSON Lines trail across a restart, and an unwritable trail reported without failing the action |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
+| `tests/federation-verify.spec.ts` | A-side federation discovery: JCS announcement vectors, Ed25519 verification, freshness and scope, rollback/conflict/idempotent receipts and the operator CLI state |
 | `tests/routing.spec.ts` | The task class the host derives, the route a class and a Ticket resolve to, the routing defaults that keep old settings and Tickets working, and the guarantee that no model input sets a class |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to, regret facts and the per-rule aggregate |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
