@@ -97,7 +97,7 @@ jobs:
           echo "head=$head" >> "$GITHUB_OUTPUT"
           echo "Base $base, head $head"
       - name: Capture Before and After
-        # The browser is the one installed above, whatever the runner image carries.
+        # The browser is the one located above, whatever the runner image carries.
         env:
           DSH_VISUAL_BROWSER: ${{ env.DSH_VISUAL_BROWSER }}
           DSH_VISUAL_DEPENDENCIES: ${{ github.workspace }}/node_modules
@@ -107,6 +107,7 @@ jobs:
             --head "${{ steps.sides.outputs.head }}" --base-label "base ${{ steps.sides.outputs.base }}" \
             --head-label "head ${{ steps.sides.outputs.head }}" --log --out artifacts
       - name: Upload the captures
+        id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.ARTIFACT }}
@@ -119,7 +120,7 @@ jobs:
         env:
           ANNOTATION: "This is by an automated agent, not a human."
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          ARTIFACT_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url || format('{0}/{1}/actions/runs/{2}/artifacts', github.server_url, github.repository, github.run_id) }}
           BASE: ${{ steps.sides.outputs.base }}
           HEAD: ${{ steps.sides.outputs.head }}
         with:

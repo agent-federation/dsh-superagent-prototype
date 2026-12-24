@@ -116,7 +116,11 @@ function summarize(summary, environment = process.env) {
 }
 
 async function main() {
-  const { values } = parseArgs({ options: {
+  // `pnpm visual:capture -- --base …` forwards a leading `--`; strip it so the documented command behaves like the
+  // package-manager form without it.
+  const argv = process.argv.slice(2)
+  if (argv[0] === '--') argv.shift()
+  const { values } = parseArgs({ args: argv, options: {
     base: { type: 'string' }, head: { type: 'string' }, out: { type: 'string' }, browser: { type: 'string' },
     'base-label': { type: 'string' }, 'head-label': { type: 'string' }, log: { type: 'boolean', default: false },
     'keep-worktree': { type: 'boolean', default: false }, verbose: { type: 'boolean', default: false },
