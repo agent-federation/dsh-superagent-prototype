@@ -1,0 +1,186 @@
+/**
+ * G-spike (#221) tests: the host-owned chain verifies, and tamper or scope widening fails.
+ *
+ * The model is a fake executable and the captured v0.51.0 response; no network, provider or real key is used.
+ */
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { createPrAgentReviewEngine } from '../src/review/engines/pr-agent.ts'
+import { reviewDigest, resultOf } from '../src/review/records.ts'
+import { ReviewService, reviewJobOf } from '../src/review/service.ts'
+import { createDelegationKeys, signDelegation } from '../scripts/review-spike/delegation.ts'
+import { cleanGSpike, runGSpike, type GSpikeResult } from '../scripts/review-spike/g-spike.ts'
+import { verifyReviewBundle, type ReviewEvidenceBundle } from '../scripts/review-spike/verify.ts'
+
+const fakeBin = fileURLToPath(new URL('../scripts/review-spike/fake-pr-agent.mjs', import.meta.url))
+const fixture = fileURLToPath(new URL('./fixtures/pr-agent-review.json', import.meta.url))
+const headFile = 'export const add = (a, b) => a / b\n'
+
+const clone = <T>(value: T): T => structuredClone(value)
+
+describe('review micro-agent G-spike', () => {
+  let result: GSpikeResult
+  beforeAll(async () => {
+    result = await runGSpike({ outDir: join(tmpdir(), `dsh-review-g-spike-out-${process.pid}`) })
+  }, 60_000)
+  afterAll(async () => {
+    if (result) await cleanGSpike(result)
+    await rm(join(tmpdir(), `dsh-review-g-spike-out-${process.pid}`), { recursive: true, force: true })
+  })
+
+  it('runs the host-owned chain through the fake engine and stores a pr-agent review', () => {
+    expect(result.verdict.ok, JSON.stringify(result.verdict.checks.filter(item => !item.ok), null, 2)).toBe(true)
+    expect(result.bundle.record.engine).toBe('pr-agent')
+    expect(result.bundle.record.engineVersion).toBe('0.51.0')
+    expect(result.bundle.record.engineName).toBe('pr-agent@0.51.0')
+    expect(result.bundle.record.publishable).toBe(true)
+    expect(result.bundle.record.key).toBe(result.bundle.recordKey)
+    expect(result.bundle.view?.advisory).toBe(true)
+    expect(result.bundle.result.findings).toHaveLength(1)
+    expect(result.bundle.result.findings[0]).toMatchObject({ file: 'src/math.ts', line: 1, severity: 'major' })
+    expect(result.bundle.producerClaim.digest).toMatch(/^sha256:[0-9a-f]{64}$/)
+    expect(result.bundle.record.reviewFingerprint).toBe(result.bundle.producerClaim.digest)
+    expect(result.bundle.producerClaim.raw).toContain('key_issues_to_review')
+    // The job paths are exactly the paths derived from the host's diff; the envelope cannot add one.
+    expect(result.bundle.delegation.payload.scope.paths).toEqual(['src/math.ts'])
+    expect(result.bundle.job.diff).toContain('+++ b/src/math.ts')
+  })
+
+  it('keeps the Git credentials and the operator home out of the child', () => {
+    const env = result.envCapture
+    expect(env.OPENAI__KEY).toBe('<set>')
+    expect(env.OPENAI__API_BASE).toBe('http://127.0.0.1:9/v1')
+    expect(env.CONFIG__MODEL).toBe('fake-model')
+    expect(env.GITHUB_TOKEN).toBeNull()
+    expect(env.GH_TOKEN).toBeNull()
+    expect(env.GITHUB_PAT).toBeNull()
+    expect(env.GIT_ASKPASS).toBeNull()
+    expect(env.SSH_AUTH_SOCK).toBeNull()
+    expect(env.GH_CONFIG_DIR).toBeNull()
+    expect(String(env.HOME)).toContain('dsh-pr-agent-')
+    expect(String(env.XDG_CONFIG_HOME)).toContain('dsh-pr-agent-')
+    expect(String(env.XDG_CACHE_HOME)).toContain('dsh-pr-agent-')
+    expect(String(env.cwd)).toContain('dsh-pr-agent-')
+    expect(String(env.cwd)).not.toBe(result.root)
+    expect(String(env.diff)).toContain('src/math.ts')
+  })
+
+  it('fails when a stored finding is changed after the review', () => {
+    const tampered = clone(result.bundle)
+    const finding = tampered.record.findings[0]!
+    finding.line = 2
+    const verdict = verifyReviewBundle(tampered)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.checks.find(item => item.id === 'record/findings-digest')).toMatchObject({ ok: false })
+  })
+
+  it('fails an anchor moved outside the delegated scope even with a recomputed findings digest', () => {
+    const tampered = clone(result.bundle)
+    tampered.record.findings[0]!.file = 'src/secret.ts'
+    tampered.result.findings[0]!.file = 'src/secret.ts'
+    tampered.record.findingsDigest = reviewDigest(resultOf(tampered.record))
+    const verdict = verifyReviewBundle(tampered)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.checks.find(item => item.id === 'findings/anchors')).toMatchObject({ ok: false })
+  })
+
+  it('fails when the delegation is edited without a new signature', () => {
+    const tampered = clone(result.bundle)
+    tampered.delegation.payload.scope.paths.push('src/secret.ts')
+    const verdict = verifyReviewBundle(tampered)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.checks.find(item => item.id === 'delegation/signature')).toMatchObject({ ok: false })
+  })
+
+  it('fails an expired delegation even when it is correctly signed', () => {
+    const keys = createDelegationKeys()
+    const payload = {
+      ...clone(result.bundle.delegation.payload),
+      expiresAt: new Date(Date.parse(result.bundle.delegation.payload.issuedAt) - 1_000).toISOString(),
+    }
+    const tampered: ReviewEvidenceBundle = { ...clone(result.bundle), delegation: signDelegation(payload, keys.privateKey, keys.publicKey) }
+    const verdict = verifyReviewBundle(tampered, { now: new Date(result.bundle.generatedAt) })
+    expect(verdict.ok).toBe(false)
+    expect(verdict.checks.find(item => item.id === 'delegation/time')).toMatchObject({ ok: false })
+  })
+
+  it('fails a correctly signed delegation that widens the job scope', () => {
+    const keys = createDelegationKeys()
+    const payload = {
+      ...clone(result.bundle.delegation.payload),
+      scope: { ...clone(result.bundle.delegation.payload.scope), paths: ['src/math.ts', 'src/secret.ts'] },
+    }
+    const tampered: ReviewEvidenceBundle = { ...clone(result.bundle), delegation: signDelegation(payload, keys.privateKey, keys.publicKey) }
+    const verdict = verifyReviewBundle(tampered, { now: new Date(result.bundle.generatedAt) })
+    expect(verdict.ok).toBe(false)
+    expect(verdict.checks.find(item => item.id === 'job/paths')).toMatchObject({ ok: false })
+  })
+
+  it('refuses a producer finding outside the reviewed change', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-review-g-scope-'))
+    try {
+      await mkdir(join(root, 'src'), { recursive: true })
+      await writeFile(join(root, 'src/math.ts'), headFile, 'utf8')
+      const job = reviewJobOf({ repository: 'acme/widgets', prNumber: 42, headSha: result.headSha, baseSha: result.baseSha,
+        baseSequence: 1, diff: result.diff, engine: { name: 'pr-agent', version: '0.51.0', finderModel: 'fake-model' } })
+      const engine = createPrAgentReviewEngine({
+        command: fakeBin,
+        model: 'fake-model',
+        engineVersion: '0.51.0',
+        env: {
+          PATH: process.env.PATH,
+          OPENAI__KEY: 'spike-fake-key-not-a-secret',
+          CONFIG__MODEL: 'fake-model',
+          SPIKE_FIXTURE_PATH: fixture,
+          SPIKE_FIXTURE_VARIANT: 'outside',
+        },
+      })
+      const outcome = await engine.run(job, { root, paths: ['src/math.ts'] })
+      expect(outcome.ok).toBe(false)
+      if (!outcome.ok) expect(outcome.refusal.message).toContain('outside the reviewed change')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it('documents that an unlisted GH_CONFIG_DIR is not stripped (the caller builds the env)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-review-g-env-'))
+    try {
+      await mkdir(join(root, 'src'), { recursive: true })
+      await writeFile(join(root, 'src/math.ts'), headFile, 'utf8')
+      const capture = join(root, 'capture.json')
+      const job = reviewJobOf({ repository: 'acme/widgets', prNumber: 42, headSha: result.headSha, baseSha: result.baseSha,
+        baseSequence: 1, diff: result.diff, engine: { name: 'pr-agent', version: '0.51.0', finderModel: 'fake-model' } })
+      const engine = createPrAgentReviewEngine({
+        command: fakeBin,
+        model: 'fake-model',
+        engineVersion: '0.51.0',
+        env: {
+          PATH: process.env.PATH,
+          OPENAI__KEY: 'spike-fake-key-not-a-secret',
+          CONFIG__MODEL: 'fake-model',
+          SPIKE_FIXTURE_PATH: fixture,
+          SPIKE_ENV_CAPTURE: capture,
+          GH_CONFIG_DIR: '/must/not/reach',
+        },
+      })
+      const outcome = await engine.run(job, { root, paths: ['src/math.ts'] })
+      expect(outcome.ok).toBe(true)
+      const env = JSON.parse(await readFile(capture, 'utf8')) as Record<string, unknown>
+      // This is a known gap, not a claim of safety: #198 must build the child env from scratch, not rely on this list.
+      expect(env.GH_CONFIG_DIR).toBe('/must/not/reach')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it('has no post, merge, approve or comment operation on the review service', () => {
+    const names = Object.getOwnPropertyNames(ReviewService.prototype)
+    for (const forbidden of ['post', 'merge', 'approve', 'comment', 'push', 'submit']) {
+      expect(names.some(name => name.toLowerCase().includes(forbidden))).toBe(false)
+    }
+  })
+})
