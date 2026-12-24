@@ -662,9 +662,10 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
     if (problems.length > 0) { refuse(kind, digest, signerId, problems[0]!.failure, problems[0]!.detail); continue }
 
     const added = update.keys.filter(key => !pin.keys.some(known => known.keyId === key.keyId))
-    // every proposed revocation of a key the proposal carries is appended, including one an earlier receipt of this review made: the pin refuses
-    // a revocation earlier than the key's `acceptedAt`, and a key the review itself imports is accepted at the review instant
-    const appended = update.revoked.filter(entry => update.keys.some(key => key.keyId === entry.keyId))
+    // A revocation is a new effect only when neither the accepted pin nor an earlier receipt of this review already records it. Every acceptable
+    // update restates the pin's revocations verbatim, so restatements are not effects.
+    const appended = update.revoked.filter(entry => !pin.revoked.some(known => known.keyId === entry.keyId && sameRevocation(known, entry))
+      && acceptedRevocations[entry.keyId] === undefined)
     if (added.length === 0 && appended.length === 0) {
       accept(kind, digest, signerId, 'none', 'the pin already contains this key set and these revocations', 'already_accepted')
       continue
@@ -682,24 +683,29 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
   }
 
   // Final consistency pass. Delivery order is the publisher's choice, so no batch rule may depend on it: once the whole review is read, a
-  // receipt whose signer this review retires, or a transition whose successor it also retires, is refused and its effect withdrawn. Withdrawing
-  // an effect only removes keys and revocations, which can retire nothing else, so one pass settles the review.
+  // receipt whose signer this review retires, or a transition whose successor it retires, is refused and its effect withdrawn. A retirement is
+  // what the review appends to the pin, or what any receipt of the review proposes for an instant at or before the review — including a proposal
+  // that was itself refused, since otherwise delivering an attack first would blind the review to the revocation that answers it. A key that is
+  // only retired later is simply being retired, the ordinary ending every rotation writes: a receipt signed before that instant stands.
+  //
+  // The window is stated rather than implied, because it is a contract with #180: a retirement whose `effectiveAt` is at or before the review
+  // instant means the key was already retired when the review ran, so nothing it signed at that instant can be a fresh proposal; a retirement
+  // after the review instant ends the key later, and the receipts it signed before then stand.
+  const proposedRetirement = (keyId: string): boolean => input.documents.some(raw => {
+    if (documentKind(raw) !== 'trust-update') return false
+    const read = readDocument<TrustUpdate>(raw, TrustUpdateSchema)
+    return read.ok && read.document.revoked.some(entry => entry.keyId === keyId && Date.parse(entry.effectiveAt) <= instant)
+  })
+  const retiredByReview = (keyId: string): boolean => acceptedRevocations[keyId] !== undefined
+    ? Date.parse(acceptedRevocations[keyId]!.effectiveAt) <= instant
+    : proposedRetirement(keyId)
   const withdrawn = new Set<number>()
   for (const applied of carried) {
     const receipt = receipts[applied.index]!
     if (!receipt.acceptable) continue
-    // Only what *this review* appends can overturn a receipt: a revocation the accepted pin already carried was weighed when the key signed.
-    // A key that ends at or before the review instant is retired at that moment — the compromised-owner case; a key that ends later is simply
-    // being retired, which is the ordinary ending every rotation writes.
-    const finalRevocation = (keyId: string): Revocation | undefined => acceptedRevocations[keyId]
-    const revokedAt = (keyId: string): number => {
-      const entry = finalRevocation(keyId)
-      return entry === undefined ? Number.POSITIVE_INFINITY : Date.parse(entry.effectiveAt)
-    }
     const promoted = applied.document.kind === 'trust-transition' ? applied.document.transition.next.keyId : undefined
-    const retiredByTheReview = revokedAt(applied.signer) <= instant
-    const promotionRetired = promoted !== undefined && revokedAt(promoted) <= instant
-    if (!retiredByTheReview && !promotionRetired) continue
+    const promotionRetired = promoted !== undefined && retiredByReview(promoted)
+    if (!retiredByReview(applied.signer) && !promotionRetired) continue
     withdrawn.add(applied.index)
     receipts[applied.index] = { ...receipt, acceptable: false, effect: 'none',
       detail: promotionRetired
@@ -716,7 +722,7 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
       if (applied.document.kind === 'trust-transition') { acceptedTransition = applied.document; continue }
       for (const key of applied.document.keys.filter(key => !pin.keys.some(known => known.keyId === key.keyId)))
         acceptedKeys[key.keyId] = { keyId: key.keyId, publicKey: key.publicKey, from: key.from, until: key.until }
-      for (const entry of applied.document.revoked.filter(entry => !pin.revoked.some(known => known.keyId === entry.keyId)))
+      for (const entry of applied.document.revoked.filter(entry => !pin.revoked.some(known => known.keyId === entry.keyId && sameRevocation(known, entry))))
         acceptedRevocations[entry.keyId] = { ...entry }
     }
   }

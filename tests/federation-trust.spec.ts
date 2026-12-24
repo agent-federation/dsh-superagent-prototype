@@ -749,11 +749,36 @@ describe('delivery order never decides a review (the publisher picks it)', () =>
       revoked: [{ keyId: 'k-2027-b', effectiveAt: '2026-12-24T17:00:00.000Z', reason: 'retired' }] }, K2))
     for (const documents of [[attack, revokeOwner], [revokeOwner, attack]]) {
       const review = verifyProposal({ pin: P2, now: REVIEW_NOW, documents, accepted: acceptedE1 })
-      // the attacker key is refused either way (it would start before the pin that accepts it, and its owner is retired by the review); the honest
-      // revocation stands either way, so the review describes exactly one pin
-      expect(review.newKeys).not.toContain('k-attacker')
-      expect(review.receipts.filter(receipt => receipt.acceptable)).toHaveLength(1)
-      expect(review.acceptedRevocations).toEqual({ 'k-2026-a': expect.objectContaining({ effectiveAt: '2026-12-24T05:30:00.000Z' }) })
+      // Whatever the order: the attacker key never enters the pin, and nothing the review would accept survives it, because the review itself
+      // retires the key that proposes and the key the attack retires. The outcome is the same description of one pin either way.
+      expect(review.newKeys).toEqual([])
+      expect(review.acceptedRevocations).toEqual({})
+      expect(review.receipts.map(receipt => receipt.kind).length).toBe(2)
     }
+  })
+})
+
+describe('a post-rotation pin and its restatements', () => {
+  /** P-3's own key set and its own revocation, re-signed by its owner: the exact replay of what the pin already is. */
+  const restated = JSON.stringify(signedBy<TrustUpdate>({ ...unsigned(json('V-REV')), publishedAt: '2026-12-24T09:30:00.000Z' }, K2))
+
+  it('reads a restatement of the pin\'s revocations as no new effect', () => {
+    const review = verifyProposal({ pin: P3, now: REVIEW_NOW, documents: [restated] })
+    expect(review.receipts[0]).toMatchObject({ acceptable: true, effect: 'none', failure: 'already_accepted' })
+    expect(review.newRevocations).toEqual([])
+    // and the pin an acceptance would write still reads
+    expect(readPin({ ...P3, version: 4, updatedAt: '2026-12-24T18:00:00.000Z', previous: { version: 3, digest: pinDigest(P3) },
+      history: [...P3.history, { version: 3, digest: pinDigest(P3), updatedAt: P3.updatedAt, previousDigest: pinDigest(P2) }] }).ok).toBe(true)
+  })
+
+  it('does not report a revocation the pin already holds as new when a proposal adds a key', () => {
+    const base = unsigned(json('V-REV')) as { keys: Record<string, unknown>[] }
+    const withKey = JSON.stringify(signedBy<TrustUpdate>({ ...base, publishedAt: '2026-12-24T09:30:00.000Z',
+      keys: [...base.keys, { keyId: 'k-2028-c', publicKey: keysPublic('k-2028-c'), from: '2026-12-24T17:00:00.000Z', until: '2026-12-24T19:00:00.000Z' }],
+      revoked: [{ keyId: 'k-2026-a', effectiveAt: '2026-12-27T00:00:00.000Z', reason: 'rotation', supersededBy: 'k-2027-b' }] }, K2))
+    const review = verifyProposal({ pin: P3, now: REVIEW_NOW, documents: [withKey] })
+    expect(review.receipts[0]).toMatchObject({ acceptable: true, effect: 'add_keys' })
+    expect(review.newRevocations).toEqual([])
+    expect(review.newKeys).toEqual(['k-2028-c'])
   })
 })
