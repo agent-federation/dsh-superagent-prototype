@@ -276,6 +276,7 @@ Every lifecycle call and every operator mutation produces records with the same 
 | `previousDigest`, `newDigest` | Hex SHA-256 of the target's state before and after, or a stated marker (below) |
 | `result` | `intent` (a lifecycle change about to be made), `applied`, `appliedWithErrors` (the state changed and a follow-up delivery failed), or `refused` with a bounded `error` that names no credential |
 | `authorization` | How a mutation was authorized: `principal` (`operator`, `main-session` or `deployment`), `scope` (the scopes the path required, or `main-session` for a tool call), and, for a main-Session save, the `trigger`, `thread` and `sender` of the explicit request it cited; for an approved save, `approval`, the digest of the reason (never its text) |
+| `prevHash`, `hash` | The record's place in the trail's SHA-256 chain: the digest of the record before it (`0…0` for the first, and for the first after a declared legacy prefix) and its own digest over its canonical bytes. See [Tamper-evident trail](#tamper-evident-trail-c-3d1) |
 
 **Mutation attribution (K-4).** A mutation's record names the object its path acted on — two tickets
 stopped by the same route are two targets with two pairs of digests — and the digests are SHA-256 of a
@@ -324,7 +325,9 @@ has been handed to the storage device. A failed write **or a failed sync** refus
 `error: "not-durably-recorded"`; no credential comes into existence, is rotated or is revoked on a
 record that is only in the page cache. What this boundary does not cover, and does not claim: a
 storage device that acknowledges the sync and loses it, a filesystem that ignores sync hints, and the
-tamper evidence of a host-owned store — those are K-13 and remain out of scope. Ordinary management
+tamper evidence of a host-owned store — those are K-13 and remain out of scope here; the hash chain
+and its operator-signed checkpoints ([Tamper-evident trail](#tamper-evident-trail-c-3d1)) make changes
+to the trail detectable, and they are not that store either. Ordinary management
 mutations are recorded durably too, before their answer goes out: a mutate that changed state is not
 reported as succeeded until its record is on storage, and if that record cannot be written the answer
 carries `audit: "degraded"`, which states plainly that the state changed and the trail did not. Routine
@@ -352,9 +355,76 @@ memory for `GET audit` (the newest 1000) and appended as JSON Lines to
 `<stateDir>/management-audit.jsonl`, which keeps the whole trail across a restart.
 
 What the audit does **not** claim: it is written by the same process and Unix account it describes,
-it is not the host-owned append-only store of K-13, and a record does not make the action atomic with
-it (a crash between a change and its `applied` record can leave the change applied with that record
-missing, which the preceding `intent` record names).
+it is not the host-owned append-only store of K-13, its chain detects tampering only after a signed
+checkpoint, and a record does not make the action atomic with it (a crash between a change and its
+`applied` record can leave the change applied with that record missing, which the preceding `intent`
+record names).
+
+### Tamper-evident trail (C-3d.1)
+
+The trail is append-only **and** hash-chained from this slice on (decision D3 in #121). Every record
+gains two fields and changes in no other way: `prevHash`, the `hash` of the record before it, and
+`hash`, SHA-256 over the record's **canonical bytes** (RFC 8785 JCS, the canonicalizer
+`src/packs/jcs.ts` already provides) without its own `hash`, under the domain tag
+`dsh-management-audit-chain:v1`. A record that was changed, dropped, duplicated or moved breaks
+every digest after it, because the next record names it.
+
+- **Genesis.** The first record of a trail names `0…0` (`GENESIS_HASH`). An instance appends one
+  chain across restarts: a reopened trail is read when the instance starts, and the first record it
+  writes names the `hash` of the last chained record it found, so the chain is not one per process.
+- **A pre-existing legacy trail** — records written before this slice, with no `hash` — is never
+  treated as chained. On the first chained record the instance writes
+  `<stateDir>/management-audit.chain-start.json` (`{ "firstSeq": <n>, "prevHash": "0…0" }`, `0600`,
+  written whole and renamed into place before the record is appended), which declares that the chain
+  begins at sequence `n` above an unchained prefix. A verifier that reads that declaration reports the
+  records before `n` as a **legacy prefix** — verified only indirectly, through the chain the checkpoint
+  covers, and never reported as chained — while a verifier that does not read it reports them as an
+  **unchained trail**. Records are never rewritten to add hashes.
+- **Fail closed.** An instance that finds a complete chained record that is not the last complete
+  line, an unchained record after a chained one, or a chain field that does not verify, does not
+  append to that trail at all: `ManagementAudit.problem` says why, `recordDurably`/`durable` refuse
+  the change with `UndurableAuditError` (`500`), and routine records stay in memory so `GET audit`
+  keeps working.
+- **Checkpoints.** The service holds no signing key. An operator signs **checkpoints** out of band
+  with an Ed25519 key — one JSON object per line:
+
+  ```json
+  { "schemaVersion": 1, "revision": 7, "seq": 1024, "headHash": "<hash of record 1024>",
+    "at": "2026-12-24T01:00:00.000Z", "previousCheckpoint": "<digest of revision 6>", "keyId": "ops-2026-12",
+    "signature": "<base64url Ed25519 over the canonical body without signature>" }
+  ```
+
+  `previousCheckpoint` is `0…0` for the first checkpoint and otherwise the domain-separated SHA-256 of
+  the previous checkpoint's body, and `revision` strictly increases, so a replayed or reordered
+  checkpoint fails. The checkpoint file lives beside the trail the operator is told to keep — not in
+  the state directory the instance writes — and its custody and cadence are the operator's.
+- **Offline verifier.** `scripts/audit-verify.ts` recomputes the chain, every checkpoint signature,
+  the checkpoint continuity and the coverage of the latest checkpoint over a **copy** of the trail.
+  It reads files, writes nothing, opens no socket and takes no management credential:
+
+  ```sh
+  node scripts/audit-verify.ts management-audit.jsonl \
+    --checkpoints checkpoints.jsonl --trust trust.json [--json]
+  ```
+
+  `trust.json` is `{ "keys": { "<keyId>": "<PEM or base64url Ed25519 public key>" } }`, delivered out
+  of band. Exit status is `0` (verified), `1` (the trail or the checkpoints do not verify) or `2`
+  (unreadable input or bad invocation); `--json` prints the same verdict as a machine-readable report
+  with the stable failure codes `chain:*`, `trail:*` and `checkpoint:*`. The verifier refuses a trail
+  with no checkpoint (`checkpoint:missing`), a record changed after a checkpoint, a truncated trail
+  (`trail:truncated_before_checkpoint`), a trail that grew past the latest checkpoint
+  (`trail:records_after_checkpoint`), a reordered or dropped record and a foreign or rolled-back
+  checkpoint set.
+
+**What the chain proves, and what it does not.** Together the chain and the checkpoints detect
+modification, truncation and reordering of the records **after the latest signed checkpoint**, for
+anyone holding the checkpoint file and the operator's public key. They do not prove anything about
+records before the first checkpoint or after the last one, they do not survive a compromise of the
+operator's signing key (whoever holds it can sign a different trail), and there is no external
+transparency log or trusted timestamp, so a host that replaces the trail, its checkpoints and its key
+wholesale is not detectable by this verifier alone. The chain is written by the same process and Unix
+account that writes the records; it makes quiet tampering visible to the operator, and it is not the
+host-owned append-only store of K-13.
 
 ### What this slice does not do
 

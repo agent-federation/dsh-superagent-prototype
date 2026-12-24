@@ -1,0 +1,426 @@
+/**
+ * The tamper-evident management audit trail (C-3d.1, decision D3 in #121): a SHA-256 chain over the records the instance writes,
+ * operator-signed Ed25519 checkpoints over it, and the offline read-only verifier that recomputes both. Every fixture here is
+ * generated in the test — there is no production key and no production trail in the repository.
+ */
+import { generateKeyPairSync, sign as signBytes, type KeyObject } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterEach, describe, expect, it } from 'vitest'
+import { AUDIT_CHAIN_START_FILE, GENESIS_HASH, checkpointBodyDigest, checkpointDigest, checkpointSignatureBytes, chainLink, isChained,
+  parseCheckpoint, readChainStart, recordHash, verifyChain, verifyCheckpointSignature, verifyCheckpoints,
+  type Checkpoint, type CheckpointLine, type TrailLine } from '../src/app/audit-chain.ts'
+import { MANAGEMENT_AUDIT_FILE, ManagementAudit } from '../src/app/audit.ts'
+import { main, verifyAudit } from '../scripts/audit-verify.ts'
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const directories: string[] = []
+afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
+function temporary(): string {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-audit-chain-'))
+  directories.push(directory)
+  return directory
+}
+
+interface Keys { readonly privateKey: KeyObject; readonly publicKey: string; readonly keyId: string }
+/** A fresh Ed25519 operator key: the private half never leaves this test, which is what the service would never hold either. */
+function operator(keyId = 'operator-1'): Keys {
+  const pair = generateKeyPairSync('ed25519')
+  return { privateKey: pair.privateKey, publicKey: pair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    keyId }
+}
+
+/** The actor every fixture record is written by: an operator, named and digested, never a real credential. */
+const ACTOR = { operatorId: 'zaebee', credentialId: 'fixture-credential', scopes: [] as const }
+const digest = (id: string): string => `sha256:${id}`.padEnd(71, '0')
+
+/** A trail the instance itself wrote: `count` routine records, chained as `ManagementAudit` chains them. */
+function written(directory: string, count = 3): Record<string, unknown>[] {
+  const audit = new ManagementAudit(directory, digest, () => 1_000_000)
+  for (let index = 0; index < count; index += 1) {
+    audit.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write',
+      target: { kind: 'settings', id: `settings-${index}` }, result: 'applied' })
+  }
+  audit.dispose()
+  return lines(directory)
+}
+/** Append `count` records over whatever the state directory already holds, as a running instance would. */
+function append(directory: string, count: number): Record<string, unknown>[] {
+  const audit = new ManagementAudit(directory, digest, () => 1_000_000)
+  for (let index = 0; index < count; index += 1) {
+    audit.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write',
+      target: { kind: 'settings', id: `settings-${index}` }, result: 'applied' })
+  }
+  audit.dispose()
+  return lines(directory)
+}
+const lines = (directory: string): Record<string, unknown>[] => readFileSync(join(directory, MANAGEMENT_AUDIT_FILE), 'utf8')
+  .split('\n').filter(line => line.trim() !== '').map(line => JSON.parse(line) as Record<string, unknown>)
+const trail = (records: readonly Record<string, unknown>[]): TrailLine[] =>
+  records.map((record, index) => ({ line: index + 1, record }))
+const write = (directory: string, records: readonly Record<string, unknown>[], name = MANAGEMENT_AUDIT_FILE): void => {
+  writeFileSync(join(directory, name), records.map(record => `${JSON.stringify(record)}\n`).join(''))
+}
+
+/** Sign one checkpoint body over its canonical bytes, the way the operator's own tooling does. */
+function signCheckpoint(keys: Keys, body: Omit<Checkpoint, 'signature'>): Checkpoint {
+  const signature = signBytes(null, checkpointSignatureBytes(body), keys.privateKey).toString('base64url')
+  return { ...body, signature }
+}
+
+/** The checkpoint that attests a prefix of a chain: `through` records, as revision `revision` of the operator's set. */
+function checkpointFor(keys: Keys, records: readonly Record<string, unknown>[], through: number, revision = 1, previous?: Checkpoint): Checkpoint {
+  const last = records[through - 1]!
+  const body = { schemaVersion: 1 as const, revision, seq: last.seq as number, headHash: last.hash as string,
+    at: '2026-12-24T01:00:00.000Z', previousCheckpoint: previous === undefined ? GENESIS_HASH : checkpointBodyDigest(previous),
+    keyId: keys.keyId }
+  return signCheckpoint(keys, body)
+}
+const checkpointText = (checkpoints: readonly Checkpoint[]): string => checkpoints.map(checkpoint => `${JSON.stringify(checkpoint)}\n`).join('')
+const trust = (keys: readonly Keys[]): Map<string, string> => new Map(keys.map(key => [key.keyId, key.publicKey]))
+
+describe('the hash chain over the audit trail', () => {
+  it('chains the records an instance writes from genesis, one digest after another', () => {
+    const directory = temporary()
+    const records = written(directory, 3)
+    expect(records.map(record => record.seq)).toEqual([1, 2, 3])
+    // The first record names the genesis, and each following record names the hash of the one before it.
+    expect(records[0]!.prevHash).toBe(GENESIS_HASH)
+    expect(records[1]!.prevHash).toBe(records[0]!.hash)
+    expect(records[2]!.prevHash).toBe(records[1]!.hash)
+    // The digest is over the record's canonical bytes without `hash`, so an independent reader recomputes it.
+    for (const record of records) expect(recordHash(record)).toBe(record.hash)
+    const chain = verifyChain(trail(records), readChainStart(directory))
+    expect(chain).toMatchObject({ chained: 3, unchained: 0, legacy: 0, firstBreak: undefined,
+      head: { seq: 3, hash: records[2]!.hash } })
+    // The record the chain links keeps every field it always had: the chain is an addition, not a new shape.
+    expect(records[0]).toMatchObject({ action: 'mutation', actor: 'zaebee', scope: 'settings:write',
+      target: { kind: 'settings', id: 'settings-0' }, result: 'applied', via: { credentialId: 'fixture-credential' } })
+  })
+
+  it('detects a record changed after it was written', () => {
+    const records = written(temporary(), 3)
+    const tampered = records.map((record, index) => index === 1 ? { ...record, result: 'refused' } : record)
+    const chain = verifyChain(trail(tampered), undefined)
+    expect(chain.states).toEqual(['chained', 'broken', 'broken'])
+    // The changed record's link still holds, so its own digest is what does not: nothing can be edited in place.
+    expect(chain.firstBreak).toMatchObject({ line: 2, reason: 'hash_mismatch', seq: 2, found: records[1]!.hash })
+    expect(chain.firstBreak?.expected).toBe(recordHash(tampered[1]!))
+  })
+
+  it('detects a record moved out of order, even when every digest is recomputed around it', () => {
+    const records = written(temporary(), 3)
+    // A reader with no key can recompute a chain: moving records is still caught, because the link names the predecessor.
+    const moved = [records[0]!, records[2]!, records[1]!]
+    expect(verifyChain(trail(moved), undefined).firstBreak).toMatchObject({ line: 2, reason: 'link_mismatch', found: records[2]!.prevHash })
+    // Re-sealing the links around the move does not help: the records' own digests then no longer name the same bytes.
+    const resealed = [records[0]!, { ...records[2]!, prevHash: records[0]!.hash }, records[1]!]
+    expect(verifyChain(trail(resealed), undefined).firstBreak).toMatchObject({ line: 2, reason: 'hash_mismatch' })
+  })
+
+  it('detects a record dropped from the middle and a record removed from the tail', () => {
+    const records = written(temporary(), 3)
+    expect(verifyChain(trail([records[0]!, records[2]!]), undefined).firstBreak)
+      .toMatchObject({ line: 2, reason: 'link_mismatch' })
+    // A trail with its tail removed is internally consistent — which is exactly why a checkpoint is what detects it — and the
+    // verifier reports how far the chain now reaches.
+    const short = verifyChain(trail([records[0]!, records[1]!]), undefined)
+    expect(short.firstBreak).toBeUndefined()
+    expect(short.head).toMatchObject({ seq: 2, hash: records[1]!.hash })
+  })
+
+  it('never passes an unchained trail off as chained, and reads a declared legacy prefix as legacy', () => {
+    const directory = temporary()
+    const legacy = [{ seq: 1, action: 'mutation', actor: 'service', result: 'applied' }]
+    write(directory, legacy)
+    // Without the chain, the record is unchained: it is reported and no chain head exists.
+    const unchained = verifyChain(trail(legacy), readChainStart(directory))
+    expect(unchained).toMatchObject({ chained: 0, unchained: 1, legacy: 0, head: undefined })
+    expect(unchained.firstBreak).toMatchObject({ reason: 'unexpected_chain_start' })
+    // A trail that starts chained above an unchained record is not a chain either: the gap is reported.
+    const chained = written(directory, 2)
+    expect(chained).toHaveLength(3)
+    expect(chained[1]!.prevHash).toBe(GENESIS_HASH)
+    const mixed = verifyChain(trail([legacy[0]!, ...chained]), undefined)
+    expect(mixed.firstBreak).toMatchObject({ line: 1, reason: 'unexpected_chain_start' })
+    // With the declaration the instance wrote, the same bytes read as one legacy record and one chain.
+    expect(readChainStart(directory)).toEqual({ firstSeq: 2, prevHash: GENESIS_HASH })
+    const declared = verifyChain(trail(chained), readChainStart(directory))
+    expect(declared).toMatchObject({ chained: 2, unchained: 1, legacy: 1, firstBreak: undefined })
+  })
+
+  it('refuses a line that is not JSON, and a chain field that does not follow the record before it', () => {
+    const records = written(temporary(), 2)
+    const broken = verifyChain([{ line: 1, record: records[0]! }, { line: 2, record: undefined }], undefined)
+    expect(broken.states).toEqual(['chained', 'unparsable'])
+    expect(broken.firstBreak).toMatchObject({ line: 2, reason: 'unparsable' })
+    const wrongLink = { ...records[1]!, prevHash: 'f'.repeat(64) }
+    expect(verifyChain(trail([records[0]!, wrongLink]), undefined).firstBreak).toMatchObject({ line: 2, reason: 'link_mismatch' })
+  })
+})
+
+it('refuses to extend a trail whose chain was edited, keeping the records in memory instead', () => {
+  const directory = temporary()
+  const records = written(directory, 2)
+  // A record changed in place: the instance that opens this trail must not append on top of it, because the next record would name
+  // a head the chain no longer has.
+  write(directory, [records[0]!, { ...records[1]!, result: 'refused' }])
+  const reopened = new ManagementAudit(directory, digest, () => 2_000_000)
+  // The constructor finds the edit while recovering the trail, and reports it: nothing will be appended to this trail.
+  expect(reopened.problem).toMatch(/Cannot continue the management audit chain/)
+  const recorded = reopened.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write',
+    target: { kind: 'settings', id: 'after' }, result: 'applied' })
+  expect(reopened.problem).toMatch(/Cannot continue the management audit chain/)
+  expect(() => reopened.durable(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write',
+    target: { kind: 'settings', id: 'refused' }, result: 'applied' })).toThrow(/cannot record this change/)
+  reopened.dispose()
+  // Nothing was appended: the trail on disk is exactly the edited one, and the in-memory record says it is not durable.
+  expect(lines(directory)).toEqual([records[0]!, { ...records[1]!, result: 'refused' }])
+  expect(reopened.list().map(record => record.seq)).toEqual([4, 3])
+  expect(reopened.list()[0]!.error).toBe('not-durably-recorded')
+  expect(recorded.error).toBeUndefined()
+})
+
+describe('operator-signed checkpoints', () => {
+  it('accepts a chain of signed checkpoints and names the digest of each for the next', () => {
+    const keys = operator()
+    const records = written(temporary(), 4)
+    const first = checkpointFor(keys, records, 2)
+    const second = checkpointFor(keys, records, 4, 2, first)
+    expect(checkpointBodyDigest(first)).toBe(checkpointDigest(bodyOf(first)))
+    expect(verifyCheckpoints([{ line: 1, value: first }, { line: 2, value: second }], trust([keys])))
+      .toMatchObject({ firstBreak: undefined, latest: { revision: 2, seq: 4 } })
+    expect(verifyCheckpoints([{ line: 1, value: first }], trust([keys])).verified).toHaveLength(1)
+  })
+
+  it('fails closed on a missing checkpoint, a malformed one and a signature by another key', () => {
+    const keys = operator()
+    const records = written(temporary(), 2)
+    const checkpoint = checkpointFor(keys, records, 2)
+    expect(verifyCheckpoints([], trust([keys])).firstBreak).toEqual({ reason: 'missing' })
+    expect(verifyCheckpoints([{ line: 1, value: { ...checkpoint, headHash: 'not-a-hash' } }], trust([keys])).firstBreak)
+      .toMatchObject({ line: 1, reason: 'invalid_head_hash' })
+    expect(verifyCheckpoints([{ line: 1, value: { ...checkpoint, schemaVersion: 2 } }], trust([keys])).firstBreak)
+      .toMatchObject({ line: 1, reason: 'unsupported_schema' })
+    expect(verifyCheckpoints([{ line: 1, value: 'not a checkpoint' }], trust([keys])).firstBreak)
+      .toMatchObject({ line: 1, reason: 'malformed' })
+    // A checkpoint signed by a key the verifier does not trust, and one whose body was changed after signing, both fail.
+    const other = operator('operator-2')
+    const foreign = checkpointFor(other, records, 2)
+    expect(verifyCheckpoints([{ line: 1, value: foreign }], trust([keys])).firstBreak).toMatchObject({ reason: 'unknown_key' })
+    expect(verifyCheckpoints([{ line: 1, value: { ...checkpoint, seq: 1, headHash: records[0]!.hash } }], trust([keys])).firstBreak)
+      .toMatchObject({ reason: 'bad_signature' })
+    expect(verifyCheckpointSignature({ ...checkpoint, at: '2026-12-25T00:00:00.000Z' }, keys.publicKey)).toBe(false)
+    expect(verifyCheckpointSignature({ ...checkpoint, signature: 'AAAA' }, keys.publicKey)).toBe(false)
+  })
+
+  it('detects a rolled-back checkpoint set and one whose continuity was rewritten', () => {
+    const keys = operator()
+    const records = written(temporary(), 4)
+    const first = checkpointFor(keys, records, 1)
+    const second = checkpointFor(keys, records, 2, 2, first)
+    const third = checkpointFor(keys, records, 3, 3, second)
+    // Dropping the newest checkpoint leaves a set that verifies: a rollback is only visible against something kept outside
+    // this file — the verifier reports the revision it did see, so an operator compares it with the copy they kept.
+    const rolledBack = verifyCheckpoints([{ line: 1, value: first }], trust([keys]))
+    expect(rolledBack.latest).toMatchObject({ revision: 1 })
+    // A set that begins at the third revision has lost the checkpoints it names, and every one after that is refused too.
+    expect(verifyCheckpoints([{ line: 1, value: third }, { line: 2, value: first }], trust([keys])).firstBreak)
+      .toMatchObject({ line: 1, reason: 'continuity' })
+    // A whole set that verifies is the premise of the cases below: the third checkpoint names the second, which names the first.
+    expect(verifyCheckpoints([{ line: 1, value: first }, { line: 2, value: second }, { line: 3, value: third }], trust([keys])))
+      .toMatchObject({ firstBreak: undefined, latest: { revision: 3 } })
+    // A checkpoint whose `previousCheckpoint` no longer names its predecessor breaks the set, however well it is signed: the
+    // first checkpoint in a file must already name the genesis.
+    const orphan = signCheckpoint(keys, { ...bodyOf(third), revision: 4, previousCheckpoint: GENESIS_HASH })
+    expect(verifyCheckpoints([{ line: 1, value: first }, { line: 2, value: orphan }], trust([keys])).firstBreak)
+      .toMatchObject({ line: 2, reason: 'continuity' })
+    // The third listed directly after the first skips the checkpoint it names, so its continuity does not hold either.
+    expect(verifyCheckpoints([{ line: 1, value: first }, { line: 2, value: third }], trust([keys])).firstBreak)
+      .toMatchObject({ line: 2, reason: 'continuity' })
+    // A revision that does not rise above the one before it is a replay of a checkpoint already seen.
+    const duplicate = signCheckpoint(keys, { ...bodyOf(first), revision: 1 })
+    expect(verifyCheckpoints([{ line: 1, value: first }, { line: 2, value: duplicate }], trust([keys])).firstBreak)
+      .toMatchObject({ line: 2, reason: 'revision_order' })
+    const stale = signCheckpoint(keys, { ...bodyOf(second), revision: 1, previousCheckpoint: checkpointBodyDigest(first) })
+    expect(verifyCheckpoints([{ line: 1, value: first }, { line: 2, value: stale }], trust([keys])).firstBreak)
+      .toMatchObject({ line: 2, reason: 'revision_order' })
+  })
+
+  it('parses only a complete checkpoint, naming the field that is wrong', () => {
+    const keys = operator()
+    const record = written(temporary(), 1)[0]!
+    const checkpoint = checkpointFor(keys, [record], 1)
+    expect(parseCheckpoint(checkpoint)).toEqual(checkpoint)
+    expect(parseCheckpoint({ ...checkpoint, revision: 0 })).toBe('non_positive_revision')
+    expect(parseCheckpoint({ ...checkpoint, at: 'yesterday' })).toBe('invalid_instant')
+    expect(parseCheckpoint({ ...checkpoint, previousCheckpoint: 'xyz' })).toBe('invalid_previous_digest')
+    expect(parseCheckpoint({ ...checkpoint, keyId: '' })).toBe('missing_key_id')
+    const { signature: _signature, ...unsigned } = checkpoint
+    expect(parseCheckpoint(unsigned)).toBe('malformed')
+  })
+})
+
+describe('the offline read-only verifier', () => {
+  /** One trail, its checkpoint file and a trust file on disk, so the CLI is exercised exactly as an operator runs it. */
+  function evidence(records: number): { directory: string; keys: Keys; trailPath: string; checkpointPath: string; trustPath: string } {
+    const directory = temporary()
+    const keys = operator()
+    const written_ = written(directory, records)
+    const checkpoint = checkpointFor(keys, written_, records)
+    const checkpointPath = join(directory, 'checkpoints.jsonl')
+    const trustPath = join(directory, 'trust.json')
+    writeFileSync(checkpointPath, checkpointText([checkpoint]))
+    writeFileSync(trustPath, JSON.stringify({ keys: { [keys.keyId]: keys.publicKey } }))
+    return { directory, keys, trailPath: join(directory, MANAGEMENT_AUDIT_FILE), checkpointPath, trustPath }
+  }
+
+  it('verifies an untouched trail against its checkpoint, and answers 0', () => {
+    const { trailPath, checkpointPath, trustPath, keys, directory } = evidence(3)
+    const result = spawnSync(process.execPath, [join(ROOT, 'scripts/audit-verify.ts'),
+      trailPath, '--checkpoints', checkpointPath, '--trust', trustPath, '--json'], { encoding: 'utf8' })
+    expect(result.stderr).toBe('')
+    expect(result.status).toBe(0)
+    const verdict = JSON.parse(result.stdout) as { verdict: string; failures: string[]; chain: { chained: number } }
+    expect(verdict).toMatchObject({ verdict: 'verified', failures: [], chain: { chained: 3 } })
+    // Reading is all it does: the input files are untouched, and nothing is written beside them.
+    expect(readFileSync(join(directory, MANAGEMENT_AUDIT_FILE), 'utf8')).toBe(readFileSync(trailPath, 'utf8'))
+    const before = statSync(trailPath).mtimeMs
+    expect(main([trailPath, '--checkpoints', checkpointPath, '--trust', trustPath])).toBe(0)
+    expect(statSync(trailPath).mtimeMs).toBe(before)
+    expect(readFileSync(trailPath, 'utf8')).toBe(readFileSync(trailPath, 'utf8'))
+  })
+
+  it('fails a modified, truncated or reordered trail, and names what it found', () => {
+    const { trailPath, checkpointPath, trustPath } = evidence(3)
+    const keys = new Map(Object.entries(JSON.parse(readFileSync(trustPath, 'utf8')).keys as Record<string, string>))
+    const records = readFileSync(trailPath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
+    const verdict = (lines: readonly Record<string, unknown>[]): ReturnType<typeof verifyAudit> =>
+      verifyAudit(lines.map(record => `${JSON.stringify(record)}\n`).join(''), readFileSync(checkpointPath, 'utf8'), keys)
+    // One record changed in place: the chain breaks at it.
+    expect(verdict([records[0]!, { ...records[1]!, result: 'refused' }, records[2]!]).failures).toContain('chain:hash_mismatch')
+    // The tail removed: the chain holds, and the checkpoint no longer covers what is there.
+    expect(verdict([records[0]!, records[1]!]).failures).toContain('trail:truncated_before_checkpoint')
+    // Two records swapped: the link no longer names the record before it.
+    expect(verdict([records[1]!, records[0]!, records[2]!]).failures).toContain('chain:link_mismatch')
+    // Records re-sealed around the change are still refused by the checkpoint that names the head.
+    const resealed = [{ ...records[0]! }, { ...records[1]!, prevHash: records[0]!.hash, result: 'refused' }]
+    resealed[1] = { ...resealed[1]!, hash: recordHash(resealed[1]!) }
+    const resealedTrail = verifyChain(trail(resealed), undefined)
+    expect(resealedTrail.firstBreak).toBeUndefined()
+    expect(verdict(resealed).failures).toEqual(['trail:checkpointed_record_missing', 'trail:truncated_before_checkpoint'])
+    // A record appended after the checkpoint is not covered by it, and the verifier says so rather than passing it.
+    const grown = [...records, { ...record(4), ...chainLink(record(4), String(records[2]!.hash)) }]
+    expect(verifyChain(trail(grown), undefined).firstBreak).toBeUndefined()
+    expect(verdict(grown).failures).toEqual(['trail:records_after_checkpoint'])
+  })
+
+  it('fails a bad signature, a missing checkpoint and a rolled-back one on the command line', () => {
+    const { trailPath, checkpointPath, trustPath, keys, directory } = evidence(3)
+    const checkpoints = readFileSync(checkpointPath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Checkpoint)
+    // A checkpoint body changed after signing: the signature no longer holds.
+    const forged = join(directory, 'forged.jsonl')
+    writeFileSync(forged, checkpointText([{ ...checkpoints[0]!, seq: 1, headHash: lines(directory)[0]!.hash as string }]))
+    expect(main([trailPath, '--checkpoints', forged, '--trust', trustPath, '--json'])).toBe(1)
+    // No checkpoint at all: nothing attests the trail, so the verdict fails closed.
+    const empty = join(directory, 'empty.jsonl')
+    writeFileSync(empty, '')
+    expect(main([trailPath, '--checkpoints', empty, '--trust', trustPath])).toBe(1)
+    // A checkpoint signed by a key the trust file does not hold.
+    const other = operator('operator-2')
+    const foreign = join(directory, 'foreign.jsonl')
+    writeFileSync(foreign, checkpointText([checkpointFor(other, lines(directory), 3)]))
+    expect(main([trailPath, '--checkpoints', foreign, '--trust', trustPath])).toBe(1)
+    // A rollback: the trail now holds fewer records than the checkpoint attests.
+    const short = join(directory, 'short.jsonl')
+    writeFileSync(short, lines(directory).slice(0, 2).map(record => `${JSON.stringify(record)}\n`).join(''))
+    expect(main([short, '--checkpoints', checkpointPath, '--trust', trustPath])).toBe(1)
+    // The trusted key with a matching keyId verifies the original, which is what makes the failures above about the inputs.
+    expect(main([trailPath, '--checkpoints', checkpointPath, '--trust', trustPath])).toBe(0)
+    expect(keys.keyId).toBe('operator-1')
+  })
+
+  it('reports a legacy prefix as legacy and refuses an unreachable invocation', () => {
+    const directory = temporary()
+    const keys = operator()
+    // A trail written before the chain, then the chain: the declaration the instance writes is what admits the prefix.
+    writeFileSync(join(directory, MANAGEMENT_AUDIT_FILE), `${JSON.stringify({ seq: 1, action: 'mutation', actor: 'service', result: 'applied' })}\n`)
+    writeFileSync(join(directory, AUDIT_CHAIN_START_FILE), `${JSON.stringify({ firstSeq: 2, prevHash: GENESIS_HASH })}\n`)
+    const audit = new ManagementAudit(directory, digest, () => 1_000_000)
+    audit.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write', target: { kind: 'settings', id: 's' },
+      result: 'applied' })
+    audit.dispose()
+    const records = lines(directory)
+    const checkpointPath = join(directory, 'checkpoints.jsonl')
+    writeFileSync(checkpointPath, checkpointText([checkpointFor(keys, records, 2)]))
+    const trustPath = join(directory, 'trust.json')
+    writeFileSync(trustPath, JSON.stringify({ keys: { [keys.keyId]: keys.publicKey } }))
+    const result = spawnSync(process.execPath, [join(ROOT, 'scripts/audit-verify.ts'),
+      join(directory, MANAGEMENT_AUDIT_FILE), '--checkpoints', checkpointPath, '--trust', trustPath], { encoding: 'utf8' })
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('unchained 1, legacy 1')
+    expect(main(['/nonexistent/trail.jsonl', '--checkpoints', checkpointPath, '--trust', trustPath])).toBe(2)
+    expect(main([join(directory, MANAGEMENT_AUDIT_FILE)])).toBe(2)
+  })
+
+  it('reads the legacy declaration beside the trail it is given, not only inside a state directory', () => {
+    const directory = temporary()
+    const keys = operator()
+    writeFileSync(join(directory, MANAGEMENT_AUDIT_FILE), `${JSON.stringify({ seq: 1, action: 'mutation', actor: 'service', result: 'applied' })}\n`)
+    const audit = new ManagementAudit(directory, digest, () => 1_000_000)
+    audit.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write', target: { kind: 'settings', id: 's' },
+      result: 'applied' })
+    audit.dispose()
+    const records = lines(directory)
+    const checkpointPath = join(directory, 'checkpoints.jsonl')
+    writeFileSync(checkpointPath, checkpointText([checkpointFor(keys, records, 2)]))
+    const trustPath = join(directory, 'trust.json')
+    writeFileSync(trustPath, JSON.stringify({ keys: { [keys.keyId]: keys.publicKey } }))
+    // A copy of the trail and its declaration in another directory: the declaration is read from beside the file, exactly as an
+    // operator verifying a copy would expect, and a chained record changed in that copy fails instead of reading as legacy.
+    const copy = temporary()
+    copyFileSync(join(directory, MANAGEMENT_AUDIT_FILE), join(copy, MANAGEMENT_AUDIT_FILE))
+    copyFileSync(join(directory, AUDIT_CHAIN_START_FILE), join(copy, AUDIT_CHAIN_START_FILE))
+    expect(main([join(copy, MANAGEMENT_AUDIT_FILE), '--checkpoints', checkpointPath, '--trust', trustPath])).toBe(0)
+    writeFileSync(join(copy, MANAGEMENT_AUDIT_FILE),
+      `${JSON.stringify(records[0]!)}\n${JSON.stringify({ ...records[1]!, result: 'refused' })}\n`)
+    expect(main([join(copy, MANAGEMENT_AUDIT_FILE), '--checkpoints', checkpointPath, '--trust', trustPath])).toBe(1)
+    // The declaration named directly works the same way.
+    expect(main([join(directory, MANAGEMENT_AUDIT_FILE), '--checkpoints', checkpointPath, '--trust', trustPath,
+      '--chain-start', join(directory, AUDIT_CHAIN_START_FILE)])).toBe(0)
+  })
+
+  it('is the same answer however the copy was made, and never asks the instance', () => {
+    const { directory, trailPath, checkpointPath, trustPath } = evidence(2)
+    const copy = temporary()
+    copyFileSync(trailPath, join(copy, MANAGEMENT_AUDIT_FILE))
+    copyFileSync(checkpointPath, join(copy, 'checkpoints.jsonl'))
+    copyFileSync(trustPath, join(copy, 'trust.json'))
+    // The copy verifies without the state directory it came from: the verifier reads bytes, not an instance.
+    rmSync(trailPath)
+    expect(main([join(copy, MANAGEMENT_AUDIT_FILE), '--checkpoints', join(copy, 'checkpoints.jsonl'),
+      '--trust', join(copy, 'trust.json')])).toBe(0)
+    expect(readFileSync(join(copy, MANAGEMENT_AUDIT_FILE), 'utf8')).toContain('"hash":')
+    expect(directory).not.toBe(copy)
+  })
+})
+
+/** A record of the same shape the instance writes, for a fixture that has to append one by hand. */
+const record = (seq: number): Record<string, unknown> => ({ seq, at: '2026-12-24T02:00:00.000Z', action: 'mutation', actor: 'zaebee',
+  scope: 'settings:write', target: { kind: 'settings', id: `settings-${seq}` }, result: 'applied',
+  via: { credentialId: 'fixture-credential', credential: digest('fixture-credential') } })
+const bodyOf = (checkpoint: Checkpoint): Omit<Checkpoint, 'signature'> => {
+  const { signature: _signature, ...body } = checkpoint
+  return body
+}
+
+/** A record that is chained at all: both fields, the shape the verifier reads. */
+it('tells a chained record from a record that merely has a hash field', () => {
+  expect(isChained({ prevHash: GENESIS_HASH, hash: 'a'.repeat(64) })).toBe(true)
+  expect(isChained({ prevHash: GENESIS_HASH })).toBe(false)
+  expect(isChained({ hash: 'A'.repeat(64), prevHash: GENESIS_HASH })).toBe(false)
+  expect(isChained({ hash: 'a'.repeat(64), prevHash: 'a'.repeat(63) })).toBe(false)
+})
