@@ -162,7 +162,7 @@ export interface DeliveryRequest {
   event: string
   /** `X-GitHub-Hook-Installation-Target-Type`: `app` for an App delivery, `repository` for a per-repository hook. */
   targetType: string
-  /** `X-GitHub-Hook-Installation-Target-ID`, the App id. */
+  /** `X-GitHub-Hook-Installation-Target-ID`: the organization/user the App is installed on, not its App id. */
   targetId: string
   /** `X-Hub-Signature-256`. */
   signature: string

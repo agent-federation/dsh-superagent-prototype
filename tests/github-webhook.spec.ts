@@ -113,6 +113,10 @@ describe('delivery admission', () => {
     expect(h.stored(KV.webhook.status)!.rejected[reason as 'badSignature']).toBe(1)
     expect(h.stored(KV.webhook.status)!.last).toMatchObject({ status, reason })
   })
+  it('ignores the installation-target header id instead of comparing it with the App id', () => {
+    const h = testHost()
+    expect(h.ingress.admit(delivery({ targetId: '351105316' }), NOW)).toEqual({ status: 202 })
+  })
   it('processes the same delivery id once a valid delivery arrives after a refusal', () => {
     const h = testHost()
     expect(h.ingress.admit(delivery({ signature: '' }), NOW).status).toBe(401)
