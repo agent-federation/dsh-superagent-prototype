@@ -25,12 +25,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { createScope, scopeOf, scopeTarget } from '@deepseek-ai/dsh-scope'
 import * as nativeRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import * as subagentTool from '@deepseek-ai/dsh-tool-subagent'
 import ToolsService from '@deepseek-ai/dsh-tools'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { toolExecutor } from './helpers/tool-exec.ts'
 import { REVIEWER_PRESET, Sessions, WORKER_PRESET } from '../src/app/sessions.ts'
 import type { Store } from '../src/app/store.ts'
 import { testTicket } from './fixtures/ticket.ts'
@@ -119,21 +119,10 @@ describe('R2 P0: pinned dsh-tool-subagent guard boundary', () => {
   let agents: Map<string, Agent>
   let worker: Agent
   let reviewer: Agent
+  const exec = toolExecutor(() => root, 'p0')
   const seen: Seen[] = []
   const started: Record<string, unknown>[] = []
   const resolved: unknown[] = []
-  let callSeq = 0
-
-  /** Run one tool call through the real `ToolsService` pipeline for `agent`. */
-  const exec = async (agent: Agent, name: string, args: unknown) => {
-    const result = await root.tools.execute({
-      calls: [{ type: 'tool-call', id: ToolCallId(`p0-${++callSeq}`), name, arguments: JSON.stringify(args) }],
-      signal: new AbortController().signal,
-      agent,
-    })
-    expect(result.results, `one result for ${name}`).toHaveLength(1)
-    return result.results[0]!.result
-  }
 
   beforeAll(async () => {
     base = mkdtempSync(join(tmpdir(), 'dsh-p0-'))

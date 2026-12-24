@@ -22,12 +22,12 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import * as nativeRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import * as toolFs from '@deepseek-ai/dsh-tool-fs'
 import ToolsService from '@deepseek-ai/dsh-tools'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { toolExecutor } from './helpers/tool-exec.ts'
 import { assertAdapterFor, GuardedFileSystem, type GuardedAdapterIdentity } from '../src/app/guarded-adapter.ts'
 import { GuardedRoot, TrustedAnchor } from '../src/app/guarded-fs.ts'
 
@@ -84,6 +84,7 @@ describe('real tool-fs routing through the guarded adapter (2c-3)', () => {
   let nested: Agent
   let main: Agent
   let wrongCwd: Agent
+  const exec = toolExecutor(() => root, 'call')
   let workerFs: GuardedFileSystem
   let childFs: GuardedFileSystem
   let nestedFs: GuardedFileSystem
@@ -94,17 +95,6 @@ describe('real tool-fs routing through the guarded adapter (2c-3)', () => {
   const nestedCalls: string[] = []
   const hostCalls: string[] = []
   const wrongCwdCalls: string[] = []
-  let callSeq = 0
-
-  const exec = async (agent: Agent, name: string, args: unknown) => {
-    const result = await root.tools.execute({
-      calls: [{ type: 'tool-call', id: ToolCallId(`call-${++callSeq}`), name, arguments: JSON.stringify(args) }],
-      signal: new AbortController().signal,
-      agent,
-    })
-    expect(result.results, `one result for ${name}`).toHaveLength(1)
-    return result.results[0]!.result
-  }
 
   beforeAll(async () => {
     base = mkdtempSync(join(tmpdir(), 'dsh-2c3-'))
