@@ -53,7 +53,7 @@ export type TrustFailure =
   | 'pin_invalid' | 'pin_stale' | 'pin_history_unavailable' | 'pin_rollback' | 'pin_duplicate'
   // proposals
   | 'key_set_conflict' | 'revocation_conflict' | 'overlap_unbounded' | 'transition_order' | 'transition_mismatch'
-  | 'transition_accepted' | 'not_current_key' | 'already_accepted' | 'stale_proposal'
+  | 'transition_accepted' | 'not_current_key' | 'not_epoch_owner' | 'state_missing' | 'already_accepted' | 'stale_proposal'
 
 /** A refusal: a stable code and one sentence naming what was refused. */
 export interface TrustRefusal {
@@ -489,7 +489,11 @@ export interface ProposalReviewInput {
   readonly pin: Pin
   readonly documents: readonly string[]
   readonly now: number
-  /** Read-only; without it a transition's `from` cannot be bound to accepted content (that bind is checked when the revision is verified). */
+  /**
+   * The state store's accept record — its `lastAccepted` key is the epoch owner, the only key that may propose a transition (#186 option B). It
+   * is read-only. Without it `trust-update` proposals are still reviewable, but a `trust-transition` is refused `state_missing`: a pin-only
+   * verifier must not decide, or infer, who owns the epoch (that bind is checked when the revision is verified too).
+   */
   readonly accepted?: AcceptedContent
 }
 
@@ -545,9 +549,11 @@ const sameRevocation = (left: Revocation, right: Revocation): boolean =>
  *
  * 1. duplicate members, then the strict schema; a proposal's `issuedAt`/`publishedAt` may not be in the future;
  * 2. attribution: an accepted key verifies the signature, and its own state at `now` is checked (started, not ended, not revoked);
- * 3. a transition: the signer is `transition.from.keyId` and not `transition.next.keyId` (a key never promotes itself), the promoted generation is
- *    higher, the signer is the current accepted key, `from` names the accepted content when a record is supplied, and the successor is already in
- *    the pin (`transition_order`: one review never accepts a key and its transition in one step);
+ * 3. a transition (the epoch-owner rule of #186 option B): transition authority belongs to the key that owns the accepted epoch,
+ *    `accepted.keyId`, and to no other; without the accept record a pin-only review refuses the transition as `state_missing` instead of
+ *    inferring an owner. The signer is the epoch owner and `transition.from.keyId`, never `transition.next.keyId`, the promoted generation is
+ *    higher, `from` names the accepted content, and the successor is already an accepted key of the pin (`transition_order`: one review never
+ *    accepts a key and its transition in one step);
  * 4. a `trust-update`: unique `keyId`/`publicKey`, no change to an accepted key's `publicKey` or `from`, no removal of an accepted key, revocations
  *    appended only and never moved, one revocation per key, no validity trim without an effective revocation, and no new key whose overlap with a
  *    still-accepted key exceeds `OVERLAP_MAX_MS` (`overlap_unbounded`);
@@ -566,7 +572,6 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
   const acceptedKeys: Record<string, ProposedKey> = {}
   const acceptedRevocations: Record<string, Revocation> = {}
   let acceptedTransition: TrustTransition | undefined
-  const current = currentKey(pin, instant)
 
   const refuse: Refuse = (kind, digest, signer, failure, detail) => {
     receipts.push({ kind, acceptable: false, effect: 'none', checkedAgainst, signer, digest, failure, detail })
@@ -602,14 +607,14 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
       if (binding.from.keyId !== signerId) { refuse(kind, digest, signerId, 'transition_mismatch', 'from.keyId must be the signing key'); continue }
       if (binding.next.keyId === signerId) { refuse(kind, digest, signerId, 'transition_mismatch', 'a transition must promote a different key'); continue }
       if (binding.next.generation <= binding.from.generation) { refuse(kind, digest, signerId, 'transition_mismatch', 'the promoted generation must be higher than the replaced one'); continue }
-      if (signerId !== current) { refuse(kind, digest, signerId, 'not_current_key', `${signerId} is not the current accepted key (${current ?? 'none'})`); continue }
-      if (accepted !== undefined) {
-        if (accepted.keyId !== signerId) { refuse(kind, digest, signerId, 'not_current_key', `${signerId} does not own the accepted epoch`); continue }
-        if (binding.from.generation !== accepted.generation || binding.from.contentDigest !== accepted.contentDigest)
-          { refuse(kind, digest, signerId, 'transition_mismatch', 'from does not name the last accepted content'); continue }
-        if (accepted.nextKeyId === binding.next.keyId && accepted.transition === digest)
-          { refuse(kind, digest, signerId, 'already_accepted', 'this transition already closed the accepted epoch'); continue }
-      }
+      // transition authority is epoch ownership, not being the latest key: a predecessor whose successor has started keeps it until the
+      // transition is accepted, and a pin-only review has no epoch to attribute, so it refuses instead of guessing
+      if (accepted === undefined) { refuse(kind, digest, signerId, 'state_missing', 'a transition is reviewed against the accepted epoch, and no state was supplied'); continue }
+      if (accepted.keyId !== signerId) { refuse(kind, digest, signerId, 'not_epoch_owner', `${signerId} does not own the accepted epoch (${accepted.keyId})`); continue }
+      if (binding.from.generation !== accepted.generation || binding.from.contentDigest !== accepted.contentDigest)
+        { refuse(kind, digest, signerId, 'transition_mismatch', 'from does not name the last accepted content'); continue }
+      if (accepted.nextKeyId === binding.next.keyId && accepted.transition === digest)
+        { refuse(kind, digest, signerId, 'already_accepted', 'this transition already closed the accepted epoch'); continue }
       if (acceptedTransition !== undefined) { refuse(kind, digest, signerId, 'transition_accepted', 'one accepted transition per review'); continue }
       // the successor must already be an accepted key of the pin: a key proposed earlier in this same batch does not count, so a review
       // never accepts a key and its transition together however the documents are ordered

@@ -401,74 +401,83 @@ describe('verifyProposal: revocations', () => {
   })
 })
 
-describe('verifyProposal: transitions', () => {
+describe('verifyProposal: transitions (epoch owner, #186 option B)', () => {
   /*
-   * The design lets only the *current* key propose a transition, and the accepted successor starts at its own `from`, so in a pin holding
-   * both keys the successor is already current. A transition review is therefore meaningful where the verifier is about to accept one: the
-   * transition is checked against the accepted content, the promoted key and the pin's own key set. These cases review V-TRANS against a pin
-   * that holds the predecessor only, plus the accepted successor the transition promotes, and cover the payload rules from there.
+   * Transition authority belongs to the key that owns the accepted epoch — the accepted record's `keyId` — not to the latest key of the pin.
+   * A predecessor whose successor has already started therefore keeps that authority until the transition is accepted, and the successor cannot
+   * propose anything until it owns the epoch. A review without the accept record has no epoch to attribute and refuses instead of guessing.
    */
-  const now = at('2026-12-24T05:40:00.000Z')
-  /** P-1 with the successor of V-KEY added exactly as the proposals describe it: the pin an operator holds before the transition is accepted. */
-  const withSuccessor = (from: string): Pin => ({ ...P1, keys: [P1.keys[0]!, { ...P2.keys[1]!, from }] })
+  const now = at('2026-12-24T06:30:00.000Z')
+  /** P-2 as a pin: both keys accepted, the successor already started at its own `from` (05:00). */
+  const bothKeys = (from = '2026-12-24T05:00:00.000Z'): Pin => ({ ...P2, keys: [P2.keys[0]!, { ...P2.keys[1]!, from }] })
 
-  it('refuses a transition whose successor is not in the pin yet (transition_order)', () => {
-    expect(verifyProposal({ pin: P1, now, documents: [read('V-TRANS')], accepted: acceptedE1 }).receipts[0])
-      .toMatchObject({ kind: 'trust-transition', acceptable: false, failure: 'transition_order', signer: 'k-2026-a' })
-    // a successor accepted in the same batch is not enough in either order: one review never accepts a key and its transition together
+  it('accepts a transition signed by the epoch owner after the successor has started', () => {
+    // the successor is the latest key from 05:00, but the accepted epoch still belongs to k-2026-a: it, and only it, may propose the rotation
+    const review = verifyProposal({ pin: bothKeys(), now, documents: [read('V-TRANS')], accepted: acceptedE1 })
+    expect(review.receipts[0]).toMatchObject({ acceptable: true, effect: 'accept_transition', signer: 'k-2026-a', digest: transitionDigest(json('V-TRANS') as TrustTransition) })
+    expect(review.acceptedTransition).toBeDefined()
+    expect(review.nextVersion).toBe(3)
+    expect(review.receipts[0]!.checkedAgainst).toEqual({ version: 2, digest: pinDigest(bothKeys()) })
+    // the same document against P-2 itself, the pin the fixture was built from
+    expect(verifyProposal({ pin: P2, now, documents: [read('V-TRANS')], accepted: acceptedE1 }).receipts[0])
+      .toMatchObject({ acceptable: true, effect: 'accept_transition', signer: 'k-2026-a' })
+  })
+
+  it('refuses a transition review without the accepted state (state_missing)', () => {
+    // a pin-only verifier cannot tell who owns the epoch, so it does not infer ownership from the payload
+    for (const pin of [P1, P2, bothKeys()])
+      expect(verifyProposal({ pin, now, documents: [read('V-TRANS')] }).receipts[0])
+        .toMatchObject({ kind: 'trust-transition', acceptable: false, failure: 'state_missing' })
+    // a trust update does not need the epoch and is still reviewed
+    expect(verifyProposal({ pin: P1, now, documents: [read('V-KEY')] }).receipts[0]).toMatchObject({ acceptable: true, effect: 'add_keys' })
+  })
+
+  it('refuses a transition whose successor signs it, or names itself as the replaced key (transition_mismatch)', () => {
+    // a signing key outside the pin is unauthenticated before any payload rule is read
+    expect(verifyProposal({ pin: P1, now, documents: [read('V-TRANS-SELF')], accepted: acceptedE1 }).receipts[0])
+      .toMatchObject({ kind: 'trust-transition', acceptable: false, signer: '', failure: 'untrusted_key' })
+    // V-TRANS-SELF is signed by the successor and promotes it: the payload rule ("a key never promotes itself") refuses it before ownership
+    // is reached, and the successor refuses the same way whether or not it already owns the epoch
+    expect(verifyProposal({ pin: bothKeys(), now, documents: [read('V-TRANS-SELF')], accepted: acceptedE1 }).receipts[0])
+      .toMatchObject({ acceptable: false, signer: 'k-2027-b', failure: 'transition_mismatch', detail: 'a transition must promote a different key' })
+    // V-TRANS-BYSELF carries the predecessor's payload under the successor's signature: the payload names another key as replaced, and the
+    // signer is not the epoch owner either
+    expect(verifyProposal({ pin: bothKeys(), now, documents: [read('V-TRANS-BYSELF')], accepted: acceptedE1 }).receipts[0])
+      .toMatchObject({ acceptable: false, signer: 'k-2027-b', failure: 'transition_mismatch' })
+    // once the successor owns the epoch, promoting itself in its own transition is the payload rule that refuses it
+    const successorEpoch = { ...acceptedE1, keyId: 'k-2027-b', generation: 3 }
+    expect(verifyProposal({ pin: bothKeys(), now, documents: [read('V-TRANS-SELF')], accepted: successorEpoch }).receipts[0])
+      .toMatchObject({ acceptable: false, signer: 'k-2027-b', failure: 'transition_mismatch', detail: 'a transition must promote a different key' })
+    // V-TRANS-LOW promotes the generation it replaces
+    expect(verifyProposal({ pin: bothKeys(), now, documents: [read('V-TRANS-LOW')], accepted: acceptedE1 }).receipts[0])
+      .toMatchObject({ acceptable: false, signer: 'k-2026-a', failure: 'transition_mismatch', detail: expect.stringContaining('promoted generation') })
+  })
+
+  it('binds the transition to the accepted epoch, its content and its successor', () => {
+    const review = (accepted: typeof acceptedE1, pin: Pin = bothKeys()) => verifyProposal({ pin, now, documents: [read('V-TRANS')], accepted }).receipts[0]!
+    // the epoch is owned by the successor: the predecessor may no longer rotate it
+    expect(review({ ...acceptedE1, keyId: 'k-2027-b', generation: 3 }))
+      .toMatchObject({ acceptable: false, failure: 'not_epoch_owner', detail: expect.stringContaining('does not own the accepted epoch') })
+    // `from` must name the accepted content, not another revision of it
+    expect(review({ ...acceptedE1, contentDigest: 'd'.repeat(64) }))
+      .toMatchObject({ acceptable: false, failure: 'transition_mismatch', detail: expect.stringContaining('last accepted content') })
+    expect(review({ ...acceptedE1, generation: 5 }))
+      .toMatchObject({ acceptable: false, failure: 'transition_mismatch', detail: expect.stringContaining('last accepted content') })
+  })
+
+  it('never accepts a key and its transition in one review, in either document order', () => {
+    // P-1 does not hold the successor yet, so the transition has no accepted successor to promote
     for (const documents of [[read('V-TRANS'), read('V-KEY')], [read('V-KEY'), read('V-TRANS')]]) {
       const sameBatch = verifyProposal({ pin: P1, now, documents, accepted: acceptedE1 })
-      // receipts keep the delivery order, so the sequence follows the documents: the outcome is the same either way
       expect(sameBatch.receipts.map(receipt => [receipt.kind, receipt.acceptable, receipt.failure ?? null]).sort())
         .toEqual([['trust-transition', false, 'transition_order'], ['trust-update', true, null]].sort())
     }
   })
 
-  it('reports the transition against the pin holding both keys, and who may sign one there', () => {
-    // with the successor usable, the successor is the current key and the design lets only it propose the next rotation: the predecessor's
-    // transition is refused for who signed it, before its payload is judged
-    const both = withSuccessor('2026-12-24T05:30:00.000Z')
-    expect(verifyProposal({ pin: both, now, documents: [read('V-TRANS')], accepted: acceptedE1 }).receipts[0])
-      .toMatchObject({ acceptable: false, signer: 'k-2026-a', failure: 'not_current_key' })
-    // the successor may still not promote itself
-    expect(verifyProposal({ pin: both, now, documents: [read('V-TRANS-SELF')], accepted: acceptedE1 }).receipts[0])
-      .toMatchObject({ acceptable: false, signer: 'k-2027-b', failure: 'transition_mismatch' })
-    // a signed transition is always reported with the pin it was checked against
-    expect(verifyProposal({ pin: both, now, documents: [read('V-TRANS')], accepted: acceptedE1 }).receipts[0]!.checkedAgainst)
-      .toEqual({ version: 1, digest: pinDigest(both) })
-  })
-
-  it('refuses a transition whose payload promotes the signer or names it as the replaced key (transition_mismatch)', () => {
-    // a signing key outside the pin is unauthenticated before any payload rule is read
-    expect(verifyProposal({ pin: P1, now, documents: [read('V-TRANS-SELF')], accepted: acceptedE1 }).receipts[0])
-      .toMatchObject({ kind: 'trust-transition', acceptable: false, signer: '', failure: 'untrusted_key' })
-    // in a pin where the promoted key is not current yet, the payload rules are what decides
-    const notCurrentYet = withSuccessor('2026-12-26T00:00:00.000Z')
-    expect(verifyProposal({ pin: notCurrentYet, now, documents: [read('V-TRANS-SELF')], accepted: acceptedE1 }).receipts[0])
-      .toMatchObject({ acceptable: false, signer: 'k-2027-b', failure: 'untrusted_key', detail: expect.stringContaining('starts at') })
-    // V-TRANS-LOW is V-TRANS with the promoted generation lowered to the replaced one
-    expect(verifyProposal({ pin: notCurrentYet, now, documents: [read('V-TRANS-LOW')], accepted: acceptedE1 }).receipts[0])
-      .toMatchObject({ acceptable: false, signer: 'k-2026-a', failure: 'transition_mismatch', detail: expect.stringContaining('promoted generation') })
-  })
-
-  it('binds the transition to the accepted content the verifier holds', () => {
-    const notCurrentYet = withSuccessor('2026-12-26T00:00:00.000Z')
-    const review = (accepted: typeof acceptedE1) => verifyProposal({ pin: notCurrentYet, now, documents: [read('V-TRANS')], accepted }).receipts[0]!
-    // once the successor is usable the predecessor is still the current key until it starts: the payload is judged from there
-    expect(review({ ...acceptedE1 })).toMatchObject({ acceptable: true, effect: 'accept_transition', signer: 'k-2026-a' })
-    expect(review({ ...acceptedE1, contentDigest: 'd'.repeat(64) }))
-      .toMatchObject({ acceptable: false, failure: 'transition_mismatch', detail: expect.stringContaining('last accepted content') })
-    expect(review({ ...acceptedE1, generation: 5 }))
-      .toMatchObject({ acceptable: false, failure: 'transition_mismatch', detail: expect.stringContaining('last accepted content') })
-    // an accepted content owned by another key cannot be rotated by this signer
-    expect(review({ ...acceptedE1, keyId: 'k-2027-b' }))
-      .toMatchObject({ acceptable: false, failure: 'not_current_key', detail: expect.stringContaining('does not own the accepted epoch') })
-  })
-
-  it('refuses a second transition in one review and a transition from the retired key', () => {
-    const notCurrentYet = withSuccessor('2026-12-26T00:00:00.000Z')
-    const two = verifyProposal({ pin: notCurrentYet, now, documents: [read('V-TRANS'), read('V-TRANS')], accepted: acceptedE1 })
+  it('refuses a second transition in one review, and a transition the retired owner may no longer propose', () => {
+    const two = verifyProposal({ pin: bothKeys(), now, documents: [read('V-TRANS'), read('V-TRANS')], accepted: acceptedE1 })
     expect(two.receipts.map(receipt => [receipt.acceptable, receipt.failure ?? null])).toEqual([[true, null], [false, 'transition_accepted']])
+    // the owner is revoked once P-3 is accepted: it may not sign anything, a transition included
     expect(verifyProposal({ pin: P3, now: at('2026-12-27T01:00:00.000Z'), documents: [read('V-TRANS')] }).receipts[0])
       .toMatchObject({ acceptable: false, failure: 'revoked_key' })
   })
