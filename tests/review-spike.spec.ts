@@ -189,6 +189,7 @@ describe('review micro-agent G-spike', () => {
   it('fails when the engine reports no usage instead of treating unknown spend as a pass', () => {
     const tampered = clone(result.bundle)
     delete tampered.result.usage
+    delete tampered.record.usage
     const verdict = verifyReviewBundle(tampered)
     expect(verdict.ok).toBe(false)
     expect(verdict.checks.find(item => item.id === 'budget/usage')).toMatchObject({ ok: false })

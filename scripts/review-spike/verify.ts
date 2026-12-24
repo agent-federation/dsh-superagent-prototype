@@ -70,7 +70,8 @@ export function verifyReviewBundle(bundle: ReviewEvidenceBundle, options: { now?
 
   check('job/budget', bundle.job.budget.timeoutMs === payload.budget.timeoutMs && bundle.job.budget.maxTokens === payload.budget.maxTokens,
     'the job budget is the delegated budget')
-  const usedTokens = bundle.result.usage?.totalTokens
+  // The record is the authoritative stored copy; the normalized result is the fallback for a hand-built bundle.
+  const usedTokens = bundle.record.usage?.totalTokens ?? bundle.result.usage?.totalTokens
   check('budget/usage', usedTokens !== undefined && Number.isInteger(usedTokens) && usedTokens >= 0
     && usedTokens <= bundle.job.budget.maxTokens,
   usedTokens === undefined ? 'the engine reported no usage; an unknown spend is refused'
