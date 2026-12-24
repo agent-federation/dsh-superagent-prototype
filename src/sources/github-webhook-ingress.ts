@@ -148,6 +148,10 @@ export function apply(ctx: Context): void {
  * @returns a disposer that stops the listener.
  */
 export function serve(ctx: Context): () => Promise<void> {
+  // The save rule belongs to the loaded plugin row, not to a running listener: it must protect a rotation even while
+  // the ingress is disabled or its credential reference is temporarily unresolved.
+  const initialSource = ctx.orchestrator.webhookContext?.()
+  if (initialSource) webhookSaveRules.set(storeOf(initialSource), initialSource)
   const controller = new AbortController()
   let serving: Listener | undefined
   // The admission is built from the port, path and both credential references; a save that changes any of them
@@ -185,7 +189,6 @@ export function serve(ctx: Context): () => Promise<void> {
     if (controller.signal.aborted) return
     // The admission settings are the GitHub Source's own: its scope, the App's ids and the secrets just resolved.
     // The save rule travels with the plugin's context, because the settings service builds fresh contexts per view.
-    webhookSaveRules.set(storeOf(source), source)
     const ingress = new Delivery(source, webhookAdmission(ctx.orchestrator.sources, secrets))
     serving = await listen({ host: '127.0.0.1', port: settings.port, path: settings.path }, request => ingress.admit(request),
       error => report('bindFailed', `${error.code ?? ''} ${error.message}`.trim(), { port: String(settings.port), error: error.code ?? error.message }))
@@ -221,6 +224,13 @@ export function serve(ctx: Context): () => Promise<void> {
   const unwatch = ctx.orchestrator.onWebhookSettings?.(() => {
     void reconfigure().catch((error: unknown) => { ctx.logger.warn('dsh-superagent webhook ingress reconfigure: %s', String(error)) })
   })
-  return async () => { stopped = true; unwatch?.(); controller.abort(); await running; await stopListener() }
+  return async () => {
+    stopped = true
+    unwatch?.()
+    controller.abort()
+    await running
+    await stopListener()
+    if (initialSource) webhookSaveRules.delete(storeOf(initialSource))
+  }
 }
 export { DEFAULT_WEBHOOK_PORT, DELIVERY_MAX_RECORDS, DELIVERY_RETENTION_MS, MAX_BODY_BYTES, ROTATION_GRACE_MS, WebhookBlockSchema as WebhookSettingsSchema }

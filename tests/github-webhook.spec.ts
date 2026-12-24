@@ -324,6 +324,19 @@ describe('the two enable switches', () => {
     expect(h.health).toBeUndefined()
     expect(h.records()).toEqual([])
   })
+  it('keeps the rotation save guard while the ingress is disabled', async () => {
+    const h = testHost({ config: config({ webhooks: { ...(config().webhooks as Record<string, unknown>), enabled: false,
+      secretRef: 'WEBHOOK_CURRENT', secretPreviousRef: 'WEBHOOK_PREVIOUS', secretPreviousUntil: '2026-10-02T00:00:00.000Z' } }) })
+    const stop = serve(h.dsh)
+    try {
+      await vi.waitFor(() => expect(h.health).toEqual({ state: 'paused', detail: 'Off' }))
+      const rule = webhookSaveRule(h.store)
+      expect(rule).toBeDefined()
+      const before = WebhookSettingsSchema.parse({ enabled: false, secretRef: 'WEBHOOK_CURRENT', secretPreviousRef: 'WEBHOOK_PREVIOUS',
+        secretPreviousUntil: '2026-10-02T00:00:00.000Z', appId: 1234, installationId: 77 })
+      expect(() => rule!(before, { ...before, secretPreviousRef: '' }, NOW)).toThrow(/dropOverlap/)
+    } finally { await stop() }
+  })
   it('binds a loopback listener only when the row and the setting are both on and the secret resolves', async () => {
     const h = testHost()
     const stop = serve(h.dsh)
