@@ -16,6 +16,7 @@ on:
       - pnpm-workspace.yaml
       - .p0-package/**
       - scripts/broker/Dockerfile
+      - scripts/broker/**
       - .github/workflows/docker-smoke.yml
   workflow_dispatch:
 
@@ -44,7 +45,7 @@ jobs:
       # The static half of this guard, first: it reads pnpm-lock.yaml and scripts/broker/Dockerfile and names every `file:`
       # dependency the COPY set does not bring into the context, in the first seconds rather than after a build. Docker
       # alone compiles the whole image before refusing a missing COPY source.
-      - name: Check the file: dependencies are inside the image context
+      - name: Check file dependencies are inside the image context
         run: |
           set -euo pipefail
           node scripts/verify-docker-context.ts

@@ -55,7 +55,7 @@ jobs:
       # The Worker image copies only part of the repository into its build, and its warm `pnpm install` reads only that copy:
       # a tracked `file:` dependency the Dockerfile does not COPY is invisible here and fatal during a release (#196/#197,
       # #200). The check needs neither the dependencies nor Docker, so it runs before the install and names the path fast.
-      - name: Verify the file: dependencies are inside the Worker image context
+      - name: Verify file dependencies are inside the Worker image context
         run: node scripts/verify-docker-context.ts
       # After a run that refused a pin, the policy alone runs again with the repository's recorded answers (--repair): a pinned
       # commit exists, an action retracts nothing. This verifies nothing and does not soften the refusal above — an unpinned
