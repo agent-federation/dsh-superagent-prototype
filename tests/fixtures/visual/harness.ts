@@ -20,8 +20,8 @@ import { launch, type CapturePoint } from './capture-browser.ts'
 import { pngHeader } from './png.ts'
 import { designTokens } from './theme.ts'
 
-/** The one scenario every capture shows: the Source settings page, Chinese, light, at 1440×900, in its default state. */
-export const SCENARIO: Scenario = { viewport: { width: 1440, height: 900 }, locale: 'zh', theme: 'light' }
+/** The one scenario every capture shows: the Source settings page, English, light, at 1440×900, in its default state. */
+export const SCENARIO: Scenario = { viewport: { width: 1440, height: 900 }, locale: 'en', theme: 'light' }
 
 /** The scenario and the capture's own shapes; written out because the harness is type-stripped, not compiled. */
 export interface Scenario { viewport: { width: number; height: number }; locale: 'zh' | 'en'; theme: 'light' | 'dark' }
@@ -32,7 +32,7 @@ export interface CaptureRequest {
   browser: string
   /** The PNG to write. */
   out: string
-  /** The locale to render; the default is the issue's pinned Chinese scenario. */
+  /** The locale to render; the default is the English scenario. */
   locale?: 'zh' | 'en'
   /** Whether to also write what the page requested to `<out>.json`, as evidence. */
   log?: boolean

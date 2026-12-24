@@ -14,10 +14,10 @@ const read = (path: string): string => readFileSync(join(ROOT, path), 'utf8')
 const FIXTURE = join(ROOT, 'tests/fixtures/visual')
 const fixture = readdirSync(FIXTURE)
 
-it('pins the capture to the issue\'s scenario: Chinese, light theme, 1440×900, default state', () => {
-  expect(SCENARIO).toEqual({ viewport: { width: 1440, height: 900 }, locale: 'zh', theme: 'light' })
+it('pins the capture to the English scenario: light theme, 1440×900, default state', () => {
+  expect(SCENARIO).toEqual({ viewport: { width: 1440, height: 900 }, locale: 'en', theme: 'light' })
   const page = read('tests/fixtures/visual/view.tsx')
-  // The default scenario is Chinese; the workflow adds an explicit English companion capture.
+  // The capture opens the English dictionary explicitly; the page still defaults to Chinese if no locale is asked for.
   expect(page).toContain("=== 'en' ? en : zh")
   // The page opens the Settings tab's Source group, not whatever the panel remembered.
   expect(page).toContain("sessionStorage.clear()")
@@ -102,7 +102,7 @@ it('runs a workflow job that captures both sides, keeps both as artifacts and ap
   expect(workflow).toContain('github.event.before')
   expect(workflow).toContain('github.event.pull_request.head.sha')
   // One command captures both sides and the PNGs are uploaded.
-  expect(workflow).toContain('visual:capture -- --locale')
+  expect(workflow).toContain('visual:capture -- --base')
   expect(workflow).toContain('uses: actions/upload-artifact@')
   expect(workflow).toContain('path: artifacts/')
   // The comparison is linked from the pull request, and the job reads the repository only besides that comment.
@@ -115,8 +115,6 @@ it('runs a workflow job that captures both sides, keeps both as artifacts and ap
   // The browser is the CI runner's own, not a workspace dependency and not a Worker package.
   expect(workflow).toContain('Locate Chromium')
   expect(workflow).toContain('google-chrome')
-  expect(workflow).toContain('for locale in zh en')
-  expect(workflow).toContain('--locale "$locale"')
   expect(workflow).not.toContain('npx --yes')
   expect(workflow).not.toContain('--allow-build')
   // A browser stays off every Worker: this workflow locates one on its runner and touches no sandbox image or broker.

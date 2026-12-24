@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Capture the panel's Source settings page (Chinese, light theme, 1440×900, default state) from one revision of this
+ * Capture the panel's Source settings page (English, light theme, 1440×900, default state) from one revision of this
  * repository, or from both sides of a change, as the Before/After evidence a UI pull request needs. This is the documented
  * local command (docs/runbooks/visual-capture.md):
  *
@@ -30,7 +30,7 @@ const USAGE = `Capture the panel's Source settings page for a Before/After compa
   --base <revision>     capture "Before" from this revision (default: none)
   --head <revision>     capture "After" from this revision (default: HEAD unless --base is given)
   --out <dir>           write the PNGs here (default: .artifacts/visual)
-  --locale <zh|en>      render this locale (default: zh, the issue's pinned scenario)
+  --locale <zh|en>      render this locale (default: en)
   --browser <path>      Chrome/Chromium to drive (default: $DSH_VISUAL_BROWSER, a Playwright cache, then a system name)
   --base-label <text>   label the Before side (default: its short SHA)
   --head-label <text>   label the After side (default: its short SHA)

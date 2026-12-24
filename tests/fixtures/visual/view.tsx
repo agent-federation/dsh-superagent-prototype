@@ -1,7 +1,7 @@
 /**
  * Mount the panel's Source settings page — the real `App`, `SettingsPage` and `SourceCard` components — over the fixture API,
- * pinned to one scenario: the Settings tab's Source group opening a fresh page, the Chinese locale unless `?locale=en` asks
- * for English, and the light theme. The page exposes a handle the capture waits on: `ready` once the Source card is on screen,
+ * pinned to one scenario: the Settings tab's Source group opening a fresh page, the English locale when `?locale=en` is
+ * asked for (the capture does), and the light theme. The page exposes a handle the capture waits on: `ready` once the Source card is on screen,
  * and `probe` with what the panel asked the API.
  */
 import { createElement } from 'react'

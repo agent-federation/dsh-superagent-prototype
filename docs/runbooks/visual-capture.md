@@ -11,7 +11,7 @@ checked-in fake management API.
 
 | Part | Where | What it decides |
 | --- | --- | --- |
-| Scenario | `tests/fixtures/visual/harness.ts` (`SCENARIO`) | Chinese (pinned by the issue) and an English companion; light theme, 1440×900 viewport, default state, no interaction |
+| Scenario | `tests/fixtures/visual/harness.ts` (`SCENARIO`) | English; light theme, 1440×900 viewport, default state, no interaction |
 | Page | `tests/fixtures/visual/entry.ts` → `view.tsx` | The real `App`, `SettingsPage` and `SourceCard`, opened on Settings → Sources in a fresh page |
 | Data | `tests/fixtures/visual/api.ts`, `records.ts` | The panel's management API answered by fixtures: one GitHub Source card, a read-only service principal, empty Ticket/Thread pages. Writes are refused, and a request to any other origin fails the capture |
 | Theme | `tests/fixtures/visual/theme.ts` | A light-theme stand-in for DeepSeek Harness's `--dsw-alias-*` tokens, which the host normally serves |
@@ -25,11 +25,9 @@ port for the length of one capture, and the browser is launched with background 
 ```sh
 pnpm install                                      # once; esbuild, React and react-dom are workspace dependencies
 pnpm visual:capture -- --base main --head HEAD
-# English companion:
-pnpm visual:capture -- --locale en --base main --head HEAD --out .artifacts/visual-en
 ```
 
-It writes `.artifacts/visual/base.png`, `.artifacts/visual/head.png` and `.artifacts/visual/summary.json`; `--locale en` writes `base.en.png` / `head.en.png`. A revision is
+It writes `.artifacts/visual/base.png`, `.artifacts/visual/head.png` and `.artifacts/visual/summary.json`. A revision is
 anything `git rev-parse` reads (a branch, a tag, `origin/main`, `HEAD~1`, a full SHA); the capture checks each one out into
 a throwaway `git worktree` under `$TMPDIR` and removes it afterwards.
 
@@ -38,7 +36,6 @@ a throwaway `git worktree` under `$TMPDIR` and removes it afterwards.
 | `--base <revision>` | Capture "Before" from this revision |
 | `--head <revision>` | Capture "After" from this revision (default `HEAD` when `--base` is absent) |
 | `--out <dir>` | Where the PNGs go (default `.artifacts/visual`, which git ignores) |
-| `--locale <zh\|en>` | Render this locale (default `zh`, the issue's pinned scenario) |
 | `--browser <path>` | The Chrome/Chromium to drive (default `$DSH_VISUAL_BROWSER`, then a Playwright cache — full or headless-only builds — then a system name) |
 | `--log` | Also write what the page requested from the fixture API, next to each PNG |
 | `--keep-worktree` | Keep the checkouts the capture used |
@@ -60,10 +57,10 @@ capture failed or the two differ. The difference is the finding, not a failure o
    checkout's `node_modules` as `DSH_VISUAL_DEPENDENCIES`; no browser package is added to the workspace;
 3. resolves the base (`pull_request.base.sha`, or the previous push for `main`, or `--base` on a manual run) and the head
    (`pull_request.head.sha`, `github.sha`, or `--head`);
-4. captures both sides in Chinese and English into `artifacts/zh/` and `artifacts/en/`, and writes each comparison to the job summary;
+4. captures both sides in English into `artifacts/` and writes the comparison to the job summary;
 5. uploads `artifacts/` as the `visual-capture-pr-<n>` (or `visual-capture-<sha>` on `main`) artifact, kept 14 days;
-6. on a pull request, posts one comment marked `<!-- dsh-superagent:visual-capture -->` naming both commits, the `zh/` and
-   `en/` directories, the exact artifact and the run summary; later runs update that same comment.
+6. on a pull request, posts one comment marked `<!-- dsh-superagent:visual-capture -->` naming both commits, the exact
+   artifact and the run summary; later runs update that same comment.
 
 The browser is installed on the CI runner only. Nothing in this slice adds a browser, an image tool or a host credential
 to a Worker's sandbox, and the capture never talks to a DSH host or to production.

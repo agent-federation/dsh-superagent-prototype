@@ -164,7 +164,7 @@ export async function launch(executable: string, { verbose = false } = {}): Prom
   }
   let page: Page | undefined
   const close = async () => {
-    try { page?.close() } finally { stop(launched.child); await rm(profile, { recursive: true, force: true }) }
+    try { page?.close() } finally { stop(launched.child); await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) }
   }
   try {
     page = await attachPage(launched.socket)
