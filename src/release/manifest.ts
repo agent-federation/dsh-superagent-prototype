@@ -286,7 +286,7 @@ export const ArtifactsSchema = z.object({
     media_type: z.literal('application/vnd.in-toto+json'),
   }).strict().nullable(),
   sbom: z.object({
-    // The SBOM travels as an attestation, not as a bare SPDX document, so a member reads the same envelope the release publishes.
+    // The SBOM travels as an in-toto attestation statement, not as a bare SPDX document, so a member reads the same statement the release publishes.
     format: z.literal(SBOM_FORMAT),
     subject_digest: Sha256,
     asset: AssetName,
