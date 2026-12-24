@@ -3,7 +3,8 @@
  *
  * PR-Agent's plain-diff mode reads one unified diff, needs no Git host token, and writes the parsed review, token usage
  * and coverage to `--json-output`. This adapter hands it the pinned `job.diff`, a disposable copy of the reviewed-head
- * files, and a private HOME; it never gives it a GitHub credential and never writes to the reviewed head.
+ * files, and a private HOME; it strips common Git host token variables, but the caller must not pass a credential
+ * directory or an unlisted secret in `env`, and it never writes to the reviewed head.
  *
  * The adapter is intentionally strict: a missing executable, a timeout, a non-zero exit, malformed JSON, an
  * unreadable or partial coverage report, a finding outside the reviewed change, or a result the contract rejects all
@@ -132,6 +133,99 @@ async function copyHead(root: string, destination: string): Promise<void> {
   await cp(root, destination, { recursive: true, force: true, filter: source => !basename(source).startsWith('.pr_agent') })
 }
 
+/** What a raw PR-Agent document needs to map into the review contract without running the CLI. */
+export interface PrAgentMappingOptions {
+  /** The reviewed change the findings must stay inside. */
+  changed: ReadonlySet<string>
+  /** The model recorded for attribution; PR-Agent reads the real one from its own config. */
+  model?: string
+  /** The engine version named in the result and used in the shape error. */
+  engineVersion: string
+}
+
+/**
+ * Map a PR-Agent v0.51.0 plain-diff JSON document into a contract result, without running PR-Agent.
+ *
+ * The live adapter uses this after the process exits. The G-spike verifier uses the same function on the preserved raw
+ * producer claim, so changing the normalized result without changing the raw JSON fails the binding check. Duration and
+ * the run clock are the adapter's concern; the mapper records the raw-output fingerprint but no duration.
+ */
+export function mapPrAgentOutput(raw: string, options: PrAgentMappingOptions): ReviewOutcome<ReviewResult> {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    return refuse(`PR-Agent wrote malformed JSON: ${String(error)}`)
+  }
+  const output = outputSchema.safeParse(parsed)
+  if (!output.success) return refuse(`PR-Agent output does not match the supported v${options.engineVersion} shape: ${output.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`)
+  const value = output.data
+  // A partial run is not a clean review: refuse rather than expose findings with an unproven coverage claim.
+  const gaps = value.coverage.failed_chunks > 0 || value.coverage.files_not_reviewed.length > 0 || value.coverage.files_partially_reviewed.length > 0
+  if (gaps) {
+    const parts = [
+      ...value.coverage.failed_chunks > 0 ? [`${value.coverage.failed_chunks} failed chunk(s)`] : [],
+      ...value.coverage.files_not_reviewed.length ? [`${value.coverage.files_not_reviewed.length} file(s) not reviewed`] : [],
+      ...value.coverage.files_partially_reviewed.length ? [`${value.coverage.files_partially_reviewed.length} file(s) partially reviewed`] : [],
+    ]
+    return refuse(`PR-Agent reported incomplete coverage (${parts.join(', ')})`)
+  }
+  if (value.review.key_issues_to_review.length > MAX_FINDINGS)
+    return refuse(`PR-Agent reported ${value.review.key_issues_to_review.length} findings, more than the ${MAX_FINDINGS} a review record can hold`)
+  const findings: ReviewResult['findings'] = []
+  for (const finding of value.review.key_issues_to_review) {
+    const file = finding.relevant_file
+    if (!isRepositoryPath(file)) return refuse(`PR-Agent reported a non-repository path: ${file}`)
+    if (!options.changed.has(file)) return refuse(`PR-Agent reported a finding outside the reviewed change: ${file}`)
+    if (finding.end_line < finding.start_line) return refuse(`PR-Agent reported an inverted line range for ${file}`)
+    const anchor = finding.existing_code || null
+    const evidence = anchor ?? finding.issue_content
+    const problem = `${finding.issue_header}: ${finding.issue_content}`
+    const fix = finding.improved_code || 'PR-Agent did not include a concrete fix'
+    findings.push({
+      file,
+      line: finding.start_line,
+      // PR-Agent classifies key issues as bugs, security or significant performance concerns; it does not
+      // report a severity per finding. `major` is the conservative contract mapping, not a derived claim.
+      severity: 'major',
+      category: 'general',
+      evidence,
+      problem,
+      fix,
+      confidence: finding.confidence === null || finding.confidence === undefined ? 0 : finding.confidence * 10,
+      anchor,
+      verdict: null,
+      impactScore: null,
+      evidenceKind: 'reasoning',
+      reproCommand: null,
+      evidenceRef: null,
+    })
+  }
+  const checked = ['diff',
+    ...(value.review.security_concerns != null ? ['security'] : []),
+    ...(value.review.risk_level != null ? ['risk'] : []),
+    ...(value.review.relevant_tests != null ? ['tests'] : [])]
+  const usage = value.usage
+  const result: ReviewResult = {
+    findings,
+    summary: `PR-Agent ${options.engineVersion}: ${findings.length} finding(s); risk=${value.review.risk_level ?? 'unreported'}; security=${value.review.security_concerns ?? 'unreported'}`.slice(0, 20_000),
+    status: findings.length ? 'findings' : 'ok',
+    parseFailed: false,
+    skepticStatus: 'off',
+    checkedAspects: checked.slice(0, 100),
+    notChecked: [],
+    model: { finder: options.model ?? null, skeptic: null },
+    reviewFingerprint: fingerprint(raw),
+    engine: `pr-agent@${options.engineVersion}`,
+  }
+  if (usage && usage.prompt_tokens !== undefined && usage.completion_tokens !== undefined) {
+    result.usage = { promptTokens: usage.prompt_tokens, completionTokens: usage.completion_tokens,
+      totalTokens: usage.total_tokens ?? usage.prompt_tokens + usage.completion_tokens }
+  }
+  const valid = ReviewResultContract.validate(result)
+  return valid.ok ? { ok: true, review: valid.value } : refuse(`PR-Agent result violates the review contract: ${valid.errors.map(error => `${error.path}: ${error.message}`).join('; ')}`)
+}
+
 /**
  * Builds an optional {@link ReviewEngine} that runs PR-Agent v0.51.0 in plain-diff mode.
  *
@@ -193,78 +287,9 @@ export function createPrAgentReviewEngine(options: PrAgentEngineOptions = {}): R
         } catch (error) {
           return refuse(`PR-Agent wrote no readable JSON result: ${String(error)}`)
         }
-        let parsed: unknown
-        try {
-          parsed = JSON.parse(raw)
-        } catch (error) {
-          return refuse(`PR-Agent wrote malformed JSON: ${String(error)}`)
-        }
-        const output = outputSchema.safeParse(parsed)
-        if (!output.success) return refuse(`PR-Agent output does not match the supported v${engineVersion} shape: ${output.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`)
-        const value = output.data
-        // A partial run is not a clean review: refuse rather than expose findings with an unproven coverage claim.
-        const gaps = value.coverage.failed_chunks > 0 || value.coverage.files_not_reviewed.length > 0 || value.coverage.files_partially_reviewed.length > 0
-        if (gaps) {
-          const parts = [
-            ...value.coverage.failed_chunks > 0 ? [`${value.coverage.failed_chunks} failed chunk(s)`] : [],
-            ...value.coverage.files_not_reviewed.length ? [`${value.coverage.files_not_reviewed.length} file(s) not reviewed`] : [],
-            ...value.coverage.files_partially_reviewed.length ? [`${value.coverage.files_partially_reviewed.length} file(s) partially reviewed`] : [],
-          ]
-          return refuse(`PR-Agent reported incomplete coverage (${parts.join(', ')})`)
-        }
-        if (value.review.key_issues_to_review.length > MAX_FINDINGS)
-          return refuse(`PR-Agent reported ${value.review.key_issues_to_review.length} findings, more than the ${MAX_FINDINGS} a review record can hold`)
-        const findings: ReviewResult['findings'] = []
-        for (const finding of value.review.key_issues_to_review) {
-          const file = finding.relevant_file
-          if (!isRepositoryPath(file)) return refuse(`PR-Agent reported a non-repository path: ${file}`)
-          if (!changed.has(file)) return refuse(`PR-Agent reported a finding outside the reviewed change: ${file}`)
-          if (finding.end_line < finding.start_line) return refuse(`PR-Agent reported an inverted line range for ${file}`)
-          const anchor = finding.existing_code || null
-          const evidence = anchor ?? finding.issue_content
-          const problem = `${finding.issue_header}: ${finding.issue_content}`
-          const fix = finding.improved_code || 'PR-Agent did not include a concrete fix'
-          findings.push({
-            file,
-            line: finding.start_line,
-            // PR-Agent classifies key issues as bugs, security or significant performance concerns; it does not
-            // report a severity per finding. `major` is the conservative contract mapping, not a derived claim.
-            severity: 'major',
-            category: 'general',
-            evidence,
-            problem,
-            fix,
-            confidence: finding.confidence === null || finding.confidence === undefined ? 0 : finding.confidence * 10,
-            anchor,
-            verdict: null,
-            impactScore: null,
-            evidenceKind: 'reasoning',
-            reproCommand: null,
-            evidenceRef: null,
-          })
-        }
-        const checked = ['diff',
-          ...(value.review.security_concerns != null ? ['security'] : []),
-          ...(value.review.risk_level != null ? ['risk'] : []),
-          ...(value.review.relevant_tests != null ? ['tests'] : [])]
-        const usage = value.usage
-        const result: ReviewResult = {
-          findings,
-          summary: `PR-Agent ${engineVersion}: ${findings.length} finding(s); risk=${value.review.risk_level ?? 'unreported'}; security=${value.review.security_concerns ?? 'unreported'}`.slice(0, 20_000),
-          status: findings.length ? 'findings' : 'ok',
-          parseFailed: false,
-          skepticStatus: 'off',
-          checkedAspects: checked.slice(0, 100),
-          notChecked: [],
-          model: { finder: options.model ?? null, skeptic: null },
-          durationMs: Math.max(0, Math.round(now() - started)),
-          reviewFingerprint: fingerprint(raw),
-          engine: `pr-agent@${engineVersion}`,
-        }
-        if (usage && usage.prompt_tokens !== undefined && usage.completion_tokens !== undefined) {
-          result.usage = { promptTokens: usage.prompt_tokens, completionTokens: usage.completion_tokens,
-            totalTokens: usage.total_tokens ?? usage.prompt_tokens + usage.completion_tokens }
-        }
+        const mapped = mapPrAgentOutput(raw, { changed, model: options.model, engineVersion })
+        if (!mapped.ok) return mapped
+        const result: ReviewResult = { ...mapped.review, durationMs: Math.max(0, Math.round(now() - started)) }
         const valid = ReviewResultContract.validate(result)
         return valid.ok ? { ok: true, review: valid.value } : refuse(`PR-Agent result violates the review contract: ${valid.errors.map(error => `${error.path}: ${error.message}`).join('; ')}`)
       } catch (error) {

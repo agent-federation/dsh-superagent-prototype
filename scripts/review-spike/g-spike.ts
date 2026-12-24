@@ -16,12 +16,13 @@ import type { ReviewJob, ReviewResult } from '../../src/review/contracts.ts'
 import type { ReviewCommands } from '../../src/review/evidence.ts'
 import { KV } from '../../src/kv.ts'
 import { recordKey, resultOf, type ReviewKeyFamily, type ReviewRecord } from '../../src/review/records.ts'
-import { REVIEW_BUDGET, ReviewService, changedPaths, type ReviewEngineConfig, type ReviewServiceHost } from '../../src/review/service.ts'
+import { REVIEW_BUDGET, ReviewService, type ReviewEngineConfig, type ReviewServiceHost } from '../../src/review/service.ts'
 import type { ReviewView } from '../../src/review/view.ts'
 import { createDelegationKeys, signDelegation, type ReviewDelegationPayload, type SignedDelegation } from './delegation.ts'
 import { verifyReviewBundle, type ReviewEvidenceBundle } from './verify.ts'
 import { budgetedEngine } from './budget.ts'
 import { denialOf, type ReviewDenial } from './denial.ts'
+import { strictDiffPaths } from './diff.ts'
 
 /** What one spike run produced, for the test and for the command-line report. */
 export interface GSpikeResult {
@@ -208,7 +209,7 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeOutc
     now: () => now,
   }
 
-  const paths = [...new Set(changedPaths(diff))].sort((left, right) => left.localeCompare(right))
+  const paths = strictDiffPaths(diff)
   const source = sourceOf()
   const payload: ReviewDelegationPayload = {
     schemaVersion: 1,

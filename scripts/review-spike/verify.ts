@@ -8,8 +8,9 @@
 import { createHash } from 'node:crypto'
 import { SEVERITIES, VERDICTS, reviewEngineFingerprint, type ReviewJob, type ReviewResult } from '../../src/review/contracts.ts'
 import { recordKey, resultOf, reviewDigest, type ReviewRecord } from '../../src/review/records.ts'
-import { changedPaths } from '../../src/review/service.ts'
+import { mapPrAgentOutput } from '../../src/review/engines/pr-agent.ts'
 import type { ReviewView } from '../../src/review/view.ts'
+import { strictDiffPaths } from './diff.ts'
 import { verifyDelegation, type DelegationPrototype, type SignedDelegation } from './delegation.ts'
 
 /** One artifact chain: delegation, job, raw producer claim, normalized result and the stored review record. */
@@ -84,9 +85,16 @@ export function verifyReviewBundle(bundle: ReviewEvidenceBundle, options: { now?
   usedTokens === undefined ? 'the engine reported no usage; an unknown spend is refused'
     : `the engine reported ${usedTokens} of ${bundle.job.budget.maxTokens} delegated tokens`)
 
-  const jobPaths = sorted(changedPaths(bundle.job.diff ?? ''))
+  let jobPaths: string[] = []
+  let diffProblem: string | undefined
+  try {
+    jobPaths = strictDiffPaths(bundle.job.diff ?? '')
+  } catch (error) {
+    diffProblem = String(error)
+  }
   const scopePaths = sorted(payload.scope.paths)
-  check('job/paths', jobPaths.length > 0 && JSON.stringify(jobPaths) === JSON.stringify(scopePaths),
+  check('diff/integrity', diffProblem === undefined, diffProblem ?? 'the diff has one declared path per changed file')
+  check('job/paths', diffProblem === undefined && jobPaths.length > 0 && JSON.stringify(jobPaths) === JSON.stringify(scopePaths),
     'the changed paths of the job are exactly the delegated paths')
 
   const record = bundle.record
@@ -112,6 +120,22 @@ export function verifyReviewBundle(bundle: ReviewEvidenceBundle, options: { now?
     'the producer claim is exactly the bytes that were hashed')
   check('producer/binding', record.reviewFingerprint === bundle.producerClaim.digest && bundle.result.reviewFingerprint === bundle.producerClaim.digest,
     'the stored record and the normalized result carry the raw producer claim digest')
+  const mapped = mapPrAgentOutput(bundle.producerClaim.raw, { changed: new Set(jobPaths), model: payload.subject.engine.model, engineVersion: payload.subject.engine.version })
+  const mappedMatches = mapped.ok
+    && JSON.stringify(mapped.review.findings) === JSON.stringify(bundle.result.findings)
+    && mapped.review.status === bundle.result.status
+    && mapped.review.parseFailed === bundle.result.parseFailed
+    && mapped.review.skepticStatus === bundle.result.skepticStatus
+    && JSON.stringify(mapped.review.checkedAspects) === JSON.stringify(bundle.result.checkedAspects)
+    && JSON.stringify(mapped.review.notChecked) === JSON.stringify(bundle.result.notChecked)
+    && JSON.stringify(mapped.review.model) === JSON.stringify(bundle.result.model)
+    && JSON.stringify(mapped.review.usage) === JSON.stringify(bundle.result.usage)
+    && mapped.review.summary === bundle.result.summary
+    && mapped.review.engine === bundle.result.engine
+    && mapped.review.reviewFingerprint === bundle.result.reviewFingerprint
+  check('producer/mapping', mappedMatches, mapped.ok
+    ? 'the normalized result is exactly the mapping of the raw producer claim'
+    : `the raw producer claim does not map to a result: ${mapped.refusal.message}`)
 
   const anchors = bundle.result.findings
   const anchorChecks = anchors.map((finding, index) => {

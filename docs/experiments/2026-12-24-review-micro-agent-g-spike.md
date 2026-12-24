@@ -27,15 +27,17 @@ protocol; the spike still proves bounded delegation and offline evidence, not au
 | --- | --- |
 | `scripts/review-spike/delegation.ts` | Draft `review.delegation/0` envelope, prototype/spawn labels, canonical JSON, digest, Ed25519 sign/verify |
 | `scripts/review-spike/g-spike.ts` | Local git repo, scripted GitHub evidence, `ReviewService`, budgeted PR-Agent adapter, bundle, receipt and CLI |
+| `scripts/review-spike/diff.ts` | Strict `diff --git` path parser; a stray `+++ b/<path>` cannot widen the signed scope |
 | `scripts/review-spike/budget.ts` | Post-run token-budget guard: a result over the delegated `maxTokens` is refused |
 | `scripts/review-spike/denial.ts` | Attributable denial receipt: delegation id, actor, subject, reason and scope |
 | `scripts/review-spike/fake-pr-agent.mjs` | Fake PR-Agent executable; writes the captured v0.51.0 response and records the child environment |
 | `scripts/review-spike/verify.ts` | Offline bundle verifier: delegation, prototype, source, job, budget, producer claim, record, anchors, secrets |
 | `scripts/review-spike/run.sh` | One-command run from a clean checkout |
-| `tests/review-spike.spec.ts` | 21 tests: chain, env boundary, record tamper, anchor widening, envelope tamper, expiry, scope widening, replay, receipt/re-verification, secrets, actual denial, record provenance, nonce/scope, self-review, outside-change finding, budget, usage binding, no write operations |
+| `tests/review-spike.spec.ts` | 23 tests: chain, env boundary, record tamper, anchor widening, envelope tamper, expiry, scope widening, replay, receipt/re-verification, secrets, actual denial, record provenance, nonce/scope, self-review, outside-change finding, budget, usage binding, raw-to-normalized binding, smuggled diff header, no write operations |
 | `tests/pr-agent-engine.spec.ts` | The ported adapter tests (12), green on the current `main` contract |
 
-The adapter (`src/review/engines/pr-agent.ts`) is copied from the earlier spike branch; it is not wired into
+The adapter (`src/review/engines/pr-agent.ts`) now exposes `mapPrAgentOutput` so the live run and the verifier use the
+same raw-to-normalized mapping; it is not wired into
 `Runtime` here. Wiring remains #198. Because #198 is not in `main`, a clean checkout must name this branch or commit;
 the fallback for a reader without the branch is a fake `ReviewEngine` behind the same contract — the delegation and
 verifier chain still holds.
@@ -104,6 +106,8 @@ The rule is explicit, not implied by acceptance criteria.
 | P1-9 | A real refusal is captured as an attributable denial with the delegation digest, not discarded |
 | P1-10 | Unknown engine usage is refused, and cancellation is explicitly marked unavailable (`uncancellable: true`) |
 | P1-11 | The record usage and the normalized result usage are exactly equal, so a lower result-only value cannot bypass the budget check |
+| P1-12 | The normalized result is exactly the mapping of the preserved raw producer claim, so editing findings and recomputing the record digest fails |
+| P1-13 | The diff's path set comes from `diff --git` headers; a stray `+++ b/<path>` line cannot widen the signed scope |
 
 **Decision:** all P0 checks pass and the clean rerun reproduces → **G**; any P0 fails → **D**. P1 failures are explicit
 cuts and block a "demo-ready" label; they do not get hidden inside a green acceptance checklist.
@@ -157,7 +161,7 @@ Result from the run in this revision:
 
 | Field | Value |
 | --- | --- |
-| Verdict | **PASS**, 30/30 checks (clean-state rerun, P0-7) |
+| Verdict | **PASS**, 32/32 checks (clean-state rerun, P0-7) |
 | Findings | 1 (`src/math.ts:1`, `major`, confidence 90) |
 | Base / head | `71587ff0f58bc4b79b315ccff7b7828b2db8a24c` / `3c62bff974fcb9dad1bcf1b1fa1138e7009b2fa1` |
 | Record key | `acme/widgets#42@71587ff0f58bc4b79b315ccff7b7828b2db8a24c..3c62bff974fcb9dad1bcf1b1fa1138e7009b2fa1:43d3ab00c5f7a42b` |
@@ -177,7 +181,7 @@ produced different digests because the engine-reported duration and the per-run 
 record key and `reviewFingerprint` were identical. `reviewFingerprint` is the hash of the raw producer JSON.
 
 The receipt records `verifiedAt`; re-running the verifier with `now: new Date(receipt.verifiedAt)` reproduces the same
-30/30 after the envelope has expired. The receipt also carries `producedAt` and `uncancellable: true`: the first real
+32/32 after the envelope has expired. The receipt also carries `producedAt` and `uncancellable: true`: the first real
 run still needs the `ReviewEngine` stop/abort path (#198), so this spike refuses to claim cancellation.
 
 ## Child environment observed
@@ -213,6 +217,9 @@ The offline verifier reads only the bundle and checks:
 - `record.findingsDigest` recomputes from the normalized result;
 - the producer claim is exactly the bytes that were hashed, and both the record and the normalized result carry that
   digest;
+- the normalized result is exactly the mapping of the raw producer claim, so editing findings and recomputing the
+  record digest fails;
+- the diff's paths come from `diff --git` headers; a stray `+++ b/<path>` line fails `diff/integrity`;
 - every finding is anchored inside the delegated paths with a contract severity and verdict;
 - the record is publishable, parsed cleanly, and the view is advisory;
 - no supplied secret value appears in the bundle.
@@ -223,7 +230,7 @@ It also imports the same contract code as the producer: this is a chain verifier
 
 ## Tamper and scope evidence
 
-`tests/review-spike.spec.ts` (21 tests) proves:
+`tests/review-spike.spec.ts` (23 tests) proves:
 
 - changing a stored finding after the review fails `record/findings-digest`;
 - moving a finding outside the delegated scope, even after recomputing the findings digest, fails `findings/anchors`;
@@ -234,6 +241,8 @@ It also imports the same contract code as the producer: this is a chain verifier
 - a producer finding outside the reviewed change is refused by the adapter, not accepted;
 - a result over the delegated token budget is refused after the run;
 - lowering only the normalized result's usage fails `budget/usage-consistency`;
+- editing a finding and recomputing the record digest fails `producer/mapping`;
+- a stray `+++ b/<path>` line fails `diff/integrity`;
 - a supplied secret appearing in the bundle fails `bundle/no-secrets`;
 - the denial receipt names the actor, delegation id, subject and reason;
 - a real refusal is captured as a denial with the delegation digest, not thrown away;
@@ -269,7 +278,7 @@ verifier path; keep the same P0/P1 checks. If that does not fit the hackathon wi
 
 - The reviewed change is one file; the adapter sees only changed files, not the full repository.
 - PR-Agent severity is `major` for every finding; strict severity is not a meaningful score yet.
-- The 12 adapter tests and 21 spike tests are green; the full repository suite is the CI gate.
+- The 12 adapter tests and 23 spike tests are green; the full repository suite is the CI gate.
 - The review is explicitly `uncancellable: true`: `ReviewEngine` has no stop/abort path yet (#198).
 - The token-budget guard is post-run: the adapter cannot stop a provider-side spend, it only refuses an over-budget
   result.

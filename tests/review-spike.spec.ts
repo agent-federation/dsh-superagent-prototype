@@ -14,6 +14,7 @@ import { ReviewService, reviewJobOf, type ReviewServiceHost } from '../src/revie
 import { budgetedEngine } from '../scripts/review-spike/budget.ts'
 import { createDelegationKeys, signDelegation, verifyDelegation } from '../scripts/review-spike/delegation.ts'
 import { denialOf } from '../scripts/review-spike/denial.ts'
+import { strictDiffPaths } from '../scripts/review-spike/diff.ts'
 import { CHILD_PATH, cleanGSpike, runGSpike, type GSpikeResult } from '../scripts/review-spike/g-spike.ts'
 import { verifyReviewBundle, type ReviewEvidenceBundle } from '../scripts/review-spike/verify.ts'
 
@@ -184,6 +185,26 @@ describe('review micro-agent G-spike', () => {
     const verdict = verifyReviewBundle(tampered, { secrets: ['spike-fake-key-not-a-secret'] })
     expect(verdict.ok).toBe(false)
     expect(verdict.checks.find(item => item.id === 'bundle/no-secrets')).toMatchObject({ ok: false })
+  })
+
+  it('binds the normalized result to the preserved raw producer claim', () => {
+    const tampered = clone(result.bundle)
+    tampered.record.findings[0]!.problem = 'edited after the fact'
+    tampered.result.findings[0]!.problem = 'edited after the fact'
+    tampered.record.findingsDigest = reviewDigest(resultOf(tampered.record))
+    const verdict = verifyReviewBundle(tampered)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.checks.find(item => item.id === 'producer/mapping')).toMatchObject({ ok: false })
+  })
+
+  it('rejects a diff that smuggles a +++ path without a diff --git header', () => {
+    const smuggled = `${result.diff}\n+++ b/src/smuggled.ts\n`
+    expect(() => strictDiffPaths(smuggled)).toThrow(/no diff --git header/)
+    const tampered = clone(result.bundle)
+    tampered.job.diff = smuggled
+    const verdict = verifyReviewBundle(tampered)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.checks.find(item => item.id === 'diff/integrity')).toMatchObject({ ok: false })
   })
 
   it('fails when the engine reports no usage instead of treating unknown spend as a pass', () => {

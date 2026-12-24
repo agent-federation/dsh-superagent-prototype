@@ -46,6 +46,7 @@ bundles the entry with esbuild first. The run writes:
 | --- | --- |
 | `delegation.ts` | `review.delegation/0` schema, prototype/spawn labels, canonical JSON, digest, Ed25519 sign/verify |
 | `g-spike.ts` | local git repo, scripted GitHub evidence, `ReviewService`, budgeted adapter, bundle and receipt export |
+| `diff.ts` | strict `diff --git` path parser; a stray `+++` line cannot widen the signed scope |
 | `budget.ts` | post-run token-budget guard: an over-budget result is refused |
 | `denial.ts` | attributable denial receipt: delegation id/digest, actor, subject, reason and scope |
 | `fake-pr-agent.mjs` | fake plain-diff PR-Agent; writes the captured response and records the child env |
@@ -63,6 +64,8 @@ bundles the entry with esbuild first. The run writes:
 - The canonical JSON form is a local draft and is not frozen; a second implementation must not assume it.
 - The verifier shares the review contract imports with the producer. This proves the chain and the checks, not
   independent verification; #216 is the PAP verifier path, and an independent reviewer is still required.
+- The verifier re-maps the preserved raw producer claim through `mapPrAgentOutput`; editing the normalized findings
+  without changing the raw bytes fails `producer/mapping`.
 - The review is `uncancellable`: `ReviewEngine` has no stop/abort path yet (#198); the receipt says so explicitly.
 - `review.delegation/0` is a draft envelope around the review contract, not a federation authority format and not
   UIA-CORE-003. The `review.spawn/0` declaration is not a general agent-creation protocol.
