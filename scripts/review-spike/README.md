@@ -1,8 +1,20 @@
 # Review micro-agent G-spike (#221)
 
-A local, one-day feasibility spike: one signed delegation, one host-owned review job, one fake PR-Agent execution,
-one stored review record and one offline verifier. The model is a fake executable and a captured v0.51.0 response;
-no provider, GitHub write or real key is used.
+A local, one-day feasibility spike: a seed declares a child reviewer identity, signs a bounded delegation, the host
+builds and enforces a review job, a fake PR-Agent produces the artifact, the record is stored and an offline verifier
+checks the chain. The model is a fake executable and a captured v0.51.0 response; no provider, GitHub write or real key
+is used.
+
+The owner review accepted #221 as the canonical G-spike and added the P0/P1 decision rule, prototype label, spawn step
+and evidence requirements. The full record is in
+[`docs/experiments/2026-12-24-review-micro-agent-g-spike.md`](../../docs/experiments/2026-12-24-review-micro-agent-g-spike.md).
+
+## Decision rule
+
+- **G** only when every **P0** check passes and a clean-state rerun from the named commit reproduces the chain.
+- **D** when any P0 check fails.
+- **P1** checks (expired/replayed delegation, budget refusal, attributable denial, no secrets, check-list receipt,
+  independent reviewer) are recorded as explicit cuts; they block a "demo-ready" label, not the G/D rule.
 
 ## Run the tests
 
@@ -10,33 +22,35 @@ no provider, GitHub write or real key is used.
 ./node_modules/.bin/vitest run tests/review-spike.spec.ts tests/pr-agent-engine.spec.ts --maxWorkers=1
 ```
 
-## Run the CLI
+## Run the spike
 
-Node's strip-only TypeScript mode cannot load `src/review/service.ts` (it uses parameter properties), so bundle the
-spike first. `.tmp-exec/` is gitignored.
+One command from the repository root; `.tmp-exec/` is gitignored:
 
 ```bash
-./node_modules/.bin/esbuild scripts/review-spike/g-spike.ts \
-  --bundle --platform=node --format=esm --outfile=.tmp-exec/g-spike/g-spike.mjs
-node .tmp-exec/g-spike/g-spike.mjs --out "$PWD/.tmp-exec/g-spike/out"
+bash scripts/review-spike/run.sh
 ```
 
-The CLI exits 0 only when every verifier check passes. It writes:
+Node's strip-only TypeScript mode cannot load `src/review/service.ts` (it uses parameter properties), so the script
+bundles the entry with esbuild first. The run writes:
 
-- `bundle.json` — delegation, job, raw producer claim, normalized result, record and view;
-- `delegation.json` — the signed envelope;
+- `bundle.json` — prototype label, source branch/commit/dirty, delegation, job, raw producer claim, result, record, view;
+- `delegation.json` — the signed envelope with its canonical digest;
 - `record.json` — the stored review record;
-- `child-environment.json` — what the fake PR-Agent actually received (the key is recorded as `<set>`, never printed);
+- `child-environment.json` — what the fake PR-Agent received (the key is recorded as `<set>`, never printed);
+- `receipt.json` — `PASS`/`FAIL` plus the full check list, not a single boolean;
 - `summary.md` — the chain, the checks and the verdict.
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
-| `delegation.ts` | `review.delegation/0` schema, canonical JSON, digest, Ed25519 sign/verify |
-| `g-spike.ts` | local git repo, scripted GitHub evidence, `ReviewService`, adapter, bundle export |
+| `delegation.ts` | `review.delegation/0` schema, prototype/spawn labels, canonical JSON, digest, Ed25519 sign/verify |
+| `g-spike.ts` | local git repo, scripted GitHub evidence, `ReviewService`, budgeted adapter, bundle and receipt export |
+| `budget.ts` | post-run token-budget guard: an over-budget result is refused |
+| `denial.ts` | attributable denial receipt: delegation id, actor, subject, reason and scope |
 | `fake-pr-agent.mjs` | fake plain-diff PR-Agent; writes the captured response and records the child env |
 | `verify.ts` | offline bundle verifier |
+| `run.sh` | one-command bundle + run |
 
 ## Safety notes
 
@@ -47,7 +61,6 @@ The CLI exits 0 only when every verifier check passes. It writes:
 - The child receives the host `PATH` in this spike; production needs a fixed, minimal PATH.
 - The delegation is signed with an ephemeral key; production must pin the issuer key.
 - The verifier shares the review contract imports with the producer. This proves the chain and the checks, not
-  independent verification; #216 is the PAP verifier path.
-
-The recorded run and its interpretation are in
-[`docs/experiments/2026-12-24-review-micro-agent-g-spike.md`](../../docs/experiments/2026-12-24-review-micro-agent-g-spike.md).
+  independent verification; #216 is the PAP verifier path, and an independent reviewer is still required.
+- `review.delegation/0` is a draft envelope around the review contract, not a federation authority format and not
+  UIA-CORE-003. The `review.spawn/0` declaration is not a general agent-creation protocol.

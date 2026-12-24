@@ -22,15 +22,33 @@ export interface DelegationSubject {
   engine: { name: 'guardian' | 'pr-agent'; version: string; model: string }
 }
 
+/** The draft-envelope label: this is not a federation authority format and not UIA-CORE-003. */
+export interface DelegationPrototype {
+  name: 'review-micro-agent-g-spike'
+  contract: 'review.delegation/0'
+  status: 'draft'
+  note: string
+}
+
+/** The smallest spawn step: the seed declares the child reviewer identity this delegation is for. */
+export interface DelegationSpawn {
+  kind: 'review.spawn/0'
+  parent: string
+  child: string
+  createdAt: string
+}
+
 /** The signed payload: everything except the signature and the public key. */
 export interface ReviewDelegationPayload {
   schemaVersion: 1
   kind: 'review.delegation/0'
+  prototype: DelegationPrototype
   delegationId: string
   issuedAt: string
   expiresAt: string
   issuer: { id: string; kind: 'session' | 'person' }
   subject: DelegationSubject
+  spawn: DelegationSpawn
   scope: DelegationScope
   budget: { timeoutMs: number; maxTokens: number }
   authority: { mode: 'advisory'; mayPost: false; mayMerge: false; mayApprove: false }
@@ -92,6 +110,13 @@ export function verifyDelegation(signed: SignedDelegation, now: Date = new Date(
   const check = (id: string, ok: boolean, detail: string): void => { checks.push({ id, ok, detail }) }
   const { payload } = signed
   check('delegation/schema', payload.schemaVersion === 1 && payload.kind === 'review.delegation/0', 'schemaVersion 1 and kind review.delegation/0')
+  check('delegation/prototype', payload.prototype.name === 'review-micro-agent-g-spike'
+    && payload.prototype.contract === 'review.delegation/0' && payload.prototype.status === 'draft'
+    && payload.prototype.note.includes('not a federation authority'),
+  'the envelope labels itself a draft around the review contract, not a federation authority format')
+  check('delegation/spawn', payload.spawn.kind === 'review.spawn/0' && payload.spawn.parent === payload.issuer.id
+    && payload.spawn.child === payload.subject.id && Number.isFinite(Date.parse(payload.spawn.createdAt)),
+  'the seed names the child reviewer identity it spawns for this delegation')
   check('delegation/digest', signed.digest === delegationDigest(payload), 'the digest recomputes from the canonical payload')
   let signatureOk = false
   let signatureDetail = 'the signature could not be checked'

@@ -20,6 +20,7 @@ import { REVIEW_BUDGET, ReviewService, changedPaths, type ReviewEngineConfig, ty
 import type { ReviewView } from '../../src/review/view.ts'
 import { createDelegationKeys, signDelegation, type ReviewDelegationPayload, type SignedDelegation } from './delegation.ts'
 import { verifyReviewBundle, type ReviewEvidenceBundle } from './verify.ts'
+import { budgetedEngine } from './budget.ts'
 
 /** What one spike run produced, for the test and for the command-line report. */
 export interface GSpikeResult {
@@ -47,6 +48,13 @@ const repository = 'acme/widgets'
 const prNumber = 42
 const baseFile = 'export const add = (a, b) => a + b\n'
 const headFile = 'export const add = (a, b) => a / b\n'
+const FAKE_MODEL_KEY = 'spike-fake-key-not-a-secret'
+const PROTOTYPE: ReviewDelegationPayload['prototype'] = {
+  name: 'review-micro-agent-g-spike',
+  contract: 'review.delegation/0',
+  status: 'draft',
+  note: 'Draft envelope around the review contract; not a federation authority format and not UIA-CORE-003.',
+}
 
 /** A process environment with git's location variables removed, as the repository's tests do. */
 function gitEnvironment(): Record<string, string | undefined> {
@@ -57,6 +65,19 @@ function gitEnvironment(): Record<string, string | undefined> {
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: gitEnvironment() }).trim()
+}
+
+/** The branch, commit and clean/dirty state the evidence was produced from. */
+function sourceOf(): { branch: string; commit: string; dirty: boolean } {
+  try {
+    return {
+      branch: git(process.cwd(), ['rev-parse', '--abbrev-ref', 'HEAD']),
+      commit: git(process.cwd(), ['rev-parse', 'HEAD']),
+      dirty: git(process.cwd(), ['status', '--porcelain']).length > 0,
+    }
+  } catch {
+    return { branch: 'unknown', commit: '0'.repeat(40), dirty: true }
+  }
 }
 
 /** The local repository the reviewed head and base are read from. */
@@ -125,7 +146,7 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
   await mkdir(adapterTemp, { recursive: true })
 
   const engineConfig: ReviewEngineConfig = { name: 'pr-agent', version: '0.51.0', finderModel: 'fake-model' }
-  const engine = createPrAgentReviewEngine({
+  const engine = budgetedEngine(createPrAgentReviewEngine({
     command: fakeBin,
     model: 'fake-model',
     engineVersion: '0.51.0',
@@ -133,7 +154,7 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
     tempRoot: adapterTemp,
     env: {
       PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
-      OPENAI__KEY: 'spike-fake-key-not-a-secret',
+      OPENAI__KEY: FAKE_MODEL_KEY,
       OPENAI__API_BASE: 'http://127.0.0.1:9/v1',
       CONFIG__MODEL: 'fake-model',
       SPIKE_FIXTURE_PATH: fixture,
@@ -145,7 +166,7 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
       GIT_ASKPASS: '/must/not/reach',
       SSH_AUTH_SOCK: '/must/not/reach',
     },
-  })
+  }))
 
   const store = memoryStore()
   let capturedJob: ReviewJob | undefined
@@ -166,14 +187,17 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
   }
 
   const paths = [...new Set(changedPaths(diff))].sort()
+  const source = sourceOf()
   const payload: ReviewDelegationPayload = {
     schemaVersion: 1,
     kind: 'review.delegation/0',
+    prototype: PROTOTYPE,
     delegationId: `review-delegation-${randomUUID()}`,
     issuedAt: now,
     expiresAt: new Date(Date.parse(now) + 3_600_000).toISOString(),
     issuer: { id: 'session:orchestrator-g-spike', kind: 'session' },
     subject: { id: 'reviewer:spike/pr-agent', engine: { name: 'pr-agent', version: '0.51.0', model: 'fake-model' } },
+    spawn: { kind: 'review.spawn/0', parent: 'session:orchestrator-g-spike', child: 'reviewer:spike/pr-agent', createdAt: now },
     scope: { repository, prNumber, baseSha, headSha, paths },
     budget: { timeoutMs: REVIEW_BUDGET.timeoutMs, maxTokens: REVIEW_BUDGET.maxTokens },
     authority: { mode: 'advisory', mayPost: false, mayMerge: false, mayApprove: false },
@@ -196,6 +220,8 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
     schemaVersion: 1,
     kind: 'review.evidence/0',
     generatedAt: now,
+    prototype: PROTOTYPE,
+    source,
     delegation,
     job: capturedJob,
     producerClaim: { raw, digest: sha256(raw), source: 'fake-pr-agent@0.51.0' },
@@ -204,13 +230,23 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
     recordKey: recordKey(capturedJob),
     view: stored.view,
   }
-  const verdict = verifyReviewBundle(bundle)
+  const verdict = verifyReviewBundle(bundle, { secrets: [FAKE_MODEL_KEY] })
 
   const outDir = options.outDir ?? join(root, 'out')
   await mkdir(outDir, { recursive: true })
   await writeFile(join(outDir, 'bundle.json'), JSON.stringify(bundle, null, 2), 'utf8')
   await writeFile(join(outDir, 'delegation.json'), JSON.stringify(delegation, null, 2), 'utf8')
   await writeFile(join(outDir, 'record.json'), JSON.stringify(record, null, 2), 'utf8')
+  const receipt = {
+    schemaVersion: 1,
+    kind: 'review.receipt/0',
+    generatedAt: now,
+    delegationId: payload.delegationId,
+    recordKey: recordKey(capturedJob),
+    verdict: verdict.ok ? 'PASS' : 'FAIL',
+    checks: verdict.checks,
+  }
+  await writeFile(join(outDir, 'receipt.json'), JSON.stringify(receipt, null, 2), 'utf8')
   const envCapture = JSON.parse(await readFile(envCapturePath, 'utf8')) as Record<string, unknown>
   await writeFile(join(outDir, 'child-environment.json'), JSON.stringify(envCapture, null, 2), 'utf8')
   const failed = verdict.checks.filter(item => !item.ok)
@@ -218,6 +254,8 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
     '# Review micro-agent G-spike run',
     '',
     `- Generated: ${now}`,
+    `- Source: ${source.branch}@${source.commit}${source.dirty ? ' (dirty)' : ' (clean)'}`,
+    `- Prototype: ${PROTOTYPE.name} (${PROTOTYPE.contract}, ${PROTOTYPE.status}); not a federation authority format`,
     `- Delegation: ${payload.delegationId}`,
     `- Issuer: ${payload.issuer.id}`,
     `- Subject: ${payload.subject.id} (${payload.subject.engine.name}@${payload.subject.engine.version}, ${payload.subject.engine.model})`,

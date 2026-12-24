@@ -10,13 +10,17 @@ import { SEVERITIES, VERDICTS, reviewEngineFingerprint, type ReviewJob, type Rev
 import { recordKey, resultOf, reviewDigest, type ReviewRecord } from '../../src/review/records.ts'
 import { changedPaths } from '../../src/review/service.ts'
 import type { ReviewView } from '../../src/review/view.ts'
-import { verifyDelegation, type SignedDelegation } from './delegation.ts'
+import { verifyDelegation, type DelegationPrototype, type SignedDelegation } from './delegation.ts'
 
 /** One artifact chain: delegation, job, raw producer claim, normalized result and the stored review record. */
 export interface ReviewEvidenceBundle {
   schemaVersion: 1
   kind: 'review.evidence/0'
   generatedAt: string
+  /** The draft-envelope label, repeated outside the signature for a reader of the bundle. */
+  prototype: DelegationPrototype
+  /** The repository state the run was produced from; a clean rerun records `dirty: false`. */
+  source: { branch: string; commit: string; dirty: boolean }
   delegation: SignedDelegation
   job: ReviewJob
   producerClaim: { raw: string; digest: string; source: string }
@@ -39,7 +43,7 @@ const sorted = (values: readonly string[]): string[] => [...values].sort()
  * Verify one bundle offline. Every check is reported; `ok` is true only when all pass. The verifier deliberately does
  * not decide whether the review is *good*: it checks that the chain is the chain that was delegated and stored.
  */
-export function verifyReviewBundle(bundle: ReviewEvidenceBundle, options: { now?: Date } = {}): BundleVerdict {
+export function verifyReviewBundle(bundle: ReviewEvidenceBundle, options: { now?: Date; secrets?: readonly string[] } = {}): BundleVerdict {
   const checks: BundleCheck[] = []
   const check = (id: string, ok: boolean, detail: string): void => { checks.push({ id, ok, detail }) }
   const now = options.now ?? new Date()
@@ -48,6 +52,11 @@ export function verifyReviewBundle(bundle: ReviewEvidenceBundle, options: { now?
   const delegation = verifyDelegation(bundle.delegation, now)
   for (const item of delegation.checks) checks.push(item)
   const payload = bundle.delegation.payload
+  check('prototype/label', bundle.prototype.status === 'draft' && bundle.prototype.note.includes('not a federation authority')
+    && JSON.stringify(bundle.prototype) === JSON.stringify(payload.prototype),
+  'the bundle labels the envelope as a draft, not a federation authority format')
+  check('source/format', bundle.source.branch !== '' && /^[0-9a-f]{40}$/.test(bundle.source.commit) && typeof bundle.source.dirty === 'boolean',
+    'the bundle names the source branch, commit and clean/dirty state')
 
   const sameRepository = bundle.job.repository.toLowerCase() === payload.scope.repository.toLowerCase()
   check('job/scope', sameRepository && bundle.job.prNumber === payload.scope.prNumber
@@ -61,6 +70,9 @@ export function verifyReviewBundle(bundle: ReviewEvidenceBundle, options: { now?
 
   check('job/budget', bundle.job.budget.timeoutMs === payload.budget.timeoutMs && bundle.job.budget.maxTokens === payload.budget.maxTokens,
     'the job budget is the delegated budget')
+  const usedTokens = bundle.result.usage?.totalTokens
+  check('budget/usage', usedTokens === undefined || usedTokens <= bundle.job.budget.maxTokens,
+    usedTokens === undefined ? 'the engine reported no usage' : `the engine reported ${usedTokens} of ${bundle.job.budget.maxTokens} delegated tokens`)
 
   const jobPaths = sorted(changedPaths(bundle.job.diff ?? ''))
   const scopePaths = sorted(payload.scope.paths)
@@ -105,6 +117,11 @@ export function verifyReviewBundle(bundle: ReviewEvidenceBundle, options: { now?
       && bundle.view.engine.name === record.engine && bundle.view.engine.version === (record.engineVersion ?? null),
     'the readable view is advisory and names the stored engine')
   }
+  const serialized = JSON.stringify(bundle)
+  const leaked = (options.secrets ?? []).filter(secret => secret.length > 0 && serialized.includes(secret))
+  check('bundle/no-secrets', leaked.length === 0, leaked.length === 0
+    ? 'no supplied secret value appears in the bundle'
+    : `${leaked.length} supplied secret value(s) appear in the bundle`)
 
   return { ok: checks.every(item => item.ok), checks }
 }

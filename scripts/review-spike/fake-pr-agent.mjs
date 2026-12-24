@@ -26,6 +26,14 @@ if (!fixture) {
 let raw = readFileSync(fixture, 'utf8')
 // The negative case: a finding outside the reviewed change must be refused by the adapter, not accepted.
 if (process.env.SPIKE_FIXTURE_VARIANT === 'outside') raw = raw.replaceAll('src/math.ts', 'src/secret.ts')
+// The budget case: a successful result that reports more tokens than the delegation allowed.
+if (process.env.SPIKE_FIXTURE_VARIANT === 'overbudget') {
+  const parsed = JSON.parse(raw)
+  parsed.usage.prompt_tokens = 200_000
+  parsed.usage.completion_tokens = 50_000
+  parsed.usage.total_tokens = 250_000
+  raw = JSON.stringify(parsed)
+}
 writeFileSync(output, raw)
 if (process.env.SPIKE_RAW_OUTPUT) writeFileSync(process.env.SPIKE_RAW_OUTPUT, raw)
 

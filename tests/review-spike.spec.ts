@@ -11,7 +11,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createPrAgentReviewEngine } from '../src/review/engines/pr-agent.ts'
 import { reviewDigest, resultOf } from '../src/review/records.ts'
 import { ReviewService, reviewJobOf } from '../src/review/service.ts'
+import { budgetedEngine } from '../scripts/review-spike/budget.ts'
 import { createDelegationKeys, signDelegation } from '../scripts/review-spike/delegation.ts'
+import { denialOf } from '../scripts/review-spike/denial.ts'
 import { cleanGSpike, runGSpike, type GSpikeResult } from '../scripts/review-spike/g-spike.ts'
 import { verifyReviewBundle, type ReviewEvidenceBundle } from '../scripts/review-spike/verify.ts'
 
@@ -39,6 +41,13 @@ describe('review micro-agent G-spike', () => {
     expect(result.bundle.record.publishable).toBe(true)
     expect(result.bundle.record.key).toBe(result.bundle.recordKey)
     expect(result.bundle.view?.advisory).toBe(true)
+    expect(result.bundle.prototype).toMatchObject({ name: 'review-micro-agent-g-spike', status: 'draft' })
+    expect(result.bundle.prototype.note).toContain('not a federation authority')
+    expect(result.bundle.source.commit).toMatch(/^[0-9a-f]{40}$/)
+    expect(typeof result.bundle.source.dirty).toBe('boolean')
+    expect(result.bundle.delegation.payload.spawn).toMatchObject({
+      kind: 'review.spawn/0', parent: result.bundle.delegation.payload.issuer.id, child: result.bundle.delegation.payload.subject.id,
+    })
     expect(result.bundle.result.findings).toHaveLength(1)
     expect(result.bundle.result.findings[0]).toMatchObject({ file: 'src/math.ts', line: 1, severity: 'major' })
     expect(result.bundle.producerClaim.digest).toMatch(/^sha256:[0-9a-f]{64}$/)
@@ -119,6 +128,48 @@ describe('review micro-agent G-spike', () => {
     expect(verdict.checks.find(item => item.id === 'job/paths')).toMatchObject({ ok: false })
   })
 
+  it('fails an old delegation replayed against a different head', () => {
+    const tampered = clone(result.bundle)
+    const anotherHead = 'f'.repeat(40)
+    tampered.job.headSha = anotherHead
+    tampered.record.headSha = anotherHead
+    const verdict = verifyReviewBundle(tampered)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.checks.find(item => item.id === 'job/scope')).toMatchObject({ ok: false })
+  })
+
+  it('lists checks in a receipt rather than a single boolean', async () => {
+    const receipt = JSON.parse(await readFile(join(result.outDir, 'receipt.json'), 'utf8')) as {
+      kind: string; verdict: string; checks: { id: string; ok: boolean }[]
+    }
+    expect(receipt.kind).toBe('review.receipt/0')
+    expect(receipt.verdict).toBe('PASS')
+    expect(receipt.checks.length).toBeGreaterThan(1)
+    expect(receipt.checks.every(item => item.id.length > 0 && typeof item.ok === 'boolean')).toBe(true)
+  })
+
+  it('fails when a supplied secret appears in the bundle', () => {
+    const tampered = clone(result.bundle)
+    tampered.record.summary = `${tampered.record.summary ?? ''} spike-fake-key-not-a-secret`
+    const verdict = verifyReviewBundle(tampered, { secrets: ['spike-fake-key-not-a-secret'] })
+    expect(verdict.ok).toBe(false)
+    expect(verdict.checks.find(item => item.id === 'bundle/no-secrets')).toMatchObject({ ok: false })
+  })
+
+  it('makes a denial attributable to the issuer, delegation and reason', () => {
+    const denial = denialOf(result.bundle.delegation, { reason: 'evidence_unavailable', message: 'a missing artifact' }, result.bundle.generatedAt)
+    expect(denial).toMatchObject({
+      kind: 'review.denial/0',
+      delegationId: result.bundle.delegation.payload.delegationId,
+      actor: result.bundle.delegation.payload.issuer.id,
+      subject: result.bundle.delegation.payload.subject.id,
+      reason: 'evidence_unavailable',
+      message: 'a missing artifact',
+      at: result.bundle.generatedAt,
+    })
+    expect(denial.scope).toEqual(result.bundle.delegation.payload.scope)
+  })
+
   it('refuses a producer finding outside the reviewed change', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-review-g-scope-'))
     try {
@@ -172,6 +223,33 @@ describe('review micro-agent G-spike', () => {
       const env = JSON.parse(await readFile(capture, 'utf8')) as Record<string, unknown>
       // This is a known gap, not a claim of safety: #198 must build the child env from scratch, not rely on this list.
       expect(env.GH_CONFIG_DIR).toBe('/must/not/reach')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it('refuses a review that reports more tokens than the delegated budget', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-review-g-budget-'))
+    try {
+      await mkdir(join(root, 'src'), { recursive: true })
+      await writeFile(join(root, 'src/math.ts'), headFile, 'utf8')
+      const job = reviewJobOf({ repository: 'acme/widgets', prNumber: 42, headSha: result.headSha, baseSha: result.baseSha,
+        baseSequence: 1, diff: result.diff, engine: { name: 'pr-agent', version: '0.51.0', finderModel: 'fake-model' } })
+      const engine = budgetedEngine(createPrAgentReviewEngine({
+        command: fakeBin,
+        model: 'fake-model',
+        engineVersion: '0.51.0',
+        env: {
+          PATH: process.env.PATH,
+          OPENAI__KEY: 'spike-fake-key-not-a-secret',
+          CONFIG__MODEL: 'fake-model',
+          SPIKE_FIXTURE_PATH: fixture,
+          SPIKE_FIXTURE_VARIANT: 'overbudget',
+        },
+      }))
+      const outcome = await engine.run(job, { root, paths: ['src/math.ts'] })
+      expect(outcome.ok).toBe(false)
+      if (!outcome.ok) expect(outcome.refusal.message).toContain('more than the delegated budget')
     } finally {
       await rm(root, { recursive: true, force: true })
     }
