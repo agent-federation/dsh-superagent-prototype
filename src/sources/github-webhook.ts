@@ -120,14 +120,14 @@ export function verifySignature(body: Buffer, header: string, secrets: readonly 
   const match = SIGNATURE.exec(header)
   if (!match || !secrets.length) return false
   const presented = Buffer.from(match[1]!, 'hex')
-  let accepted = false
-  // Every configured secret is compared, so the time taken does not say which slot matched.
-  for (const secret of secrets) {
+  // Every configured secret is compared and the results are combined afterwards, so the time taken does not say
+  // which slot matched and no later comparison can undo an earlier match.
+  const matches = secrets.map(secret => {
     const expected = createHmac('sha256', secret).update(body).digest()
-    // Parenthesised so the precedence is explicit: an earlier match is not undone by a later non-match.
-    accepted = (expected.length === presented.length && timingSafeEqual(expected, presented)) || accepted
-  }
-  return accepted
+    if (expected.length !== presented.length) return false
+    return timingSafeEqual(expected, presented)
+  })
+  return matches.includes(true)
 }
 /**
  * Wake families of one admitted delivery, each event with its own actions: `pull_request/closed` and
