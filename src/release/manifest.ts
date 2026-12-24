@@ -53,10 +53,12 @@ export class ManifestError extends Error {
  */
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/
 const STABLE_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
-/** `*`, one exact version, or space-separated comparators that are ANDed. */
-const RANGE_TOKEN = /^(>=|<=|>|<|=)?(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?(?:\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?)?$/
-/** The shorthands a range may use for "this major line": `^26`, `>=26`, `~26`. */
-const MAJOR_TOKEN = /^(\^|~|>=|<=|>|<|=)?(0|[1-9]\d*)$/
+/**
+ * One comparator of a range: `*`, an operator and a version (`>=0.3.0-rc.4`, `<0.4.0`), a `^`/`~` range, or a bare one- or
+ * two-component version that names a major or minor line (`26`, `26.15`). A caret or tilde needs a full version; a lone `^`
+ * or `~` is not a range.
+ */
+const COMPARATOR = /^(?:(>=|<=|>|<|=)?(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?(?:\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?)?|(\^|~)(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?)$/
 
 /** One parsed SemVer version; `prerelease` is empty for a stable version. */
 export interface SemVer { major: number, minor: number, patch: number, prerelease: string[] }
@@ -102,19 +104,69 @@ export function isPrerelease(version: string): boolean {
 /** Whether a text is a stable SemVer version: no prerelease part, no build metadata. */
 export const isStableVersion = (value: string): boolean => STABLE_SEMVER.test(value)
 
-/** Whether a text is `*`, one exact version, or space-separated SemVer comparators. */
+/** One comparator that admits a version, as an inclusive lower bound and an exclusive upper bound (`null` for none). */
+function comparatorBounds(comparator: string): { low: SemVer, high: SemVer | null } | null {
+  const match = COMPARATOR.exec(comparator)
+  if (!match) return null
+  const zero = (): SemVer => ({ major: 0, minor: 0, patch: 0, prerelease: [] })
+  const [full] = match
+  // A caret or tilde range, with the SemVer rules: `^1.2.3` is `>=1.2.3 <2.0.0`, `^0.3.0` is `>=0.3.0 <0.4.0`,
+  // `^0.0.3` is `>=0.0.3 <0.0.4`, and `~1.2.3` is `>=1.2.3 <1.3.0`.
+  // The operator is the leading non-digit text; offsets are code units, so an index (not a slice end) is what is kept.
+  const digits = full.search(/\d/)
+  const prefix = full.slice(0, digits)
+  if (prefix === '^' || prefix === '~') {
+    const low = parseSemVer(full.slice(1))
+    if (!low) return null
+    const high: SemVer = prefix === '^'
+      ? low.major > 0 ? { ...zero(), major: low.major + 1 }
+        : low.minor > 0 ? { ...zero(), major: 0, minor: low.minor + 1 }
+          : { ...zero(), major: 0, minor: 0, patch: low.patch + 1 }
+      : { ...zero(), major: low.major, minor: low.minor + 1 }
+    return { low, high }
+  }
+  const operator = prefix === '' ? '=' : prefix
+  const text = full.slice(digits)
+  const operand = parseSemVer(text) ?? {
+    major: Number(text.split('.')[0]),
+    minor: Number(text.split('.')[1] ?? 0),
+    patch: 0,
+    prerelease: [],
+  }
+  const stable: SemVer = { ...operand, prerelease: [] }
+  // A one- or two-component comparator names a whole line: `<27` is below the next major, `>=26` at or above it, and `26`
+  // is the major line itself.
+  if (text.split('.').length < 3) {
+    switch (operator) {
+      case '=': return { low: operand, high: { ...zero(), major: operand.major + 1 } }
+      case '>=': return { low: operand, high: null }
+      case '>': return { low: { ...zero(), major: operand.major + 1 }, high: null }
+      case '<': return { low: zero(), high: operand }
+      default: return { low: zero(), high: { ...zero(), major: operand.major + 1 } }
+    }
+  }
+  switch (operator) {
+    case '=': return { low: operand, high: { ...stable, patch: stable.patch + 1 } }
+    case '>=': return { low: operand, high: null }
+    case '>': return { low: stable, high: null }
+    case '<': return { low: zero(), high: operand }
+    default: return { low: zero(), high: stable }
+  }
+}
+
+/** Whether a text is `*`, one exact version, or space-separated comparators. */
 export function isRange(value: string): boolean {
   const trimmed = value.trim()
   if (trimmed === '*') return true
   if (trimmed === '') return false
-  return trimmed.split(/\s+/).every(token => RANGE_TOKEN.test(token))
+  return trimmed.split(/\s+/).every(token => COMPARATOR.test(token))
 }
 
 /**
- * Whether `version` satisfies `range`. The grammar is the small one this slice needs: `*`, one exact version, or
- * space-separated comparators (`>=0.3.0-rc.4 <0.4.0`), which are ANDed. A one-component comparator names a major line, and
- * `^` and `~` select a whole line. Precedence is SemVer's, so a bound may itself be a prerelease and `0.4.0` does not
- * satisfy `<0.4.0-rc.1`. An unparsable version or range satisfies nothing.
+ * Whether `version` satisfies `range`. The grammar is the small one this slice needs, and it is exact rather than
+ * `node-semver`'s: `*`, one version, space-separated comparators (`>=0.3.0-rc.4 <0.4.0`) that are ANDed, a `^` or `~` range
+ * with the SemVer caret and tilde rules, and the `26` / `26.15` line shorthands. Precedence is SemVer's, so a bound may be a
+ * prerelease and `0.4.0` does not satisfy `<0.4.0-rc.1`. An unparsable version or range satisfies nothing.
  */
 export function satisfies(version: string, range: string): boolean {
   const parsed = parseSemVer(version)
@@ -122,24 +174,9 @@ export function satisfies(version: string, range: string): boolean {
   if (!parsed || !isRange(trimmed)) return false
   if (trimmed === '*') return true
   return trimmed.split(/\s+/).every(comparator => {
-    const match = RANGE_TOKEN.exec(comparator)
-    if (!match) return false
-    const operator = match[1] ?? '='
-    // A one-component comparator names a major line: `<27` is "below the next major", `>=26` is "at or above it", `^26` and `~26`
-    // are the whole line.
-    const bound = match[3] === undefined
-      ? { major: Number(match[2]), minor: 0, patch: 0, prerelease: [] }
-      : parseSemVer(comparator.replace(/^[\^~]|^(>=|<=|>|<|=)/, ''))
-    if (!bound) return false
-    const order = compareSemVer(parsed, bound)
-    if (operator === '^' || match[3] === undefined && operator === '~') return parsed.major === bound.major
-    switch (operator) {
-      case '=': return order === 0
-      case '>=': return order >= 0
-      case '<=': return order <= 0
-      case '>': return order > 0
-      default: return order < 0
-    }
+    const bounds = comparatorBounds(comparator)
+    if (!bounds) return false
+    return compareSemVer(parsed, bounds.low) >= 0 && (bounds.high === null || compareSemVer(parsed, bounds.high) < 0)
   })
 }
 
@@ -187,7 +224,9 @@ export const SourceSchema = z.object({
     name: z.string().min(1).max(120),
     // Any tag ref form is schema-valid; whether it is this release's tag is the admission policy's decision, so a wrong ref is
     // refused as a ref mismatch rather than as an unreadable document.
-    ref: z.string().regex(/^refs\/tags\/[0-9A-Za-z._/-]+$/, 'Use a tag ref (refs/tags/...)'),
+    // A release manifest names the tag ref its certificate carries (refs/tags/vX.Y.Z); a fixture dispatch runs and signs at a
+    // branch ref, so that ref is schema-valid here and the admission policy is what requires the release tag.
+    ref: z.string().regex(/^refs\/(?:tags|heads)\/[0-9A-Za-z._/-]+$/, 'Use a tag or branch ref (refs/tags/... or refs/heads/...)'),
     path: z.string().regex(/^\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml$/, 'Use a workflow file under .github/workflows/'),
   }).strict(),
   run: z.object({ id: z.number().int().positive(), attempt: z.number().int().positive() }).strict(),

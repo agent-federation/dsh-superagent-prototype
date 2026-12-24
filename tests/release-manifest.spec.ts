@@ -2,7 +2,7 @@
  * The runtime release manifest of Issue #152 Slice 1 (issue #166): the strict schema, the SemVer and range policy, the signed
  * bytes and the duplicate-member refusal. Values are built in memory; nothing here reads the network or an image.
  */
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -92,6 +92,17 @@ describe('manifest SemVer policy', () => {
     expect(satisfies('0.4.0-rc.1', '<0.4.0-rc.1')).toBe(false)
     expect(satisfies('0.4.0', '<0.4.0-rc.1')).toBe(false)
     expect(satisfies('0.3.0', 'not a range')).toBe(false)
+    // A caret or tilde range follows the SemVer rules, including the 0.x major that a naive "same major" would get wrong.
+    expect(satisfies('1.5.0', '^1.2.3')).toBe(true)
+    expect(satisfies('1.0.0', '^1.2.3')).toBe(false)
+    expect(satisfies('0.3.5', '^0.3.0')).toBe(true)
+    expect(satisfies('0.4.0', '^0.3.0')).toBe(false)
+    expect(satisfies('0.0.4', '^0.0.3')).toBe(false)
+    expect(satisfies('1.2.9', '~1.2.3')).toBe(true)
+    expect(satisfies('1.3.0', '~1.2.3')).toBe(false)
+    // A one- or two-component comparator names a whole line.
+    expect(satisfies('26.15.1', '26')).toBe(true)
+    expect(satisfies('27.0.0', '26')).toBe(false)
     expect(satisfies('nonsense', '*')).toBe(false)
   })
 })
@@ -128,17 +139,29 @@ describe('release-manifest.ts, the asset writer', () => {
     '--repository', 'agent-federation/dsh-superagent-prototype', '--run-id', '1', '--run-attempt', '1',
     '--workflow-revision', commit, '--published-at', '2026-12-24T06:00:00.000Z', ...extra,
   ]
-  it('writes a manifest the verifier reads, from the facts a run observed', () => {
-    const facts = { version: '0.3.0', channel: 'fixture' as const, sequence: 5, sha: commit, tag: '0.3.0', ref: 'refs/tags/v0.3.0',
+  it('writes the fixture manifest the dispatch environment actually produces, under its branch ref', () => {
+    // The dispatch plan passes the ref its certificate carries: refs/heads/main, not the tag a release would use.
+    const directory = mkdtempSync(join(tmpdir(), 'release-manifest-'))
+    const cwd = process.cwd()
+    try {
+      process.chdir(directory)
+      writeFileSync('pnpm-lock.yaml', 'lockfileVersion: 9\n')
+      const facts = { version: '0.3.0', channel: 'fixture' as const, sequence: 5, sha: commit, tag: '0.3.0', ref: 'refs/heads/main',
       image: `ghcr.io/agent-federation/dsh-superagent-worker@${digest}`, digest, baseImage: `docker.io/library/node@sha256:${'b2'.repeat(32)}`,
       identity: IDENTITY, repository: 'agent-federation/dsh-superagent-prototype', runId: 1, runAttempt: 1, workflowRevision: commit,
       lockfileDigest: `sha256:${'c3'.repeat(32)}`, publishedAt: '2026-12-24T06:00:00.000Z' }
     const manifest = releaseManifest(facts)
+    expect(manifest.source.workflow.ref).toBe('refs/heads/main')
     expect(manifest.image.digest).toBe(digest)
-    expect(manifest.source.workflow.ref).toBe('refs/tags/v0.3.0')
+    expect(manifest.source.workflow.ref).toBe('refs/heads/main')
     expect(manifest.publisher.identity).toBeNull()
     expect(manifest.image.tags.includes('latest')).toBe(false)
-    expect(manifestDigest(parseManifestText(canonicalManifestText(manifest)))).toBe(manifestDigest(manifest))
+    // The fixture's own CLI writes that manifest from a branch ref: the dispatch path is executable, and admission still
+    // refuses it because the admission policy requires the release tag.
+    expect(generatorMain(args(['--ref', 'refs/heads/main', '--out', 'fixture.json']))).toBe(0)
+    const written = parseManifestText(readFileSync(join(directory, 'fixture.json'), 'utf8'))
+    expect(written.source.workflow.ref).toBe('refs/heads/main')
+    } finally { process.chdir(cwd); rmSync(directory, { recursive: true, force: true }) }
   })
   it('refuses a CLI path that is absolute or leaves the workspace, and accepts a relative one', () => {
     expect(() => workspacePath('/etc/passwd')).toThrow(/relative workspace path/)

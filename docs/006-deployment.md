@@ -159,7 +159,8 @@ references are recorded — not bit-for-bit reproducible builds.
 | `release_version` | Strict SemVer 2.0.0 without build metadata; a prerelease is refused by the v1 admission policy |
 | `release_sequence` | Positive integer, strictly increasing per release; a duplicate or lower value is a downgrade |
 | `platform`, `node`, `dsh`, `broker_protocol` | `linux/amd64`; Node `>=26.15.1 <27.0.0`; DSH `>=0.3.0-rc.4 <0.4.0`; broker protocol `2` |
-| `source` | Repository, commit, branch ref, the workflow file and its tag ref, and the workflow run id and attempt |
+| Compatibility ranges | Space-separated SemVer comparators that are ANDed (`>=0.3.0-rc.4 <0.4.0`), `^` and `~` with the SemVer caret/tilde rules, and the `26` / `26.15` line shorthands; an unparsable range admits nothing |
+| `source` | Repository, commit, branch ref, the workflow file and the ref its certificate carried (`refs/tags/vX.Y.Z` for a release, `refs/heads/<branch>` for a fixture), and the workflow run id and attempt |
 | `build` | The workflow file's own revision, the base image pinned by digest, the lockfile digest and the builder |
 | `image` | The `ghcr.io/...@sha256:<digest>` reference, the digest, discovery tags and the OCI/agent-federation labels |
 | `artifacts` | The manifest bundle, the image signature's reference and identity, the provenance attestation and the SBOM, each with its subject digest |

@@ -82,12 +82,16 @@ describe('remote admission refuses', () => {
     expect(refusalOf(validManifest(), manifest => evidenceFor(manifest, { signature: { issuer: 'https://example.com' } }))).toContain('issuer_mismatch')
     expect(refusalOf(mutated(value => { value.publisher = { ...value.publisher, issuer: 'https://example.com' } }))).toContain('invalid_manifest')
   })
+  it('a fixture manifest that records the branch ref it was signed at', () => {
+    // A dispatch signs under refs/heads/main; the release policy requires the tag ref of the version.
+    expect(refusalOf(mutated(value => { value.source.workflow = { ...value.source.workflow, ref: 'refs/heads/main' } }))).toContain('ref_mismatch')
+  })
   it('a wrong workflow file or a tag for another version', () => {
     expect(refusalOf(mutated(value => { value.source.workflow = { ...value.source.workflow, path: '.github/workflows/other.yml' } }))).toContain('workflow_mismatch')
     expect(refusalOf(mutated(value => { value.source.workflow = { ...value.source.workflow, ref: 'refs/tags/v0.3.1' } }))).toContain('ref_mismatch')
     expect(refusalOf(mutated(value => { value.source.workflow = { ...value.source.workflow, ref: 'refs/tags/other' } }))).toContain('ref_mismatch')
-    // A branch ref is not the workflow's ref form at all: the schema refuses it before the policy runs.
-    expect(refusalOf(mutated(value => { value.source.workflow = { ...value.source.workflow, ref: 'refs/heads/main' } }))).toEqual(['invalid_manifest'])
+    // A branch ref is schema-valid (the fixture dispatch signs at one) and the release policy refuses it.
+    expect(refusalOf(mutated(value => { value.source.workflow = { ...value.source.workflow, ref: 'refs/heads/main' } }))).toContain('ref_mismatch')
     expect(refusalOf(mutated(value => { value.source = { ...value.source, repository: 'attacker/dsh-superagent-prototype' } }))).toContain('repository_mismatch')
   })
   it('an incompatible platform, Node, DSH or broker protocol', () => {

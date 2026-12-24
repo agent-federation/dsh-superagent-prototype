@@ -99,8 +99,8 @@ export function releaseManifest(facts: ManifestFacts): ReleaseManifest {
   })
 }
 
-/** The repository root this script reads from and writes into: the directory the workflow runs it in. */
-const WORKSPACE = process.cwd()
+/** The repository root this script reads from and writes into: the directory the workflow runs it in, read per call. */
+const workspace = (): string => process.cwd()
 
 /**
  * Resolves one CLI file path inside the workspace and refuses anything else. The workflow passes repository-relative
@@ -109,8 +109,9 @@ const WORKSPACE = process.cwd()
  */
 export function workspacePath(path: string): string {
   if (path === '' || path.startsWith('/') || path.includes('\u0000')) throw new RangeError(`${JSON.stringify(path)} is not a relative workspace path`)
-  const resolved = resolve(WORKSPACE, path)
-  if (resolved !== WORKSPACE && !resolved.startsWith(`${WORKSPACE}${sep}`)) throw new RangeError(`${JSON.stringify(path)} leaves the workspace`)
+  const root = workspace()
+  const resolved = resolve(root, path)
+  if (resolved !== root && !resolved.startsWith(`${root}${sep}`)) throw new RangeError(`${JSON.stringify(path)} leaves the workspace`)
   return resolved
 }
 
