@@ -6,7 +6,7 @@
  *   node scripts/release-manifest.ts --version 0.3.0 --channel fixture|production --sequence <n> --sha <commit> --tag <tag> \
  *     --ref refs/tags/v<version> --source-ref refs/heads/main --image <name@digest> --digest <sha256:...> \
  *     --base-image <base@digest> --identity <certificate SAN> --repository owner/name --run-id <id> --run-attempt <n> \
- *     --workflow-revision <commit> [--lockfile pnpm-lock.yaml] [--published-at <ISO timestamp>] \
+ *     --workflow-revision <commit> [--identity <certificate SAN>] [--lockfile pnpm-lock.yaml] [--published-at <ISO timestamp>] \
  *     --out dsh-runtime-release.json --signed dsh-runtime-release.signed.json
  *
  * `--out` is the published document, pretty-printed and stable for a person to read. `--signed` is the canonical signed body:
@@ -51,7 +51,8 @@ export interface ManifestFacts {
   image: string
   digest: string
   baseImage: string
-  identity: string
+  /** The certificate that signed the image, or null for a fixture whose manifest claims no image evidence. */
+  identity: string | null
   repository: string
   runId: number
   runAttempt: number
@@ -102,10 +103,10 @@ export function releaseManifest(facts: ManifestFacts): ReleaseManifest {
     },
     artifacts: {
       manifest_bundle: MANIFEST_BUNDLE_ASSET,
-      image_signature: { reference: facts.image, identity: facts.identity },
-      // The assets the release publishes: the DSSE attestation envelopes downloaded from the registry, not raw predicates.
-      attestation: { predicate_type: 'https://slsa.dev/provenance/v1', subject_digest: facts.digest, asset: PROVENANCE_ASSET, media_type: ATTESTATION_MEDIA_TYPE },
-      sbom: { format: SBOM_FORMAT, subject_digest: facts.digest, asset: SBOM_ASSET, media_type: ATTESTATION_MEDIA_TYPE },
+      // A release names the evidence it published; a fixture signs only the manifest, so it names none and no member can admit it.
+      image_signature: facts.identity === null ? null : { reference: facts.image, identity: facts.identity },
+      attestation: facts.identity === null ? null : { predicate_type: 'https://slsa.dev/provenance/v1', subject_digest: facts.digest, asset: PROVENANCE_ASSET, media_type: ATTESTATION_MEDIA_TYPE },
+      sbom: facts.identity === null ? null : { format: SBOM_FORMAT, subject_digest: facts.digest, asset: SBOM_ASSET, media_type: ATTESTATION_MEDIA_TYPE },
     },
     publisher: { id: facts.repository.split('/')[0]!.toLowerCase(), identity: null, issuer: GITHUB_OIDC_ISSUER },
   })
@@ -141,7 +142,7 @@ export function main(argv: readonly string[], now = (): string => new Date().toI
       lockfile: { type: 'string' }, 'source-ref': { type: 'string' }, 'published-at': { type: 'string' }, out: { type: 'string' }, signed: { type: 'string' },
     } }))
   } catch { process.stderr.write(`${USAGE}\n`); return 2 }
-  const required = ['version', 'channel', 'sequence', 'sha', 'tag', 'ref', 'source-ref', 'image', 'digest', 'base-image', 'identity', 'repository', 'run-id', 'run-attempt', 'workflow-revision']
+  const required = ['version', 'channel', 'sequence', 'sha', 'tag', 'ref', 'source-ref', 'image', 'digest', 'base-image', 'repository', 'run-id', 'run-attempt', 'workflow-revision']
   const missing = required.filter(name => !values[name])
   if (missing.length > 0) { process.stderr.write(`${USAGE}\nmissing: ${missing.join(', ')}\n`); return 2 }
   const channel = values.channel as Channel
@@ -157,6 +158,9 @@ export function main(argv: readonly string[], now = (): string => new Date().toI
     // the ref its certificate carries is the branch it was dispatched at.
     if (channel === 'production' && values.ref !== `refs/tags/v${String(values.version)}`) throw new Error(`a production release tag is refs/tags/v${String(values.version)}, not ${String(values.ref)}`)
     if (channel === 'production' && !String(values['source-ref']).startsWith('refs/heads/')) throw new Error('--source-ref is the branch the release was built from (refs/heads/...)')
+    // A release must know the certificate that signed its image; a fixture has none, and its manifest must not pretend otherwise.
+    if (channel === 'production' && !values.identity) throw new Error('--identity is required for a production manifest')
+    if (channel === 'fixture' && values.identity) throw new Error('a fixture signs only its manifest, so it names no image identity')
     if (channel === 'fixture' && !String(values.ref).startsWith('refs/heads/')) throw new Error(`a fixture signs at the branch it runs on, not ${String(values.ref)}`)
     const manifest = releaseManifest({
       version: values.version!,
@@ -168,7 +172,7 @@ export function main(argv: readonly string[], now = (): string => new Date().toI
       image: values.image!,
       digest: values.digest!,
       baseImage: values['base-image']!,
-      identity: values.identity!,
+      identity: values.identity ?? null,
       repository: values.repository!,
       runId,
       runAttempt,

@@ -164,7 +164,7 @@ references are recorded — not bit-for-bit reproducible builds.
 | `source` | Repository, commit, branch ref, the workflow file and the ref its certificate carried (`refs/tags/vX.Y.Z` for a release, `refs/heads/<branch>` for a fixture), and the workflow run id and attempt |
 | `build` | The workflow file's own revision, the base image pinned by digest, the lockfile digest and the builder |
 | `image` | The `ghcr.io/...@sha256:<digest>` reference, the digest, discovery tags and the OCI/agent-federation labels |
-| `artifacts` | The manifest bundle, the image signature's reference and identity, and the provenance and SBOM attestation assets — the published DSSE envelopes (`application/vnd.dsse.envelope.v1+json`) — each with its subject digest |
+| `artifacts` | The manifest bundle, the image signature's reference and identity, and the provenance and SBOM attestation assets — the published DSSE envelopes (`application/vnd.dsse.envelope.v1+json`) — each with its subject digest; a fixture names none of them (`null`), because it has none |
 | `publisher` | The publisher id, its OIDC issuer, and the certificate identity (null until it is pinned) |
 
 The signed bytes are the canonical JSON of the manifest without `publisher.identity`: the identity is the verifier's pinned
@@ -185,9 +185,10 @@ Remote admission is read-only and fail-closed: it pulls no image, writes no stat
 1 refuses, 2 is a bad invocation or unreadable input. Three files and one optional one:
 
 - `--identity trust.json` is the pinned trust anchor: `{ "schema": "dsh-runtime-release-trust/v1", "publisher", "repository",
-  "workflow": ".github/workflows/release.yml", "identity", "issuer" }`. `identity` is the **exact** certificate SAN, or `null`
-  while the identity gate is open — and nothing is admitted while it is null. The issuer is
-  `https://token.actions.githubusercontent.com`.
+  "workflow": ".github/workflows/release.yml", "identity", "pinned_version", "issuer" }`. `identity` is the **exact** certificate
+  SAN, and `pinned_version` the one release version that SAN belongs to: a manifest of any other version is refused
+  (`identity_refused`), so a pin for `0.3.0` does not admit a later `0.4.0` signed by the same workflow. Both are `null` while
+  the identity gate is open, and nothing is admitted then. The issuer is `https://token.actions.githubusercontent.com`.
 - `--evidence evidence.json` carries the `dsh-runtime-release.signed.json` asset as base64 and what the member observed with its
   own tools: the certificate identity and issuer that `cosign verify-blob` over that asset and `cosign verify` reported, the
   image reference those checks were run against, and the digest, predicate and workflow read from the image attestation and the
@@ -202,7 +203,7 @@ Every refusal is a closed code: `identity_unpinned`, `identity_mismatch`, `issue
 `ref_mismatch`, `repository_mismatch`, `bundle_missing`, `signature_invalid`, `signature_mismatch`,
 `image_signature_invalid`, `attestation_mismatch`, `attestation_workflow_mismatch`, `attestation_source_mismatch`,
 `sbom_mismatch`, `digest_mismatch`, `label_mismatch`, `prerelease_refused`, `platform_incompatible`, `node_incompatible`,
-`dsh_incompatible`, `broker_incompatible`, `sequence_duplicate`, `sequence_lower`, `rollback_target_mismatch`, and the
+`dsh_incompatible`, `broker_incompatible`, `sequence_duplicate`, `sequence_lower`, `rollback_target_mismatch`, `identity_refused`, `evidence_missing`, and the
 manifest's own `invalid_manifest` and `unsupported_schema`. The receipt lists every refusal that applied, not only the first.
 
 ### Rollback and downgrades
@@ -219,10 +220,11 @@ The certificate identity of a release is the tag ref the run was started from:
 `https://github.com/agent-federation/dsh-superagent-prototype/.github/workflows/release.yml@refs/tags/vX.Y.Z`. It has not been
 observed yet, so the trust anchor ships with `identity: null` and admits nothing, and release output is evidence only.
 
-A `workflow_dispatch` run at `main` is a **fixture**: it runs the same build, signing, attestation and manifest steps and
-publishes their results as run artifacts, but creates no tag, GitHub Release, package tag or image tag, and its signature
-carries the branch identity `...@refs/heads/main`, which the pinned tag identity never matches. No dispatch can produce a
-tag-ref SAN.
+A `workflow_dispatch` run at `main` is a **fixture**: it builds and signs its image locally, writes the manifest and signs the
+manifest blob, and publishes only those files as run artifacts. It opens no registry request (no login, no push, no image
+signature, no attestation), creates no tag, GitHub Release, package tag or image tag, and its manifest names no image
+evidence (`artifacts` members are `null`), so no member can admit it whatever identity it carries. Its signature carries the
+branch identity `...@refs/heads/main`, and no dispatch can produce a tag-ref SAN.
 
 The gate therefore closes only with a real tag push: the owner approves a tag-triggered `release.yml` run, its run summary
 prints the observed certificate identity, and that exact SAN is pinned here and in the verifier fixtures. The rehearsal of

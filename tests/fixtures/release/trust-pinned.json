@@ -4,5 +4,6 @@
   "repository": "agent-federation/dsh-superagent-prototype",
   "workflow": ".github/workflows/release.yml",
   "identity": "https://github.com/agent-federation/dsh-superagent-prototype/.github/workflows/release.yml@refs/tags/v0.3.0",
-  "issuer": "https://token.actions.githubusercontent.com"
+  "issuer": "https://token.actions.githubusercontent.com",
+  "pinned_version": "0.3.0"
 }

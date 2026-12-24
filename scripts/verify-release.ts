@@ -33,7 +33,7 @@ import { readFileSync } from 'node:fs'
 import { z } from 'zod'
 import {
   GITHUB_OIDC_ISSUER, MANIFEST_ASSET, MANIFEST_BUNDLE_ASSET, MANIFEST_SCHEMA, PLATFORM, ManifestError,
-  manifestBytesDigest, manifestSignatureBytes, parseManifestText, type ReleaseManifest,
+  manifestBytesDigest, manifestSignatureBytes, parseManifestText, parseSemVer, type ReleaseManifest,
 } from '../src/release/manifest.ts'
 import { admitManifest, type Admission, type ExpectedIdentity, type MemberFacts, type RemoteEvidence } from '../src/release/policy.ts'
 
@@ -48,9 +48,12 @@ export const TrustAnchorSchema = z.object({
   publisher: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
   repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
   workflow: z.literal('.github/workflows/release.yml'),
+  /** The exact certificate SAN of one release version, or null while the identity gate is open (nothing is admitted). */
   identity: Identity.nullable(),
+  /** The release version that SAN belongs to: the pin names one release, not "any release this workflow signs". */
+  pinned_version: z.string().max(80).refine(value => parseSemVer(value) !== null, 'Use the strict SemVer version the identity was observed for').nullable(),
   issuer: z.literal(GITHUB_OIDC_ISSUER),
-}).strict()
+}).strict().refine(anchor => (anchor.identity === null) === (anchor.pinned_version === null), 'identity and pinned_version are pinned together or not at all')
 
 /** What the member observed with its own tools; the verifier trusts the file, not the manifest, for every field here. */
 export const EvidenceFileSchema = z.object({
@@ -138,6 +141,9 @@ export function verifyRelease(options: { manifest: string, evidence: EvidenceFil
     issuer: options.trust.issuer,
     workflowPath: options.trust.workflow,
     repository: options.trust.repository,
+    pinned: options.trust.identity === null || options.trust.pinned_version === null
+      ? null
+      : { version: options.trust.pinned_version, identity: options.trust.identity },
   }
   // The signed asset is decoded here, never taken as text: the bytes the bundle covered and the bytes this verifier derives from
   // the parsed manifest must be the same bytes, or the signature proves nothing about the manifest that was admitted.

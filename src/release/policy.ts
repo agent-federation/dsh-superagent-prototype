@@ -21,6 +21,11 @@ export interface ExpectedIdentity {
   workflowPath: string
   /** The repository the release must come from, `owner/name`. */
   repository: string
+  /**
+   * The exact SAN a release version's certificate must carry, as the trust anchor pinned it. A pin names one version; a release
+   * of another version is not the release that pin admits, whatever identity signed it.
+   */
+  pinned: { version: string, identity: string } | null
 }
 
 /** The member's compatibility facts: the runtime it is on and the one tag form it accepts. */
@@ -55,6 +60,8 @@ export interface Refusal { code: RefusalCode, detail: string }
 /** The closed refusal vocabulary of Slice 1. */
 export type RefusalCode =
   | 'identity_unpinned'
+  | 'identity_mismatch_pin'
+  | 'identity_refused'
   | 'identity_mismatch'
   | 'issuer_mismatch'
   | 'workflow_mismatch'
@@ -62,6 +69,7 @@ export type RefusalCode =
   | 'repository_mismatch'
   | 'signature_invalid'
   | 'signature_mismatch'
+  | 'evidence_missing'
   | 'bundle_missing'
   | 'image_signature_invalid'
   | 'attestation_mismatch'
@@ -108,6 +116,7 @@ export function admitManifest(manifest: ReleaseManifest, identity: ExpectedIdent
   const refuse = (code: RefusalCode, detail: string): void => { refusals.push({ code, detail }) }
 
   if (identity.identity === null) refuse('identity_unpinned', 'the release certificate identity is not pinned yet; no release is admitted')
+  else if (manifest.release_version !== identity.pinned?.version) refuse('identity_refused', `the pinned identity is the certificate of ${String(identity.pinned?.version)}, not of ${manifest.release_version}`)
   else if (!identityMatches(evidence.signature.identity, identity.repository, identity.workflowPath, manifest.release_version))
     refuse('identity_mismatch', `signed by ${JSON.stringify(evidence.signature.identity)}, expected ${JSON.stringify(tagIdentity(identity.repository, identity.workflowPath, manifest.release_version))}`)
   if (evidence.signature.issuer !== identity.issuer || manifest.publisher.issuer !== identity.issuer) refuse('issuer_mismatch', `issuer ${JSON.stringify(evidence.signature.issuer)} is not ${JSON.stringify(identity.issuer)}`)
@@ -117,6 +126,10 @@ export function admitManifest(manifest: ReleaseManifest, identity: ExpectedIdent
 
   if (!evidence.signature.bundle_present) refuse('bundle_missing', 'the Sigstore bundle asset is absent')
   if (!evidence.signed_bytes_checked) refuse('signature_mismatch', 'the bundle covers different bytes than the parsed manifest')
+  // A release names its image evidence; a manifest with null evidence (a fixture) is not a release and is refused as such.
+  const artifacts = manifest.artifacts
+  if (artifacts.image_signature === null || artifacts.attestation === null || artifacts.sbom === null)
+    refuse('evidence_missing', 'the manifest names no image signature, attestation or SBOM, so there is nothing to admit')
   // The signed asset is part of the evidence, not an optional extra: a member that does not hold the bytes the bundle covers has
   // nothing whose signature it can check against this manifest.
   if (evidence.signed_asset.name !== MANIFEST_SIGNED_ASSET) refuse('bundle_missing', `the signed asset ${JSON.stringify(evidence.signed_asset.name)} is not ${MANIFEST_SIGNED_ASSET}`)
@@ -126,19 +139,23 @@ export function admitManifest(manifest: ReleaseManifest, identity: ExpectedIdent
   if (!evidence.image_signature.verified) refuse('image_signature_invalid', 'the image signature does not verify')
   if (evidence.image_signature.issuer !== identity.issuer) refuse('image_signature_invalid', `the image signature issuer ${JSON.stringify(evidence.image_signature.issuer)} is not ${JSON.stringify(identity.issuer)}`)
 
-  if (manifest.artifacts.attestation.subject_digest !== evidence.attestation.subject_digest || evidence.attestation.subject_digest !== manifest.image.digest)
-    refuse('attestation_mismatch', `attestation subject ${evidence.attestation.subject_digest} does not name image ${manifest.image.digest}`)
-  if (manifest.artifacts.attestation.predicate_type !== evidence.attestation.predicate_type) refuse('attestation_mismatch', `predicate ${JSON.stringify(evidence.attestation.predicate_type)} is not ${JSON.stringify(manifest.artifacts.attestation.predicate_type)}`)
-  if (evidence.attestation.workflow_ref !== `${identity.repository}/${identity.workflowPath}@${manifest.source.workflow.ref}`)
-    refuse('attestation_workflow_mismatch', `attested workflow ${JSON.stringify(evidence.attestation.workflow_ref)} is not ${identity.repository}/${identity.workflowPath}@${manifest.source.workflow.ref}`)
-  if (evidence.attestation.source_commit !== manifest.source.commit) refuse('attestation_source_mismatch', `attested commit ${evidence.attestation.source_commit} is not ${manifest.source.commit}`)
-
-  if (manifest.artifacts.sbom.subject_digest !== evidence.sbom.subject_digest || evidence.sbom.subject_digest !== manifest.image.digest)
-    refuse('sbom_mismatch', `SBOM subject ${evidence.sbom.subject_digest} does not name image ${manifest.image.digest}`)
-  if (evidence.sbom.format !== manifest.artifacts.sbom.format) refuse('sbom_mismatch', `SBOM format ${JSON.stringify(evidence.sbom.format)} is not ${JSON.stringify(manifest.artifacts.sbom.format)}`)
+  // The image evidence is checked only when the manifest names it; a manifest that names none was already refused above.
+  if (artifacts.attestation !== null) {
+    if (artifacts.attestation.subject_digest !== evidence.attestation.subject_digest || evidence.attestation.subject_digest !== manifest.image.digest)
+      refuse('attestation_mismatch', `attestation subject ${evidence.attestation.subject_digest} does not name image ${manifest.image.digest}`)
+    if (artifacts.attestation.predicate_type !== evidence.attestation.predicate_type) refuse('attestation_mismatch', `predicate ${JSON.stringify(evidence.attestation.predicate_type)} is not ${JSON.stringify(artifacts.attestation.predicate_type)}`)
+    if (evidence.attestation.workflow_ref !== `${identity.repository}/${identity.workflowPath}@${manifest.source.workflow.ref}`)
+      refuse('attestation_workflow_mismatch', `attested workflow ${JSON.stringify(evidence.attestation.workflow_ref)} is not ${identity.repository}/${identity.workflowPath}@${manifest.source.workflow.ref}`)
+    if (evidence.attestation.source_commit !== manifest.source.commit) refuse('attestation_source_mismatch', `attested commit ${evidence.attestation.source_commit} is not ${manifest.source.commit}`)
+  }
+  if (artifacts.sbom !== null) {
+    if (artifacts.sbom.subject_digest !== evidence.sbom.subject_digest || evidence.sbom.subject_digest !== manifest.image.digest)
+      refuse('sbom_mismatch', `SBOM subject ${evidence.sbom.subject_digest} does not name image ${manifest.image.digest}`)
+    if (evidence.sbom.format !== artifacts.sbom.format) refuse('sbom_mismatch', `SBOM format ${JSON.stringify(evidence.sbom.format)} is not ${JSON.stringify(artifacts.sbom.format)}`)
+  }
 
   if (!manifest.image.reference.endsWith(`@${manifest.image.digest}`)) refuse('digest_mismatch', `image reference does not end with @${manifest.image.digest}`)
-  if (!manifest.artifacts.image_signature.reference.endsWith(`@${manifest.image.digest}`)) refuse('digest_mismatch', 'the signed image reference is another digest')
+  if (artifacts.image_signature !== null && !artifacts.image_signature.reference.endsWith(`@${manifest.image.digest}`)) refuse('digest_mismatch', 'the signed image reference is another digest')
   const version = manifest.release_version
   const labels = manifest.image.labels
   if (labels['org.opencontainers.image.revision'] !== manifest.source.commit) refuse('label_mismatch', 'the image revision label is another commit')

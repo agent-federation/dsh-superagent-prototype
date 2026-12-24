@@ -138,7 +138,7 @@ describe('release-manifest.ts, the asset writer', () => {
     '--version', '0.3.0', '--channel', 'fixture', '--sequence', '5', '--sha', commit, '--tag', '0.3.0',
     '--ref', 'refs/heads/main', '--source-ref', 'refs/heads/main',
     '--image', `ghcr.io/agent-federation/dsh-superagent-worker@${digest}`, '--digest', digest,
-    '--base-image', `docker.io/library/node@sha256:${'b2'.repeat(32)}`, '--identity', IDENTITY,
+    '--base-image', `docker.io/library/node@sha256:${'b2'.repeat(32)}`,
     '--repository', 'agent-federation/dsh-superagent-prototype', '--run-id', '1', '--run-attempt', '1',
     '--workflow-revision', commit, '--published-at', '2026-12-24T06:00:00.000Z', ...extra,
   ]
@@ -167,10 +167,10 @@ describe('release-manifest.ts, the asset writer', () => {
       expect(signed.equals(manifestSignatureBytes(manifest))).toBe(true)
       expect(signed.toString('utf8') === document).toBe(false)
       // The evidence assets are the ones the release publishes, by name and type.
-      expect(manifest.artifacts.attestation.asset).toBe('provenance.attestation.json')
-      expect(manifest.artifacts.sbom.asset).toBe('sbom.attestation.json')
-      expect(manifest.artifacts.sbom.format).toBe('dsse-in-toto')
-      expect(manifest.artifacts.sbom.media_type).toBe('application/vnd.dsse.envelope.v1+json')
+      // A fixture signs only the manifest: it names no image evidence, and states that explicitly.
+      expect(manifest.artifacts.image_signature).toBeNull()
+      expect(manifest.artifacts.attestation).toBeNull()
+      expect(manifest.artifacts.sbom).toBeNull()
     })
   })
   it('refuses a CLI path that is absolute or leaves the workspace, and accepts a relative one', () => {
@@ -181,8 +181,11 @@ describe('release-manifest.ts, the asset writer', () => {
   })
   it('takes a production manifest only under its own release tag, and a fixture only at the branch it runs on', () => {
     writer([], () => {
-      expect(generatorMain(args(['--channel', 'production', '--ref', 'refs/tags/v0.3.1', '--out', '-']))).toBe(1)
-      expect(generatorMain(args(['--channel', 'production', '--ref', 'refs/tags/v0.3.0', '--out', '-']))).toBe(0)
+      expect(generatorMain(args(['--channel', 'production', '--ref', 'refs/tags/v0.3.1', '--identity', IDENTITY, '--out', '-']))).toBe(1)
+      expect(generatorMain(args(['--channel', 'production', '--ref', 'refs/tags/v0.3.0', '--out', '-']))).toBe(1)
+      expect(generatorMain(args(['--channel', 'production', '--ref', 'refs/tags/v0.3.0', '--identity', IDENTITY, '--out', '-']))).toBe(0)
+      // A fixture names no image identity, so it refuses the one a release would carry.
+      expect(generatorMain(args(['--identity', IDENTITY, '--out', '-']))).toBe(1)
       // The fixture's certificate names the branch, never a tag.
       expect(generatorMain(args(['--ref', 'refs/tags/v0.3.0', '--out', '-']))).toBe(1)
       expect(generatorMain(args(['--out', '-']))).toBe(0)
@@ -225,6 +228,18 @@ describe('release.yml, the release workflow', () => {
     expect(jobs.includes('needs.plan.outputs.ref')).toBe(false)
     expect(jobs.includes('rehearsal')).toBe(false)
     expect(flatten(plan).includes('oidc_ref="$EVENT_REF"')).toBe(true)
+  })
+  it('gives a fixture no registry step and no image evidence, and a release all of them', () => {
+    const jobs = flatten(release)
+    // The image signature, the attestations and their download exist only for a release; a fixture signs only the manifest blob.
+    const steps = release.split('      - name: ')
+    for (const name of ['Log in to GHCR', 'Sign the image digest keylessly', 'Attest the image and its SBOM', 'Download the attested evidence']) {
+      const step = steps.find(candidate => candidate.startsWith(name))
+      expect(step, name).toBeDefined()
+      expect(step!.split('\n').slice(0, 6).join('\n').includes("if: needs.plan.outputs.channel == 'production'"), name).toBe(true)
+    }
+    expect(jobs.includes('cosign verify --local-image')).toBe(false)
+    expect(jobs.includes('--no-upload')).toBe(false)
   })
   it('keeps the release behind the release environment and gives the release job one approval per signature', () => {
     expect(release.includes('      name: release\n')).toBe(true)

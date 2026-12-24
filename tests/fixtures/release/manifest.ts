@@ -59,6 +59,8 @@ export function validManifest(): ReleaseManifest {
       attestation: { predicate_type: 'https://slsa.dev/provenance/v1', subject_digest: DIGEST, asset: PROVENANCE_ASSET, media_type: DSSE },
       sbom: { format: SBOM_FORMAT, subject_digest: DIGEST, asset: SBOM_ASSET, media_type: DSSE },
     },
+    // The trust anchor is pinned to the release certificate identity this fixture is signed by; the fixture's own publisher identity
+    // stays null because the signed bytes never carry it.
     publisher: { id: 'agent-federation', identity: null, issuer: GITHUB_OIDC_ISSUER },
   }
 }

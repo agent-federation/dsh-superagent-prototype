@@ -111,53 +111,47 @@ export function isPrerelease(version: string): boolean {
 /** Whether a text is a stable SemVer version: no prerelease part, no build metadata. */
 export const isStableVersion = (value: string): boolean => STABLE_SEMVER.test(value)
 
-/** One comparator that admits a version, as an inclusive lower bound and an exclusive upper bound (`null` for none). */
-function comparatorBounds(comparator: string): { low: SemVer, high: SemVer | null } | null {
+/**
+ * One comparator, as the bounds a version must meet: an inclusive or exclusive lower bound and upper bound, either of which may be
+ * absent. `<=v` admits only up to v itself, so its upper bound is inclusive; `<v` excludes it.
+ */
+function comparatorBounds(comparator: string): { low: SemVer | null, lowInclusive: boolean, high: SemVer | null, highInclusive: boolean } | null {
   const match = COMPARATOR.exec(comparator)
   if (!match) return null
   const zero = (): SemVer => ({ major: 0, minor: 0, patch: 0, prerelease: [] })
   const [full] = match
-  // A caret or tilde range, with the SemVer rules: `^1.2.3` is `>=1.2.3 <2.0.0`, `^0.3.0` is `>=0.3.0 <0.4.0`,
-  // `^0.0.3` is `>=0.0.3 <0.0.4`, and `~1.2.3` is `>=1.2.3 <1.3.0`.
-  // The operator is the leading non-digit text; offsets are code units, so an index (not a slice end) is what is kept.
   const digits = full.search(/\d/)
   const prefix = full.slice(0, digits)
+  const text = full.slice(digits)
+  // A one- or two-component comparator names a whole line: `<27` is below the next major, `>=26` at or above it, and `26` is the
+  // major line itself. Its own component count is what says so; the version it stands for is the version with zeros filled in.
+  const line = text.split('.').length < 3
+  const operand: SemVer = parseSemVer(text) ?? { major: Number(text.split('.')[0]), minor: Number(text.split('.')[1] ?? 0), patch: 0, prerelease: [] }
+  // The version line a comparator names: the first version after `value` when it is a whole version, or its next major when it is a
+  // line such as `26`. A prerelease's line ends where its release begins, so `<0.3.0-rc.4` ends at `0.3.0-rc.4` itself.
+  const lineEnd = (value: SemVer): SemVer => line
+    ? { ...zero(), major: value.major + 1 }
+    : { ...zero(), major: value.major, minor: value.minor, patch: value.patch + (value.prerelease.length > 0 ? 0 : 1) }
+  // A caret or tilde range, with the SemVer rules: `^1.2.3` is `>=1.2.3 <2.0.0`, `^0.3.0` is `>=0.3.0 <0.4.0`,
+  // `^0.0.3` is `>=0.0.3 <0.0.4`, and `~1.2.3` is `>=1.2.3 <1.3.0`.
   if (prefix === '^' || prefix === '~') {
-    const low = parseSemVer(full.slice(1))
-    if (!low) return null
     const high: SemVer = prefix === '^'
-      ? low.major > 0 ? { ...zero(), major: low.major + 1 }
-        : low.minor > 0 ? { ...zero(), major: 0, minor: low.minor + 1 }
-          : { ...zero(), major: 0, minor: 0, patch: low.patch + 1 }
-      : { ...zero(), major: low.major, minor: low.minor + 1 }
-    return { low, high }
+      ? operand.major > 0 ? { ...zero(), major: operand.major + 1 }
+        : operand.minor > 0 ? { ...zero(), major: 0, minor: operand.minor + 1 }
+          : { ...zero(), major: 0, minor: 0, patch: operand.patch + 1 }
+      : { ...zero(), major: operand.major, minor: operand.minor + 1 }
+    return { low: operand, lowInclusive: true, high, highInclusive: false }
   }
   const operator = prefix === '' ? '=' : prefix
-  const text = full.slice(digits)
-  const operand = parseSemVer(text) ?? {
-    major: Number(text.split('.')[0]),
-    minor: Number(text.split('.')[1] ?? 0),
-    patch: 0,
-    prerelease: [],
-  }
-  const stable: SemVer = { ...operand, prerelease: [] }
-  // A one- or two-component comparator names a whole line: `<27` is below the next major, `>=26` at or above it, and `26`
-  // is the major line itself.
-  if (text.split('.').length < 3) {
-    switch (operator) {
-      case '=': return { low: operand, high: { ...zero(), major: operand.major + 1 } }
-      case '>=': return { low: operand, high: null }
-      case '>': return { low: { ...zero(), major: operand.major + 1 }, high: null }
-      case '<': return { low: zero(), high: operand }
-      default: return { low: zero(), high: { ...zero(), major: operand.major + 1 } }
-    }
-  }
   switch (operator) {
-    case '=': return { low: operand, high: { ...stable, patch: stable.patch + 1 } }
-    case '>=': return { low: operand, high: null }
-    case '>': return { low: stable, high: null }
-    case '<': return { low: zero(), high: operand }
-    default: return { low: zero(), high: stable }
+    case '=': return { low: operand, lowInclusive: true, high: lineEnd(operand), highInclusive: false }
+    case '>=': return { low: operand, lowInclusive: true, high: null, highInclusive: false }
+    // `>v` is `>=v` without v itself: for a prerelease that is the same release line, so the release is its own exclusive bound.
+    case '>': return operand.prerelease.length > 0
+      ? { low: operand, lowInclusive: false, high: null, highInclusive: false }
+      : { low: lineEnd(operand), lowInclusive: true, high: null, highInclusive: false }
+    case '<': return { low: null, lowInclusive: true, high: operand, highInclusive: false }
+    default: return { low: null, lowInclusive: true, high: operand, highInclusive: true }
   }
 }
 
@@ -181,9 +175,20 @@ export function satisfies(version: string, range: string): boolean {
   if (!parsed || !isRange(trimmed)) return false
   if (trimmed === '*') return true
   return trimmed.split(/\s+/).every(comparator => {
+    const exact = parseSemVer(comparator.replace(/^=/, ''))
+    // An exact version, with or without a prerelease, compares by precedence: `0.3.0` does not satisfy `=0.3.0-rc.4`.
+    if (exact && !/^[<>^~]/.test(comparator)) return compareSemVer(parsed, exact) === 0
     const bounds = comparatorBounds(comparator)
     if (!bounds) return false
-    return compareSemVer(parsed, bounds.low) >= 0 && (bounds.high === null || compareSemVer(parsed, bounds.high) < 0)
+    if (bounds.low !== null) {
+      const order = compareSemVer(parsed, bounds.low)
+      if (bounds.lowInclusive ? order < 0 : order <= 0) return false
+    }
+    if (bounds.high !== null) {
+      const order = compareSemVer(parsed, bounds.high)
+      if (bounds.highInclusive ? order > 0 : order >= 0) return false
+    }
+    return true
   })
 }
 
@@ -265,24 +270,28 @@ export const ImageSchema = z.object({
   }).strict(),
 }).strict().refine(image => image.reference.endsWith(`@${image.digest}`), 'The image reference must end with @<image.digest>')
 
-/** The evidence a member fetches before admission. Every member is required: a missing bundle is a missing signature. */
+/**
+ * The evidence a member fetches before admission. Every member is required for a release: a missing bundle is a missing
+ * signature. A fixture has no image evidence to name, and states that explicitly with null rather than by omission, so an
+ * omitted member can never pass as "not applicable".
+ */
 export const ArtifactsSchema = z.object({
   manifest_bundle: AssetName,
-  image_signature: z.object({ reference: ImageReference, identity: z.string().min(1).max(400) }).strict(),
+  image_signature: z.object({ reference: ImageReference, identity: z.string().min(1).max(400) }).strict().nullable(),
   attestation: z.object({
     predicate_type: z.literal('https://slsa.dev/provenance/v1'),
     subject_digest: Sha256,
     // The DSSE envelope the registry serves for the image's provenance, as the release publishes it.
     asset: AssetName,
     media_type: z.literal('application/vnd.dsse.envelope.v1+json'),
-  }).strict(),
+  }).strict().nullable(),
   sbom: z.object({
     // The SBOM travels as an attestation, not as a bare SPDX document, so a member reads the same envelope the release publishes.
     format: z.literal(SBOM_FORMAT),
     subject_digest: Sha256,
     asset: AssetName,
     media_type: z.literal('application/vnd.dsse.envelope.v1+json'),
-  }).strict(),
+  }).strict().nullable(),
 }).strict()
 
 /** Who published the release. `identity` is the expected certificate SAN, or null while the identity gate is open. */

@@ -106,6 +106,11 @@ jobs:
                 *.*.*) released=$((released + 1)) ;;
               esac
             done
+            # A release tagged out of order (a hotfix after a newer release) would take a sequence another tag may already hold;
+            # that is refused here rather than left to a member's record. The order is the tags' own order of creation.
+            newest="$(git tag --list 'v*' --merged "$EVENT_SHA" --sort=-creatordate 2>/dev/null | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | head -n 1)"
+            [ -n "$newest" ] || fail "no stable release tag is reachable from ${EVENT_SHA}"
+            [ "$newest" = "$tag" ] || fail "$tag is older than the newest release tag $newest; a release must be tagged after the one before it"
             sequence="$released"
             [ "$sequence" -gt 0 ] || fail "no stable release tag is reachable from ${EVENT_SHA}"
           else
@@ -164,7 +169,6 @@ jobs:
       contents: write # the GitHub Release and its assets
       packages: write # the Worker image in ghcr.io
       id-token: write # keyless Sigstore signing through the GitHub OIDC token
-      attestations: write # the image and SBOM attestations
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -248,13 +252,13 @@ jobs:
           echo "Built ${image}@${digest}"
       - name: Sign the image digest keylessly
         id: sign
+        if: needs.plan.outputs.channel == 'production'
         # Keyless only: cosign takes the identity from the GitHub OIDC token, signs the digest, and verifies the signature against the
-        # identity this event actually carries — the tag ref for a release, the branch ref for a fixture — plus the GitHub issuer.
-        # No long-lived signing key exists anywhere.
+        # identity this event actually carries — the tag ref for a release — plus the GitHub issuer. No long-lived signing key exists
+        # anywhere. A fixture does not reach this step: it signs only the manifest it writes, so it opens no registry request.
         env:
           IDENTITY: ${{ needs.plan.outputs.identity }}
           IMAGE: ${{ steps.build.outputs.image }}
-          CHANNEL: ${{ needs.plan.outputs.channel }}
         run: |
           set -euo pipefail
           # cosign requests its own OIDC token directly; no other token reaches the command.
@@ -263,31 +267,23 @@ jobs:
             [ "$attempt" = 3 ] && { echo "::error::cosign sign failed three times"; exit 1; }
             sleep 5
           done
-          if [ "$CHANNEL" = 'production' ]; then
-            cosign verify "$IMAGE" \
-              --certificate-identity "$IDENTITY" \
-              --certificate-oidc-issuer https://token.actions.githubusercontent.com
-          else
-            # A fixture's image exists only in this runner's store: the signature is checked there, and no request reaches ghcr.io.
-            cosign verify --local-image "$IMAGE" \
-              --certificate-identity "$IDENTITY" \
-              --certificate-oidc-issuer https://token.actions.githubusercontent.com
-          fi
+          cosign verify "$IMAGE" \
+            --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
           # cosign verified the signature above against exactly this identity: the run records that it did, in the step's outputs
           # rather than only on a console line, so later steps and the summary can state it.
           echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
           echo "verified=true" >> "$GITHUB_OUTPUT"
       - name: Attest the image and its SBOM
         id: attest
+        if: needs.plan.outputs.channel == 'production'
         # Build provenance (SLSA v1) and the SBOM become attestations bound to the image digest, signed with the same keyless
         # GitHub identity as the image signature. Provenance is traceable, not reproducible. The SBOM is evidence only: published
         # and attested, never an admission threshold.
         env:
           IMAGE: ${{ steps.build.outputs.image }}
           DIGEST: ${{ steps.build.outputs.digest }}
-          CHANNEL: ${{ needs.plan.outputs.channel }}
           VERSION: ${{ needs.plan.outputs.version }}
-          IDENTITY: ${{ needs.plan.outputs.identity }}
           WORKFLOW_REF: ${{ needs.plan.outputs.workflow_ref }}
         run: |
           set -euo pipefail
@@ -315,8 +311,8 @@ jobs:
             }))
           ' "$DIGEST" > "$provenance"
           sbom="$(mktemp)"
-          # An SPDX predicate for the image digest. Its package list is the container's own base: the build inputs this job can state
-          # without a scanner, marked as such rather than presented as a complete inventory.
+          # An SPDX predicate for the image digest. Its package list is the one artifact this job can state without a scanner, so it
+          # is marked as such rather than presented as a complete inventory.
           node -e '
             const digest = process.argv[1]
             process.stdout.write(JSON.stringify({
@@ -327,21 +323,13 @@ jobs:
               comment: "Build inputs only: this SBOM is assembled by the release workflow and is evidence, not a vulnerability inventory.",
             }))
           ' "$DIGEST" > "$sbom"
-          if [ "$CHANNEL" = 'production' ]; then
-            cosign attest --yes --type slsaprovenance1 --predicate "$provenance" "$IMAGE"
-            cosign attest --yes --type spdxjson --predicate "$sbom" "$IMAGE"
-          else
-            # A fixture attaches the same attestations to its local image, so both paths exercise the same steps.
-            cosign attest --yes --type slsaprovenance1 --predicate "$provenance" --no-upload "$IMAGE"
-            cosign attest --yes --type spdxjson --predicate "$sbom" --no-upload "$IMAGE"
-          fi
+          cosign attest --yes --type slsaprovenance1 --predicate "$provenance" "$IMAGE"
+          cosign attest --yes --type spdxjson --predicate "$sbom" "$IMAGE"
           # Fulcio and Rekor are eventually consistent: an attestation is signed before it can be read back. Each read is retried,
           # and a failure to read back fails the release rather than publishing evidence a member cannot verify.
-          verify_flags=()
-          [ "$CHANNEL" = 'production' ] || verify_flags=(--local-image)
           for type in https://slsa.dev/provenance/v1 https://spdx.dev/Document; do
             for attempt in 1 2 3 4 5 6; do
-              if cosign verify-attestation "${verify_flags[@]}" --type "$type" \
+              if cosign verify-attestation --type "$type" \
                 --certificate-identity "$IDENTITY" \
                 --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE"; then break; fi
               [ "$attempt" = 6 ] && { echo "::error::the $type attestation does not read back"; exit 1; }
@@ -349,19 +337,30 @@ jobs:
             done
           done
       - name: Download the attested evidence
+        if: needs.plan.outputs.channel == 'production'
         env:
           IMAGE: ${{ steps.build.outputs.image }}
-          CHANNEL: ${{ needs.plan.outputs.channel }}
-        # The attestation assets are the DSSE envelopes a member reads: downloaded from the registry for a release, from the local
-        # store for a fixture.
+        # The attestation assets are the DSSE envelopes a member reads, read back from the registry. The provenance asset is exactly
+        # the provenance attestation; the SBOM asset is the SPDX attestation's envelope — cosign download can filter the first, and
+        # the second is selected from the downloaded set so the two assets never contain each other.
         run: |
           set -euo pipefail
-          local_flags=()
-          [ "$CHANNEL" = 'production' ] || local_flags=(--local-image)
           for attempt in 1 2 3 4 5 6; do
-            if cosign download attestation "${local_flags[@]}" --platform=linux/amd64 "$IMAGE" > sbom.attestation.json \
-              && cosign download attestation "${local_flags[@]}" --platform=linux/amd64 --predicate-type https://slsa.dev/provenance/v1 "$IMAGE" > provenance.attestation.json; then break; fi
-            [ "$attempt" = 6 ] && { echo "::error::the image attestations do not read back"; exit 1; }
+            if cosign download attestation --platform=linux/amd64 --predicate-type https://slsa.dev/provenance/v1 "$IMAGE" > provenance.attestation.json; then break; fi
+            [ "$attempt" = 6 ] && { echo "::error::the provenance attestation does not read back"; exit 1; }
+            sleep 15
+          done
+          for attempt in 1 2 3 4 5 6; do
+            if cosign download attestation --platform=linux/amd64 "$IMAGE" | node -e '
+              let text = ""
+              process.stdin.on("data", part => { text += part }).on("end", () => {
+                const lines = text.split("\n").filter(line => line.trim() !== "")
+                const spdx = lines.find(line => JSON.parse(line).predicateType === "https://spdx.dev/Documents/2.2")
+                if (!spdx) process.exit(1)
+                process.stdout.write(spdx + "\n")
+              })
+            ' > sbom.attestation.json; then [ -s sbom.attestation.json ] && break; fi
+            [ "$attempt" = 6 ] && { echo "::error::the SBOM attestation does not read back"; exit 1; }
             sleep 15
           done
       - name: Write the release manifest
@@ -376,24 +375,28 @@ jobs:
           IMAGE: ${{ steps.build.outputs.image }}
           DIGEST: ${{ steps.build.outputs.digest }}
           BASE_IMAGE: ${{ steps.base.outputs.base_image }}
-          IDENTITY: ${{ steps.sign.outputs.identity }}
+          IDENTITY: ${{ needs.plan.outputs.identity }}
         run: |
           set -euo pipefail
           args=(--version "$VERSION" --channel "$CHANNEL" --sequence "$SEQUENCE" --sha "$SHA" --tag "$TAG" --ref "$REF"
-                --image "$IMAGE" --digest "$DIGEST" --base-image "$BASE_IMAGE" --identity "$IDENTITY"
+                --image "$IMAGE" --digest "$DIGEST" --base-image "$BASE_IMAGE"
                 --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
                 --workflow-revision "$GITHUB_SHA")
+          # Only the manifest an event's certificate actually signed names that identity; a fixture signs only the manifest blob, so its
+          # manifest claims no image signature or attestation and no member can admit it.
+          if [ "$CHANNEL" = 'production' ]; then
+            args+=(--identity "$IDENTITY")
+          fi
           node --experimental-strip-types scripts/release-manifest.ts "${args[@]}" --source-ref "$SOURCE_REF" \
             --out dsh-runtime-release.json --signed dsh-runtime-release.signed.json
       - name: Sign the manifest
+        # \`cosign sign-blob\` signs the exact bytes of the signed asset, and those are the bytes the verifier recomputes from the
+        # parsed manifest. The bundle is verified against the identity this run's certificate carries; a fixture signs the same way
+        # and its manifest does not claim the image evidence it has none of.
         env:
           IDENTITY: ${{ needs.plan.outputs.identity }}
-        # `cosign sign-blob` signs the exact file bytes; the verifier derives the same bytes from the parsed manifest and refuses a
-        # bundle that covers anything else. The bundle is verified against the identity this run's certificate actually carries.
         run: |
           set -euo pipefail
-          # The bundle covers the canonical signed body, never the published document: the verifier recomputes those bytes from the
-          # parsed manifest, so this is the file whose exact bytes a member's cosign verify-blob checks.
           cosign sign-blob --yes --bundle dsh-runtime-release.sigstore.json dsh-runtime-release.signed.json
           cosign verify-blob --bundle dsh-runtime-release.sigstore.json \
             --certificate-identity "$IDENTITY" \
@@ -429,7 +432,7 @@ jobs:
             dsh-runtime-release.sigstore.json
             sbom.attestation.json
             provenance.attestation.json
-          if-no-files-found: warn
+          if-no-files-found: ignore
           retention-days: 90
       - name: Summarize
         if: always()
@@ -468,3 +471,5 @@ jobs:
             echo
             echo "Slice 1 publishes and verifies only: no host, runtime or \`cordis.patch.yml\` was touched."
           } >> "$GITHUB_STEP_SUMMARY"
+
+

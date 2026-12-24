@@ -23,7 +23,7 @@ const readFixture = (name: string): unknown => JSON.parse(readFileSync(join(FIXT
 
 const REPOSITORY = 'agent-federation/dsh-superagent-prototype'
 const WORKFLOW = '.github/workflows/release.yml'
-const PINNED: ExpectedIdentity = { identity: IDENTITY, issuer: 'https://token.actions.githubusercontent.com', workflowPath: WORKFLOW, repository: REPOSITORY }
+const PINNED: ExpectedIdentity = { identity: IDENTITY, issuer: 'https://token.actions.githubusercontent.com', workflowPath: WORKFLOW, repository: REPOSITORY, pinned: { version: '0.3.0', identity: IDENTITY } }
 /** The identity gate of #152 is open until the SAN of a real release run is observed; a member that has not pinned it admits nothing. */
 const UNPINNED: ExpectedIdentity = { ...PINNED, identity: null }
 const MEMBER: MemberFacts = { ...DEFAULT_MEMBER, last_release_sequence: 4 }
@@ -81,6 +81,15 @@ describe('remote admission refuses', () => {
     const tampered = Buffer.from('{"tampered":true}').toString('base64')
     const evidence = { ...evidenceFor(manifest), signed_asset: { name: MANIFEST_SIGNED_ASSET, base64: tampered }, signed_bytes_checked: false }
     expect(codes(admitManifest(manifest, PINNED, MEMBER, evidence))).toContain('signature_mismatch')
+  })
+  it('a release of another version under a pin that names this one', () => {
+    // The pin is the exact SAN of `0.3.0`; a `0.4.0` release signed by the same workflow is a different release.
+    const next = mutated(value => {
+      value.release_version = '0.4.0'
+      value.source.workflow.ref = 'refs/tags/v0.4.0'
+      value.image.labels['org.opencontainers.image.version'] = '0.4.0'
+    })
+    expect(refusalOf(next)).toContain('identity_refused')
   })
   it('a wrong certificate identity, even one from the same workflow file at another tag', () => {
     expect(refusalOf(validManifest(), manifest => evidenceFor(manifest, { signature: { identity: IDENTITY.replace('release.yml', 'signing-rehearsal.yml') } }))).toContain('identity_mismatch')
@@ -143,11 +152,30 @@ describe('remote admission refuses', () => {
       value.image.labels['org.opencontainers.image.version'] = '0.4.0'
     })
     const manifest = parseManifest(prerelease)
-    const evidence = evidenceFor(manifest, { signature: { identity: IDENTITY.replace('v0.3.0', 'v0.4.0-rc.1') }, image_signature: { identity: IDENTITY.replace('v0.3.0', 'v0.4.0-rc.1') }, attestation: { workflow_ref: `${REPOSITORY}/${WORKFLOW}@refs/tags/v0.4.0-rc.1` } })
-    expect(codes(admitManifest(manifest, PINNED, MEMBER, evidence))).toEqual(['prerelease_refused'])
+    const identity = IDENTITY.replace('v0.3.0', 'v0.4.0-rc.1')
+    const evidence = evidenceFor(manifest, { signature: { identity }, image_signature: { identity }, attestation: { workflow_ref: `${REPOSITORY}/${WORKFLOW}@refs/tags/v0.4.0-rc.1` } })
+    // The pin names the prerelease itself; the release is still refused, because v1 admits only stable releases.
+    expect(codes(admitManifest(manifest, { ...PINNED, pinned: { version: '0.4.0-rc.1', identity } }, MEMBER, evidence))).toEqual(['prerelease_refused'])
   })
   it('an unsupported manifest schema', () => {
     expect(refusalOf(mutated(value => { value.manifest_version = 'dsh-runtime-release/v2' }))).toContain('unsupported_schema')
+  })
+})
+
+describe('a fixture manifest, produced by the generator', () => {
+  it('names no image evidence and is refused for it, even when a member supplies signed evidence', () => {
+    const manifest = releaseManifest({
+      version: '0.3.0', channel: 'fixture', sequence: 5, sha: COMMIT, tag: '0.3.0', ref: 'refs/heads/main', sourceRef: 'refs/heads/main',
+      image: IMAGE, digest: DIGEST, baseImage: `docker.io/library/node@sha256:${'b2'.repeat(32)}`, identity: null,
+      repository: REPOSITORY, runId: 1, runAttempt: 1, workflowRevision: COMMIT, lockfileDigest: `sha256:${'c3'.repeat(32)}`,
+      publishedAt: '2026-12-24T06:00:00.000Z',
+    })
+    expect(manifest.artifacts.image_signature).toBeNull()
+    expect(manifest.artifacts.attestation).toBeNull()
+    expect(manifest.artifacts.sbom).toBeNull()
+    const codes = admitManifest(manifest, PINNED, MEMBER, evidenceFor(manifest))
+    expect(codes.admitted).toBe(false)
+    expect(codes.admitted ? [] : codes.refusals.map(refusal => refusal.code)).toEqual(expect.arrayContaining(['evidence_missing', 'ref_mismatch']))
   })
 })
 
@@ -268,7 +296,7 @@ describe('a release signed over its asset', () => {
       sbom: { subject_digest: DIGEST, format: SBOM_FORMAT },
     },
   })
-  const trust = (identity: string | null): z.infer<typeof TrustAnchorSchema> => ({ schema: 'dsh-runtime-release-trust/v1', publisher: 'agent-federation', repository: REPOSITORY, workflow: '.github/workflows/release.yml', identity, issuer: 'https://token.actions.githubusercontent.com' })
+  const trust = (identity: string | null): z.infer<typeof TrustAnchorSchema> => ({ schema: 'dsh-runtime-release-trust/v1', publisher: 'agent-federation', repository: REPOSITORY, workflow: '.github/workflows/release.yml', identity, pinned_version: identity === null ? null : '0.3.0', issuer: 'https://token.actions.githubusercontent.com' })
   const member: z.infer<typeof MemberFileSchema> = { schema: 'dsh-runtime-release-member/v1', platform: 'linux/amd64', node_version: '26.15.1', dsh_version: '0.3.0-rc.4', broker_protocol: '2', last_release_sequence: 4, rollback: null }
   afterAll(() => rmSync(directory, { recursive: true, force: true }))
 
