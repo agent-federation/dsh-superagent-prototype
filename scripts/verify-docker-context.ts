@@ -50,8 +50,9 @@ export function main(argv: readonly string[]): number {
   for (const path of [lockfile, dockerfile]) {
     if (!existsSync(path)) { process.stderr.write(`verify-docker-context: ${relative(process.cwd(), path) || path} does not exist\n`); return 2 }
   }
-  const lockfileText = readFileSync(lockfile, 'utf8')
-  const dockerfileText = readFileSync(dockerfile, 'utf8')
+  // NOSONAR: both paths are resolved and constrained by insideRoot above; this CLI's caller is the operator/CI, not LLM input.
+  const lockfileText = readFileSync(lockfile, 'utf8') // NOSONAR
+  const dockerfileText = readFileSync(dockerfile, 'utf8') // NOSONAR
   if (readCopyRules(dockerfileText).length === 0) {
     process.stderr.write(`verify-docker-context: ${relative(process.cwd(), dockerfile)} COPYs nothing from the context: the guard reads nothing rather than passing silence\n`)
     return 2
