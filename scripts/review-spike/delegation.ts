@@ -6,6 +6,7 @@
  * It is not a UIA grant and it does not authorize a GitHub write; CORE-003 remains unimplemented.
  */
 import { createHash, createPublicKey, generateKeyPairSync, sign, verify, type KeyObject } from 'node:crypto'
+import { isRepositoryPath } from '../../src/review/contracts.ts'
 
 /** The reviewed change one delegation covers. `paths` comes from the host's diff, never from the caller. */
 export interface DelegationScope {
@@ -44,6 +45,8 @@ export interface ReviewDelegationPayload {
   kind: 'review.delegation/0'
   prototype: DelegationPrototype
   delegationId: string
+  /** One-use value for this delegation; a new delegation for the same head has a different nonce. */
+  nonce: string
   issuedAt: string
   expiresAt: string
   issuer: { id: string; kind: 'session' | 'person' }
@@ -117,6 +120,7 @@ export function verifyDelegation(signed: SignedDelegation, now: Date = new Date(
   check('delegation/spawn', payload.spawn.kind === 'review.spawn/0' && payload.spawn.parent === payload.issuer.id
     && payload.spawn.child === payload.subject.id && Number.isFinite(Date.parse(payload.spawn.createdAt)),
   'the seed names the child reviewer identity it spawns for this delegation')
+  check('delegation/nonce', payload.nonce.trim().length > 0, 'the delegation carries a nonce')
   check('delegation/digest', signed.digest === delegationDigest(payload), 'the digest recomputes from the canonical payload')
   let signatureOk = false
   let signatureDetail = 'the signature could not be checked'
@@ -136,7 +140,8 @@ export function verifyDelegation(signed: SignedDelegation, now: Date = new Date(
   'authority is advisory and forbids post, merge and approve')
   check('delegation/scope', payload.scope.repository !== '' && payload.scope.prNumber > 0
     && /^[0-9a-f]{40}$/.test(payload.scope.baseSha) && /^[0-9a-f]{40}$/.test(payload.scope.headSha)
-    && payload.scope.paths.length > 0 && payload.scope.paths.every(path => path !== '' && !path.startsWith('/') && !path.includes('..')),
+    && payload.scope.paths.length > 0 && new Set(payload.scope.paths).size === payload.scope.paths.length
+    && payload.scope.paths.every(path => isRepositoryPath(path)),
   'scope names one repository, pull request, commit pair and repository-relative paths')
   return { ok: checks.every(item => item.ok), checks }
 }

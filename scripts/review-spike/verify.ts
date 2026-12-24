@@ -34,7 +34,7 @@ export interface ReviewEvidenceBundle {
 export interface BundleCheck { id: string; ok: boolean; detail: string }
 
 /** The verifier's verdict over one bundle. */
-export interface BundleVerdict { ok: boolean; checks: BundleCheck[] }
+export interface BundleVerdict { ok: boolean; checks: BundleCheck[]; checkedAt: string }
 
 const sha256 = (text: string): string => `sha256:${createHash('sha256').update(text).digest('hex')}`
 const sorted = (values: readonly string[]): string[] => [...values].sort((left, right) => left.localeCompare(right))
@@ -71,8 +71,10 @@ export function verifyReviewBundle(bundle: ReviewEvidenceBundle, options: { now?
   check('job/budget', bundle.job.budget.timeoutMs === payload.budget.timeoutMs && bundle.job.budget.maxTokens === payload.budget.maxTokens,
     'the job budget is the delegated budget')
   const usedTokens = bundle.result.usage?.totalTokens
-  check('budget/usage', usedTokens === undefined || usedTokens <= bundle.job.budget.maxTokens,
-    usedTokens === undefined ? 'the engine reported no usage' : `the engine reported ${usedTokens} of ${bundle.job.budget.maxTokens} delegated tokens`)
+  check('budget/usage', usedTokens !== undefined && Number.isInteger(usedTokens) && usedTokens >= 0
+    && usedTokens <= bundle.job.budget.maxTokens,
+  usedTokens === undefined ? 'the engine reported no usage; an unknown spend is refused'
+    : `the engine reported ${usedTokens} of ${bundle.job.budget.maxTokens} delegated tokens`)
 
   const jobPaths = sorted(changedPaths(bundle.job.diff ?? ''))
   const scopePaths = sorted(payload.scope.paths)
@@ -88,6 +90,12 @@ export function verifyReviewBundle(bundle: ReviewEvidenceBundle, options: { now?
     'the record fingerprint is the job engine fingerprint')
   check('record/key', bundle.recordKey === recordKey(bundle.job) && record.key === bundle.recordKey,
     'the bundle and the record name the same canonical key')
+  const issuerSession = payload.issuer.id.startsWith('session:') ? payload.issuer.id.slice('session:'.length) : undefined
+  const createdAt = Date.parse(record.createdAt)
+  check('delegation/record-provenance', issuerSession !== undefined && record.requestedBy.sessionId === issuerSession
+    && record.requestedBy.ticketId === undefined && record.authorship.authorTicketId === undefined
+    && Number.isFinite(createdAt) && createdAt >= Date.parse(payload.issuedAt) && createdAt < Date.parse(payload.expiresAt),
+  'the stored record was requested by the delegation issuer inside the delegation validity window')
 
   const result = resultOf(record)
   check('record/findings-digest', record.findingsDigest === reviewDigest(result),
@@ -123,5 +131,5 @@ export function verifyReviewBundle(bundle: ReviewEvidenceBundle, options: { now?
     ? 'no supplied secret value appears in the bundle'
     : `${leaked.length} supplied secret value(s) appear in the bundle`)
 
-  return { ok: checks.every(item => item.ok), checks }
+  return { ok: checks.every(item => item.ok), checks, checkedAt: now.toISOString() }
 }

@@ -12,6 +12,8 @@ export interface ReviewDenial {
   schemaVersion: 1
   kind: 'review.denial/0'
   delegationId: string
+  /** The canonical digest of the delegation that was denied, so the denial cannot be moved to another envelope. */
+  delegationDigest: string
   /** The issuer that delegated the review. */
   actor: string
   /** The reviewer identity the delegation named. */
@@ -28,6 +30,7 @@ export function denialOf(delegation: SignedDelegation, refusal: { reason: Review
     schemaVersion: 1,
     kind: 'review.denial/0',
     delegationId: delegation.payload.delegationId,
+    delegationDigest: delegation.digest,
     actor: delegation.payload.issuer.id,
     subject: delegation.payload.subject.id,
     scope: { ...delegation.payload.scope, paths: [...delegation.payload.scope.paths] },

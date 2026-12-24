@@ -10,9 +10,9 @@ import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createPrAgentReviewEngine } from '../src/review/engines/pr-agent.ts'
 import { reviewDigest, resultOf } from '../src/review/records.ts'
-import { ReviewService, reviewJobOf } from '../src/review/service.ts'
+import { ReviewService, reviewJobOf, type ReviewServiceHost } from '../src/review/service.ts'
 import { budgetedEngine } from '../scripts/review-spike/budget.ts'
-import { createDelegationKeys, signDelegation } from '../scripts/review-spike/delegation.ts'
+import { createDelegationKeys, signDelegation, verifyDelegation } from '../scripts/review-spike/delegation.ts'
 import { denialOf } from '../scripts/review-spike/denial.ts'
 import { CHILD_PATH, cleanGSpike, runGSpike, type GSpikeResult } from '../scripts/review-spike/g-spike.ts'
 import { verifyReviewBundle, type ReviewEvidenceBundle } from '../scripts/review-spike/verify.ts'
@@ -26,7 +26,9 @@ const clone = <T>(value: T): T => structuredClone(value)
 describe('review micro-agent G-spike', () => {
   let result: GSpikeResult
   beforeAll(async () => {
-    result = await runGSpike({ outDir: join(tmpdir(), `dsh-review-g-spike-out-${process.pid}`) })
+    const outcome = await runGSpike({ outDir: join(tmpdir(), `dsh-review-g-spike-out-${process.pid}`) })
+    if ('denial' in outcome) throw new Error(`the happy-path spike was denied: ${outcome.denial.message}`)
+    result = outcome
   }, 60_000)
   afterAll(async () => {
     if (result) await cleanGSpike(result)
@@ -87,6 +89,25 @@ describe('review micro-agent G-spike', () => {
     expect(verdict.checks.find(item => item.id === 'record/findings-digest')).toMatchObject({ ok: false })
   })
 
+  it('fails when the stored record was requested by a different session than the delegation issuer', () => {
+    const tampered = clone(result.bundle)
+    tampered.record.requestedBy.sessionId = 'someone-else'
+    const verdict = verifyReviewBundle(tampered)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.checks.find(item => item.id === 'delegation/record-provenance')).toMatchObject({ ok: false })
+  })
+
+  it('rejects a scope path with a backslash instead of silently dropping it', () => {
+    const keys = createDelegationKeys()
+    const payload = {
+      ...clone(result.bundle.delegation.payload),
+      scope: { ...clone(result.bundle.delegation.payload.scope), paths: ['src/math.ts', 'a\\b'] },
+    }
+    const verdict = verifyDelegation(signDelegation(payload, keys.privateKey, keys.publicKey), new Date(result.bundle.generatedAt))
+    expect(verdict.ok).toBe(false)
+    expect(verdict.checks.find(item => item.id === 'delegation/scope')).toMatchObject({ ok: false })
+  })
+
   it('fails an anchor moved outside the delegated scope even with a recomputed findings digest', () => {
     const tampered = clone(result.bundle)
     tampered.record.findings[0]!.file = 'src/secret.ts'
@@ -141,12 +162,16 @@ describe('review micro-agent G-spike', () => {
 
   it('lists checks in a receipt rather than a single boolean', async () => {
     const receipt = JSON.parse(await readFile(join(result.outDir, 'receipt.json'), 'utf8')) as {
-      kind: string; verdict: string; checks: { id: string; ok: boolean }[]
+      kind: string; verdict: string; verifiedAt: string; producedAt: string; uncancellable: boolean;
+      checks: { id: string; ok: boolean }[]
     }
     expect(receipt.kind).toBe('review.receipt/0')
     expect(receipt.verdict).toBe('PASS')
     expect(receipt.checks.length).toBeGreaterThan(1)
     expect(receipt.checks.every(item => item.id.length > 0 && typeof item.ok === 'boolean')).toBe(true)
+    expect(receipt.uncancellable).toBe(true)
+    expect(receipt.producedAt).toBe(result.bundle.record.createdAt)
+    expect(verifyReviewBundle(result.bundle, { now: new Date(receipt.verifiedAt) }).ok).toBe(true)
   })
 
   it('fails when a supplied secret appears in the bundle', () => {
@@ -157,11 +182,20 @@ describe('review micro-agent G-spike', () => {
     expect(verdict.checks.find(item => item.id === 'bundle/no-secrets')).toMatchObject({ ok: false })
   })
 
+  it('fails when the engine reports no usage instead of treating unknown spend as a pass', () => {
+    const tampered = clone(result.bundle)
+    delete tampered.result.usage
+    const verdict = verifyReviewBundle(tampered)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.checks.find(item => item.id === 'budget/usage')).toMatchObject({ ok: false })
+  })
+
   it('makes a denial attributable to the issuer, delegation and reason', () => {
     const denial = denialOf(result.bundle.delegation, { reason: 'evidence_unavailable', message: 'a missing artifact' }, result.bundle.generatedAt)
     expect(denial).toMatchObject({
       kind: 'review.denial/0',
       delegationId: result.bundle.delegation.payload.delegationId,
+      delegationDigest: result.bundle.delegation.digest,
       actor: result.bundle.delegation.payload.issuer.id,
       subject: result.bundle.delegation.payload.subject.id,
       reason: 'evidence_unavailable',
@@ -170,6 +204,44 @@ describe('review micro-agent G-spike', () => {
     })
     expect(denial.scope).toEqual(result.bundle.delegation.payload.scope)
   })
+
+  it('refuses a self-review before reading evidence or running the engine', async () => {
+    let touched = false
+    const host = {
+      store: { get: () => undefined, set: () => undefined, keys: () => [] },
+      records: (() => 'never') as never,
+      ledgers: (() => 'never') as never,
+      commands: () => { touched = true; throw new Error('evidence must not be read') },
+      agentLogin: () => 'agent-bot',
+      engine: () => ({ name: 'pr-agent', version: '0.51.0', finderModel: 'fake-model' }),
+      checkout: () => ({ path: '/nonexistent', headSha: result.headSha }),
+      checkoutRoot: () => '/nonexistent',
+      run: async () => { touched = true; throw new Error('engine must not run') },
+    } as unknown as ReviewServiceHost
+    const answer = await new ReviewService(host).requesting({
+      repository: 'acme/widgets', prNumber: 42,
+      requester: { sessionId: 'worker-ticket-1', ticketId: 'ticket-1' }, ticketId: 'ticket-1', authorTicketId: 'ticket-1',
+    })
+    expect(answer).toMatchObject({ ok: false, refusal: { reason: 'self_review' } })
+    expect(touched).toBe(false)
+  })
+
+  it('captures an actual refusal as an attributable denial', async () => {
+    const outDir = join(tmpdir(), `dsh-review-g-denial-${process.pid}`)
+    const outcome = await runGSpike({ fixtureVariant: 'outside', outDir })
+    try {
+      expect('denial' in outcome).toBe(true)
+      if ('denial' in outcome) {
+        expect(outcome.denial).toMatchObject({ reason: 'evidence_unavailable', actor: 'session:orchestrator-g-spike' })
+        expect(outcome.denial.delegationDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
+        const written = JSON.parse(await readFile(join(outDir, 'denial.json'), 'utf8')) as unknown
+        expect(written).toEqual(outcome.denial)
+      }
+    } finally {
+      await cleanGSpike(outcome)
+      await rm(outDir, { recursive: true, force: true })
+    }
+  }, 30_000)
 
   it('refuses a producer finding outside the reviewed change', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-review-g-scope-'))

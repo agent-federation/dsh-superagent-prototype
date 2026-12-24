@@ -21,6 +21,7 @@ import type { ReviewView } from '../../src/review/view.ts'
 import { createDelegationKeys, signDelegation, type ReviewDelegationPayload, type SignedDelegation } from './delegation.ts'
 import { verifyReviewBundle, type ReviewEvidenceBundle } from './verify.ts'
 import { budgetedEngine } from './budget.ts'
+import { denialOf, type ReviewDenial } from './denial.ts'
 
 /** What one spike run produced, for the test and for the command-line report. */
 export interface GSpikeResult {
@@ -34,6 +35,16 @@ export interface GSpikeResult {
   headSha: string
 }
 
+/** A refusal that the host captured instead of throwing away: the denial is the result of this run. */
+export interface GSpikeDenialResult {
+  root: string
+  outDir: string
+  denial: ReviewDenial
+}
+
+/** One spike attempt: a review bundle, or an attributable denial. */
+export type GSpikeOutcome = GSpikeResult | GSpikeDenialResult
+
 /** Options a test can pin; the CLI uses the defaults. */
 export interface GSpikeOptions {
   outDir?: string
@@ -41,6 +52,8 @@ export interface GSpikeOptions {
   /** The fake executable and captured fixture; defaults are resolved from the current working directory. */
   fakeBin?: string
   fixture?: string
+  /** The fake engine variant: `outside` produces a finding outside the diff; `overbudget` reports too many tokens. */
+  fixtureVariant?: string
 }
 
 const sha256 = (text: string): string => `sha256:${createHash('sha256').update(text).digest('hex')}`
@@ -55,8 +68,10 @@ const PROTOTYPE: ReviewDelegationPayload['prototype'] = {
   name: 'review-micro-agent-g-spike',
   contract: 'review.delegation/0',
   status: 'draft',
-  note: 'Draft envelope around the review contract; not a federation authority format and not UIA-CORE-003.',
+  note: 'Draft envelope around the review contract; not a federation authority format, not UIA-CORE-003, and its canonical form is not frozen.',
 }
+const ISSUER = { id: 'session:orchestrator-g-spike', kind: 'session' } as const
+const REQUESTER = { sessionId: 'orchestrator-g-spike' } as const
 
 /** The absolute git binary and a fixed environment; git is never resolved through an inherited PATH. */
 const GIT = '/usr/bin/git'
@@ -136,9 +151,10 @@ function memoryStore() {
 }
 
 /** Run one local review and return the signed delegation, the chain and the verifier's verdict. */
-export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResult> {
+export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeOutcome> {
   const now = options.now ?? new Date().toISOString()
   const root = await mkdtemp(join(tmpdir(), 'dsh-review-g-spike-'))
+  const outDir = options.outDir ?? join(root, 'out')
   const { repo, baseSha, headSha, diff } = await makeRepository(root)
   // The CLI is bundled for the spike, so its own `import.meta.url` is not the repository root; resolve from cwd.
   const fixture = options.fixture ?? resolve('tests/fixtures/pr-agent-review.json')
@@ -165,6 +181,7 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
       SPIKE_FIXTURE_PATH: fixture,
       SPIKE_RAW_OUTPUT: rawPath,
       SPIKE_ENV_CAPTURE: envCapturePath,
+      ...options.fixtureVariant === undefined ? {} : { SPIKE_FIXTURE_VARIANT: options.fixtureVariant },
       // These must never reach the child; the adapter strips the names it knows.
       GITHUB_TOKEN: 'must-not-reach-the-child',
       GH_TOKEN: 'must-not-reach-the-child',
@@ -198,11 +215,12 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
     kind: 'review.delegation/0',
     prototype: PROTOTYPE,
     delegationId: `review-delegation-${randomUUID()}`,
+    nonce: randomUUID(),
     issuedAt: now,
     expiresAt: new Date(Date.parse(now) + 3_600_000).toISOString(),
-    issuer: { id: 'session:orchestrator-g-spike', kind: 'session' },
+    issuer: ISSUER,
     subject: { id: 'reviewer:spike/pr-agent', engine: { name: 'pr-agent', version: '0.51.0', model: 'fake-model' } },
-    spawn: { kind: 'review.spawn/0', parent: 'session:orchestrator-g-spike', child: 'reviewer:spike/pr-agent', createdAt: now },
+    spawn: { kind: 'review.spawn/0', parent: ISSUER.id, child: 'reviewer:spike/pr-agent', createdAt: now },
     scope: { repository, prNumber, baseSha, headSha, paths },
     budget: { timeoutMs: REVIEW_BUDGET.timeoutMs, maxTokens: REVIEW_BUDGET.maxTokens },
     authority: { mode: 'advisory', mayPost: false, mayMerge: false, mayApprove: false },
@@ -212,8 +230,25 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
   const delegation: SignedDelegation = signDelegation(payload, keys.privateKey, keys.publicKey)
 
   const service = new ReviewService(host)
-  const answer = await service.requesting({ repository, prNumber, requester: { sessionId: 'orchestrator-g-spike' } })
-  if (!answer.ok) throw new Error(`the spike review was refused: ${answer.refusal.reason}: ${answer.refusal.message}`)
+  const answer = await service.requesting({ repository, prNumber, requester: REQUESTER })
+  if (!answer.ok) {
+    const denial = denialOf(delegation, answer.refusal, now)
+    await mkdir(outDir, { recursive: true })
+    await writeFile(join(outDir, 'denial.json'), JSON.stringify(denial, null, 2), 'utf8')
+    await writeFile(join(outDir, 'summary.md'), [
+      '# Review micro-agent G-spike denial',
+      '',
+      `- Delegation: ${denial.delegationId}`,
+      `- Delegation digest: ${denial.delegationDigest}`,
+      `- Actor: ${denial.actor}`,
+      `- Subject: ${denial.subject}`,
+      `- Reason: ${denial.reason}`,
+      `- Message: ${denial.message}`,
+      `- At: ${denial.at}`,
+      '',
+    ].join('\n'), 'utf8')
+    return { root, outDir, denial }
+  }
   if (!capturedJob) throw new Error('the service did not hand the engine a job')
 
   // `requesting` wraps the answer (`review`, `view`, `current`), so the record is one level in.
@@ -237,7 +272,6 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
   }
   const verdict = verifyReviewBundle(bundle, { secrets: [FAKE_MODEL_KEY] })
 
-  const outDir = options.outDir ?? join(root, 'out')
   await mkdir(outDir, { recursive: true })
   await writeFile(join(outDir, 'bundle.json'), JSON.stringify(bundle, null, 2), 'utf8')
   await writeFile(join(outDir, 'delegation.json'), JSON.stringify(delegation, null, 2), 'utf8')
@@ -248,6 +282,9 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
     generatedAt: now,
     delegationId: payload.delegationId,
     recordKey: recordKey(capturedJob),
+    verifiedAt: verdict.checkedAt,
+    producedAt: record.createdAt,
+    uncancellable: true,
     verdict: verdict.ok ? 'PASS' : 'FAIL',
     checks: verdict.checks,
   }
@@ -259,6 +296,8 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
     '# Review micro-agent G-spike run',
     '',
     `- Generated: ${now}`,
+    `- Verified at: ${verdict.checkedAt}`,
+    `- Produced at: ${record.createdAt}`,
     `- Source: ${source.branch}@${source.commit}${source.dirty ? ' (dirty)' : ' (clean)'}`,
     `- Prototype: ${PROTOTYPE.name} (${PROTOTYPE.contract}, ${PROTOTYPE.status}); not a federation authority format`,
     `- Delegation: ${payload.delegationId}`,
@@ -271,6 +310,7 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
     `- Record key: ${recordKey(capturedJob)}`,
     `- Findings: ${result.findings.length}`,
     `- Verdict: ${verdict.ok ? 'PASS' : 'FAIL'}`,
+    `- Cancellation: not implemented in this spike (receipt.uncancellable = true)`,
     '',
     '## Checks',
     '',
@@ -292,7 +332,7 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
 }
 
 /** Remove a run's temporary repository when a caller does not need it. */
-export async function cleanGSpike(result: GSpikeResult): Promise<void> {
+export async function cleanGSpike(result: Pick<GSpikeResult, 'root'> | GSpikeDenialResult): Promise<void> {
   await rm(result.root, { recursive: true, force: true })
 }
 
@@ -302,6 +342,16 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const outIndex = args.indexOf('--out')
   const outDir = outIndex >= 0 ? resolve(args[outIndex + 1] ?? '') : undefined
   runGSpike({ outDir }).then(result => {
+    if ('denial' in result) {
+      console.log(JSON.stringify({
+        ok: false,
+        outDir: result.outDir,
+        denial: result.denial,
+        checks: [],
+        failed: [`${result.denial.reason}: ${result.denial.message}`],
+      }, null, 2))
+      process.exit(1)
+    }
     console.log(JSON.stringify({
       ok: result.verdict.ok,
       outDir: result.outDir,
