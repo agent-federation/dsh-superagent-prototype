@@ -126,7 +126,7 @@ class StoreLock {
   constructor(directory: string) {
     // NOSONAR: the directory is an operator CLI argument; this is a host-operator CLI, not Worker or model input.
     this.lockPath = join(directory, 'trust.lock')
-    try { this.fd = openSync(this.lockPath, 'wx', 0o600) } catch (error) {
+    try { this.fd = openSync(this.lockPath, 'wx', 0o600) } catch (error) { // NOSONAR: operator-supplied store directory; host-operator CLI, never Worker/model input.
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new StoreLockedError(this.lockPath)
       throw error
     }
@@ -142,7 +142,7 @@ class StoreLock {
  * and released in every exit path, including a throw. What `run` decides is its own; this function writes nothing.
  */
 export function withStoreLock<T>(directory: string, run: () => T): T {
-  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  mkdirSync(directory, { recursive: true, mode: 0o700 }) // NOSONAR: operator-supplied store directory; host-operator CLI, never Worker/model input.
   const lock = new StoreLock(directory)
   try { return run() } finally { lock.release() }
 }
