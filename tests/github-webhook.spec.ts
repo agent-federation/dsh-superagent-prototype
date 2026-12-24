@@ -114,6 +114,11 @@ describe('delivery admission', () => {
     expect(h.stored(KV.webhook.status)!.rejected[reason as 'badSignature']).toBe(1)
     expect(h.stored(KV.webhook.status)!.last).toMatchObject({ status, reason })
   })
+  it('accepts a delivery whose installation carries no app_id', () => {
+    const h = testHost()
+    const text = body(APP_IDS.installation, 'acme/widgets', 'created', null)
+    expect(h.ingress.admit(delivery({ body: Buffer.from(text), signature: sign(text) }), NOW)).toEqual({ status: 202 })
+  })
   it("accepts GitHub's legacy target-type name for App deliveries", () => {
     const h = testHost()
     expect(h.ingress.admit(delivery({ targetType: 'app' }), NOW)).toEqual({ status: 202 })

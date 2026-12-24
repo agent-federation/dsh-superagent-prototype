@@ -35,8 +35,8 @@ export const config = (overrides: Record<string, unknown> = {}): Record<string, 
   webhooks: { ...WEBHOOK_BLOCK_DEFAULTS, enabled: true, secretRef: 'WEBHOOK_CURRENT', secretPreviousRef: 'WEBHOOK_PREVIOUS',
     secretPreviousUntil: '2026-10-02T00:00:00.000Z', appId: APP_IDS.app, installationId: APP_IDS.installation }, ...overrides })
 /** The delivery body GitHub would send for an Issue touched in `repository` by the App's installation. */
-export const body = (installation = APP_IDS.installation, repository = 'acme/widgets', action = 'created', app = APP_IDS.app) =>
-  JSON.stringify({ action, installation: { id: installation, app_id: app },
+export const body = (installation = APP_IDS.installation, repository = 'acme/widgets', action = 'created', app: number | null = APP_IDS.app) =>
+  JSON.stringify({ action, installation: { id: installation, ...app !== null ? { app_id: app } : {} },
     ...repository ? { repository: { full_name: repository, owner: { login: repository.split('/')[0] } } } : {} })
 /** HMAC-SHA256 of `text`, as GitHub's `X-Hub-Signature-256` header carries it. */
 export const sign = (text: string, secret: string = SECRETS.secretRef) => `sha256=${createHmac('sha256', secret).update(text).digest('hex')}`
