@@ -210,7 +210,7 @@ jobs:
         # Only a production release touches the registry: a fixture loads the image into the runner and never opens a
         # package tag, so it needs no registry login either.
         if: needs.plan.outputs.channel == 'production'
-        uses: docker/login-action@5e57cd118135c172c67f5ea0e0c5ac3c6a9b8f9c # v3.5.0
+        uses: docker/login-action@184bdaa0721073962dff0199f1fb9940f07167d1 # v3.5.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
