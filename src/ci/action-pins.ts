@@ -47,6 +47,9 @@ export interface CommitFacts {
   exists: boolean
   /** Whether the API could not be asked (rate limit, outage). Such a pin is unverifiable, and refused. */
   unknown: boolean
+  /** Whether this answer was recorded rather than read: the commit exists because the pin file names it, and its tags were
+   * not looked up. Only the repair mode of the resolver sets it; the policy then checks the file's claim, not a lookup. */
+  pointed?: boolean
   /** Why it is unknown, for the message. */
   detail?: string
 }
@@ -185,8 +188,11 @@ export function scanWorkflow(workflow: string, text: string): ActionUse[] {
 /** The text before a ` #` comment, leaving a `#` inside a quoted value alone. */
 function stripComment(text: string): string {
   let quoted: '"' | "'" | null = null
+  let escaped = false
   for (let index = 0; index < text.length; index += 1) {
     const char = text[index]
+    if (escaped) { escaped = false; continue }
+    if (quoted === '"' && char === '\\') { escaped = true; continue }
     if (quoted === null && (char === '"' || char === "'")) quoted = char
     else if (quoted !== null && char === quoted) quoted = null
     else if (quoted === null && char === '#' && (index === 0 || text[index - 1] === ' ')) return text.slice(0, index)
@@ -250,13 +256,15 @@ export function checkPin(use: ActionUse, policy: PinPolicy, facts: ActionFacts):
     else if (commit.unknown) problems.push(problem(use, `the commit could not be looked up in ${use.action}${commit.detail === undefined ? '' : ` (${commit.detail})`}: the guard fails closed`))
     else if (!commit.exists) problems.push(problem(use, `no commit ${use.ref} exists in ${use.action}: a typo, or a SHA that belongs to another repository`))
   }
-  // A recorded pin names the release it claims; the commit has to still carry that release's tag.
-  const carried = facts.tags?.get(key)
+  // A recorded pin names the release it claims; the commit has to still carry that release's tag. A commit recorded from the pin
+  // file rather than looked up lists no tag here, and the policy then checks the file's claim instead of a lookup.
+  const pointed = commit?.pointed === true
+  const carried = pointed ? undefined : facts.tags?.get(key)
   const moved = recorded !== undefined && carried !== undefined && carried.unknown !== true && carried.exists && !carried.tags.includes(recorded.tag)
   if (recorded !== undefined) {
     if (recorded.sha !== use.ref) problems.push(problem(use, `the pin file records ${recorded.tag} at ${recorded.sha}, not at this SHA`))
     else if (carried !== undefined && carried.unknown) problems.push(problem(use, `the tags of ${use.action} could not be read${carried.detail === undefined ? '' : ` (${carried.detail})`}: whether the pin is still ${recorded.tag} is unknown`))
-    else if (carried === undefined) problems.push(problem(use, `the tags of ${use.action} were not read: whether the pin is still ${recorded.tag} is unknown`))
+    else if (carried === undefined && !pointed) problems.push(problem(use, `the tags of ${use.action} were not read: whether the pin is still ${recorded.tag} is unknown`))
     else if (moved) problems.push(problem(use, `this commit is no longer ${recorded.tag} of ${use.action}: the tag now points elsewhere`))
   }
   // A failed run refuses a pin that does not resolve; a green one, or none, never excuses a ref that was never a pin.

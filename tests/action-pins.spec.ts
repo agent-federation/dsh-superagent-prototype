@@ -4,7 +4,7 @@
  * (#192/#193). These tests read workflows and pin files as text and hand the policy fixture facts, so they prove the
  * refusals themselves; the resolver's own readers are probed with a fake `git`/`gh` on `PATH`.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -225,6 +225,7 @@ describe('the resolver reads its facts without a network', () => {
   const originalPath = process.env.PATH
   const originalCwd = process.cwd()
   const originalGh = process.env.DSH_ACTION_PINS_GH
+  const originalRepair = process.env.DSH_ACTION_PINS_REPAIR
   const originalGit = process.env.DSH_ACTION_PINS_GIT
 
   beforeEach(() => {
@@ -238,6 +239,7 @@ describe('the resolver reads its facts without a network', () => {
     process.env.PATH = originalPath
     restore('DSH_ACTION_PINS_GH', originalGh)
     restore('DSH_ACTION_PINS_GIT', originalGit)
+    restore('DSH_ACTION_PINS_REPAIR', originalRepair)
     rmSync(root, { recursive: true, force: true })
   })
 
@@ -248,11 +250,10 @@ describe('the resolver reads its facts without a network', () => {
   function fakeTools(options: { tags?: Record<string, Record<string, string>>; commitMissing?: string[] }): void {
     rmSync(join(root, 'calls.log'), { force: true })
     rmSync(join(root, 'cache'), { recursive: true, force: true })
-    const tags = options.tags ?? {
-      'actions/checkout': { 'v7.0.1': CHECKOUT, 'v7.0.0': CHECKOUT },
-      'actions/setup-node': { 'v7.2.0': SETUP_NODE },
-      'pnpm/action-setup': { 'v6.1.1': ACTION_SETUP },
-    }
+    // A caller names the tags it moves; every tag the fixture policy records stays on its pinned commit unless the caller
+    // moves it, so a test changes exactly the one fact it is about.
+    const recorded: Record<string, Record<string, string>> = { 'actions/checkout': { 'v7.0.1': CHECKOUT }, 'actions/setup-node': { 'v7.2.0': SETUP_NODE }, 'pnpm/action-setup': { 'v6.1.1': ACTION_SETUP } }
+    const tags = options.tags === undefined ? recorded : options.tags
     // One script answers as both tools: `git ls-remote` prints the repository's tags, `gh api` answers for the commits,
     // the retracted versions and the workflow's last run. Its calls go to a log, so a test proves what was asked.
     const script = `const { appendFileSync } = require('node:fs')
@@ -316,31 +317,49 @@ process.exit(1)
   })
 
   it('fails closed when the commit does not resolve, and offline when the cache is cold', () => {
-    fakeTools({ commitMissing: [ACTION_SETUP] })
+    // A tag names no commit here, and the API says the commit does not exist either: the pin is refused, not guessed at.
+    fakeTools({ commitMissing: [ACTION_SETUP], tags: { 'actions/checkout': { 'v7.0.1': CHECKOUT }, 'actions/setup-node': { 'v7.2.0': SETUP_NODE } } })
     writeFileSync(join(root, '.github', 'workflows', 'fixture.yml'), VALID_WORKFLOW)
     writeFileSync(join(root, '.github', 'workflows', 'action-pins.json'), JSON.stringify(POLICIES.valid))
     process.chdir(root)
     const args = ['--json', '--workflows', '.github/workflows', '--policy', '.github/workflows/action-pins.json', '--cache', 'cache']
+    expect(verifyMain(args)).toBe(1)
     // No network and no cache: the guard refuses what it cannot verify, rather than passing it.
     rmSync(join(root, 'cache'), { recursive: true, force: true })
     expect(verifyMain(['--offline', ...args])).toBe(1)
   })
 
-  it('refuses a pin whose SHA belongs to another repository, and a release tag that moved', () => {
-    // `docker/login-action`'s failed pin (#192/#193): the SHA names no commit there, and the API says so.
-    fakeTools({ commitMissing: [FOREIGN_SHA] })
+  it('checks the pin file alone with --repair, without verifying anything', () => {
+    // The workflow's diagnostic step: with the repository's recorded answers, a file that pins a full SHA passes and an
+    // unpinned ref is still refused. It separates a bad pin from a reader that failed; it never makes a real run pass.
+    writeFileSync(join(root, '.github', 'workflows', 'fixture.yml'), VALID_WORKFLOW)
+    writeFileSync(join(root, '.github', 'workflows', 'action-pins.json'), JSON.stringify(POLICIES.valid))
+    process.chdir(root)
+    const args = ['--workflows', '.github/workflows', '--policy', '.github/workflows/action-pins.json', '--cache', 'cache']
+    expect(verifyMain(['--repair', ...args])).toBe(0)
+    writeFileSync(join(root, '.github', 'workflows', 'fixture.yml'), INVALID_WORKFLOW)
+    expect(verifyMain(['--repair', ...args])).toBe(1)
+  })
+
+  it('refuses the failed release pin of #192/#193: a SHA no commit of that repository has', () => {
+    fakeTools({ commitMissing: [FOREIGN_SHA], tags: {} })
     writeFileSync(join(root, '.github', 'workflows', 'fixture.yml'), UNRESOLVABLE_WORKFLOW)
     writeFileSync(join(root, '.github', 'workflows', 'action-pins.json'), JSON.stringify(POLICIES.valid))
     process.chdir(root)
-    expect(verifyMain(['--json', '--workflows', '.github/workflows', '--policy', '.github/workflows/action-pins.json', '--cache', 'cache'])).toBe(1)
-    // The release tag `v6.1.1` now points at another commit: the pin is not the release the workflow claims.
+    expect(verifyMain(['--workflows', '.github/workflows', '--policy', '.github/workflows/action-pins.json', '--cache', 'cache'])).toBe(1)
+    // No tag names the SHA, so the commit endpoint is the one that had to answer.
+    expect(calls().some(call => call.includes('docker/login-action'))).toBe(true)
+  })
+
+  it('refuses a recorded release whose tag moved to another commit', () => {
+    // Every pin still has its recorded tag except `v6.1.1`, which now points elsewhere: only that release is refused.
     fakeTools({ tags: { 'actions/checkout': { 'v7.0.1': CHECKOUT }, 'actions/setup-node': { 'v7.2.0': SETUP_NODE }, 'pnpm/action-setup': { 'v6.1.1': CHECKOUT } } })
     writeFileSync(join(root, '.github', 'workflows', 'fixture.yml'), VALID_WORKFLOW)
     writeFileSync(join(root, '.github', 'workflows', 'action-pins.json'), JSON.stringify(POLICIES.valid))
     process.chdir(root)
     expect(verifyMain(['--workflows', '.github/workflows', '--policy', '.github/workflows/action-pins.json', '--cache', 'cache'])).toBe(1)
-    expect(calls().some(call => call.includes('repos/pnpm/action-setup/git/commits/' + ACTION_SETUP))).toBe(true)
   })
+
 })
 
 describe('the repository pins, the pin file and the CI lane', () => {
@@ -388,8 +407,11 @@ describe('the repository pins, the pin file and the CI lane', () => {
     expect(lane).toContain('run: pnpm install --frozen-lockfile')
     expect(lane).toContain('run: pnpm check')
     expect(lane).toContain('node-version: [24, 26]')
-    // Both runs come before the install, so an unresolvable pin fails the job before anything is built.
+    // Both runs come before the install, so an unresolvable pin fails the job before anything is built, and a failed run says
+    // whether the pin or the reader was at fault.
     expect(lane.indexOf('pnpm verify:workflow-pins')).toBeLessThan(lane.indexOf('run: pnpm install'))
+    expect(lane).toContain('pnpm verify:workflow-pins --repair --offline --verbose')
+    expect(lane).toContain('if: failure()')
   })
 
   it('keeps the resolver cache out of the repository', () => {

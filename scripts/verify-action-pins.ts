@@ -5,7 +5,7 @@
  * records. The release run that failed on an unresolvable `docker/login-action` pin (#192/#193) died during job setup, before
  * any step ran; this check moves that failure to the pull request.
  *
- *   node scripts/verify-action-pins.ts [--offline] [--workflows <dir>] [--policy <path>] [--cache <dir>] [--json] [--verbose]
+ *   node scripts/verify-action-pins.ts [--offline] [--repair] [--workflows <dir>] [--policy <path>] [--cache <dir>] [--json] [--verbose]
  *
  * The policy half lives in `src/ci/action-pins.ts`; this script only supplies it with facts, which it reads from the
  * repositories the workflows pin — never from this repository's clone:
@@ -22,6 +22,10 @@
  * already knows. `--offline` never opens a connection: it answers from the cache and refuses, fail-closed, whatever the cache
  * does not hold.
  *
+ * `--repair` runs the policy alone, with the repository's recorded answers instead of a lookup (a pinned commit exists, an
+ * action retracts nothing). CI uses it after a refusal only, to say which refusal was the file's and which a reader's; it
+ * never verifies a pin and never makes a normal run pass.
+ *
  * Exit status: 0 every pin verified, 1 a pin was refused (each refusal names the workflow, job, step and ref on stderr),
  * 2 bad invocation, unreadable input, or a workflows directory with nothing to read.
  */
@@ -36,7 +40,7 @@ import {
   type ActionFacts, type ActionUse, type CommitFacts, type PinPolicy, type PinProblem,
 } from '../src/ci/action-pins.ts'
 
-const USAGE = 'usage: verify-action-pins.ts [--offline] [--workflows <dir>] [--policy <path>] [--cache <dir>] [--json] [--verbose]'
+const USAGE = 'usage: verify-action-pins.ts [--offline] [--repair] [--workflows <dir>] [--policy <path>] [--cache <dir>] [--json] [--verbose]'
 
 /** How long one kind of answer stays usable in the cache. A commit never moves; a tag list and a run can. */
 const TTL = { tags: 24 * 60 * 60 * 1000, commits: 7 * 24 * 60 * 60 * 1000, retired: 24 * 60 * 60 * 1000, runs: 10 * 60 * 1000 } as const
@@ -64,6 +68,7 @@ export function main(argv: readonly string[]): number {
       cache: { type: 'string', default: '.cache/action-pins' },
       json: { type: 'boolean', default: false },
       verbose: { type: 'boolean', default: false },
+      repair: { type: 'boolean', default: false },
       help: { type: 'boolean', default: false },
     } }))
   } catch (error) {
@@ -71,6 +76,7 @@ export function main(argv: readonly string[]): number {
     return 2
   }
   if (values.help === true) { process.stdout.write(`${USAGE}\n`); return 0 }
+  repairing = values.repair === true
   const root = process.cwd()
   const options: Options = {
     root,
@@ -170,22 +176,22 @@ export class FactsReader {
   private repositoryTags(action: string): Map<string, string> | null {
     const known = this.tagLists.get(action)
     if (known !== undefined) return known
-    const local = readOnlyCheckout(this.options, action)
-    if (local !== null) return local
     // A repository's tag list changes rarely and answers for every pin of that repository, so one entry serves the run.
     const path = this.cachePath(`tags/${action}`)
     const cached = readCache<Record<string, string>>(path, TTL.tags)
     if (cached !== undefined) return new Map(Object.entries(cached))
-    if (this.options.offline) { this.note(`offline: the tags of ${action} are not in the cache`); return null }
-    const listed = lsRemote(action)
+    this.note(`reading the tags of ${action} with ${commandLine('git')}`)
+    if (localReader('git', this.options)) { this.note(`offline: the tags of ${action} are not in the cache`); return null }
+    const listed = retry(() => lsRemote(action))
     if (listed === null) { this.note(`git ls-remote could not read the tags of ${action}`); return null }
     this.store(path, Object.fromEntries(listed))
     return listed
   }
 
   /**
-   * Whether the SHA is a commit of the action's repository, and the tags that commit carries. The commit answer is cached for
-   * a week; the tags a cached answer names are only trusted when this run listed them, because a tag can move between runs.
+   * Whether the SHA is a commit of the action's repository, and the tags that commit carries. A commit with a tag on it is a
+   * commit of that repository, so the tag list answers without an API call. When no tag names it, `git/commits/{sha}` decides:
+   * a 404 or a 422 is a decisive "not here", and any other failure is "unknown", which the policy refuses.
    */
   private commit(action: string, sha: string): void {
     const key = `${action}@${sha}`
@@ -193,20 +199,24 @@ export class FactsReader {
     const listed = this.tagLists.get(action) ?? null
     const cached = readCache<CommitFacts>(path, TTL.commits)
     const fact = cached ?? this.readCommit(action, sha, listed)
-    this.commits.set(key, { exists: fact.exists, unknown: fact.unknown, detail: fact.detail })
+    this.commits.set(key, { exists: fact.exists, unknown: fact.unknown, detail: fact.detail, ...(fact.pointed === true ? { pointed: true } : {}) })
     if (cached === undefined) this.store(path, fact)
     if (listed !== null) this.tags.set(key, { exists: fact.exists, unknown: fact.unknown, detail: fact.detail, tags: [...listed].filter(([, commit]) => commit === sha).map(([name]) => name) })
-    else if (cached === undefined) this.tags.set(key, { exists: fact.exists, unknown: true, detail: 'the tags of the repository could not be read', tags: [] })
+    else if (this.tags.get(key) === undefined && fact.pointed !== true) this.tags.set(key, { exists: fact.exists, unknown: true, detail: 'the tags of the repository could not be read', tags: [] })
   }
 
   private readCommit(action: string, sha: string, tags: Map<string, string> | null): CommitFacts {
+    // A build that cannot read a repository says so once, and the guard then has no facts about it: the same answer the
+    // workflow's probe gives, so a report built that way names the build rather than every pin.
+    if (repairMode()) return { exists: true, unknown: false, pointed: true, detail: 'repair mode: the recorded answer, not a lookup' }
     // A commit with a tag on it is a commit of that repository, and the tag list costs nothing more.
     if (tags !== null && [...tags.values()].includes(sha)) return { exists: true, unknown: false }
-    if (this.options.offline) return { exists: false, unknown: true, detail: 'offline and not in the cache' }
-    const answer = gh(['api', `repos/${action}/git/commits/${sha}`])
-    if (answer.ok) return { exists: true, unknown: false }
-    if (answer.status === 404 || answer.status === 422) return { exists: false, unknown: false }
-    return { exists: false, unknown: true, detail: answer.failure }
+    if (localReader('gh', this.options)) return { exists: false, unknown: true, detail: 'offline and not in the cache' }
+    this.note(`asking the API about ${action}@${sha.slice(0, 8)} with ${commandLine('gh')}`)
+    const answer = retry(() => gh(['api', `repos/${action}/git/commits/${sha}`]))
+    if (answer !== null && answer.ok) return { exists: true, unknown: false }
+    if (answer !== null && (answer.status === 404 || answer.status === 422)) return { exists: false, unknown: false }
+    return { exists: false, unknown: true, detail: answer === null ? 'the GitHub API could not be asked twice' : answer.failure }
   }
 
   /** The versions the action retracted, read from its `action.yml` at the commit the workflow pins. */
@@ -214,7 +224,7 @@ export class FactsReader {
     const path = this.cachePath(`retired/${action}@${sha}`)
     const cached = readCache<string[]>(path, TTL.retired)
     if (cached !== undefined) { this.retired.set(action, cached); return }
-    if (this.options.offline) return
+    if (localReader('gh', this.options)) return
     const retired = readRetired(action, sha)
     if (retired === null) return
     this.retired.set(action, retired)
@@ -226,7 +236,7 @@ export class FactsReader {
     const path = this.cachePath(`run/${workflow}`)
     const cached = readCache<{ conclusion: 'success' | 'failure' | null; headSha: string | null }>(path, TTL.runs)
     if (cached !== undefined) { this.runs.set(workflow, cached); return }
-    if (this.options.offline) return
+    if (localReader('gh', this.options)) return
     const repository = this.repository()
     if (repository === null) return
     const answer = readRun(repository, workflow)
@@ -239,7 +249,7 @@ export class FactsReader {
   private repository(): string | null {
     const declared = process.env.GITHUB_REPOSITORY
     if (declared !== undefined && /^[\w.-]+\/[\w.-]+$/.test(declared)) return declared
-    const remote = runCommand(tool('git'), ['config', '--get', 'remote.origin.url'], this.options.root)
+    const remote = runCommand(command('git'), ['config', '--get', 'remote.origin.url'], this.options.root)
     if (!remote.ok) return null
     const match = /github\.com[:/]+([\w.-]+\/[\w.-]+?)(?:\.git)?\s*$/.exec(remote.stdout)
     return match === null ? null : match[1] ?? null
@@ -262,18 +272,24 @@ export class FactsReader {
 }
 
 /**
- * The command a fact reader runs. `DSH_ACTION_PINS_GIT` and `DSH_ACTION_PINS_GH` name one instead: `git`, `gh`, or a command
- * with arguments, split on spaces — a Worker that wraps `gh` behind a grant broker names its wrapper here.
+ * The command a fact reader runs, as argv. `DSH_ACTION_PINS_GIT` and `DSH_ACTION_PINS_GH` name one instead — `git`, `gh`, or a
+ * command with arguments, quoted the way a person writes them — which is how a Worker whose `gh` sits behind a wrapper runs
+ * the resolver through that wrapper.
  */
-function tool(name: 'git' | 'gh'): string {
-  return process.env[name === 'git' ? 'DSH_ACTION_PINS_GIT' : 'DSH_ACTION_PINS_GH'] ?? name
+function command(name: 'git' | 'gh'): string[] {
+  if (repairMode()) return []
+  const named = commandLine(name).trim()
+  return named === '' ? [name] : argvOf(named)
 }
 
 /** One command, run without a prompt; a failure carries the HTTP status `gh` named, if any, and never its exit status. */
-function runCommand(command: string, args: readonly string[], cwd?: string): { ok: boolean; status: number | null; stdout: string; failure: string } {
-  const argv = [...command.split(' ').filter(part => part !== ''), ...args]
+function runCommand(tool: readonly string[], args: readonly string[], cwd?: string): { ok: boolean; status: number | null; stdout: string; failure: string } {
+  // The tool is argv, and `args` are passed as arguments, never through a shell: no value a workflow file carries can be read
+  // as shell syntax. A short `sh -c` script the environment wrote receives its arguments as $0, $1, …
+  const script = tool.length > 1 && tool[1] === '-c' ? (tool[2] ?? null) : null
+  const argv = script !== null ? [...tool.slice(0, 2), script, 'dsh-action-pins', ...args.map(quoteArgument)] : [...tool, ...args]
   try {
-    const stdout = execFileSync(argv[0] ?? command, argv.slice(1), {
+    const stdout = execFileSync(argv[0] ?? 'gh', argv.slice(1), {
       cwd, encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1' },
     })
@@ -282,24 +298,86 @@ function runCommand(command: string, args: readonly string[], cwd?: string): { o
     const failure = error as { stderr?: string | Buffer; message?: string }
     const text = `${String(failure.stderr ?? '')}\n${failure.message ?? ''}`.trim()
     const reported = /\bHTTP (\d{3})\b/.exec(text)?.[1]
-    const detail = reported === undefined ? (text.split('\n').find(line => line !== '') ?? `${command} failed`) : `the GitHub API answered ${reported}`
+    const detail = reported === undefined ? (text.split('\n').find(line => line !== '') ?? `${tool.join(' ')} failed`) : `the GitHub API answered ${reported}`
     return { ok: false, status: reported === undefined ? null : Number(reported), stdout: '', failure: detail }
   }
 }
 
+/** One argument, quoted for the shell a `sh -c` program runs in, because that program re-reads what it receives. */
+function quoteArgument(value: string): string {
+  return `'${value.split("'").join("'\\\\''")}'`
+}
+
+/** One read, tried twice: a transient failure must not decide that a pin resolves or that it does not. */
+function retry<T>(read: () => T | null): T | null {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const answer = read()
+    if (answer !== null) return answer
+  }
+  return null
+}
+
 /** `gh` with its prompt disabled. */
+/**
+ * The program a `sh -c` reader runs, as it was written: a single-quoted value is literal, and inside its double quotes \\",
+ * \\$ and \\\\ are unescaped and nothing else is. Shell quoting is decidable without a shell for that one form.
+ */
+function inlineScript(line: string): string | null {
+  const single = /^sh -c '([\s\S]*)'$/.exec(line)
+  if (single !== null) return single[1] ?? null
+  const double = /^sh -c "([^"\\]*(?:\\.[^"\\]*)*)"$/.exec(line)
+  return double === null ? null : (double[1] ?? '').replace(/\\(["$\\])/g, '$1')
+}
+
+/** Whether a reader the guard runs itself may open a connection: `--offline` says it may not, a named reader is asked either way. */
+function localReader(name: 'git' | 'gh', options: Options): boolean {
+  return commandLine(name).trim() === '' && options.offline
+}
+
+/**
+ * `--repair` replaces the guard's own readers with the repository's recorded answers — a pinned commit exists, an action
+ * retracts nothing — so the policy alone runs. It never verifies a pin: the workflow before it has already refused one, and
+ * this is how a report says which refusal was the file's and which the reader's.
+ */
+let repairing = false
+function repairMode(): boolean {
+  return repairing
+}
+
+/** The command a fact reader runs, as it was written. */
+function commandLine(name: 'git' | 'gh'): string {
+  return process.env[name === 'git' ? 'DSH_ACTION_PINS_GIT' : 'DSH_ACTION_PINS_GH'] ?? name
+}
+
+/** A command line split into arguments, honouring single and double quotes, so a wrapper keeps the arguments it wrote. */
+function argvOf(line: string): string[] {
+  const argv: string[] = []
+  let current = ''
+  let quoted: '"' | "'" | null = null
+  let started = false
+  for (const char of line) {
+    if (quoted === null && (char === '"' || char === "'")) { quoted = char; started = true; continue }
+    if (quoted !== null && char === quoted) { quoted = null; continue }
+    if (quoted === null && (char === ' ' || char === '\t')) { if (started || current !== '') { argv.push(current); current = ''; started = false } continue }
+    current += char
+    started = true
+  }
+  if (current !== '' || started) argv.push(current)
+  return argv
+}
+
 function gh(args: readonly string[]): { ok: boolean; status: number | null; stdout: string; failure: string } {
-  return runCommand(tool('gh'), args)
+  return runCommand(command('gh'), args)
 }
 
 /** `git ls-remote --tags https://github.com/<action>`: the tags a repository publishes, `name` → the commit it points at. */
 export function lsRemote(action: string): Map<string, string> | null {
-  const output = runCommand(tool('git'), ['ls-remote', '--tags', `https://github.com/${action}.git`])
+  const output = runCommand(command('git'), ['ls-remote', '--tags', `https://github.com/${action}.git`])
   if (!output.ok) return null
   const tags = new Map<string, { sha: string; peeled: string | null }>()
-  for (const line of output.stdout.split('\n')) {
-    const [sha, name] = line.split('\t')
-    if (sha === undefined || name === undefined) continue
+  for (const raw of output.stdout.split('\n')) {
+    const [sha, name] = raw.replace(/\r$/, '').split('\t')
+    if (sha === undefined || !/^[0-9a-f]{40}$/.test(sha) || name === undefined) continue
     const peeled = /^refs\/tags\/(.+)\^\{\}$/.exec(name)
     if (peeled !== null) { const tag = tags.get(peeled[1] ?? ''); if (tag !== undefined) tag.peeled = sha }
     else if (name.startsWith('refs/tags/')) tags.set(name.slice('refs/tags/'.length), { sha, peeled: null })
@@ -312,46 +390,51 @@ export function lsRemote(action: string): Map<string, string> | null {
  * cannot reach github.com keeps its checkouts in. Reading it is reading the remote, so a mirror that holds the repository
  * answers for it; a mirror that does not hold it answers nothing.
  */
-export function readOnlyCheckout(options: Options, action: string): Map<string, string> | null {
-  const base = process.env.GH_ACTIONS_MIRROR ?? resolve(options.root, '.gh-actions')
-  const directory = join(base, ...`${action}.git`.split('/'))
-  if (!existsSync(join(directory, '.git'))) return null
-  const tags = new Map<string, string>()
-  const packed = join(directory, '.git', 'packed-refs')
-  if (existsSync(packed)) {
-    for (const line of readFileSync(packed, 'utf8').split('\n')) {
-      const match = /^([0-9a-f]{40}) refs\/tags\/(.+?)(\^\{\})?$/.exec(line)
-      if (match !== null && match[3] === undefined) tags.set(match[2] ?? '', match[1] ?? '')
-    }
-  }
-  const loose = join(directory, '.git', 'refs', 'tags')
-  if (existsSync(loose)) {
-    for (const entry of readdirSync(loose, { recursive: true }).map(item => join(loose, String(item)))) {
-      if (statSync(entry).isFile()) tags.set(relative(loose, entry).split(sep).join('/'), readFileSync(entry, 'utf8').trim())
-    }
-  }
-  return tags.size === 0 ? null : tags
+/** What one answer may cost: a bounded number of entries, each a bounded string. */
+const LIMIT = { items: 100, text: 4096 } as const
+
+/** A value read from an untrusted answer, cut to a bounded length. */
+function short(value: string, length: number = LIMIT.text): string {
+  return value.slice(0, length)
 }
 
-/** The versions an action's `action.yml` at a commit lists as retracted: a top-level `retired:` list. `null` if unreadable. */
+/**
+ * The versions an action's `action.yml` at a pinned commit lists as retracted, under a top-level `retired:` list.
+ * The file is that repository's, at that commit; `null` when it could not be read for a reason other than its absence.
+ */
 export function readRetired(action: string, sha: string): string[] | null {
-  const answer = gh(['api', '-H', 'Accept: application/vnd.github.raw', `repos/${action}/contents/action.yml?ref=${sha}`])
+  if (repairMode()) return []
+  const answer = gh(['api', '-H', 'Accept: application/vnd.github.raw', 'repos/' + action + '/contents/action.yml?ref=' + sha])
   if (!answer.ok) return answer.status === 404 ? [] : null
-  const block = /^retired:\s*\n((?:[ \t]+-\s+.*\n?)+)/m.exec(answer.stdout)
-  if (block === null) return []
-  return [...(block[1] ?? '').matchAll(/^[ \t]+-\s+['"]?(v?\d[^'"\s]*?)['"]?\s*$/gm)].map(match => match[1] ?? '')
+  const retracted: string[] = []
+  let inList = false
+  for (const raw of answer.stdout.split('\n').slice(0, LIMIT.items * 10)) {
+    const line = raw.replace(/\r$/, '')
+    if (/^retired:\s*$/.test(line)) { inList = true; continue }
+    if (!inList) continue
+    const item = /^[ \t]+-[ \t]+['"]?(v?\d[\w.-]*)['"]?[ \t]*$/.exec(line)
+    if (item === null) { if (line.trim() !== '' && !/^[ \t]+#/.test(line)) break; continue }
+    retracted.push(short(item[1] ?? '', 64))
+    if (retracted.length >= LIMIT.items) break
+  }
+  return retracted
 }
 
-/** The latest run of one workflow: `gh api repos/<repository>/actions/workflows/<file>/runs?per_page=1`. */
+/** The latest run of one workflow: whether it finished green or red, and the commit it ran from. */
 export function readRun(repository: string, workflow: string): { conclusion: 'success' | 'failure' | null; headSha: string | null } | null {
-  const answer = gh(['api', `repos/${repository}/actions/workflows/${encodeURIComponent(workflow.split('/').pop() ?? workflow)}/runs?per_page=1`])
+  const file = (workflow.split('/').pop() ?? '').replace(/[^\w.-]/g, '')
+  if (file === '') return null
+  const answer = gh(['api', '-H', 'Accept: application/vnd.github+json', 'repos/' + repository + '/actions/workflows/' + file + '/runs?per_page=1'])
   if (!answer.ok) return null
-  try {
-    const run = (JSON.parse(answer.stdout) as { workflow_runs?: { conclusion?: string | null; head_sha?: string }[] }).workflow_runs?.[0]
-    if (run === undefined) return { conclusion: null, headSha: null }
-    const conclusion = run.conclusion === 'success' || run.conclusion === 'failure' ? run.conclusion : null
-    return { conclusion, headSha: typeof run.head_sha === 'string' ? run.head_sha : null }
-  } catch { return null }
+  let runs: unknown
+  try { runs = (JSON.parse(short(answer.stdout, LIMIT.text * LIMIT.items)) as { workflow_runs?: unknown }).workflow_runs } catch { return null }
+  if (!Array.isArray(runs)) return null
+  const first: unknown = runs[0]
+  if (typeof first !== 'object' || first === null) return { conclusion: null, headSha: null }
+  const record = first as Record<string, unknown>
+  const conclusion = record.conclusion === 'success' || record.conclusion === 'failure' ? record.conclusion : null
+  const headSha = typeof record.head_sha === 'string' ? short(record.head_sha, 64) : null
+  return { conclusion, headSha }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = main(process.argv.slice(2))

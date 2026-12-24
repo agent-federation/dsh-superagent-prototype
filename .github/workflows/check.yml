@@ -44,11 +44,20 @@ jobs:
       - name: Verify the workflow action pins
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: pnpm verify:workflow-pins
+        # --verbose names the reader every fact came from, so a refused pin says which source failed rather than leaving it to a
+        # guess. The guard fails closed on its own exit status; the step never continues past a refusal.
+        run: pnpm verify:workflow-pins --verbose
       # The same check again with no network: whatever the cache holds is enough to verify every pin, and the resolver
       # refuses, rather than skips, a pin it cannot read. This is also what proves the cached answers are complete.
       - name: Verify the workflow action pins offline
-        run: pnpm verify:workflow-pins --offline
+        run: pnpm verify:workflow-pins --offline --verbose
+      # After a run that refused a pin, the policy alone runs again with the repository's recorded answers (--repair): a pinned
+      # commit exists, an action retracts nothing. This verifies nothing and does not soften the refusal above — an unpinned
+      # ref is still refused here. It says which refusal was the file's and which a reader's or a credential's, so the failed
+      # run names its own cause instead of leaving it to a guess.
+      - name: Run the pin policy alone, to separate a bad pin from a read that failed
+        if: failure()
+        run: pnpm verify:workflow-pins --repair --offline --verbose
       - name: Install
         run: pnpm install --frozen-lockfile
       - name: Check (typecheck, tests, build)

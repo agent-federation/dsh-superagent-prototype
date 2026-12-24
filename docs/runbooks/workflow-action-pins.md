@@ -48,6 +48,7 @@ pnpm verify:workflow-pins --json          # the same result as `{ pins, refusals
 | `--policy <path>` | The pin file (default `.github/workflows/action-pins.json`); without it every pin is verified strictly, and none is trusted as a recorded release |
 | `--cache <dir>` | Where the answers are cached (default `.cache/action-pins`, gitignored) |
 | `--offline` | Open no connection; a fact the cache does not hold is a refusal |
+| `--repair` | Run the policy alone, with the pin file's recorded answers instead of a lookup. It never verifies a pin: CI uses it after a refusal to say whether the file or the reader was at fault |
 | `--json` | Print `{ pins, refusals }` |
 
 Exit status: `0` every pin verified, `1` at least one pin refused, `2` bad invocation or a directory with no workflow.
@@ -62,9 +63,13 @@ own action checkouts; reading one is reading the remote.
 
 1. **Restore the answers** — `actions/cache` restores `.cache/action-pins`. A run asks a repository about a commit, a tag
    list or a run conclusion only when the cache has no fresh answer.
-2. **Verify** — `pnpm verify:workflow-pins`, with `GH_TOKEN` for the Actions API.
+2. **Verify** — `pnpm verify:workflow-pins --verbose`, with `GH_TOKEN` for the Actions API. The verbose lines name the reader
+   each fact came from.
 3. **Verify offline** — `pnpm verify:workflow-pins --offline`. This is what proves the cache is complete: whatever the
    first run learned is enough to verify every pin again with no network.
+4. **Diagnose a refusal** — after a failure only, `pnpm verify:workflow-pins --repair --offline` runs the policy against the
+   pin file's recorded answers. A pin it still refuses is the workflow's own problem; a pin it accepts means the reader or its
+   credential failed for that repository, and the verbose lines say which reader was asked.
 
 The existing gate is unchanged: the same `pnpm install --frozen-lockfile` and the same `pnpm check`.
 
