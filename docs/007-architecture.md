@@ -573,6 +573,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/routing.spec.ts` | The task class the host derives, the route a class and a Ticket resolve to, the routing defaults that keep old settings and Tickets working, and the guarantee that no model input sets a class |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to, regret facts and the per-rule aggregate |
 | `tests/visual-capture.spec.ts` | The #175 visual capture: the pinned scenario, the page started without a DSH host, management token or external request, no browser package in the workspace, the one local command, the workflow that captures both sides and keeps them as artifacts without a pixel gate, and its runbook |
+| `tests/github-app-manifest.spec.ts` | The private `agent-federation` App manifest: the fleet wake-only webhook URL, the organization manifest-flow page, read-only permissions and admitted events, and the runbook/server/avatar assets |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
 | `tests/migration.spec.ts` | The schema 11 migration: every stored record in its current shape, and the refusal of older schemas |
 | `tests/store.spec.ts` | Repositories and their working sets, in SQLite as in memory, the kv area, with every key of `KV` spelled only in `src/kv.ts` and the migration, settings history and queries |

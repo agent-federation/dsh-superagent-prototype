@@ -1,0 +1,27 @@
+{
+  "name": "agent-federation-superagent",
+  "url": "https://fleet.zae.life",
+  "hook_attributes": {
+    "url": "https://fleet.zae.life/github/webhook",
+    "active": true
+  },
+  "redirect_url": "http://127.0.0.1:8765/callback",
+  "setup_url": "https://fleet.zae.life",
+  "description": "Wake-only GitHub App for the Agent Federation superagent. Delivers organization events to a loopback ingress that wakes the existing polling Source; it never reads GitHub, builds tickets or issues authority.",
+  "public": false,
+  "default_permissions": {
+    "contents": "read",
+    "issues": "read",
+    "metadata": "read",
+    "pull_requests": "read"
+  },
+  "default_events": [
+    "issues",
+    "issue_comment",
+    "pull_request",
+    "pull_request_review",
+    "pull_request_review_comment"
+  ],
+  "request_oauth_on_install": false,
+  "setup_on_update": false
+}

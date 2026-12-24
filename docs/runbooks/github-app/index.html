@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Federation — GitHub App manifest flow</title>
+<style>
+  :root { color-scheme: dark; --bg:#080d18; --card:#0e1729; --line:#22314f; --text:#e8eefc; --muted:#9fb0cd; --cyan:#5eead4; --amber:#f59e0b; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background:radial-gradient(1100px 600px at 15% -10%, #16264a 0, transparent 60%), var(--bg); color:var(--text); font:16px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { width:min(860px, calc(100% - 32px)); margin:48px auto 72px; }
+  .brand { display:flex; gap:20px; align-items:center; margin-bottom:28px; }
+  .avatar { width:104px; height:104px; border-radius:26px; border:1px solid var(--line); box-shadow:0 16px 50px #0009; }
+  h1 { margin:0 0 6px; font-size:clamp(25px, 4vw, 38px); letter-spacing:-.03em; }
+  .sub { margin:0; color:var(--muted); }
+  .card { background:linear-gradient(180deg, #101b30, var(--card)); border:1px solid var(--line); border-radius:20px; padding:24px; margin:18px 0; box-shadow:0 20px 60px #0004; }
+  h2 { margin:0 0 12px; font-size:18px; letter-spacing:-.01em; }
+  p { color:var(--muted); }
+  code { color:var(--cyan); background:#07101f; border:1px solid #1c2a46; border-radius:6px; padding:1px 6px; }
+  dl { display:grid; grid-template-columns:max-content 1fr; gap:8px 18px; margin:0; }
+  dt { color:var(--muted); }
+  dd { margin:0; min-width:0; overflow-wrap:anywhere; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:8px 6px; border-bottom:1px solid #1c2a46; vertical-align:top; }
+  th { color:var(--muted); font-weight:550; }
+  .chips { display:flex; flex-wrap:wrap; gap:7px; padding:0; margin:0; list-style:none; }
+  .chips li { border:1px solid #29405f; background:#0a1528; color:#bcd4f5; border-radius:999px; padding:3px 9px; font:12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .warning { border-left:3px solid var(--amber); background:#1a1408; color:#f6d9a2; padding:12px 14px; border-radius:0 10px 10px 0; }
+  form { margin-top:18px; }
+  button { appearance:none; border:0; border-radius:12px; padding:13px 20px; font-weight:700; font-size:15px; color:#062016; background:linear-gradient(135deg, var(--cyan), #a7f3d0); cursor:pointer; box-shadow:0 10px 30px #5eead433; }
+  button:disabled { opacity:.45; cursor:wait; box-shadow:none; }
+  .small { font-size:13px; color:var(--muted); }
+  a { color:var(--cyan); }
+</style>
+</head>
+<body data-org="agent-federation">
+<main>
+  <header class="brand">
+    <img class="avatar" src="/avatar.svg" alt="Agent Federation superagent avatar">
+    <div>
+      <h1>GitHub App manifest flow</h1>
+      <p class="sub">Wake-only delivery ingress for <strong>agent-federation</strong>. The app never reads GitHub, builds tickets or issues authority; it only wakes the polling Source.</p>
+    </div>
+  </header>
+
+  <section class="card">
+    <h2>What will be created</h2>
+    <dl>
+      <dt>Owner</dt><dd><code>agent-federation</code> organization</dd>
+      <dt>Webhook URL</dt><dd><code id="hook-url">https://fleet.zae.life/github/webhook</code></dd>
+      <dt>Events</dt><dd><ul class="chips" id="events"></ul></dd>
+      <dt>Permissions</dt><dd><ul class="chips" id="permissions"></ul> <span class="small">read-only</span></dd>
+    </dl>
+    <p class="warning">The next click opens GitHub. You must be an organization owner with permission to create and install a GitHub App. The app is private, not listed on the Marketplace.</p>
+    <form id="form" method="post" target="_top">
+      <input type="hidden" name="manifest" id="manifest">
+      <button id="create" type="submit" disabled>Create the GitHub App</button>
+    </form>
+    <p class="small" id="status">Loading the metadata and redirect target…</p>
+  </section>
+
+  <section class="card">
+    <h2>After creation</h2>
+    <p>Copy the <code>webhook_secret</code> into the DSH credential store, note the App ID, install the App on <code>agent-federation</code>, then set <code>webhooks.enabled</code> and the installation id on the superagent. Do not paste private keys or the webhook secret into an issue or chat.</p>
+    <p class="small">The callback stays on this host; this page never stores the credentials it receives. Read the runbook in <code>docs/runbooks/github-app/README.md</code> for the full sequence and the Caddy route.</p>
+  </section>
+</main>
+<script type="module">
+  const org = document.body.dataset.org;
+  const form = document.querySelector('#form');
+  const input = document.querySelector('#manifest');
+  const button = document.querySelector('#create');
+  const status = document.querySelector('#status');
+  const manifest = await fetch('/manifest.json', { cache: 'no-store' }).then(async response => {
+    if (!response.ok) throw new Error(`manifest ${response.status}`);
+    return response.json();
+  });
+  const state = crypto.randomUUID();
+  input.value = JSON.stringify(manifest);
+  form.action = `https://github.com/organizations/${encodeURIComponent(org)}/settings/apps/new?state=${encodeURIComponent(state)}`;
+  document.querySelector('#hook-url').textContent = manifest.hook_attributes.url;
+  document.querySelector('#events').replaceChildren(...manifest.default_events.map(event => Object.assign(document.createElement('li'), { textContent: event })));
+  document.querySelector('#permissions').replaceChildren(...Object.entries(manifest.default_permissions).map(([name, access]) => Object.assign(document.createElement('li'), { textContent: `${name}: ${access}` })));
+  status.textContent = `Redirect after GitHub creation: ${manifest.redirect_url}`;
+  button.disabled = false;
+</script>
+</body>
+</html>
