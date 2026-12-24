@@ -318,6 +318,8 @@ function checkSemantics(pin: Pin): TrustRefusal | undefined {
     if (key.until !== null && Date.parse(key.until) <= Date.parse(key.from)) return refuse('pin_invalid', `${key.keyId} ends before it starts`)
     for (const entry of pin.revoked.filter(candidate => candidate.keyId === key.keyId)) {
       if (Date.parse(entry.effectiveAt) < Date.parse(key.from)) return refuse('pin_invalid', `${key.keyId} is revoked before it starts`)
+      // a revocation effective before the operator accepted the key would rewrite what was already accepted (018 section 10)
+      if (Date.parse(entry.effectiveAt) < Date.parse(key.acceptedAt)) return refuse('pin_invalid', `${key.keyId} is revoked before it was accepted`)
       if (entry.supersededBy === key.keyId) return refuse('pin_invalid', `${key.keyId} cannot supersede itself`)
     }
   }
@@ -620,7 +622,7 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
 
     const update = document as TrustUpdate
     if (Date.parse(update.publishedAt) > instant + ISSUED_SKEW_MS) { refuse(kind, digest, signerId, 'issued_in_future', 'publishedAt is in the future'); continue }
-    const problems = reviewUpdate(pin, update)
+    const problems = reviewUpdate(pin, update, instant)
     if (problems.length > 0) { refuse(kind, digest, signerId, problems[0]!.failure, problems[0]!.detail); continue }
 
     const added = update.keys.filter(key => !pin.keys.some(known => known.keyId === key.keyId))
@@ -652,7 +654,7 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
 }
 
 /** Every semantic problem a `trust-update` raises against the accepted pin, in the order 018 section 7.2 states them. */
-function reviewUpdate(pin: Pin, update: TrustUpdate): { failure: TrustFailure; detail: string }[] {
+function reviewUpdate(pin: Pin, update: TrustUpdate, now: number): { failure: TrustFailure; detail: string }[] {
   const problems: { failure: TrustFailure; detail: string }[] = []
   const problem = (failure: TrustFailure, detail: string): void => { if (problems.length < 8) problems.push({ failure, detail }) }
   const keyIds = new Set<string>()
@@ -671,6 +673,10 @@ function reviewUpdate(pin: Pin, update: TrustUpdate): { failure: TrustFailure; d
     if (proposed.until !== null && Date.parse(proposed.until) <= Date.parse(proposed.from)) problem('key_set_conflict', `${proposed.keyId} ends before it starts`)
     if (known === undefined && Date.parse(proposed.from) < Date.parse(pin.updatedAt) - ISSUED_SKEW_MS)
       problem('key_set_conflict', `${proposed.keyId} would start before it could be accepted`)
+    // the pin records `acceptedAt` at acceptance, so a key that starts after the review could only be accepted a moment before it starts,
+    // which `readPin` refuses as a malformed pin
+    if (known === undefined && Date.parse(proposed.from) > Date.parse(now) + ISSUED_SKEW_MS)
+      problem('key_set_conflict', `${proposed.keyId} starts after the review, so it could not be accepted yet`)
   }
   for (const key of pin.keys) if (!keyIds.has(key.keyId)) problem('key_set_conflict', `${key.keyId} is removed from the pin`)
   for (const entry of pin.revoked) {
@@ -694,18 +700,22 @@ function reviewUpdate(pin: Pin, update: TrustUpdate): { failure: TrustFailure; d
     const revokedHere = update.revoked.some(entry => entry.keyId === known.keyId && Date.parse(entry.effectiveAt) <= Date.parse(update.publishedAt))
     if (!revokedHere) problem('key_set_conflict', `${proposed.keyId} changes its validity end without an effective revocation`)
   }
-  // the hard overlap bound (018 section 8.1): a new key may not share more than OVERLAP_MAX_MS with a key the pin still accepts
+  // The hard overlap bound (018 section 8.1): a new key may not share more than OVERLAP_MAX_MS with a key the pin still accepts. The overlap is
+  // bounded at both ends by what the proposal actually records: a short-lived new key overlaps nobody for longer than it lives, and a
+  // predecessor that the proposal itself retires stops overlapping at that instant.
   for (const proposed of update.keys) {
     if (pin.keys.some(known => known.keyId === proposed.keyId)) continue
+    const proposedEnd = proposed.until === null ? Number.POSITIVE_INFINITY : Date.parse(proposed.until)
     for (const known of pin.keys) {
       const knownEnd = Math.min(
         known.until === null ? Number.POSITIVE_INFINITY : Date.parse(known.until),
         earliest(pin.revoked.filter(entry => entry.keyId === known.keyId).map(entry => entry.effectiveAt)),
-        earliest(update.revoked.filter(entry => entry.keyId === known.keyId && entry.effectiveAt !== undefined).map(entry => entry.effectiveAt)),
+        earliest(update.revoked.filter(entry => entry.keyId === known.keyId).map(entry => entry.effectiveAt)),
       )
       const start = Math.max(Date.parse(known.from), Date.parse(proposed.from))
-      if (knownEnd <= start) continue
-      if (!Number.isFinite(knownEnd) || knownEnd - start > OVERLAP_MAX_MS)
+      const end = Math.min(knownEnd, proposedEnd)
+      if (end <= start) continue
+      if (!Number.isFinite(end) || end - start > OVERLAP_MAX_MS)
         problem('overlap_unbounded', `${proposed.keyId} would overlap ${known.keyId} beyond the ${OVERLAP_MAX_MS / 3_600_000} h bound`)
     }
   }

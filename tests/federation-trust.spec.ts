@@ -210,6 +210,9 @@ describe('the pin as an artifact', () => {
     expect(readPin({ ...P3, revoked: [...P3.revoked, { keyId: 'k-2028-c', effectiveAt: '2026-12-27T00:00:00.000Z', reason: 'other' }] })).toMatchObject({ ok: false, failure: 'pin_invalid' })
     expect(readPin({ ...P3, revoked: [P3.revoked[0]!, P3.revoked[0]!] })).toMatchObject({ ok: false, failure: 'pin_invalid' })
     expect(readPin({ ...P1, revoked: [{ keyId: 'k-2026-a', effectiveAt: '2026-11-30T00:00:00.000Z', reason: 'other' }] })).toMatchObject({ ok: false, failure: 'pin_invalid' })
+    // a revocation effective before the operator accepted the key is refused too, even when it follows the key's own start
+    expect(readPin({ ...P3, revoked: [...P3.revoked, { keyId: 'k-2027-b', effectiveAt: '2026-12-24T05:05:00.000Z', reason: 'other' }] }))
+      .toMatchObject({ ok: false, failure: 'pin_invalid', detail: expect.stringContaining('revoked before it was accepted') })
     expect(readPin({ ...P1, keys: [{ ...P1.keys[0]!, acceptedAt: '2026-11-30T00:00:00.000Z' }] })).toMatchObject({ ok: false, failure: 'pin_invalid' })
     // revocations are kept sorted by (keyId, effectiveAt), so a rewritten order is refused rather than reinterpreted
     expect(readPin({ ...P3, revoked: [{ ...P3.revoked[0]!, reason: 'other' }] }).ok).toBe(true)
@@ -336,6 +339,17 @@ describe('verifyProposal: key sets', () => {
     const retiring = signedBy<TrustUpdate>({ ...base, keys: [{ ...base.keys[0]!, until: null }, base.keys[1]!], revoked: [{ keyId: 'k-2026-a', effectiveAt: '2026-12-24T04:00:00.000Z', reason: 'rotation', supersededBy: 'k-2027-b' }] }, K1)
     expect(verifyProposal({ pin: noEnd, now: REVIEW_NOW, documents: [JSON.stringify(retiring)] }).receipts[0])
       .toMatchObject({ acceptable: true, effect: 'add_keys' })
+    // a short-lived new key overlaps nobody for longer than it lives, even next to a predecessor accepted until 2027-01-10
+    // the proposal must keep the pinned predecessor's own dates, so the extended end belongs to the pin, not to the proposal
+    const longPredecessor = { ...P1, keys: [{ ...P1.keys[0]!, until: '2027-01-10T00:00:00.000Z' }] }
+    const shortLived = signedBy<TrustUpdate>({ ...base, keys: [{ ...base.keys[0]!, until: '2027-01-10T00:00:00.000Z' }, { ...base.keys[1]!, from: '2026-12-24T05:00:00.000Z', until: '2026-12-25T00:00:00.000Z' }] }, K1)
+    expect(verifyProposal({ pin: longPredecessor, now: REVIEW_NOW, documents: [JSON.stringify(shortLived)] }).receipts[0])
+      .toMatchObject({ acceptable: true, effect: 'add_keys' })
+    // a new key that never ends next to a predecessor that never ends is the unbounded overlap, and stays refused
+    const neverEnds = { ...P1, keys: [{ ...P1.keys[0]!, until: null }] }
+    const openEnded = signedBy<TrustUpdate>({ ...base, keys: [{ ...base.keys[0]!, until: null }, { ...base.keys[1]!, from: '2026-12-24T05:00:00.000Z', until: null }] }, K1)
+    expect(verifyProposal({ pin: neverEnds, now: REVIEW_NOW, documents: [JSON.stringify(openEnded)] }).receipts[0])
+      .toMatchObject({ acceptable: false, failure: 'overlap_unbounded' })
     // a key that would start before the pin that accepts it was written is refused too
     const backdated = signedBy<TrustUpdate>({ ...base, keys: [base.keys[0]!, { ...base.keys[1]!, from: '2026-11-01T00:00:00.000Z', until: '2026-12-02T00:00:00.000Z' }] }, K1)
     expect(verifyProposal({ pin: P1, now: REVIEW_NOW, documents: [JSON.stringify(backdated)] }).receipts[0])
