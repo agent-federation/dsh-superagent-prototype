@@ -61,9 +61,16 @@ A refusal is recorded with a closed reason code; it never produces a job, a find
 
 ## Findings, persistence and the delta
 
-A review that runs produces a persisted record per **(repository, pull request, base commit, head commit, engine)**. The
-base is part of a review's identity because a retargeted pull request reviews different changes at the same head: a
-`B1..H1` review is never returned for a `B2..H1` request.
+A review that runs produces a persisted record per **(repository, pull request, base commit, head commit, engine
+fingerprint)**. The base is part of a review's identity because a retargeted pull request reviews different changes at
+the same head: a `B1..H1` review is never returned for a `B2..H1` request. The engine fingerprint covers the backend
+name, its optional version, the two models and the reasoning effort; two engines, or two versions of one engine, are
+different lines even at the same head and base.
+
+The deployment selects the engine (`Runtime.reviewEngineConfig`); a review request carries no engine field. A Worker,
+Ticket or prompt cannot ask for a particular engine, and an adapter cannot run a backend other than the job's
+`engine.name`. The contract admits a closed union, `guardian` and `pr-agent` in this slice; an unlisted name is refused,
+never coerced to a default.
 
 | Field | Holds |
 | --- | --- |
@@ -72,12 +79,19 @@ base is part of a review's identity because a retargeted pull request reviews di
 | `summary`, `status`, `parseFailed`, `notChecked`, `checkedAspects`, `model` | The advisory outcome, including what was not checked |
 | `limitations` | What the review could not use: an unreadable diff, or check evidence that could not be read |
 | `findingsDigest` | SHA-256 over the canonical serialization, so a re-read provably matches what was stored |
-| `previousBaseSha`, `previousHeadSha`, `delta` | The previous review of the same pull request under the same engine, named by both of its commits, and the delta from it; `delta.retargeted` says the base changed |
+| `previousBaseSha`, `previousHeadSha`, `delta` | The previous review of the same pull request under the same engine fingerprint, named by both of its commits, and the delta from it; `delta.retargeted` says the base changed |
+| `engine`, `engineVersion`, `engineName` | The backend family (`guardian`/`pr-agent`), the configured version when one was set, and the attribution the adapter reported (for example `pr-agent@0.51.0`). `engineName` and `engineVersion` are independent: they may disagree, and neither is derived from the other |
 
 Severity and verdict use the contract's stable vocabulary (`blocker`/`major`/`minor`/`nit` and
 `confirmed`/`refuted`/`unclear`); an engine's own words are mapped at its adapter boundary, never
 stored. Records are written once and read back through the same canonical form, so a re-read cannot
-change what a review said.
+change what a review said. `engineVersion` is configuration metadata: it is stored and shown, but it is
+not part of `findingsDigest`, so the same result stays verifiable across an engine version label.
+
+The engine version is part of the fingerprint only when the deployment sets one. The fingerprint expression spreads the
+version in conditionally, never as `version: null`; a job without a version keeps the key it had before versions existed.
+The unversioned `guardian` configuration's fingerprint is pinned by a test as a literal, so a change to the hash input
+cannot silently re-key stored records.
 
 Order is the host's own, not Git's. A force-push or rebase can shorten a branch, and two heads need not be comparable at
 all, so no commit count or date can order a pull request's heads. Each head the host reads that it has not seen before is
@@ -108,8 +122,15 @@ as not publishable by `publishable()`.
 
 The advisory view reports `current: false` and a `stale` note as soon as any of these stops holding: the record is
 intact; its base and head are the commits the pull request holds now; no newer generation of the same pull request under
-the same engine is stored. A stale review is still readable as history and keeps its delta, but it is never presented as
-the review of the pull request as it stands.
+the same engine fingerprint is stored. A stale review is still readable as history and keeps its delta, but it is never
+presented as the review of the pull request as it stands. `ReviewView.engine` names the backend and version that
+produced the record.
+
+`orchestrator_review` takes `head_sha` to read stored reviews and an optional `engine` to choose the line. With no
+engine it reads the configured line; with a name it reads that backend's line, and a name-only read of another engine
+covers all of that engine's versions. An empty answer means "no review on that engine line"; it is distinct from a name
+outside the closed union (a field refusal) and from reviews not configured at all (the existing closed error). The
+message names the requested engine when it was explicit.
 
 ## Records across versions
 
@@ -122,6 +143,11 @@ working.
 A value at a review key that this version cannot parse is not treated as a missing review. It stays where it is and
 `writeReview` reports the conflict (`unreadable`) instead of writing, because replacing it would destroy a review this
 version cannot read. A request that would have produced a review for that comparison is refused with `record_conflict`
-rather than presenting a review that was never stored. Such records are readable again once a version whose schema accepts
+rather than presenting a review that was never stored. The same rule applies to reads: `reviewsOf` and the engine-family
+read `reviewsOfEngine` fail with `ReviewReadConflict` if they meet an unreadable record, instead of omitting it and
+reporting the line as empty. An unreadable value cannot prove which engine or version wrote it, so a family read fails
+closed rather than assuming it is irrelevant. A request that meets `ReviewReadConflict` is refused with
+`record_conflict`, the same closed reason a write conflict uses; the stored-review tool maps the same conflict to a
+`record_conflict` refusal at its boundary rather than a raw exception. Such records are readable again once a version whose schema accepts
 them runs.
 

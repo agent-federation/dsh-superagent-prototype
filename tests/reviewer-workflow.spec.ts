@@ -703,6 +703,38 @@ describe('the host path: a review without the author\'s Worker', () => {
     expect((old.reviews as unknown as { current: boolean }[]).every(item => !item.current)).toBe(true)
   })
 
+  it('reads another engine line after a deployment switch and names each record\'s engine', async () => {
+    await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 })
+    // Before the switch there is no PR-Agent line; the read says that, rather than "no review" in general.
+    await expect(h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, head_sha: first, engine: 'pr-agent' }))
+      .rejects.toThrow(/under pr-agent/)
+    await expect(h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, engine: 'pr-agent' }))
+      .rejects.toThrow(/requires head_sha/)
+    // The deployment switches backend at the same head: that is a different idempotency line, not a re-read.
+    h.runtime.reviewEngineConfig = { name: 'pr-agent', version: '0.51.0', finderModel: 'reviewer-model', skepticModel: 'reviewer-model' } as never
+    h.runtime.reviewEngine = { run: async (job: { headSha: string }) => ({ ok: true, review: parseReviewResult({
+      findings: [{ ...finding(job.headSha === first ? 42 : 43), category: 'logic' }], summary: 'PR-Agent review.', status: 'findings', parse_failed: false,
+      skeptic_status: 'off', checked_aspects: ['diff'], not_checked: [], model: { finder: 'reviewer-model', skeptic: null },
+      engine: 'pr-agent@0.51.0' }) }) } as never
+    const switched = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 }) as Record<string, never>
+    expect((switched.review as unknown as { engine: { name: string; version: string | null } }).engine)
+      .toEqual({ name: 'pr-agent', version: '0.51.0' })
+    expect(h.runtime.store.keys(KV.review.record)).toHaveLength(2)
+    const guardian = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, head_sha: first, engine: 'guardian' }) as Record<string, never>
+    const prAgent = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, head_sha: first, engine: 'pr-agent' }) as Record<string, never>
+    expect(guardian.reviews).toHaveLength(1)
+    expect(prAgent.reviews).toHaveLength(1)
+    expect((guardian.reviews as unknown as { review: { engine: unknown }; current: boolean }[])[0]!.review.engine)
+      .toEqual({ name: 'guardian', version: null })
+    expect((prAgent.reviews as unknown as { review: { engine: unknown }; current: boolean }[])[0]!.review.engine)
+      .toEqual({ name: 'pr-agent', version: '0.51.0' })
+    // Each record is current on its own line; one engine's newer line does not make the other stale.
+    expect((guardian.reviews as unknown as { current: boolean }[])[0]!.current).toBe(true)
+    expect((prAgent.reviews as unknown as { current: boolean }[])[0]!.current).toBe(true)
+    expect((guardian.reviews as unknown as { review: { stale: boolean } }[])[0]!.review.stale).toBe(false)
+    expect((prAgent.reviews as unknown as { review: { stale: boolean } }[])[0]!.review.stale).toBe(false)
+  })
+
   it('copies only the files the commit diff changes: a body naming other files copies nothing more', async () => {
     // The pull request body names files the diff does not change; none of them may reach the reviewer.
     vi.mocked(Commands.prototype.at).mockImplementation(function () { return {
@@ -770,6 +802,22 @@ describe('the host path: a review without the author\'s Worker', () => {
     expect(keys).toHaveLength(1)
     const record = h.runtime.store.get(keys[0] as never) as { headSha: string; baseRef: string; limitations: string[] }
     expect(record).toMatchObject({ headSha: first, baseRef: base, limitations: [] })
+  })
+
+  it('returns a record_conflict refusal when the stored-read line holds an unreadable record', async () => {
+    await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 })
+    const key = h.runtime.store.keys(KV.review.record)[0]!
+    h.runtime.store.set(key as never, { writtenBy: 'a later schema' })
+    const answer = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, head_sha: first }) as Record<string, never>
+    expect(answer.refused).toMatchObject({ reason: 'record_conflict', message: expect.stringMatching(/cannot be read/) })
+  })
+
+  it('refuses an engine outside the union and a stored-review read while reviews are not configured', async () => {
+    await expect(h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, head_sha: first, engine: 'claude-review' }))
+      .rejects.toThrow(/engine/)
+    h.runtime.reviewEngineConfig = undefined as never
+    await expect(h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, head_sha: first }))
+      .rejects.toThrow(/reviews are not configured/)
   })
 
   it('refuses the author\'s Worker naming the pull request\'s own Ticket', async () => {

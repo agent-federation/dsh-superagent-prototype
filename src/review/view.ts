@@ -2,7 +2,7 @@
  * The advisory view of a stored review: what the main Session and a person read. It names no action the review can take:
  * there is no approve, merge, push, comment or label here, so a review's only effect is the report it carries.
  */
-import type { ReviewFinding } from './contracts.ts'
+import type { ReviewEngineName, ReviewFinding } from './contracts.ts'
 import type { ReviewRecord } from './records.ts'
 
 /** One finding as a reader sees it: the anchor, the stable severity and verdict, and the advisory text. */
@@ -40,8 +40,10 @@ export interface ReviewView {
   /** Always false: a review is advisory and never approves, merges or changes the reviewed pull request. */
   advisory: true
   publishable: boolean
-  /** Whether a newer head has been reviewed since: then this record is not the pull request's current review. */
+  /** Whether a newer head has been reviewed on this engine's line: then this record is not that line's current review. */
   stale: boolean
+  /** The engine that produced this review, and the configured version when the record carries one. */
+  engine: { name: ReviewEngineName; version: string | null }
   summary?: string
   findings: ReviewFindingView[]
   /**
@@ -65,6 +67,7 @@ export function reviewView(record: ReviewRecord, newest?: ReviewRecord, intact =
   const result: ReviewView = {
     id: record.jobId, repository: record.repository, prNumber: record.prNumber, headSha: record.headSha, baseSequence: record.baseSequence,
     status: record.status, parseFailed: record.parseFailed, intact, advisory: true, publishable: record.publishable,
+    engine: { name: record.engine, version: record.engineVersion ?? null },
     // A newer comparison of the same pull request supersedes this one, whether or not its head changed.
     stale: newest !== undefined && newest.key !== record.key && newest.baseSequence > record.baseSequence,
     findings: record.findings.map(view), checkedAspects: [...record.checkedAspects], notChecked: [...record.notChecked],
