@@ -135,7 +135,6 @@ export function verifyRelease(options: { manifest: string, evidence: EvidenceFil
     issuer: options.trust.issuer,
     workflowPath: options.trust.workflow,
     repository: options.trust.repository,
-    ref: 'refs/tags/v<release_version>',
   }
   const signedBytes = manifestSignatureBytes(manifest).toString('utf8')
   const evidence: RemoteEvidence = {
