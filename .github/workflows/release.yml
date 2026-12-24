@@ -335,16 +335,20 @@ jobs:
         if: needs.plan.outputs.channel == 'production'
         env:
           IMAGE: ${{ steps.build.outputs.image }}
-        # The attestation assets are the DSSE envelopes a member reads. Download the set once, then select each
-        # envelope by the predicateType inside its decoded payload: `download attestation --predicate-type` did not
-        # return the attestations that `verify-attestation` had just verified on this registry/image combination.
+          VERSION: ${{ needs.plan.outputs.version }}
+        # The attestation assets are the DSSE envelopes a member reads. Verify found them on the digest, while
+        # `download attestation` did not on this GHCR/image combination; try the immutable release tag as the
+        # fallback, then select each envelope by the predicateType inside its decoded payload.
         run: |
           set -euo pipefail
-          for attempt in 1 2 3 4 5 6; do
-            if cosign download attestation --platform=linux/amd64 "$IMAGE" > attestations.json; then break; fi
-            [ "$attempt" = 6 ] && { echo "::error::the image attestations do not read back"; exit 1; }
-            sleep 15
+          found=''
+          for source in "$IMAGE" "${IMAGE%@*}:v${VERSION}"; do
+            for attempt in 1 2 3; do
+              if cosign download attestation --platform=linux/amd64 "$source" > attestations.json; then found=1; break 2; fi
+              [ "$attempt" = 3 ] || sleep 5
+            done
           done
+          [ -n "$found" ] || { echo "::error::the image attestations do not read back by digest or tag"; exit 1; }
           node -e '
             const fs = require("node:fs")
             const lines = fs.readFileSync("attestations.json", "utf8").split("\n").filter(line => line.trim() !== "")
