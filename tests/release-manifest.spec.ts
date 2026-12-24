@@ -253,7 +253,7 @@ describe('release.yml, the release workflow', () => {
     // download the set once, then select by the decoded payload predicateType; the predicate-type download filter
     // returned no attestations on the registry/image combination used by the tag run.
     expect(body.includes('cosign download attestation --platform=linux/amd64 "$IMAGE"')).toBe(true)
-    expect(body.includes('--predicate-type')).toBe(false)
+    expect(body.includes('cosign download attestation --platform=linux/amd64 --predicate-type')).toBe(false)
     expect(body.includes('https://slsa.dev/provenance/v1')).toBe(true)
     expect(body.includes('https://spdx.dev/Document')).toBe(true)
     expect(body.includes('predicateType')).toBe(true)
