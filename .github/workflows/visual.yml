@@ -58,57 +58,32 @@ jobs:
           pnpm add --ignore-workspace-root-check --lockfile=false --allow-build=esbuild --save-dev esbuild@0.25.12
       # The browser is installed here, on the CI runner, and nowhere else: Worker sandboxes get no browser from this job.
       #
-      # Playwright skips downloading a browser whose platform its pinned browser registry does not list, and the runner
-      # image is newer than that list. The archives themselves are public: try the keys the pinned package's browsers.json
-      # names first, then the older layout of the download host, whose revision is read from the same file.
+      # A browser dependency in package.json would land in the lockfile the check job installs and in every Worker
+      # checkout, so Playwright is fetched for this job alone. An install that only checks whether the browser is present
+      # succeeds even on a runner image its platform list does not know; the download below is what matters.
       - name: Install Chromium
         env:
-          # The Playwright used only for this workflow's browser. A dependency in package.json would land in the lockfile
-          # the check job installs and in every Worker checkout.
+          # The Playwright used only for this workflow's browser.
           PLAYWRIGHT_VERSION: 1.58.0
         run: |
           set -euo pipefail
-          registry=https://registry.npmjs.org
-          host=https://cdn.playwright.dev
-          pack=$(curl -fsSL "$registry/playwright-core/-/playwright-core-$PLAYWRIGHT_VERSION.tgz" | tar -xzO package/browsers.json)
-          field() { node -e "const p=JSON.parse(process.argv[1]);const b=p.browsers.find(x=>x.name===process.argv[2])||{};console.log(b[process.argv[3]]??'')" "$pack" "$1" "$2"; }
-          root="$HOME/.cache/ms-playwright"
-          revision=$(field chromium-headless-shell revision)
-          [ -n "$revision" ] || revision=$(field chromium revision)
-          browsers=()
-          for name in chromium-headless-shell chromium; do
-            relative=$(field "$name" relativePath)
-            build=$(field "$name" revision)
-            suffix=$( [ "$name" = chromium ] && echo chromium-linux.zip || echo chromium-headless-shell-linux.zip )
-            [ -n "$relative" ] || relative="builds/$name"
-            browsers+=("$host/$relative/$build/$suffix")
-            browsers+=("$host/builds/$name/$build/$suffix")
-            browsers+=("$host/builds/chromium/$build/$suffix")
-          done
-          browser=""
-          for url in "${browsers[@]}"; do
-            echo "trying $url"
-            if curl -fsSL "$url" -o browser.zip; then
-              browser=$(mktemp -d)/chrome
-              unzip -q browser.zip -d "$(dirname "$browser")"
-              browser=$(find "$(dirname "$browser")" \( -path '*chrome-linux/chrome' -o -path '*chrome-headless-shell-linux64/chrome-headless-shell' \) -type f | head -n 1)
-              echo "downloaded $url"
-              break
-            fi
-          done
+          npx --yes playwright@"$PLAYWRIGHT_VERSION" install --dry-run chromium-headless-shell | sed -n '/Install location/p'
+          npx --yes playwright@"$PLAYWRIGHT_VERSION" install --no-shell chromium-headless-shell ||
+            npx --yes playwright@"$PLAYWRIGHT_VERSION" install --no-shell --with-deps chromium-headless-shell
+          browser=$(find "$HOME/.cache/ms-playwright" \( -path '*chrome-headless-shell-linux64/chrome-headless-shell' -o -path '*chrome-linux/chrome' \) -type f | head -n 1)
           if [ -z "$browser" ]; then
-            echo "::error::None of the browser archives below could be downloaded:"; printf '  %s\n' "${browsers[@]}"; exit 1
+            echo "::error::Playwright downloaded no browser; the runner needs one it supports."
+            exit 1
           fi
           chmod +x "$browser"
           missing=$(ldd "$browser" | grep -c 'not found' || true)
           if [ "$missing" != "0" ]; then
-            echo "::error::The downloaded browser is missing $missing shared libraries; the runner image needs them."
+            echo "::error::The browser is missing $missing shared libraries; the runner image needs them."
             ldd "$browser" | grep 'not found' || true
             exit 1
           fi
-          echo "Installed Playwright $PLAYWRIGHT_VERSION browser revision $revision"
           echo "DSH_VISUAL_BROWSER=$browser" >> "$GITHUB_ENV"
-          echo "Capturing with $browser"
+          echo "Capturing with $browser (Playwright $PLAYWRIGHT_VERSION)"
       - name: Resolve the two sides
         id: sides
         env:
