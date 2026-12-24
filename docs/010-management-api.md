@@ -398,6 +398,15 @@ every digest after it, because the next record names it.
   the previous checkpoint's body, and `revision` strictly increases, so a replayed or reordered
   checkpoint fails. The checkpoint file lives beside the trail the operator is told to keep — not in
   the state directory the instance writes — and its custody and cadence are the operator's.
+
+  **Signing.** `signNextCheckpoint` (`src/app/audit-chain.ts`) builds that body so the recipe is not got
+  wrong by hand: it takes the trail, the checkpoints so far, the operator's key id and Ed25519 private
+  key and the instant, verifies the trail's chain and the checkpoint set first, and returns the signed
+  checkpoint or a refusal (`missing_key`, `unusable_key`, `empty_chain`, `broken_chain`,
+  `broken_checkpoints`). The private key is used once inside it and is never stored, logged or returned.
+  A tool that reads the trail, keeps the checkpoint file, calls it on the operator's cadence and hands
+  the result back to the operator is deployment-specific and out of this slice; the helper and the
+  format above are the stable procedure.
 - **Offline verifier.** `scripts/audit-verify.ts` recomputes the chain, every checkpoint signature,
   the checkpoint continuity and the coverage of the latest checkpoint over a **copy** of the trail.
   It reads files, writes nothing, opens no socket and takes no management credential:

@@ -15,7 +15,7 @@
  * unchained records before it are a *legacy prefix*, reported as such and never accepted by a checkpoint; without it they are
  * reported as an *unchained trail* and every chained record after them fails, because nothing anchors which record came first.
  */
-import { createHash, createPublicKey, verify as verifySignature, type KeyObject } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, sign as signBytes, verify as verifySignature, type KeyObject } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { SEPARATOR, canonicalBytes } from '../packs/jcs.ts'
@@ -155,9 +155,9 @@ export function verifyChain(lines: readonly TrailLine[], start: ChainStart | und
       continue
     }
     if (previous === undefined) {
-      // The first chained record names the genesis the trail declares, or the chain's own first record names nothing.
-      const expected = start !== undefined && start.firstSeq === record.seq ? start.prevHash
-        : start === undefined ? GENESIS_HASH : undefined
+      // The first chained record names the genesis its declaration states, or the chain's own first record names nothing. A
+      // declaration at a later sequence is the unchained legacy prefix below the chain, never a start of its own.
+      const expected = start !== undefined && start.firstSeq === record.seq ? start.prevHash : GENESIS_HASH
       if (record.prevHash !== expected) {
         states.push('broken')
         breakAt({ line, reason: record.prevHash === GENESIS_HASH ? 'unnamed_genesis' : 'link_mismatch',
@@ -324,4 +324,74 @@ export function verifyCheckpoints(lines: readonly CheckpointLine[], keys: Truste
     previous = parsed
   }
   return { verified, latest: verified[verified.length - 1], firstBreak: breakage }
+}
+
+/** Why a checkpoint cannot be signed: no key given, a key that is not an Ed25519 private key, a trail with nothing chained to
+ * name, or a chain or checkpoint set that does not verify — signing on top of either would only add to something broken. */
+export type SignRefusal = 'missing_key' | 'unusable_key' | 'empty_chain' | 'broken_chain' | 'broken_checkpoints'
+
+/** What the signer is given, and what it decides: the trail, the checkpoints so far, the key and the instant to name. */
+export interface SignRequest {
+  /** The operators' public keys, by `keyId`, exactly as the verifier will be given them. */
+  readonly keys: TrustedKeys
+  /** The signing operator's key id; the checkpoint names it and the trust file must hold it too. */
+  readonly keyId: string
+  /** A PKCS#8 PEM (or DER) Ed25519 private key. It is used once, here, and never stored, logged or returned. */
+  readonly privateKey: string | Buffer
+  /** The trail as the operator reads it; its chain is verified before anything is signed. */
+  readonly trail: readonly TrailLine[]
+  /** The chain start the trail's state directory declares, when it declares one. */
+  readonly chainStart?: ChainStart | undefined
+  /** Every checkpoint the operator has already signed, oldest first. */
+  readonly checkpoints: readonly Checkpoint[]
+  /** The instant the checkpoint names, as the operator's clock reads it. */
+  readonly at: string
+}
+
+/** A signed checkpoint, or the reason one could not be signed and what the operator should look at. */
+export type SignResult =
+  | { readonly checkpoint: Checkpoint; readonly refusal?: undefined; readonly detail?: undefined }
+  | { readonly checkpoint?: undefined; readonly refusal: SignRefusal; readonly detail: string }
+
+/**
+ * Build and sign the next checkpoint of a trail. The operator never assembles the body: the head, the sequence, the revision
+ * above the last checkpoint, the digest of that checkpoint and the instant all come from the inputs, so the fixed recipe that
+ * makes checkpoints chain cannot be got wrong by hand. Everything that can be checked is checked before the key is used — the
+ * trail's chain verifies and has a head, the checkpoint set so far verifies, the key loads — and a refusal names what was wrong
+ * instead of returning a checkpoint that would not verify.
+ */
+export function signNextCheckpoint(request: SignRequest): SignResult {
+  if (request.privateKey === undefined || request.privateKey.length === 0) return { refusal: 'missing_key', detail: 'no signing key was given' }
+  let key: KeyObject
+  try { key = createPrivateKey(request.privateKey) }
+  catch { return { refusal: 'unusable_key', detail: 'the key is not a private key this process can load' } }
+  if (key.asymmetricKeyType !== 'ed25519') return { refusal: 'unusable_key', detail: `the key is ${key.asymmetricKeyType ?? 'unknown'}, not Ed25519` }
+  // The key must be the one the trust file holds under this id, or the checkpoint it signs would fail the verifier's lookup.
+  if (!keyMatches(request.keys, request.keyId, key)) return { refusal: 'broken_checkpoints', detail: `the key does not match the trusted key ${request.keyId}` }
+  const chain = verifyChain(request.trail, request.chainStart)
+  if (chain.firstBreak !== undefined) return { refusal: 'broken_chain', detail: `the trail's chain breaks at line ${chain.firstBreak.line}: ${chain.firstBreak.reason}` }
+  if (chain.head === undefined) return { refusal: 'empty_chain', detail: 'the trail holds no chained record to name' }
+  // The checkpoints so far are what this one continues; with none yet, the verifier's "missing" verdict is the expected empty set.
+  const previous = request.checkpoints[request.checkpoints.length - 1]
+  if (request.checkpoints.length > 0) {
+    const prior = verifyCheckpoints(request.checkpoints.map((checkpoint, index) => ({ line: index + 1, value: checkpoint })), request.keys)
+    if (prior.firstBreak !== undefined) return { refusal: 'broken_checkpoints', detail: `the checkpoints so far do not verify: ${prior.firstBreak.reason}` }
+  }
+  const body: Omit<Checkpoint, 'signature'> = { schemaVersion: CHECKPOINT_SCHEMA_VERSION, revision: (previous?.revision ?? 0) + 1,
+    seq: chain.head.seq, headHash: chain.head.hash, at: request.at,
+    previousCheckpoint: previous === undefined ? GENESIS_HASH : checkpointBodyDigest(previous), keyId: request.keyId }
+  let signature: string
+  try { signature = signBytes(null, checkpointSignatureBytes(body), key).toString('base64url') }
+  catch { return { refusal: 'unusable_key', detail: 'the key cannot sign' } }
+  return { checkpoint: { ...body, signature } }
+}
+
+/** Whether `key` is the public half of the trusted key `keyId` names: the trust file is what the verifier will use. */
+function keyMatches(keys: TrustedKeys, keyId: string, key: KeyObject): boolean {
+  const trusted = keyOf(keys, keyId)
+  if (trusted === undefined) return false
+  try {
+    const theirs = operatorPublicKey(trusted).export({ type: 'spki', format: 'der' })
+    return theirs.equals(createPublicKey(key).export({ type: 'spki', format: 'der' }))
+  } catch { return false }
 }

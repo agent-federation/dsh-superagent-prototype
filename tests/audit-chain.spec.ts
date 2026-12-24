@@ -11,7 +11,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AUDIT_CHAIN_START_FILE, GENESIS_HASH, checkpointBodyDigest, checkpointDigest, checkpointSignatureBytes, chainLink, isChained,
-  parseCheckpoint, readChainStart, recordHash, verifyChain, verifyCheckpointSignature, verifyCheckpoints,
+  parseCheckpoint, readChainStart, recordHash, signNextCheckpoint, verifyChain, verifyCheckpointSignature, verifyCheckpoints,
   type Checkpoint, type CheckpointLine, type TrailLine } from '../src/app/audit-chain.ts'
 import { MANAGEMENT_AUDIT_FILE, ManagementAudit } from '../src/app/audit.ts'
 import { main, verifyAudit } from '../scripts/audit-verify.ts'
@@ -25,12 +25,16 @@ function temporary(): string {
   return directory
 }
 
-interface Keys { readonly privateKey: KeyObject; readonly publicKey: string; readonly keyId: string }
+interface Keys { readonly privateKey: KeyObject; readonly privatePem: string; readonly publicKey: string
+  /** The 32 raw public key bytes as base64url: the other form the trust file may hold. */
+  readonly publicRaw: string; readonly keyId: string }
 /** A fresh Ed25519 operator key: the private half never leaves this test, which is what the service would never hold either. */
 function operator(keyId = 'operator-1'): Keys {
   const pair = generateKeyPairSync('ed25519')
-  return { privateKey: pair.privateKey, publicKey: pair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
-    keyId }
+  const der = pair.publicKey.export({ type: 'spki', format: 'der' })
+  return { privateKey: pair.privateKey, privatePem: pair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    publicKey: pair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    publicRaw: der.subarray(der.length - 32).toString('base64url'), keyId }
 }
 
 /** The actor every fixture record is written by: an operator, named and digested, never a real credential. */
@@ -184,6 +188,28 @@ it('refuses to extend a trail whose chain was edited, keeping the records in mem
   expect(recorded.error).toBeUndefined()
 })
 
+it('refuses a line whose own digest holds but whose link to the record before it does not', () => {
+  const directory = temporary()
+  const records = written(directory, 3)
+  // Record 2 is re-sealed to look whole — its hash recomputes — but it no longer names record 1. Recovery has to look at the
+  // link, not only at each record's own digest, or the instance would append a fourth record above a broken chain.
+  const forged = { ...records[1]!, prevHash: 'a'.repeat(64) }
+  write(directory, [records[0]!, { ...forged, ...chainLink(forged, forged.prevHash) }, records[2]!])
+  const reopened = new ManagementAudit(directory, digest, () => 2_000_000)
+  expect(reopened.problem).toMatch(/does not name the one before it/)
+  reopened.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write',
+    target: { kind: 'settings', id: 'after' }, result: 'applied' })
+  reopened.dispose()
+  // Nothing was appended: the trail is exactly the edited one it opened.
+  expect(lines(directory)).toHaveLength(3)
+  // A record that only moves the head forward is caught too: the same edit on the last record, not the middle one.
+  const tail = temporary()
+  const head = written(tail, 2)
+  const edited = { ...head[1]!, prevHash: 'b'.repeat(64) }
+  write(tail, [head[0]!, { ...edited, ...chainLink(edited, edited.prevHash) }])
+  expect(new ManagementAudit(tail, digest).problem).toMatch(/does not name the one before it/)
+})
+
 describe('operator-signed checkpoints', () => {
   it('accepts a chain of signed checkpoints and names the digest of each for the next', () => {
     const keys = operator()
@@ -261,6 +287,75 @@ describe('operator-signed checkpoints', () => {
     expect(parseCheckpoint({ ...checkpoint, keyId: '' })).toBe('missing_key_id')
     const { signature: _signature, ...unsigned } = checkpoint
     expect(parseCheckpoint(unsigned)).toBe('malformed')
+  })
+})
+
+describe('signing a checkpoint', () => {
+  /** One operator signing the next checkpoint of a trail, exactly as `scripts/audit-verify.ts` will be asked to verify it. */
+  const sign = (keys: Keys, records: readonly Record<string, unknown>[], previous: readonly Checkpoint[] = []) =>
+    signNextCheckpoint({ keys: trust([keys]), keyId: keys.keyId, privateKey: keys.privatePem, trail: trail(records),
+      checkpoints: previous, at: '2026-12-24T01:00:00.000Z' })
+
+  it('names the head, the revision above the last checkpoint and the digest of that checkpoint', () => {
+    const keys = operator()
+    const records = written(temporary(), 3)
+    const first = sign(keys, records)
+    expect(first.detail).toBeUndefined()
+    expect(first.refusal).toBeUndefined()
+    expect(first.checkpoint).toMatchObject({ schemaVersion: 1, revision: 1, seq: 3, headHash: records[2]!.hash,
+      previousCheckpoint: GENESIS_HASH, keyId: keys.keyId })
+    // What it signs is what the offline verifier accepts, and the next one chains onto it.
+    expect(verifyCheckpoints([{ line: 1, value: first.checkpoint! }], trust([keys])).firstBreak).toBeUndefined()
+    const second = sign(keys, records, [first.checkpoint!])
+    expect(second.checkpoint).toMatchObject({ revision: 2, previousCheckpoint: checkpointBodyDigest(first.checkpoint!) })
+    expect(verifyCheckpoints([{ line: 1, value: first.checkpoint! }, { line: 2, value: second.checkpoint! }], trust([keys])).latest)
+      .toMatchObject({ revision: 2 })
+  })
+
+  it('refuses to sign a broken chain, a broken checkpoint set, an absent key or the wrong one', () => {
+    const keys = operator()
+    const directory = temporary()
+    const records = written(directory, 2)
+    const signed = sign(keys, records).checkpoint!
+    // A break in the trail is refused before the key is used.
+    const tampered = [{ ...records[0]!, result: 'refused' }, records[1]!]
+    expect(sign(keys, tampered)).toMatchObject({ refusal: 'broken_chain' })
+    // So is a checkpoint set that does not verify, and an empty trail.
+    expect(sign(keys, records, [{ ...signed, headHash: 'a'.repeat(64) }])).toMatchObject({ refusal: 'broken_checkpoints' })
+    expect(sign(keys, [])).toMatchObject({ refusal: 'empty_chain' })
+    expect(signNextCheckpoint({ keys: trust([keys]), keyId: keys.keyId, privateKey: '', trail: trail(records), checkpoints: [],
+      at: '2026-12-24T01:00:00.000Z' })).toMatchObject({ refusal: 'missing_key' })
+    expect(signNextCheckpoint({ keys: trust([keys]), keyId: keys.keyId, privateKey: 'not a key', trail: trail(records),
+      checkpoints: [], at: '2026-12-24T01:00:00.000Z' })).toMatchObject({ refusal: 'unusable_key' })
+    // A key other than the one the trust file holds would sign a checkpoint the verifier cannot check.
+    const other = operator()
+    expect(signNextCheckpoint({ keys: trust([keys]), keyId: keys.keyId, privateKey: other.privatePem, trail: trail(records),
+      checkpoints: [], at: '2026-12-24T01:00:00.000Z' })).toMatchObject({ refusal: 'broken_checkpoints' })
+  })
+
+  it('signs a trail with a declared legacy prefix end to end, and the verifier accepts what it signed', () => {
+    const directory = temporary()
+    const keys = operator()
+    writeFileSync(join(directory, MANAGEMENT_AUDIT_FILE), `${JSON.stringify({ seq: 1, action: 'mutation', actor: 'service', result: 'applied' })}\n`)
+    const audit = new ManagementAudit(directory, digest, () => 1_000_000)
+    audit.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write', target: { kind: 'settings', id: 's' },
+      result: 'applied' })
+    audit.dispose()
+    const records = lines(directory)
+    // The public keys go in as the verifier's trust file holds them: here the raw 32 bytes as base64url.
+    const trusted = new Map([[keys.keyId, keys.publicRaw]])
+    const signed = signNextCheckpoint({ keys: trusted, keyId: keys.keyId, privateKey: keys.privatePem, trail: trail(records),
+      chainStart: readChainStart(directory), checkpoints: [], at: '2026-12-24T01:00:00.000Z' })
+    expect(signed.detail).toBeUndefined()
+    expect(signed.checkpoint).toMatchObject({ seq: 2, headHash: records[1]!.hash })
+    const checkpointPath = join(directory, 'checkpoints.jsonl')
+    writeFileSync(checkpointPath, checkpointText([signed.checkpoint!]))
+    const trustPath = join(directory, 'trust.json')
+    writeFileSync(trustPath, JSON.stringify({ keys: { [keys.keyId]: keys.publicKey } }))
+    const result = spawnSync(process.execPath, [join(ROOT, 'scripts/audit-verify.ts'),
+      join(directory, MANAGEMENT_AUDIT_FILE), '--checkpoints', checkpointPath, '--trust', trustPath], { encoding: 'utf8' })
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('unchained 1, legacy 1')
   })
 })
 

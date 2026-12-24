@@ -65,34 +65,48 @@ export function recoverTrail(path: string): TrailRecovery {
   const complete = Buffer.byteLength(text.slice(0, cut + 1), 'utf8')
   const lines = text.slice(0, cut).split('\n')
   let last = 0
-  let head: string | undefined
-  let headIndex = -1
   const parsed: (Record<string, unknown> | undefined)[] = []
-  for (const [index, line] of lines.entries()) {
+  for (const line of lines) {
     let record: Record<string, unknown> | undefined
     try { record = JSON.parse(line) as Record<string, unknown> } catch { /* An unparsable line names no record, and numbering continues above what the file does show. */ }
     parsed.push(record)
     if (record === undefined || typeof record !== 'object' || record === null) continue
     const seq = record.seq
     if (typeof seq === 'number' && Number.isInteger(seq) && seq >= last) last = seq
-    // The head is the last chained record, so a reader of the file alone knows which record the next one must name.
-    if (isChained(record) && recordHash(record) === record.hash) { head = record.hash; headIndex = index }
   }
-  // Records before this slice carry no chain fields, and a chain above them is declared by the state directory. A record that
-  // carries chain fields but does not verify, or one without them after the chain began, is a trail that was edited: the chain
-  // cannot be continued from it, and the instance says so rather than appending on top.
-  let problem: string | undefined
+  return { last, complete, ...chainOf(parsed) }
+}
+
+/**
+ * The head of the chain a trail already holds, and why it cannot be continued when it cannot. Every chained record after the
+ * first must name the digest of the record before it and recompute to its own: a record whose own digest holds but whose
+ * `prevHash` does not is an edited record re-sealed to look whole, and continuing above it would append to a chain that is
+ * already broken. Records before this slice carry no chain fields; a chain above them is declared by the state directory, so
+ * the first chained record starts at `0…0` and the unchained records before it are the declared legacy prefix.
+ */
+function chainOf(parsed: readonly (Record<string, unknown> | undefined)[]): { head: string | undefined; problem: string | undefined } {
   const carriesChain = (record: Record<string, unknown>): boolean => 'hash' in record || 'prevHash' in record
   const startsAt = parsed.findIndex(record => record !== undefined && carriesChain(record))
-  if (startsAt >= 0 && parsed.some((record, index) => index > startsAt && (record === undefined || !carriesChain(record)))) {
-    problem = 'a record without chain fields follows the records the chain holds'
+  let problem: string | undefined
+  let previous: string | undefined
+  let head: string | undefined
+  let headIndex = -1
+  // Everything before the first chained record is the unchained prefix: an earlier slice's records, declared or not.
+  for (const [index, record] of parsed.entries()) {
+    if (startsAt < 0 || index < startsAt) continue
+    if (record === undefined) { problem ??= 'a record that is not JSON follows the records the chain holds'; continue }
+    if (!carriesChain(record)) { problem ??= 'a record without chain fields follows the records the chain holds'; continue }
+    if (!isChained(record)) { problem ??= 'a record that carries chain fields does not verify'; continue }
+    if (record.prevHash !== (previous ?? GENESIS_HASH)) { problem ??= 'a record does not name the one before it, so the chain is broken'; continue }
+    if (recordHash(record) !== record.hash) { problem ??= 'a record that carries chain fields does not verify'; continue }
+    previous = record.hash
+    head = record.hash
+    headIndex = index
   }
-  if (head !== undefined && headIndex !== lines.length - 1) problem = 'a record follows the last chained one, so the trail was appended to out of band'
-  if (problem === undefined && parsed.some((record, index) => index >= Math.max(startsAt, 0) && record !== undefined &&
-    (carriesChain(record) ? !isChained(record) || recordHash(record) !== record.hash : false))) {
-    problem = 'a record that carries chain fields does not verify'
+  if (previous !== undefined && headIndex !== parsed.length - 1) {
+    problem ??= 'a record without chain fields follows the records the chain holds'
   }
-  return { last, complete, head, problem }
+  return { head, problem }
 }
 
 /** The sequence number the last complete record in a trail used, for a reader that only needs the numbering. */
@@ -250,10 +264,10 @@ export class ManagementAudit {
       const recovered = recoverTrail(join(stateDir, MANAGEMENT_AUDIT_FILE))
       this.sequence = recovered.last
       this.torn = recovered.complete
-      this.head = recovered.head ?? (recovered.last === 0 ? GENESIS_HASH : undefined)
+      this.head = recovered.head ?? GENESIS_HASH
       if (recovered.problem !== undefined) this.unchained = `Cannot continue the management audit chain: ${recovered.problem}`
-      // A trail that already holds records and no chain yet starts one at the next record: the start is declared on disk, so a
-      // verifier reads the records before it as an unchained legacy prefix instead of a chain missing its genesis.
+      // A trail that already holds records and no chain yet starts one at the next record, from the genesis: the start is declared
+      // on disk, so a verifier reads the records before it as an unchained legacy prefix instead of a chain missing its genesis.
       else if (recovered.head === undefined && recovered.last > 0) this.declare = { firstSeq: recovered.last + 1, prevHash: GENESIS_HASH }
     }
   }
