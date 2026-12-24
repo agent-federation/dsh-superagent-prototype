@@ -147,6 +147,7 @@ rather than presenting a review that was never stored. The same rule applies to 
 read `reviewsOfEngine` fail with `ReviewReadConflict` if they meet an unreadable record, instead of omitting it and
 reporting the line as empty. An unreadable value cannot prove which engine or version wrote it, so a family read fails
 closed rather than assuming it is irrelevant. A request that meets `ReviewReadConflict` is refused with
-`record_conflict`, the same closed reason a write conflict uses. Such records are readable again once a version whose schema accepts
+`record_conflict`, the same closed reason a write conflict uses; the stored-review tool maps the same conflict to a
+`record_conflict` refusal at its boundary rather than a raw exception. Such records are readable again once a version whose schema accepts
 them runs.
 

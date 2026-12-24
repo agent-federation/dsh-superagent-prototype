@@ -804,6 +804,14 @@ describe('the host path: a review without the author\'s Worker', () => {
     expect(record).toMatchObject({ headSha: first, baseRef: base, limitations: [] })
   })
 
+  it('returns a record_conflict refusal when the stored-read line holds an unreadable record', async () => {
+    await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 })
+    const key = h.runtime.store.keys(KV.review.record)[0]!
+    h.runtime.store.set(key as never, { writtenBy: 'a later schema' })
+    const answer = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, head_sha: first }) as Record<string, never>
+    expect(answer.refused).toMatchObject({ reason: 'record_conflict', message: expect.stringMatching(/cannot be read/) })
+  })
+
   it('refuses an engine outside the union and a stored-review read while reviews are not configured', async () => {
     await expect(h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, head_sha: first, engine: 'claude-review' }))
       .rejects.toThrow(/engine/)

@@ -20,6 +20,7 @@ import type { ReviewOutcome } from '../../review/evidence.ts'
 import type { ReviewService } from '../../review/service.ts'
 import type { ReviewView } from '../../review/view.ts'
 import { REVIEW_ENGINES } from '../../review/contracts.ts'
+import { ReviewReadConflict } from '../../review/records.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 /** The explicit request a configuration save cites: a Trigger of a person's own message the gate admitted as explicit. */
@@ -420,10 +421,16 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
           const configured = host.reviews.configuredEngine()
           if (!configured) throw new Error('No review is stored: reviews are not configured on this deployment')
           const engine = args.engine === undefined || args.engine === configured.name ? configured : { name: args.engine }
-          const answers = host.reviews.storedOf(repository, args.pr_number, args.head_sha, engine)
-          if (!answers.length) throw new Error(args.engine === undefined ? 'No review is stored for that head'
-            : `No review is stored for that head under ${args.engine}`)
-          return { reviews: answers.map(answer => ({ review: answer.view, current: answer.current })) }
+          try {
+            const answers = host.reviews.storedOf(repository, args.pr_number, args.head_sha, engine)
+            if (!answers.length) throw new Error(args.engine === undefined ? 'No review is stored for that head'
+              : `No review is stored for that head under ${args.engine}`)
+            return { reviews: answers.map(answer => ({ review: answer.view, current: answer.current })) }
+          } catch (error) {
+            // A stored value this version cannot read is a conflict on the requested line, not an absent review.
+            if (error instanceof ReviewReadConflict) return { refused: { reason: 'record_conflict', message: error.message } }
+            throw error
+          }
         }
         if (args.engine) throw new Error('engine selects a stored review line and requires head_sha')
         return reviewAnswer(await host.reviews.requesting({ repository, prNumber: args.pr_number, requester: { sessionId: agent.id },
