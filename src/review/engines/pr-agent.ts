@@ -12,6 +12,7 @@
  */
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { lstatSync } from 'node:fs'
 import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -47,7 +48,7 @@ export interface PrAgentEngineOptions {
   command?: string
   /** Arguments before the adapter's own flags; useful for a wrapper or a pinned virtual environment. */
   commandArgs?: string[]
-  /** Environment for the child, including the model provider variables PR-Agent needs. */
+  /** Environment for the child. The adapter does not inherit `process.env`; supply only the allowlisted provider/config values. */
   env?: NodeJS.ProcessEnv
   /** Model name recorded in the review result for attribution; PR-Agent reads the actual model from `env`/config. */
   model?: string
@@ -130,7 +131,19 @@ function fingerprint(raw: string): string {
 }
 /** Copy the reviewed-head files except PR-Agent repository config, which is author-controlled data and not a trust input. */
 async function copyHead(root: string, destination: string): Promise<void> {
-  await cp(root, destination, { recursive: true, force: true, filter: source => !basename(source).startsWith('.pr_agent') })
+  await cp(root, destination, {
+    recursive: true,
+    force: true,
+    filter: source => {
+      const name = basename(source)
+      if (name.startsWith('.pr_agent') || name === '.git') return false
+      try {
+        return !lstatSync(source).isSymbolicLink()
+      } catch {
+        return false
+      }
+    },
+  })
 }
 
 /** What a raw PR-Agent document needs to map into the review contract without running the CLI. */
@@ -236,7 +249,8 @@ export function mapPrAgentOutput(raw: string, options: PrAgentMappingOptions): R
 export function createPrAgentReviewEngine(options: PrAgentEngineOptions = {}): ReviewEngine {
   const command = options.command ?? 'pr-agent'
   const commandArgs = options.commandArgs ?? []
-  const env = options.env ?? process.env
+  // No ambient environment: a caller that omits `env` gets a child with no credentials, not the operator's environment.
+  const env = options.env ?? {}
   const engineVersion = options.engineVersion ?? PR_AGENT_ENGINE_VERSION
   const timeoutMs = options.timeoutMs ?? 600_000
   const tempRoot = options.tempRoot ?? tmpdir()
