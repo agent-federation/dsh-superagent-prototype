@@ -1,0 +1,51 @@
+<!-- workflow-example:begin (kept byte-identical to the yaml fence in the document by tests/review-invocation-contract.spec.ts) -->
+# Documentation example for docs/019-review-invocation-contract.md — NOT a live workflow, not under .github/workflows.
+# Every `uses:` is a full-SHA pin recorded in .github/workflows/action-pins.json; the pin guard does not read this file.
+name: Review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+concurrency:
+  group: review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    # The model key comes from a protected environment, so a fork pull request cannot reach it.
+    environment: review
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the pinned comparison
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Both commits must be present; a missing one is refused (F-2), never reviewed as an empty diff.
+          git cat-file -e "$BASE_SHA^{commit}"
+          git cat-file -e "$HEAD_SHA^{commit}"
+          git merge-base "$BASE_SHA" "$HEAD_SHA"
+      - uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Run the review (read-only, no write token)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT: ${{ github.event.action }}
+        # Not implemented yet: scripts/review/run.ts writes review.run/1 and review.receipt/1 from the envelope.
+        run: node scripts/review/run.ts --out "$RUNNER_TEMP/review.run/1"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: review.run.${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/review.run/1/
+          retention-days: 14
+          if-no-files-found: error

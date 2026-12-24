@@ -1,0 +1,8 @@
+.git
+.agents
+.artifacts
+node_modules
+coverage
+docs
+tests
+.env

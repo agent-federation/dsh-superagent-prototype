@@ -1,0 +1,931 @@
+{
+  "manifestVersion": "c2-ac/1",
+  "specification": "U16-C implementation specification revision 13 (agent-federation/dsh-superagent-prototype#35)",
+  "status": "implemented for all thirteen C-2 rows",
+  "prerequisites": [
+    "real rootless Docker under uid 1003",
+    "persistent BROKER_FS mount at <stateDir>/broker-fs, 0700 uid 1003",
+    "digest-pinned U15 Worker image",
+    "isolated test stateDir and no production acceptance store",
+    "test hooks for capacity, kill and cgroup-absence scenarios"
+  ],
+  "rows": [
+    {
+      "id": "AC-36",
+      "specRef": "#35 revision 13; AC-36",
+      "requires": [
+        "rootless-docker",
+        "broker",
+        "container",
+        "u15-image"
+      ],
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-36",
+      "timeoutSeconds": 300,
+      "predicates": [
+        { "expr": ".outcome == \"ok\"" },
+        { "expr": ".imageDigestPinned == true" },
+        { "expr": ".insideAccepted == true" },
+        { "expr": ".hostRefused == true" },
+        { "expr": ".secondContainerRefused == true" },
+        { "expr": ".forgedUidRejected == true" },
+        { "expr": ".forgedPidRejected == true" }
+      ],
+      "cleanup": null,
+      "negativeControls": [
+        "host process refused",
+        "second container refused",
+        "forged pid/uid ignored",
+        "missing cgroup refused"
+      ]
+    },
+    {
+      "id": "AC-43",
+      "specRef": "#35 revision 13; AC-43",
+      "requires": [
+        "broker",
+        "broker-fs",
+        "test-hooks"
+      ],
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-43",
+      "timeoutSeconds": 300,
+      "predicates": [
+        { "expr": ".outcome == \"ok\"" },
+        { "expr": ".lowMemoryRefused == true" },
+        { "expr": ".lowDiskRefused == true" },
+        { "expr": ".equalityRefused == true" },
+        { "expr": ".oneBlockBelowAdmitted == true" },
+        { "expr": ".fillAdmitted == true" },
+        { "expr": ".fillRefusedNext == true" },
+        { "expr": ".refusalCode == \"resource_budget_exhausted\"" },
+        { "expr": ".brokerCode == \"resource_budget_exhausted\"" },
+        { "expr": ".zeroGitSpawns == true" },
+        { "expr": ".noTempRepo == true" },
+        { "expr": ".recordWritableAfterRefusal == true" }
+      ],
+      "cleanup": null,
+      "negativeControls": [
+        "equality refuses",
+        "one block below admits",
+        "zero Git children on refusal",
+        "record writable after refusal"
+      ]
+    },
+    {
+      "id": "AC-44",
+      "specRef": "#35 revision 13; AC-44",
+      "requires": [
+        "rootless-docker",
+        "container",
+        "u15-image",
+        "broker"
+      ],
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-44",
+      "timeoutSeconds": 300,
+      "predicates": [
+        { "expr": ".outcome == \"ok\"" },
+        { "expr": ".imageDigestPinned == true" },
+        { "expr": ".brokerListing == \"broker.sock\"" },
+        { "expr": ".mirrorListing == \"origin.git\"" },
+        { "expr": ".capabilityOwnership == \"0:400\"" },
+        { "expr": ".runWriteDenied == true" },
+        { "expr": ".brokerWriteDenied == true" },
+        { "expr": ".workInvisible == true" },
+        { "expr": ".bindTargets == \"/run/dsh-broker,/run/dsh-git\"" },
+        { "expr": ".bindMountsReadOnly == true" },
+        { "expr": ".capabilityWriteSucceeded == true" },
+        { "expr": ".secondCapabilityWriteRefused == true" },
+        { "expr": ".missingCapabilityFailsClosed == true" },
+        { "expr": ".capabilityAbsentFromInspectAndLogs == true" },
+        { "expr": ".capabilityAbsentFromEnv == true" },
+        { "expr": ".capabilityAbsentFromArgv == true" }
+      ],
+      "cleanup": null,
+      "negativeControls": [
+        "extra mount refused",
+        "writable mount refused",
+        "missing capability fails closed",
+        "second capability write fails",
+        "capability absent from argv/env/inspect/logs"
+      ]
+    },
+    {
+      "id": "AC-45",
+      "specRef": "#35 revision 13; AC-45",
+      "requires": [
+        "broker",
+        "systemd-user",
+        "test-hooks"
+      ],
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-45",
+      "timeoutSeconds": 300,
+      "predicates": [
+        {
+          "expr": ".outcome == \"ok\""
+        },
+        {
+          "expr": ".expected.memoryMax == 1073741824"
+        },
+        {
+          "expr": ".expected.runtimeMaxSec == 120"
+        },
+        {
+          "expr": ".expected.rlimitFsize == 268435456"
+        },
+        {
+          "expr": ".positive.fetchOk == true"
+        },
+        {
+          "expr": ".positive.pushOk == true"
+        },
+        {
+          "expr": ".positive.remoteBranchCreated == true"
+        },
+        {
+          "expr": ".positive.scopeSpawns > 0"
+        },
+        {
+          "expr": ".positive.gitInvocations > 0"
+        },
+        {
+          "expr": ".positive.everySpawnHasNamedScope == true"
+        },
+        {
+          "expr": ".positive.everySpawnHasExpectedProperties == true"
+        },
+        {
+          "expr": ".positive.everySpawnHasMemoryMax == true"
+        },
+        {
+          "expr": ".positive.everySpawnHasRuntimeMax == true"
+        },
+        {
+          "expr": ".positive.everySpawnHasFsizeEnv == true"
+        },
+        {
+          "expr": ".positive.everyGateLimitVerified == true"
+        },
+        {
+          "expr": ".positive.everyGateFileSizeMatches == true"
+        },
+        {
+          "expr": ".positive.fileSizeAtGate == 268435456"
+        },
+        {
+          "expr": ".memoryMismatch.responseOk == false"
+        },
+        {
+          "expr": ".memoryMismatch.errorCode == \"scope_limits_unverified\""
+        },
+        {
+          "expr": ".memoryMismatch.messageNamesMemoryMax == true"
+        },
+        {
+          "expr": ".memoryMismatch.injectedMemoryMax == \"536870912\""
+        },
+        {
+          "expr": ".memoryMismatch.requestedMemoryMaxStillPresent == false"
+        },
+        {
+          "expr": ".memoryMismatch.gitInvocations == 0"
+        },
+        {
+          "expr": ".memoryMismatch.sideEffectAbsent == true"
+        },
+        {
+          "expr": ".memoryMismatch.tempEntries == 0"
+        },
+        {
+          "expr": ".runtimeMismatch.responseOk == false"
+        },
+        {
+          "expr": ".runtimeMismatch.errorCode == \"scope_limits_unverified\""
+        },
+        {
+          "expr": ".runtimeMismatch.messageNamesRuntimeMax == true"
+        },
+        {
+          "expr": ".runtimeMismatch.runtimeMaxDropped == true"
+        },
+        {
+          "expr": ".runtimeMismatch.gitInvocations == 0"
+        },
+        {
+          "expr": ".runtimeMismatch.sideEffectAbsent == true"
+        },
+        {
+          "expr": ".runtimeMismatch.tempEntries == 0"
+        },
+        {
+          "expr": ".orphanSweep.orphanActiveBefore == true"
+        },
+        {
+          "expr": ".orphanSweep.unrelatedActiveBefore == true"
+        },
+        {
+          "expr": ".orphanSweep.orphanRecordRemoved == true"
+        },
+        {
+          "expr": ".orphanSweep.orphanTempRemoved == true"
+        },
+        {
+          "expr": ".orphanSweep.degraded == false"
+        },
+        {
+          "expr": ".orphanSweep.unrelatedActiveAfter == \"active\""
+        },
+        {
+          "expr": ".orphanSweep.unrelatedAlive == true"
+        },
+        {
+          "expr": ".orphanSweep.unrelatedSentinelIntact == true"
+        }
+      ],
+      "cleanup": null,
+      "negativeControls": [
+        "mocked systemd-run property mismatch blocks all Git",
+        "orphan scope killed at startup",
+        "unrelated unit untouched"
+      ]
+    },
+    {
+      "id": "AC-46",
+      "specRef": "#35 revision 13; AC-46",
+      "requires": [
+        "broker",
+        "broker-fs",
+        "test-hooks",
+        "git"
+      ],
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-46",
+      "timeoutSeconds": 600,
+      "predicates": [
+        {
+          "expr": ".outcome == \"ok\""
+        },
+        {
+          "expr": ".pipeline.fetchOk == true"
+        },
+        {
+          "expr": ".pipeline.pushOk == true"
+        },
+        {
+          "expr": ".pipeline.remoteBranchCreated == true"
+        },
+        {
+          "expr": ".pipeline.peakMiB <= 338"
+        },
+        {
+          "expr": ".pipeline.peakAtGitBoundaryBytes >= .pipeline.bundleBytes"
+        },
+        {
+          "expr": ".pipeline.samples >= 10"
+        },
+        {
+          "expr": ".pipeline.bundleBytes <= 67108864"
+        },
+        {
+          "expr": ".pipeline.bundleBytes >= 50000000"
+        },
+        {
+          "expr": ".pipeline.onlyPackAndIdx == true"
+        },
+        {
+          "expr": ".pipeline.noLooseOrRev == true"
+        },
+        {
+          "expr": ".pipeline.bundleAbsentBeforePush == true"
+        },
+        {
+          "expr": ".pipeline.tempEntriesAfter == 0"
+        },
+        {
+          "expr": ".overLimit.refused == true"
+        },
+        {
+          "expr": ".overLimit.efbig == true"
+        },
+        {
+          "expr": ".overLimit.errorCode == \"bundle_too_large\""
+        },
+        {
+          "expr": ".overLimit.tempEntries == 0"
+        },
+        {
+          "expr": ".overLimit.packFiles == 0"
+        },
+        {
+          "expr": ".overLimit.remoteBranchAbsent == true"
+        },
+        {
+          "expr": ".reservationKept.code == \"scope_not_terminated\""
+        },
+        {
+          "expr": ".reservationKept.recordState == \"quarantined\""
+        },
+        {
+          "expr": ".reservationKept.tempEntries >= 1"
+        },
+        {
+          "expr": ".reservationKept.activeOperations >= 1"
+        },
+        {
+          "expr": ".reservationKept.activeDiskMiB == 384"
+        },
+        {
+          "expr": ".reservationKept.degraded == true"
+        },
+        {
+          "expr": ".reservationKept.remoteBranchAbsent == true"
+        },
+        {
+          "expr": ".reservationKept.sweepWhileAliveKept == true"
+        },
+        {
+          "expr": ".reservationKept.tempRetainedAfterSweep == true"
+        },
+        {
+          "expr": ".restartWhileAlive.degraded == true"
+        },
+        {
+          "expr": ".restartWhileAlive.tempExists == true"
+        },
+        {
+          "expr": ".restartWhileAlive.recordState == \"quarantined\""
+        },
+        {
+          "expr": ".restartWhileAlive.ensureRefused == true"
+        },
+        {
+          "expr": ".afterChildEnds.degraded == false"
+        },
+        {
+          "expr": ".afterChildEnds.tempExists == false"
+        },
+        {
+          "expr": ".afterChildEnds.recordsLeft == 0"
+        }
+      ],
+      "cleanup": null,
+      "negativeControls": [
+        "over-limit pack refused with EFBIG",
+        "leader-exits-child-alive keeps reservations",
+        "restart while child alive does not delete or unblock"
+      ]
+    },
+    {
+      "id": "AC-47",
+      "specRef": "#35 revision 13; AC-47",
+      "requires": [
+        "broker",
+        "systemd-user"
+      ],
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-47",
+      "timeoutSeconds": 300,
+      "predicates": [
+        {
+          "expr": ".outcome == \"ok\""
+        },
+        {
+          "expr": ".environment.runtimeDirUnsetInBroker == true"
+        },
+        {
+          "expr": ".environment.dbusUnsetInBroker == true"
+        },
+        {
+          "expr": ".busAndLimits.fetchOk == true"
+        },
+        {
+          "expr": ".busAndLimits.pushOk == true"
+        },
+        {
+          "expr": ".busAndLimits.scopeSpawns > 0"
+        },
+        {
+          "expr": ".busAndLimits.everySpawnSawBrokerEnvUnset == true"
+        },
+        {
+          "expr": ".busAndLimits.everySpawnHasExplicitXdgRuntimeDir == true"
+        },
+        {
+          "expr": ".busAndLimits.everySpawnHasExplicitDbusAddress == true"
+        },
+        {
+          "expr": ".busAndLimits.everySpawnHasMemoryMax1GiB == true"
+        },
+        {
+          "expr": ".busAndLimits.everySpawnHasRuntimeMax120 == true"
+        },
+        {
+          "expr": ".busAndLimits.everySpawnHasExpectedProperties == true"
+        },
+        {
+          "expr": ".busAndLimits.everyGateLimitVerified == true"
+        },
+        {
+          "expr": ".missingBus.responseOk == false"
+        },
+        {
+          "expr": ".missingBus.errorCode == \"scope_exited\""
+        },
+        {
+          "expr": ".missingBus.errorIsScopeCode == true"
+        },
+        {
+          "expr": ".missingBus.gitInvocations == 0"
+        },
+        {
+          "expr": ".missingBus.sideEffectAbsent == true"
+        },
+        {
+          "expr": ".missingBus.tempEntries == 0"
+        },
+        {
+          "expr": ".unreadableBus.responseOk == false"
+        },
+        {
+          "expr": ".unreadableBus.errorCode == \"scope_exited\""
+        },
+        {
+          "expr": ".unreadableBus.errorIsScopeCode == true"
+        },
+        {
+          "expr": ".unreadableBus.gitInvocations == 0"
+        },
+        {
+          "expr": ".unreadableBus.sideEffectAbsent == true"
+        },
+        {
+          "expr": ".unreadableBus.tempEntries == 0"
+        },
+        {
+          "expr": ".oneOperation.secondRefused == true"
+        },
+        {
+          "expr": ".oneOperation.secondErrorCode == \"resource_budget_exhausted\""
+        },
+        {
+          "expr": ".oneOperation.secondMessageNamesAssignment == true"
+        },
+        {
+          "expr": ".oneOperation.secondGitSpawns == 0"
+        },
+        {
+          "expr": ".oneOperation.secondCreatedNoTemp == true"
+        },
+        {
+          "expr": ".oneOperation.firstPushCompleted == true"
+        },
+        {
+          "expr": ".oneOperation.firstPushOk == true"
+        },
+        {
+          "expr": ".oneOperation.remoteBranchCreated == true"
+        },
+        {
+          "expr": ".oneOperation.thirdFetchOk == true"
+        },
+        {
+          "expr": ".oneOperation.activeOperationsAfter == 0"
+        },
+        {
+          "expr": ".orphanSweep.orphanActiveBefore == true"
+        },
+        {
+          "expr": ".orphanSweep.unrelatedActiveBefore == true"
+        },
+        {
+          "expr": ".orphanSweep.orphanRecordRemoved == true"
+        },
+        {
+          "expr": ".orphanSweep.orphanTempRemoved == true"
+        },
+        {
+          "expr": ".orphanSweep.degraded == false"
+        },
+        {
+          "expr": ".orphanSweep.unrelatedActiveAfter == \"active\""
+        },
+        {
+          "expr": ".orphanSweep.unrelatedAlive == true"
+        },
+        {
+          "expr": ".orphanSweep.unrelatedSentinelIntact == true"
+        }
+      ],
+      "cleanup": null,
+      "negativeControls": [
+        "missing user bus fails closed",
+        "second concurrent operation refused",
+        "dead broker scope swept at startup"
+      ]
+    },
+    {
+      "id": "AC-48",
+      "specRef": "#35 revision 13; AC-48",
+      "requires": [
+        "broker",
+        "test-hooks",
+        "git"
+      ],
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-48",
+      "timeoutSeconds": 300,
+      "predicates": [
+        {
+          "expr": ".outcome == \"ok\""
+        },
+        {
+          "expr": ".preImport.ok == false"
+        },
+        {
+          "expr": ".preImport.code == \"bundle_too_many_objects\""
+        },
+        {
+          "expr": ".preImport.gitSpawns == 0"
+        },
+        {
+          "expr": ".preImport.tempEntries == 0"
+        },
+        {
+          "expr": ".preImport.packFiles == 0"
+        },
+        {
+          "expr": ".preImport.remoteBranchExists == false"
+        },
+        {
+          "expr": ".preImport.auditDenied == true"
+        },
+        {
+          "expr": ".spoof.ok == false"
+        },
+        {
+          "expr": ".spoof.code == \"bundle_invalid\""
+        },
+        {
+          "expr": ".spoof.remoteBranchExists == false"
+        },
+        {
+          "expr": ".spoof.auditDenied == true"
+        },
+        {
+          "expr": ".postImport.ok == false"
+        },
+        {
+          "expr": ".postImport.code == \"bundle_too_many_objects\""
+        },
+        {
+          "expr": ".postImport.gitSpawned == true"
+        },
+        {
+          "expr": ".postImport.remoteBranchExists == false"
+        },
+        {
+          "expr": ".postImport.auditDenied == true"
+        }
+      ],
+      "cleanup": null,
+      "negativeControls": [
+        "six objects under a test cap of five refused",
+        "spoofed pack header refused",
+        "low cap with more trees/blobs refused after counting"
+      ]
+    },
+    {
+      "id": "AC-49",
+      "specRef": "#35 revision 13; AC-49",
+      "requires": [
+        "broker",
+        "broker-fs",
+        "test-hooks",
+        "git"
+      ],
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-49",
+      "timeoutSeconds": 600,
+      "predicates": [
+        {
+          "expr": ".outcome == \"ok\""
+        },
+        {
+          "expr": ".pausedState.activeOps == 1"
+        },
+        {
+          "expr": ".pausedState.diskReservedMiB == 384"
+        },
+        {
+          "expr": ".pausedState.tempBytesPositive == true"
+        },
+        {
+          "expr": ".secondRefused.ok == false"
+        },
+        {
+          "expr": ".secondRefused.code == \"resource_budget_exhausted\""
+        },
+        {
+          "expr": ".secondRefused.gitSpawns == 0"
+        },
+        {
+          "expr": ".secondRefused.tempEntries == 0"
+        },
+        {
+          "expr": ".firstCompleted.ok == true"
+        },
+        {
+          "expr": ".firstCompleted.exitCode == 0"
+        },
+        {
+          "expr": ".firstCompleted.tempEntries == 0"
+        },
+        {
+          "expr": ".firstCompleted.activeOps == 0"
+        },
+        {
+          "expr": ".firstCompleted.remoteBranchExists == true"
+        },
+        {
+          "expr": ".failedCleanup.code == \"scope_not_terminated\""
+        },
+        {
+          "expr": ".failedCleanup.recordState == \"quarantined\""
+        },
+        {
+          "expr": ".failedCleanup.tempEntries >= 1"
+        },
+        {
+          "expr": ".failedCleanup.reservationHeld == true"
+        },
+        {
+          "expr": ".failedCleanup.degraded == true"
+        }
+      ],
+      "cleanup": null,
+      "negativeControls": [
+        "second admission counts retained reservation",
+        "failed cleanup keeps reservation and quarantine visible"
+      ]
+    },
+    {
+      "id": "AC-50",
+      "specRef": "#35 revision 13; AC-50",
+      "requires": [
+        "broker",
+        "broker-fs",
+        "test-hooks"
+      ],
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-50",
+      "timeoutSeconds": 600,
+      "predicates": [
+        {
+          "expr": ".outcome == \"ok\""
+        },
+        {
+          "expr": ".createFailure.ok == false"
+        },
+        {
+          "expr": ".createFailure.code == \"record_unwritable\""
+        },
+        {
+          "expr": ".createFailure.tempEntries == 0"
+        },
+        {
+          "expr": ".createFailure.activeOps == 0"
+        },
+        {
+          "expr": ".createFailure.brokerStillServes == true"
+        },
+        {
+          "expr": ".updateFailure.ok == false"
+        },
+        {
+          "expr": ".updateFailure.code == \"record_unwritable\""
+        },
+        {
+          "expr": ".updateFailure.gitSpawns == 0"
+        },
+        {
+          "expr": ".updateFailure.tempEntries == 0"
+        },
+        {
+          "expr": ".updateFailure.activeOps == 0"
+        },
+        {
+          "expr": ".updateFailure.records == 0"
+        },
+        {
+          "expr": ".quarantineFailure.degraded == true"
+        },
+        {
+          "expr": ".quarantineFailure.ensureRefused == true"
+        },
+        {
+          "expr": ".quarantineFailure.leftoverRetained == true"
+        },
+        {
+          "expr": ".quarantineFailure.brokerSocketAbsent == true"
+        },
+        {
+          "expr": ".quarantineFailure.dockerNotCalled == true"
+        },
+        {
+          "expr": ".quarantineFailure.reportsQuarantineFailure == true"
+        },
+        {
+          "expr": ".afterQuarantineSweep.degraded == true"
+        },
+        {
+          "expr": ".afterQuarantineSweep.tempRemoved == true"
+        },
+        {
+          "expr": ".afterQuarantineSweep.quarantinedEntries >= 1"
+        },
+        {
+          "expr": ".afterQuarantineSweep.quarantinedContentPreserved == true"
+        },
+        {
+          "expr": ".afterOperatorReview.degraded == false"
+        },
+        {
+          "expr": ".afterOperatorReview.ensureNotDegraded == true"
+        },
+        {
+          "expr": ".afterOperatorReview.quarantineStillPreserved == true"
+        }
+      ],
+      "cleanup": null,
+      "negativeControls": [
+        "ENOSPC on record create",
+        "ENOSPC on record update",
+        "ENOSPC on quarantine rename",
+        "no deletion while reservation is charged"
+      ]
+    },
+    {
+      "id": "AC-51",
+      "specRef": "#35 revision 13; AC-51",
+      "requires": [
+        "broker",
+        "broker-fs",
+        "test-hooks"
+      ],
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-51",
+      "timeoutSeconds": 300,
+      "predicates": [
+        {
+          "expr": ".outcome == \"ok\""
+        },
+        {
+          "expr": ".firstOpAdmitted == true"
+        },
+        {
+          "expr": ".secondOpRefused == true"
+        },
+        {
+          "expr": ".twoMirrorsNoActive == true"
+        },
+        {
+          "expr": ".twoMirrorsOneActive == false"
+        },
+        {
+          "expr": ".equalityRefused == true"
+        },
+        {
+          "expr": ".oneBlockMoreAdmitted == true"
+        },
+        {
+          "expr": ".freeBytesEqualsBavailTimesBsize == true"
+        },
+        {
+          "expr": ".recordWritableAfterRefusal == true"
+        }
+      ],
+      "cleanup": null,
+      "negativeControls": [
+        "equality refuses",
+        "one block below admits",
+        "freeBytes uses bavail * bsize"
+      ]
+    },
+    {
+      "id": "AC-52",
+      "specRef": "#35 revision 13; AC-52",
+      "requires": [
+        "broker-fs",
+        "rootless-docker",
+        "container",
+        "u15-image"
+      ],
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-52",
+      "timeoutSeconds": 300,
+      "predicates": [
+        {
+          "expr": ".outcome == \"ok\""
+        },
+        {
+          "expr": ".imageDigestPinned == true"
+        },
+        {
+          "expr": ".imageId != null"
+        },
+        {
+          "expr": ".hostChecks.missingMountRefused == true"
+        },
+        {
+          "expr": ".hostChecks.sameDeviceRefused == true"
+        },
+        {
+          "expr": ".hostChecks.wrongModeRefused == true"
+        },
+        {
+          "expr": ".containerChecks.separateMount == true"
+        },
+        {
+          "expr": ".containerChecks.ownedByServiceUser == true"
+        },
+        {
+          "expr": ".containerChecks.privateMode == true"
+        },
+        {
+          "expr": ".containerChecks.hostSentinelReadable == true"
+        },
+        {
+          "expr": ".containerChecks.containerSawSentinel == true"
+        },
+        {
+          "expr": ".containerChecks.containerWriteDenied == true"
+        },
+        {
+          "expr": ".containerChecks.underlyingSentinelAbsent == true"
+        },
+        {
+          "expr": ".containerChecks.statfsMismatchRefused == true"
+        }
+      ],
+      "cleanup": null,
+      "negativeControls": [
+        "missing mount refuses before container creation",
+        "underlying / path is never bound",
+        "wrong device or owner fails closed",
+        "sentinel absent on underlying path",
+        "mount present but not visible to dockerd fails closed"
+      ]
+    },
+    {
+      "id": "AC-53",
+      "specRef": "#35 revision 13; AC-53",
+      "requires": [
+        "broker",
+        "systemd-user",
+        "test-hooks"
+      ],
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-53",
+      "timeoutSeconds": 600,
+      "predicates": [
+        { "expr": ".outcome == \"ok\"" },
+        { "expr": ".sigtermRefused == true" },
+        { "expr": ".stillRunningAfterSigterm == true" },
+        { "expr": ".terminatedWithinBound == true" },
+        { "expr": ".heldCode == \"scope_not_terminated\"" },
+        { "expr": ".productionReservationHeld == true" },
+        { "expr": ".productionReleasedAfterTermination == true" },
+        { "expr": ".failedKillNotSuccess == true" },
+        { "expr": ".partialStdoutAborted == true" },
+        { "expr": ".partialStdoutNotSuccess == true" }
+      ],
+      "cleanup": null,
+      "negativeControls": [
+        "SIGTERM-ignoring process bounded",
+        "kill failure never reports success",
+        "partial stdout is not success",
+        "reservation held until termination is confirmed"
+      ]
+    },
+    {
+      "id": "AC-54",
+      "specRef": "#35 revision 13; AC-54",
+      "requires": [
+        "broker",
+        "test-hooks",
+        "systemd-user"
+      ],
+      "command": "\"$DSH_ACCEPTANCE_NODE\" \"$DSH_ACCEPTANCE_CLI\" AC-54",
+      "timeoutSeconds": 600,
+      "predicates": [
+        { "expr": ".outcome == \"ok\"" },
+        { "expr": ".vanishedClean == true" },
+        { "expr": ".vanishedActiveUnit == true" },
+        { "expr": ".unreadableExisting == true" },
+        { "expr": ".nonEmptyDescendant == true" },
+        { "expr": ".enotdirTreatedAbsent == true" },
+        { "expr": ".descendantNonEmpty == true" },
+        { "expr": ".normalCleanupRemoved == true" },
+        { "expr": ".normalCleanupQuarantined == true" }
+      ],
+      "cleanup": null,
+      "negativeControls": [
+        "vanished scope with leader gone and unit inactive releases",
+        "vanished scope with active unit quarantines",
+        "unreadable existing cgroup quarantines",
+        "non-empty or ENOTDIR behaves per the table",
+        "startup sweep applies the same rule"
+      ]
+    }
+  ]
+}

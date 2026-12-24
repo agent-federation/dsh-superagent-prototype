@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "records": [
+    {
+      "executionId": "fer-poc-exec-1",
+      "taskId": "fer-poc-task-1",
+      "request": {
+        "ferVersion": "0.1",
+        "executionId": "fer-poc-exec-1",
+        "taskId": "fer-poc-task-1",
+        "policyVersion": "fer-mvp-0",
+        "inputs": [
+          {
+            "id": "input:hello",
+            "path": "/sandbox/fer/input.txt",
+            "digest": "sha256:5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+            "bytes": 6,
+            "mediaType": "text/plain"
+          }
+        ],
+        "command": "cat /sandbox/fer/input.txt",
+        "cwd": "/sandbox/fer",
+        "limits": {
+          "ttlSeconds": 300,
+          "commandTimeoutSeconds": 60,
+          "maxOutputBytes": 65536
+        },
+        "egress": {
+          "mode": "deny_all"
+        },
+        "placement": {
+          "slug": "fake/2x4"
+        },
+        "expectedOutput": {
+          "paths": [
+            "/sandbox/fer/out.txt"
+          ]
+        }
+      },
+      "phase": "completed",
+      "cleanup": "cleanup_confirmed",
+      "idempotencyKey": "fer-poc-exec-1",
+      "createdAt": "2026-12-24T02:43:07.740Z",
+      "updatedAt": "2026-12-24T02:43:07.743Z",
+      "deadlineAt": "2026-12-24T02:53:07.740Z",
+      "attempts": 0,
+      "providerExecutionId": "fake-fer-poc-exec-1"
+    }
+  ]
+}

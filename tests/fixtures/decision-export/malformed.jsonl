@@ -1,0 +1,2 @@
+{"schemaVersion":1,"type":"decision","id":"d-ignore","evalId":"e-ignore","at":"2026-09-10T00:02:00.000Z","thread":"github:acme/widgets#other","kind":"ignore","outcome":"ignore","strength":"inferred","policyVersion":"p1","actor":{"source":"github","id":"bob"},"triggerIds":["other"],"triggers":[{"id":"other","source":"github","at":"2026-09-10T00:00:00.000Z","actor":{"source":"github","id":"bob"},"human":true,"text":"hello","threads":["github:acme/widgets#other"]}],"reason":[{"code":"noRuleMatched"}]}
+{"schemaVersion":1,"type":"decision"

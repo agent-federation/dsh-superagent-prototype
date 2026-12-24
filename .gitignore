@@ -1,0 +1,11 @@
+node_modules/
+lib/
+.artifacts/
+.env
+coverage/
+docs/acceptance/evidence/
+
+# Local test scratch: this sandbox mounts /tmp noexec, so fixtures run with TMPDIR here.
+.tmp-exec/
+# The workflow pin resolver's answer cache (scripts/verify-action-pins.ts).
+.cache/
