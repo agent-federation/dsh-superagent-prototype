@@ -524,7 +524,7 @@ export class GrantAuthorityStore implements GrantAuthority {
   /** The current authorization revision and state tuple a decision is made against (ADR §6.2.2). */
   authorization(): { revision: number; s: AuthorizationTuple } {
     if (this.tuple) return { revision: this.revision, s: { ...this.tuple } }
-    return { revision: 0, s: { ticketGeneration: 0, assignmentGeneration: 0, grantId: '', grantGeneration: 0, mandateGeneration: 0, policyVersion: '', revocationEpoch: 0 } }
+    return { revision: 0, s: { ticketId: '', ticketGeneration: 0, assignmentGeneration: 0, grantId: '', grantGeneration: 0, mandateGeneration: 0, policyVersion: '', revocationEpoch: 0 } }
   }
 
   /**

@@ -23,7 +23,7 @@ const refusalOf = (call: () => unknown): string => {
 }
 
 const tupleOf = (over: Partial<AuthorizationTuple> = {}): AuthorizationTuple => ({
-  ticketGeneration: 1, assignmentGeneration: 1, grantId: 'g-1', grantGeneration: 1,
+  ticketId: 't-1', ticketGeneration: 1, assignmentGeneration: 1, grantId: 'g-1', grantGeneration: 1,
   mandateGeneration: 0, policyVersion: 'v1', revocationEpoch: 0, ...over,
 })
 
@@ -188,7 +188,7 @@ describe('revocation and start ordering', () => {
     const a = w.decide()
     // Another Assignment's authorization event moves the coordinator tuple and revision to another grant; the ticket
     // for grant A was minted against A's state and must still start.
-    w.advance({ grantId: 'g-2', grantGeneration: 2, ticketGeneration: 2, assignmentGeneration: 2 })
+    w.advance({ ticketId: 't-2', grantId: 'g-2', grantGeneration: 2, ticketGeneration: 2, assignmentGeneration: 2 })
     expect(w.revision()).toBe(1)
     expect(w.authority.start({ nonce: a.nonce, operationDigest: a.operationDigest }).ok).toBe(true)
   })
@@ -198,7 +198,7 @@ describe('revocation and start ordering', () => {
     const ticket = w.decide()
     // The new Assignment of the same Ticket has a new grant id and generation. Its advance bumps the shared
     // revocation epoch, so the old ticket is stale rather than silently accepted under the replacement grant.
-    w.advance({ grantId: 'g-2', grantGeneration: 2, ticketGeneration: 1, assignmentGeneration: 2, revocationEpoch: 1 })
+    w.advance({ ticketId: 't-1', grantId: 'g-2', grantGeneration: 2, ticketGeneration: 2, assignmentGeneration: 2, revocationEpoch: 1 })
     expect(refusalOf(() => w.authority.start({ nonce: ticket.nonce, operationDigest: ticket.operationDigest }))).toBe('authorization_stale')
   })
 

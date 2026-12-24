@@ -37,6 +37,8 @@ export type DispatchState = 'issued' | 'started' | 'settled' | 'failed' | 'revok
 
 /** The authorization state `s` of ADR §6.2.2: what a decision was made against. */
 export interface AuthorizationTuple {
+  /** The Ticket this authorization state belongs to; present in host-produced tuples, optional for older fixtures. */
+  ticketId?: string
   ticketGeneration: number
   assignmentGeneration: number
   grantId: string

@@ -467,7 +467,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
   /** The authorization state of a grant after an event that matters (ADR §6.2.2). */
   private tupleOf(grant: GrantRecord, revocationEpoch: number) {
     return {
-      ticketGeneration: grant.ticketGeneration, assignmentGeneration: grant.assignmentGeneration,
+      ticketId: grant.ticketId, ticketGeneration: grant.ticketGeneration, assignmentGeneration: grant.assignmentGeneration,
       grantId: grant.grantId, grantGeneration: grant.grantGeneration,
       mandateGeneration: 0, policyVersion: grant.basis?.policyVersion ?? '', revocationEpoch,
     }
@@ -483,7 +483,8 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     const previous = this.grants.authorization().s
     // A newer Assignment of the same Ticket supersedes the previous grant. Advance the shared revocation epoch so
     // an in-flight ticket of the replaced generation can never start under the new tuple; a different Ticket does not.
-    const supersedes = previous.grantId !== '' && previous.ticketGeneration === grant.ticketGeneration && previous.grantId !== grant.grantId
+    const supersedes = previous.ticketId !== undefined && previous.ticketId !== '' && previous.ticketId === grant.ticketId
+      && previous.grantId !== grant.grantId
     const tuple = this.tupleOf(grant, previous.revocationEpoch + (supersedes ? 1 : 0))
     try {
       this.watermark.publish({ revision, revocationEpoch: tuple.revocationEpoch }, Date.now())
