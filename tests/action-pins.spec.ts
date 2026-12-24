@@ -404,8 +404,8 @@ describe('the repository pins, the pin file and the CI lane', () => {
 
   it('runs the guard in the CI lane before the install, online and then offline, leaving the lane gate as it was', () => {
     const lane = workflow('check.yml')
-    expect(lane).toContain('run: pnpm verify:workflow-pins')
-    expect(lane).toContain('run: pnpm verify:workflow-pins --offline')
+    expect(lane).toContain('run: node scripts/verify-action-pins.ts --verbose')
+    expect(lane).toContain('run: node scripts/verify-action-pins.ts --offline --verbose')
     expect(lane).toContain('GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}')
     expect(lane).toContain('actions/cache@')
     // The lane's own gate is untouched: the same install and the same `pnpm check` on both Node lines.
@@ -414,8 +414,8 @@ describe('the repository pins, the pin file and the CI lane', () => {
     expect(lane).toContain('node-version: [24, 26]')
     // Both runs come before the install, so an unresolvable pin fails the job before anything is built, and a failed run says
     // whether the pin or the reader was at fault.
-    expect(lane.indexOf('pnpm verify:workflow-pins')).toBeLessThan(lane.indexOf('run: pnpm install'))
-    expect(lane).toContain('pnpm verify:workflow-pins --repair --offline --verbose')
+    expect(lane.indexOf('node scripts/verify-action-pins.ts')).toBeLessThan(lane.indexOf('run: pnpm install'))
+    expect(lane).toContain('node scripts/verify-action-pins.ts --repair --offline --verbose')
     expect(lane).toContain('if: failure()')
   })
 

@@ -59,15 +59,16 @@ own action checkouts; reading one is reading the remote.
 
 ## 4. The CI lane
 
-`check.yml` runs the guard on both Node lines before the install, so a bad pin fails the job before anything is built:
+`check.yml` runs the guard on both Node lines before the install, so a bad pin fails the job before anything is built. Node runs
+the script directly, so the guard's own exit status decides the step:
 
 1. **Restore the answers** — `actions/cache` restores `.cache/action-pins`. A run asks a repository about a commit, a tag
    list or a run conclusion only when the cache has no fresh answer.
-2. **Verify** — `pnpm verify:workflow-pins --verbose`, with `GH_TOKEN` for the Actions API. The verbose lines name the reader
+2. **Verify** — `node scripts/verify-action-pins.ts --verbose`, with `GH_TOKEN` for the Actions API. The verbose lines name the reader
    each fact came from.
-3. **Verify offline** — `pnpm verify:workflow-pins --offline`. This is what proves the cache is complete: whatever the
+3. **Verify offline** — `node scripts/verify-action-pins.ts --offline`. This is what proves the cache is complete: whatever the
    first run learned is enough to verify every pin again with no network.
-4. **Diagnose a refusal** — after a failure only, `pnpm verify:workflow-pins --repair --offline` runs the policy against the
+4. **Diagnose a refusal** — after a failure only, `node scripts/verify-action-pins.ts --repair --offline` runs the policy against the
    pin file's recorded answers. A pin it still refuses is the workflow's own problem; a pin it accepts means the reader or its
    credential failed for that repository, and the verbose lines say which reader was asked.
 
