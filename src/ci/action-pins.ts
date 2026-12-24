@@ -69,16 +69,6 @@ export interface ActionFacts {
   runs: ReadonlyMap<string, { conclusion: 'success' | 'failure' | null; headSha: string | null }>
 }
 
-/** What the resolver read about one pin: whether the commit exists in its repository, or why that could not be told. */
-export interface CommitFacts {
-  /** Whether the commit exists in the repository: `false` when the API answered "not found", which is a decisive no. */
-  exists: boolean
-  /** Whether the API could not be asked (rate limit, outage). Such a pin is unverifiable, and refused. */
-  unknown: boolean
-  /** Why it is unknown, for the message. */
-  detail?: string
-}
-
 /** A pin recorded in `.github/workflows/action-pins.json`: the version the workflow says it pins, and where that version is. */
 export interface RecordedPin {
   /** The stable `v<major>.<minor>.<patch>` release the workflow claims, as its trailing comment writes it. */

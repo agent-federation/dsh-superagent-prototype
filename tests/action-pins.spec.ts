@@ -356,6 +356,20 @@ process.exit(1)
     expect(verifyMain(['--offline', ...args])).toBe(1)
   })
 
+  it('does not invoke the built-in readers when --offline has no named override', () => {
+    // A normal CI invocation has neither DSH_ACTION_PINS_GIT nor DSH_ACTION_PINS_GH set; --offline must still stop the
+    // built-in git/gh, not only a named fake. The tools are on PATH and would log any call.
+    fakeTools({})
+    delete process.env.DSH_ACTION_PINS_GIT
+    delete process.env.DSH_ACTION_PINS_GH
+    rmSync(join(root, 'cache'), { recursive: true, force: true })
+    writeFileSync(join(root, '.github', 'workflows', 'fixture.yml'), VALID_WORKFLOW)
+    writeFileSync(join(root, '.github', 'workflows', 'action-pins.json'), JSON.stringify(POLICIES.valid))
+    process.chdir(root)
+    expect(verifyMain(['--offline', '--workflows', '.github/workflows', '--policy', '.github/workflows/action-pins.json', '--cache', 'cache'])).toBe(1)
+    expect(calls()).toEqual([])
+  })
+
   it('checks the pin file alone with --repair, without verifying anything', () => {
     // The workflow's diagnostic step: with the repository's recorded answers, a file that pins a full SHA passes and an
     // unpinned ref is still refused. It separates a bad pin from a reader that failed; it never makes a real run pass.

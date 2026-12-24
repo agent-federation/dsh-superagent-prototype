@@ -405,7 +405,10 @@ function inlineScript(line: string): string | null {
 
 /** Whether a reader the guard runs itself may open a connection: `--offline` says it may not, a named reader is asked either way. */
 function localReader(name: 'git' | 'gh', options: Options): boolean {
-  return commandLine(name).trim() === '' && options.offline
+  // Only the built-in reader is skipped: a named wrapper is an explicit operator choice and is asked even offline. With no
+  // override the command line is the bare name, so compare the environment variable rather than the rendered command.
+  const override = process.env[name === 'git' ? 'DSH_ACTION_PINS_GIT' : 'DSH_ACTION_PINS_GH']
+  return override === undefined && options.offline
 }
 
 /**
