@@ -157,16 +157,15 @@ it('captures the page in a real browser when one is available', async () => {
   expect(pngHeader(readFileSync(out))).toMatchObject({ width: 1440, height: 900 })
 }, 120_000)
 
-it('loads the DevTools client where a test environment provides no usable crypto', async () => {
-  // A jsdom environment can leave a `crypto` without `subtle` (or none at all), which Node's WebSocket client needs for its
-  // handshake. The driver replaces such a global with Node's Web Crypto, so importing it is safe under any environment.
+it('leaves the global environment as it found it, so the driver adds nothing in a test process', async () => {
+  // The driver starts a real Chrome over a WebSocket; it must not patch globals to get there. A jsdom test environment
+  // leaves a `crypto` without `subtle`, and loading the driver here keeps it exactly as it was.
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto')
   Object.defineProperty(globalThis, 'crypto', { value: {}, configurable: true, writable: true })
   try {
     const driver = await import('./fixtures/visual/capture-browser.ts')
     expect(typeof driver.launch).toBe('function')
-    const filled = (globalThis as { crypto?: { subtle?: { digest?: unknown } } }).crypto
-    expect(typeof filled?.subtle?.digest).toBe('function')
+    expect(globalThis.crypto).toEqual({})
   } finally {
     if (descriptor) Object.defineProperty(globalThis, 'crypto', descriptor)
     else delete (globalThis as { crypto?: unknown }).crypto

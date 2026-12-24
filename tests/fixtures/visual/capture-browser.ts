@@ -7,15 +7,6 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { webcrypto } from 'node:crypto'
-
-// Node's WebSocket client reads a global `crypto` for its handshake mask; a jsdom test environment does not provide one.
-// A crypto whose `subtle` is usable is left alone; one without it (or none at all) is replaced by Node's Web Crypto, so a
-// page driver started in such an environment keeps working.
-const subtleDigest = (globalThis as { crypto?: { subtle?: { digest?: unknown } } }).crypto?.subtle?.digest
-if (typeof subtleDigest !== 'function') {
-  Object.defineProperty(globalThis, 'crypto', { value: (webcrypto as unknown as Crypto), configurable: true, writable: true })
-}
 
 interface Message { id?: number; method?: string; params?: unknown; sessionId?: string; result?: unknown; error?: { message: string } }
 
