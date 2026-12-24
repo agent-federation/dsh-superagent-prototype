@@ -23,8 +23,9 @@ port for the length of one capture, and the browser is launched with background 
 ## 2. The local command
 
 ```sh
-pnpm install                        # once; the harness reuses the checkout's esbuild, React and react-dom
-npx playwright install chromium     # once, if no Chrome/Chromium is installed; or point DSH_VISUAL_BROWSER at one
+pnpm install                                      # once; the harness reuses the checkout's React, react-dom and esbuild
+pnpm add --save-dev --lockfile=false esbuild      # only if esbuild is not installed yet (it is not a package dependency)
+npx playwright install chromium                   # once, if no Chrome/Chromium is installed; or point DSH_VISUAL_BROWSER at one
 pnpm visual:capture -- --base main --head HEAD
 ```
 
@@ -37,7 +38,7 @@ a throwaway `git worktree` under `$TMPDIR` and removes it afterwards.
 | `--base <revision>` | Capture "Before" from this revision |
 | `--head <revision>` | Capture "After" from this revision (default `HEAD` when `--base` is absent) |
 | `--out <dir>` | Where the PNGs go (default `.artifacts/visual`, which git ignores) |
-| `--browser <path>` | The Chrome/Chromium to drive (default `$DSH_VISUAL_BROWSER`, then a Playwright cache, then a system name) |
+| `--browser <path>` | The Chrome/Chromium to drive (default `$DSH_VISUAL_BROWSER`, then a Playwright cache — full or headless-only builds — then a system name) |
 | `--log` | Also write what the page requested from the fixture API, next to each PNG |
 | `--keep-worktree` | Keep the checkouts the capture used |
 | `--describe` | Print the resolved scenario and browser candidates as JSON |
@@ -50,7 +51,9 @@ capture failed or the two differ. The difference is the finding, not a failure o
 `.github/workflows/visual.yml` runs the same command on every pull request and on `main`:
 
 1. checks out the commit with full history (`fetch-depth: 0`; a fork PR is checked out at its head, not the merge commit);
-2. installs the workspace and a Chromium build on the runner (`npx --yes playwright@<pinned> install --with-deps --no-shell chromium`);
+2. installs the workspace, esbuild for the harness (`pnpm add --ignore-workspace-root-check --lockfile=false --save-dev esbuild@…`, so
+   the lockfile and Worker checkouts stay without it) and a Chromium build on the runner
+   (`npx --yes playwright@<pinned> install --no-shell chromium`, falling back to `--with-deps`);
 3. resolves the base (`pull_request.base.sha`, or the previous push for `main`, or `--base` on a manual run) and the head
    (`pull_request.head.sha`, `github.sha`, or `--head`);
 4. captures both sides into `artifacts/` and writes the comparison to the job summary;

@@ -111,6 +111,8 @@ export interface CapturePoint { page: Page; close(): Promise<void> }
  */
 export async function launch(executable: string, { verbose = false } = {}): Promise<CapturePoint> {
   const profile = await mkdtemp(join(tmpdir(), 'dsh-superagent-visual-'))
+  // Ending a browser this launch started: a failed start must not leave a process behind.
+  const stop = (child: ChildProcess): void => { child.removeAllListeners('exit'); child.kill('SIGKILL') }
   const start = async (sandbox: boolean): Promise<{ child: ChildProcess; socket: string }> => {
     const child = spawn(executable, ['--headless=new', '--remote-debugging-port=0', '--remote-allow-origins=*', '--no-first-run',
       '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync',
@@ -119,7 +121,11 @@ export async function launch(executable: string, { verbose = false } = {}): Prom
       ...sandbox ? [] : ['--no-sandbox'], 'about:blank'], { stdio: ['ignore', 'ignore', verbose ? 'inherit' : 'pipe'] })
     const socket = await new Promise<string>((resolve, reject) => {
       let seen = ''
-      const timer = setTimeout(() => reject(new Error(`${executable} printed no DevTools address within 30 s`)), 30_000)
+      // A browser that never announces itself is killed here rather than left running behind a rejected launch.
+      const timer = setTimeout(() => {
+        stop(child)
+        reject(new Error(`${executable} printed no DevTools address within 30 s`))
+      }, 30_000)
       const read = (chunk: string) => {
         seen += chunk
         const match = /DevTools listening on (ws:\/\/\S+)/.exec(seen)
@@ -130,7 +136,6 @@ export async function launch(executable: string, { verbose = false } = {}): Prom
     })
     return { child, socket }
   }
-  const stop = (child: ChildProcess) => { child.removeAllListeners('exit'); child.kill('SIGKILL') }
   let launched: { child: ChildProcess; socket: string }
   try {
     launched = await start(false)
@@ -139,10 +144,10 @@ export async function launch(executable: string, { verbose = false } = {}): Prom
     // A Chrome run as a non-root user of a hardened container refuses to start without its sandbox.
     launched = await start(true)
   }
+  let page: Page | undefined
   const close = async () => {
     try { page?.close() } finally { stop(launched.child); await rm(profile, { recursive: true, force: true }) }
   }
-  let page: Page
   try {
     page = await attachPage(launched.socket)
     await page.ready()

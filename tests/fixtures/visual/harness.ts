@@ -11,21 +11,37 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
+import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
-import { launch } from './capture-browser.ts'
+import { launch, type CapturePoint } from './capture-browser.ts'
 import { pngHeader } from './png.ts'
 import { designTokens } from './theme.ts'
 
 /** The one scenario every capture shows: the Source settings page, Chinese, light, at 1440×900, in its default state. */
-export const SCENARIO = { viewport: { width: 1440, height: 900 }, locale: 'zh', theme: 'light' }
+export const SCENARIO: Scenario = { viewport: { width: 1440, height: 900 }, locale: 'zh', theme: 'light' }
+
+/** The scenario and the capture's own shapes; written out because the harness is type-stripped, not compiled. */
+export interface Scenario { viewport: { width: number; height: number }; locale: 'zh' | 'en'; theme: 'light' | 'dark' }
+export interface CaptureRequest {
+  /** The checkout of the commit to capture. */
+  root: string
+  /** The Chrome/Chromium binary to drive. */
+  browser: string
+  /** The PNG to write. */
+  out: string
+  /** Whether to also write what the page requested to `<out>.json`, as evidence. */
+  log?: boolean
+  verbose?: boolean
+}
+export interface CaptureResult { out: string; bytes: number; requests: string[] | undefined; entry: string }
+interface PageState { ready: boolean; requests: string[] }
 
 /** The browser paths a capture tries, in order: an explicit setting, an installed Playwright build, then system names. */
-export function browserCandidates(environment) {
-  const listen = value => (value || '').split(':').filter(Boolean)
+export function browserCandidates(environment: NodeJS.ProcessEnv): string[] {
+  const listen = (value: string | undefined) => (value || '').split(':').filter(Boolean)
   return [
     ...listen(environment.DSH_VISUAL_BROWSER),
     ...listen(environment.CHROME_PATH),
@@ -41,16 +57,18 @@ export function browserCandidates(environment) {
 }
 
 /** The Chromium builds a Playwright `ms-playwright` cache holds, newest first, so a runner that has one reuses it. */
-function playwrightChromium(...roots) {
-  const found = []
+function playwrightChromium(...roots: (string | undefined)[]): string[] {
+  const found: string[] = []
   for (const root of roots) {
     if (!root) continue
     for (const base of [join(root, '.cache', 'ms-playwright'), join(root, 'Library', 'Caches', 'ms-playwright'),
       join(root, 'AppData', 'Local', 'ms-playwright')]) {
       if (!existsSync(base)) continue
       for (const name of readdirSync(base).filter(name => name.startsWith('chromium')).sort().reverse()) {
-        for (const binary of ['chrome-linux/chrome', 'chrome-linux64/chrome', 'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
-          join('chrome-win', 'chrome.exe')]) {
+        // Both of Playwright's builds qualify: the full browser and the headless-only one.
+        for (const binary of ['chrome-linux/chrome', 'chrome-linux64/chrome',
+          'chrome-headless-shell-linux64/chrome-headless-shell', 'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
+          join('chrome-win', 'chrome.exe'), join('chrome-headless-shell-win', 'chrome-headless-shell.exe')]) {
           const path = join(base, name, binary)
           if (existsSync(path)) found.push(path)
         }
@@ -70,22 +88,22 @@ export const helpers = {
 }
 
 /** Capture the scenario from one checkout, writing the PNG (and, when asked, the request log). */
-export async function capture(request) {
+export async function capture(request: CaptureRequest): Promise<CaptureResult> {
   const { root, browser, out, log = false, verbose = false } = request
   assertCheckout(root)
   const entry = entryOf(root)
   const page = buildPage(root, entry)
   const { server, url } = await serve(page)
-  let point
+  let point: CapturePoint | undefined
   try {
     point = await launch(browser, { verbose })
     await point.page.goto(`${url}?locale=${SCENARIO.locale}&theme=${SCENARIO.theme}`)
     await point.page.waitFor('the Source settings card', 'document.querySelector("#dt-source-github .dt-card-title") !== null')
     await point.page.settle()
-    const state = await point.page.evaluate(
+    const state = await point.page.evaluate<PageState>(
       '({ ready: window.__visualCapture.ready, requests: window.__visualCapture.probe.requests })')
     if (!state.ready) throw new Error('the panel fixture reported itself not ready')
-    const writes = state.requests.filter(request => !request.startsWith('GET '))
+    const writes = state.requests.filter((sent: string) => !sent.startsWith('GET '))
     if (writes.length) throw new Error(`the page tried to change state during a read-only capture: ${writes.join(', ')}`)
     const png = await point.page.screenshot()
     // The capture proves the scenario by its own bytes: the viewport's size and an opaque colour type.
@@ -101,12 +119,12 @@ export async function capture(request) {
     return { out, bytes: png.byteLength, requests: log ? state.requests : undefined, entry: relative(root, entry) }
   } finally {
     if (point) await point.close()
-    await new Promise(done => server.close(() => done()))
+    await new Promise<void>(done => server.close(() => done()))
   }
 }
 
 /** Serve the page from a loopback origin for the length of one capture; the page itself loads nothing else. */
-function serve(page) {
+function serve(page: string): Promise<{ server: Server; url: string }> {
   const server = createServer((request, response) => {
     const path = new URL(request.url ?? '/', 'http://localhost').pathname
     if (path === '/' || path === '/index.html') {
@@ -115,7 +133,9 @@ function serve(page) {
     }
     response.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }).end('not found')
   })
-  return new Promise(done => {
+  return new Promise<{ server: Server; url: string }>((done, fail) => {
+    // A port that cannot be bound fails the capture instead of leaving it waiting.
+    server.on('error', fail)
     server.listen(0, '127.0.0.1', () => {
       const address = server.address()
       const port = typeof address === 'object' && address ? address.port : 0
@@ -128,7 +148,7 @@ function serve(page) {
  * Bundle the panel and the fixture page into one self-contained HTML document: the panel's stylesheet is inlined (`?raw`
  * imports resolve to its text, as tsdown and vitest do) and the theme tokens are written into the head.
  */
-export function buildPage(root, entry) {
+export function buildPage(root: string, entry: string): string {
   const require = createRequire(join(root, 'package.json'))
   const esbuild = require('esbuild')
   const styles = readFileSync(join(root, 'src/client/client.css'), 'utf8')
@@ -138,13 +158,15 @@ export function buildPage(root, entry) {
     define: { 'process.env.NODE_ENV': '"production"' },
     plugins: [{
       name: 'panel-stylesheet',
-      setup(build) {
-        build.onResolve({ filter: /\?raw$/ }, args => ({ path: join(args.resolveDir, args.path.slice(0, -4)), namespace: 'raw' }))
-        build.onLoad({ filter: /.*/, namespace: 'raw' }, () => ({ contents: `export default ${JSON.stringify(styles)}`, loader: 'js' }))
+      setup(plugin: { onResolve: (options: { filter: RegExp }, callback: (args: { resolveDir: string; path: string }) =>
+        { path: string; namespace: string }) => void
+      onLoad: (options: { filter: RegExp; namespace: string }, callback: () => { contents: string; loader: 'js' }) => void }) {
+        plugin.onResolve({ filter: /\?raw$/ }, args => ({ path: join(args.resolveDir, args.path.slice(0, -4)), namespace: 'raw' }))
+        plugin.onLoad({ filter: /.*/, namespace: 'raw' }, () => ({ contents: `export default ${JSON.stringify(styles)}`, loader: 'js' }))
       },
     }],
   })
-  if (errors.length) throw new Error(`esbuild could not build ${entry}:\n${errors.map(error => error.text).join('\n')}`)
+  if (errors.length) throw new Error(`esbuild could not build ${entry}:\n${errors.map((error: { text: string }) => error.text).join('\n')}`)
   const width = SCENARIO.viewport.width
   const height = SCENARIO.viewport.height
   return `<!doctype html>
@@ -169,14 +191,14 @@ html, body { margin: 0; width: ${width}px; height: ${height}px; background: var(
 }
 
 /** The fixture's entry module: the checkout's own when it carries one, else the copy this script ships beside itself. */
-function entryOf(root) {
+function entryOf(root: string): string {
   const own = join(root, 'tests/fixtures/visual/entry.ts')
   const shipped = join(dirname(fileURLToPath(import.meta.url)), 'entry.ts')
   return existsSync(own) ? own : shipped
 }
 
 /** A checkout of this project: the panel sources and installed dependencies. */
-export function assertCheckout(root) {
+export function assertCheckout(root: string): void {
   for (const path of ['src/client/app.tsx', 'src/client/client.css', 'package.json', 'node_modules/esbuild', 'node_modules/react-dom']) {
     if (!existsSync(join(root, path))) throw new Error(`${root} is not a ready checkout of this project: ${path} is missing`)
   }

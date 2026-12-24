@@ -6,8 +6,8 @@
  */
 import { createElement } from 'react'
 import { createRoot } from 'react-dom/client'
-import { App } from '../../../src/client/app.tsx'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
+import { App } from '../../../src/client/app.tsx'
 import { usePageForm } from '../../../src/client/deployment.tsx'
 import { en, zh } from '../../../src/client/locales.ts'
 import { settingsRoute } from '../../../src/client/route.ts'
@@ -17,9 +17,12 @@ import { install, probe, type Probe } from './api.ts'
 export interface CaptureHandle { probe: Probe; ready: boolean; dispose(): void }
 declare global { interface Window { __visualCapture?: CaptureHandle } }
 
+/** The panel's copy, looked up in one dictionary, with `{name}` placeholders filled as `text.ts` does. */
 const translator = (dictionary: Record<string, string>): T => ((key: string, params?: Record<string, unknown>) => {
   const template = dictionary[key] ?? key
-  return params ? template.replace(/\{(\w+)\}/g, (match, name: string) => name in params ? String(params[name]) : match) : match
+  return params
+    ? template.replace(/\{(\w+)\}/g, (placeholder: string, name: string) => name in params ? String(params[name]) : placeholder)
+    : template
 })
 
 /** The Source settings page, mounted; resolves once the Source card is on screen, or rejects with the page's errors. */
@@ -32,7 +35,7 @@ export function ready(): Promise<void> {
   sessionStorage.clear()
   sessionStorage.setItem('dsh-superagent/route', JSON.stringify({ route: settingsRoute('source'), stack: [], group: 'source' }))
   const failures: string[] = []
-  window.addEventListener('error', event => { failures.push(String(event.message)) })
+  window.addEventListener('error', (event: ErrorEvent) => { failures.push(String(event.message)) })
   // A Deployment form needs a host's configuration service, which a capture does not have: the page renders read-only.
   const form = usePageForm(undefined as ConfigForm<Record<string, unknown>> | undefined)
   const root = createRoot(document.getElementById('root') as HTMLElement)

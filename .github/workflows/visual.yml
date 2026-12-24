@@ -49,16 +49,24 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      # The harness bundles the panel with esbuild. It is installed here, apart from the workspace's lockfile, so neither
+      # the check job's image nor a Worker checkout gains a tool only a capture uses.
       - name: Install
-        run: pnpm install --frozen-lockfile
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm add --ignore-workspace-root-check --lockfile=false --save-dev esbuild@0.25.12
       # The browser is installed here, on the CI runner, and nowhere else: Worker sandboxes get no browser from this job.
-      # Its version is pinned here rather than in package.json: it is tooling of this workflow only, and a dependency added
-      # there would land in the lockfile the check job installs, adding roughly 100 MB of browser package to the image.
+      # A browser Playwright does not support the runner's distribution for is used as it ships, which a headless capture
+      # with a private profile supports.
       - name: Install Chromium
         env:
+          # The version is pinned here rather than in package.json: it is tooling of this workflow only, and a dependency
+          # there would land in the lockfile the check job installs and in every Worker checkout.
           PLAYWRIGHT_VERSION: 1.58.0
         run: |
-          npx --yes playwright@"$PLAYWRIGHT_VERSION" install --with-deps --no-shell chromium
+          npx --yes playwright@"$PLAYWRIGHT_VERSION" install --no-shell chromium \
+            || npx --yes playwright@"$PLAYWRIGHT_VERSION" install --with-deps --no-shell chromium
+          echo "DSH_VISUAL_BROWSER=$(find "$HOME/.cache/ms-playwright" -path '*chrome-headless-shell-linux64/chrome-headless-shell' -o -path '*chrome-linux/chrome' | head -n 1)" >> "$GITHUB_ENV"
       - name: Resolve the two sides
         id: sides
         env:

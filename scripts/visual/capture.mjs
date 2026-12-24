@@ -142,11 +142,13 @@ async function main() {
       : [{ side: 'head', revision: commit(values.head ?? 'HEAD'), label: values['head-label'] }],
   ]
   const written = []
+  const prepared = []
   try {
     const { viewport, locale, theme } = harness.scenario
     process.stdout.write(`visual capture: ${locale}/${theme}/${viewport.width}x${viewport.height}; browser ${browser}\n`)
     for (const { side, revision, label } of sides) {
       const checkout = prepare(revision, join(scratch, side), values.verbose)
+      prepared.push(checkout)
       const file = join(out, `${side}.png`)
       const result = harnessChild('capture-one.mjs', { root: checkout, browser, out: file, log: values.log, verbose: values.verbose },
         values.verbose)
@@ -174,7 +176,16 @@ async function main() {
     process.stderr.write(`visual capture failed: ${error instanceof Error ? error.message : String(error)}\n`)
     return 1
   } finally {
-    if (!values['keep-worktree']) rmSync(scratch, { recursive: true, force: true })
+    // Every worktree this run added is removed, including one whose capture failed before it reached its own cleanup, so
+    // git's worktree list does not keep dangling entries.
+    if (!values['keep-worktree']) {
+      for (const checkout of prepared) {
+        git(ROOT, ['worktree', 'remove', '--force', checkout])
+        rmSync(checkout, { recursive: true, force: true })
+      }
+      git(ROOT, ['worktree', 'prune'])
+      rmSync(scratch, { recursive: true, force: true })
+    }
   }
 }
 
