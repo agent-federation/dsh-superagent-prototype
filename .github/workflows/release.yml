@@ -287,28 +287,24 @@ jobs:
         run: |
           set -euo pipefail
           provenance="$(mktemp)"
+          # cosign attest expects the SLSA predicate body, not a full in-toto statement: it supplies the
+          # subject and predicateType from --type and the image reference.
           node -e '
-            const digest = process.argv[1]
             const repository = process.env.GITHUB_REPOSITORY
             const revision = process.env.GITHUB_SHA
             process.stdout.write(JSON.stringify({
-              _type: "https://in-toto.io/Statement/v1",
-              predicateType: "https://slsa.dev/provenance/v1",
-              subject: [{ name: repository + "/dsh-superagent-worker", digest: { sha256: digest.replace(/^sha256:/, "") } }],
-              predicate: {
-                buildDefinition: {
-                  buildType: "https://github.com/actions/setup-buildx-action/buildx",
-                  externalParameters: { repository, revision, workflow_ref: process.env.WORKFLOW_REF },
-                  internalParameters: {},
-                  resolvedDependencies: [{ uri: "git+https://github.com/" + repository, digest: { gitCommit: revision } }],
-                },
-                runDetails: {
-                  builder: { id: process.env.WORKFLOW_REF, version: { "ci.builder": "github-actions" } },
-                  metadata: { invocationId: process.env.GITHUB_RUN_ID + "-" + process.env.GITHUB_RUN_ATTEMPT },
-                },
+              buildDefinition: {
+                buildType: "https://github.com/actions/setup-buildx-action/buildx",
+                externalParameters: { repository, revision, workflow_ref: process.env.WORKFLOW_REF },
+                internalParameters: {},
+                resolvedDependencies: [{ uri: "git+https://github.com/" + repository, digest: { gitCommit: revision } }],
+              },
+              runDetails: {
+                builder: { id: process.env.WORKFLOW_REF, version: { "ci.builder": "github-actions" } },
+                metadata: { invocationId: process.env.GITHUB_RUN_ID + "-" + process.env.GITHUB_RUN_ATTEMPT },
               },
             }))
-          ' "$DIGEST" > "$provenance"
+          ' > "$provenance"
           sbom="$(mktemp)"
           # An SPDX predicate for the image digest. Its package list is the one artifact this job can state without a scanner, so it
           # is marked as such rather than presented as a complete inventory.
