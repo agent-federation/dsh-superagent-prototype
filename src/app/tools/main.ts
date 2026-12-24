@@ -406,11 +406,11 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_review',
-      description: 'Review an agent PR read-only; with head_sha read stored reviews. Refuses the author\'s Worker. Advisory only.',
+      description: 'Review a PR read-only; head_sha reads reviews+delta; engine reads line. Refuses author Worker. Advisory.',
       schema: z.object({
         pr_number: z.number().int(),
         head_sha: z.string().describe('Read this head\'s stored reviews.').optional(),
-        engine: z.enum(REVIEW_ENGINES).optional().describe('Backend.'),
+        engine: z.enum(REVIEW_ENGINES).optional().describe('Requires head_sha.'),
       }).strict(),
       execute: async args => {
         const repository = host.repository()
