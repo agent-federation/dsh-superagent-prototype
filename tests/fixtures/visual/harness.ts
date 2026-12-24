@@ -152,7 +152,8 @@ export function buildPage(root: string, entry: string): string {
   const require = createRequire(join(root, 'package.json'))
   const esbuild = require('esbuild')
   const styles = readFileSync(join(root, 'src/client/client.css'), 'utf8')
-  const { text, errors } = esbuild.build({
+  // The synchronous build answers its result even when it reports errors, which the caller then raises.
+  const result = esbuild.buildSync({
     entryPoints: [entry], bundle: true, write: false, format: 'iife', platform: 'browser', target: 'es2022', jsx: 'automatic',
     minify: false, legalComments: 'none', logLevel: 'silent', loader: { '.css': 'empty' },
     // React decides between its development and production builds by this flag; the page has no environment of its own.
@@ -168,7 +169,10 @@ export function buildPage(root: string, entry: string): string {
       },
     }],
   })
-  if (errors.length) throw new Error(`esbuild could not build ${entry}:\n${errors.map((error: { text: string }) => error.text).join('\n')}`)
+  if (result.errors.length) {
+    throw new Error(`esbuild could not build ${entry}:\n${result.errors.map((error: { text: string }) => error.text).join('\n')}`)
+  }
+  const text = result.outputFiles.map((file: { text: string }) => file.text).join('\n')
   const width = SCENARIO.viewport.width
   const height = SCENARIO.viewport.height
   return `<!doctype html>
