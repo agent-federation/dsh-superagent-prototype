@@ -88,6 +88,7 @@ The committed fixture is one real fake-provider response; the control test rebui
 | Confirmed receipt against a failed lifecycle record | `REJECT`, `termination` FAIL |
 | Artifact byte changed, manifest updated | `REJECT`, `artifact-integrity` FAIL |
 | Artifact file removed from manifest | `INCOMPLETE` |
+| Corrupted `process.json` with a recomputed manifest | `REJECT`, `process` FAIL (no thrown exception) |
 | `cleanup_unknown` error with partial evidence | `INCOMPLETE`, termination NOT_EVALUATED |
 | FER `report.verdict` flipped to `FAIL` | decision unchanged: `ACCEPT` |
 | Joint replacement of request and the bundle's `ticket.json` | `REJECT`, host-owned Ticket still disagrees |

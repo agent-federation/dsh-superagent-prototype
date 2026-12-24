@@ -316,10 +316,16 @@ export function validateStageAEvidence(
   let exitCode: number | null
   let timedOut = false
   if (processBytes) {
-    const process = JSON.parse(decodeText(processBytes)) as { exitCode?: unknown; timedOut?: unknown }
-    exitCode = typeof process.exitCode === 'number' ? process.exitCode : null
-    timedOut = process.timedOut === true
-    if (timedOut) processProblems.push('the backend ended the FER process at its deadline')
+    try {
+      const process = JSON.parse(decodeText(processBytes)) as { exitCode?: unknown; timedOut?: unknown }
+      exitCode = typeof process.exitCode === 'number' ? process.exitCode : null
+      timedOut = process.timedOut === true
+      if (timedOut) processProblems.push('the backend ended the FER process at its deadline')
+    } catch (error) {
+      // A corrupted process record is evidence failure, not an exception: report it and keep checking.
+      exitCode = null
+      processProblems.push(`process.json is unreadable: ${error instanceof Error ? error.message : String(error)}`)
+    }
   } else {
     const exitText = evidence.files.get('exit.code') ? decodeText(evidence.files.get('exit.code')!) : undefined
     exitCode = exitText === undefined || exitText.trim() === 'null' ? null : Number(exitText.trim())

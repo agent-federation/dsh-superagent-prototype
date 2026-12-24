@@ -196,6 +196,16 @@ describe('Stage A tamper matrix', () => {
     expect(outcome(result, 'fer-poc.check.artifact-integrity/1')).toBe('FAIL')
   })
 
+  test('a corrupted process.json is a controlled REJECT, not an exception', async () => {
+    const dir = await writeBundle(tempDir())
+    writeFileSync(join(dir, 'process.json'), '{"exitCode":')
+    rewriteManifest(dir)
+    const result = await validate(dir)
+    expect(result.verdict).toBe('REJECT')
+    expect(outcome(result, 'fer-poc.check.process/1')).toBe('FAIL')
+    expect(result.checks.find(check => check.id === 'fer-poc.check.process/1')?.detail).toContain('process.json is unreadable')
+  })
+
   test('a missing artifact file is INCOMPLETE, never ACCEPT', async () => {
     const dir = await writeBundle(tempDir())
     const evidence = await load(dir)
