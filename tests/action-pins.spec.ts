@@ -339,6 +339,11 @@ process.exit(1)
     expect(verifyMain(['--repair', ...args])).toBe(0)
     writeFileSync(join(root, '.github', 'workflows', 'fixture.yml'), INVALID_WORKFLOW)
     expect(verifyMain(['--repair', ...args])).toBe(1)
+    // A repair run answers from the pin file alone: a cache an earlier run filled cannot make an unpinned step pass, and the
+    // repair run writes nothing into the cache a real run would then read.
+    writeFileSync(join(root, '.github', 'workflows', 'fixture.yml'), VALID_WORKFLOW)
+    expect(verifyMain(args)).toBe(1)
+    expect(verifyMain(['--repair', ...args])).toBe(0)
   })
 
   it('refuses the failed release pin of #192/#193: a SHA no commit of that repository has', () => {

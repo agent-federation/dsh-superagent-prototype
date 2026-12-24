@@ -197,10 +197,11 @@ export class FactsReader {
     const key = `${action}@${sha}`
     const path = this.cachePath(`commit/${key}`)
     const listed = this.tagLists.get(action) ?? null
-    const cached = readCache<CommitFacts>(path, TTL.commits)
+    const reparsing = repairMode()
+    const cached = reparsing ? undefined : readCache<CommitFacts>(path, TTL.commits)
     const fact = cached ?? this.readCommit(action, sha, listed)
     this.commits.set(key, { exists: fact.exists, unknown: fact.unknown, detail: fact.detail, ...(fact.pointed === true ? { pointed: true } : {}) })
-    if (cached === undefined) this.store(path, fact)
+    if (cached === undefined && !reparsing) this.store(path, fact)
     if (listed !== null) this.tags.set(key, { exists: fact.exists, unknown: fact.unknown, detail: fact.detail, tags: [...listed].filter(([, commit]) => commit === sha).map(([name]) => name) })
     else if (this.tags.get(key) === undefined && fact.pointed !== true) this.tags.set(key, { exists: fact.exists, unknown: true, detail: 'the tags of the repository could not be read', tags: [] })
   }
@@ -222,7 +223,7 @@ export class FactsReader {
   /** The versions the action retracted, read from its `action.yml` at the commit the workflow pins. */
   private retiredAt(action: string, sha: string): void {
     const path = this.cachePath(`retired/${action}@${sha}`)
-    const cached = readCache<string[]>(path, TTL.retired)
+    const cached = repairMode() ? undefined : readCache<string[]>(path, TTL.retired)
     if (cached !== undefined) { this.retired.set(action, cached); return }
     if (localReader('gh', this.options)) return
     const retired = readRetired(action, sha)
@@ -234,7 +235,7 @@ export class FactsReader {
   /** The latest run of a workflow: whether it was green, and the commit it ran from. */
   private run(workflow: string): void {
     const path = this.cachePath(`run/${workflow}`)
-    const cached = readCache<{ conclusion: 'success' | 'failure' | null; headSha: string | null }>(path, TTL.runs)
+    const cached = repairMode() ? undefined : readCache<{ conclusion: 'success' | 'failure' | null; headSha: string | null }>(path, TTL.runs)
     if (cached !== undefined) { this.runs.set(workflow, cached); return }
     if (localReader('gh', this.options)) return
     const repository = this.repository()
