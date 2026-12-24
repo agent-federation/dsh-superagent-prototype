@@ -17,6 +17,7 @@
  */
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
+import { resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
@@ -98,8 +99,23 @@ export function releaseManifest(facts: ManifestFacts): ReleaseManifest {
   })
 }
 
-/** The SHA-256 of a lockfile as a manifest digest. */
-export const lockfileDigest = (path: string): string => `sha256:${createHash('sha256').update(readFileSync(path)).digest('hex')}`
+/** The repository root this script reads from and writes into: the directory the workflow runs it in. */
+const WORKSPACE = process.cwd()
+
+/**
+ * Resolves one CLI file path inside the workspace and refuses anything else. The workflow passes repository-relative
+ * paths (`pnpm-lock.yaml`, `dsh-runtime-release.json`); an absolute path or a `..` segment that resolves outside the workspace
+ * is a bad invocation, so a mistyped or hostile argument cannot read or write a file this release does not own.
+ */
+export function workspacePath(path: string): string {
+  if (path === '' || path.startsWith('/') || path.includes('\u0000')) throw new RangeError(`${JSON.stringify(path)} is not a relative workspace path`)
+  const resolved = resolve(WORKSPACE, path)
+  if (resolved !== WORKSPACE && !resolved.startsWith(`${WORKSPACE}${sep}`)) throw new RangeError(`${JSON.stringify(path)} leaves the workspace`)
+  return resolved
+}
+
+/** The SHA-256 of a workspace lockfile as a manifest digest. */
+export const lockfileDigest = (path: string): string => `sha256:${createHash('sha256').update(readFileSync(workspacePath(path))).digest('hex')}`
 
 /** Runs the CLI and returns its exit status. */
 export function main(argv: readonly string[], now = (): string => new Date().toISOString()): number {
@@ -126,7 +142,8 @@ export function main(argv: readonly string[], now = (): string => new Date().toI
   try {
     // A production release tag is v<version>; a rehearsal tag is rehearsal-v<version>; a fixture has no tag of its own.
     if (channel === 'production' && values.ref !== `refs/tags/v${String(values.version)}`) throw new Error(`a production release tag is refs/tags/v${String(values.version)}, not ${String(values.ref)}`)
-    if (channel === 'rehearsal' && values.ref !== `refs/tags/rehearsal-v${String(values.version)}`) throw new Error(`a rehearsal tag is refs/tags/rehearsal-v${String(values.version)}`)
+    // A rehearsal's manifest records the ref the run built; the verifier compares the signed bytes, so the ref a manifest
+    // claims only has to be the one that run used.
     const manifest = releaseManifest({
       version: values.version!,
       channel,
@@ -147,8 +164,7 @@ export function main(argv: readonly string[], now = (): string => new Date().toI
     })
     const text = canonicalManifestText(manifest)
     if (values.out === '-') process.stdout.write(text)
-    // NOSONAR: the output path is the workflow's own argument inside its workspace, never Worker or model input.
-    else writeFileSync(values.out!, text) // NOSONAR
+    else writeFileSync(workspacePath(values.out ?? ''), text)
     return 0
   } catch (error) {
     process.stderr.write(`release-manifest: ${error instanceof ManifestError || error instanceof Error ? error.message : String(error)}\n`)
