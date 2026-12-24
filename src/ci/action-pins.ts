@@ -133,7 +133,7 @@ export function scanWorkflow(workflow: string, text: string): ActionUse[] {
     const indent = line.length - line.replace(/^ +/, '').length
     const body = line.slice(indent)
     if (body === '' || body.startsWith('#')) continue
-    const map = /^([A-Za-z0-9_-]+):\s*(.*?)\s*$/.exec(body)
+    const map = /^([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(body)
     // Below `jobs:` the first mapping key sets the job indentation, and a key at or above it starts another job — but only a
     // job key ends the steps in progress, so a job-level `permissions:` or `env:` never hides the steps after it.
     if (indent === 0 && map !== null) { jobs = map[1] === 'jobs'; step = null; inSteps = false; continue }
@@ -148,7 +148,7 @@ export function scanWorkflow(workflow: string, text: string): ActionUse[] {
     // close the one in progress, or the `name:` and `with:` that follow it would be read as a different step's.
     if (inSteps && map !== null && indent === jobsIndent + 2 && !/^\s+- /.test(body)) continue
     if (!inSteps) continue
-    const item = /^-\s+(.*)$/.exec(body)
+    const item = /^-[ \t]+(.*)$/.exec(body)
     // A list item is a step wherever it sits in the steps list, and a `- uses:` item is a step that carries a pin from its
     // first line — the shape a person writes when adding one action — so it is read like a uses: line below. A nested list (an
     // `env:` entry of a step) is not a step, but its text is still read against the step in progress.
@@ -161,10 +161,10 @@ export function scanWorkflow(workflow: string, text: string): ActionUse[] {
     }
     const text = item === null ? body : item[1] ?? ''
     if (step === null || stepsIndent === -1 || indent < stepsIndent) { step = null; continue }
-    const key = /^([A-Za-z0-9_-]+):\s*(.*?)\s*$/.exec(text)
+    const key = /^([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(text)
     // Only the step's own keys label it — one level inside the `- ` (`- name: …`, or `name:` on its own line) — because a
     // `with:` entry can be named `name:` (an artifact's, a registry's) without naming the step.
-    if (key !== null) apply(step, key[1] ?? '', key[2] ?? '', index + 1, item !== null || indent === stepsIndent + 2)
+    if (key !== null) apply(step, key[1] ?? '', (key[2] ?? '').trimEnd(), index + 1, item !== null || indent === stepsIndent + 2)
   }
   for (const [position, entry] of steps.entries()) {
     const label = entry.step.name !== '' ? entry.step.name : entry.step.id !== '' ? entry.step.id : `step ${position + 1}`

@@ -32,7 +32,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
@@ -57,6 +57,12 @@ interface Options {
 
 /** One refusal: the workflow, job, step and ref that carry the pin, and what is wrong with it. */
 export type Refusal = PinProblem
+
+/** True when `path` is the root or lies under it: the guard only reads files inside the checkout it runs in. */
+function insideRoot(root: string, path: string): boolean {
+  const relativePath = relative(root, path)
+  return relativePath === '' || (!relativePath.startsWith(`..${sep}`) && relativePath !== '..' && !isAbsolute(relativePath))
+}
 
 export function main(argv: readonly string[]): number {
   let values: Record<string, unknown>
@@ -87,6 +93,10 @@ export function main(argv: readonly string[]): number {
     json: values.json === true,
     verbose: values.verbose === true,
   }
+  if (![options.workflows, options.policy, options.cache].every(path => insideRoot(root, path))) {
+    process.stderr.write('verify-action-pins: --workflows, --policy and --cache must stay inside the checkout\n')
+    return 2
+  }
   const result = verify(options)
   if ('error' in result) { process.stderr.write(`verify-action-pins: ${result.error}\n`); return 2 }
   const { refusals, pins, files } = result
@@ -114,6 +124,7 @@ export function verify(options: Options): { pins: ActionUse[]; refusals: Refusal
 }
 
 function readPolicy(options: Options): { policy: PinPolicy } | { error: string } {
+  if (!insideRoot(options.root, options.policy)) return { error: `${options.policy} is outside the checkout` }
   if (!existsSync(options.policy)) {
     // A clone without the pin file is read strictly: every pin must resolve, and none is trusted as a recorded release.
     process.stderr.write(`verify-action-pins: ${relative(options.root, options.policy)} is absent; the pins are verified strictly until it records them\n`)
@@ -124,9 +135,12 @@ function readPolicy(options: Options): { policy: PinPolicy } | { error: string }
 
 /** Every `.yml` and `.yaml` file under the workflows directory, path-sorted so two runs read the same files in the same order. */
 export function workflowFiles(directory: string): { files: string[] } | { error: string } {
-  if (!existsSync(directory) || !statSync(directory).isDirectory()) return { error: `${directory} is not a directory` }
-  const files = readdirSync(directory, { recursive: true })
-    .map(entry => join(directory, String(entry)))
+  const root = resolve(process.cwd())
+  const base = resolve(directory)
+  if (!insideRoot(root, base)) return { error: `${directory} is outside the checkout` }
+  if (!existsSync(base) || !statSync(base).isDirectory()) return { error: `${directory} is not a directory` }
+  const files = readdirSync(base, { recursive: true })
+    .map(entry => join(base, String(entry)))
     .filter(file => /\.ya?ml$/.test(file) && statSync(file).isFile())
     .sort((left, right) => left.localeCompare(right))
   return files.length === 0 ? { error: `no workflow under ${directory}` } : { files }
@@ -214,9 +228,10 @@ export class FactsReader {
     const fact = cached ?? this.readCommit(action, sha, listed)
     this.commits.set(key, { exists: fact.exists, unknown: fact.unknown, detail: fact.detail, ...(fact.pointed === true ? { pointed: true } : {}) })
     if (cached === undefined && !reparsing) this.store(path, fact)
-    // Only a tag whose own object is the pin lists itself: a lightweight tag's commit is the commit, and the list is read fresh
-    // each run, so the names always come from this run's list and never from a cached commit answer.
-    const names = [...(listed ?? [])].filter(([, tag]) => tag.object === sha).map(([name]) => name)
+    // A tag names the pin when the pin is the tag's own object (an annotated tag object) or the commit it peels to (an
+    // annotated tag's commit, or a lightweight tag's commit). The list is read fresh each run, so names never come from a
+    // cached commit answer.
+    const names = [...(listed ?? [])].filter(([, tag]) => tag.object === sha || tag.commit === sha).map(([name]) => name)
     if (listed !== null && !this.tagsDiscredited(action) && (names.length > 0 || cached === undefined || repairMode())) this.tags.set(key, { exists: fact.exists, unknown: fact.unknown, detail: fact.detail, tags: names })
     else if (this.tags.get(key) === undefined && fact.pointed !== true) this.tags.set(key, { exists: fact.exists, unknown: true, detail: 'the tags of the repository could not be read', tags: [] })
   }

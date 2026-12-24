@@ -359,6 +359,9 @@ process.exit(1)
   it('checks the pin file alone with --repair, without verifying anything', () => {
     // The workflow's diagnostic step: with the repository's recorded answers, a file that pins a full SHA passes and an
     // unpinned ref is still refused. It separates a bad pin from a reader that failed; it never makes a real run pass.
+    // The fake reader refuses one commit so the real run's refusal is environment-independent; --repair ignores the facts.
+    fakeTools({ tags: { 'actions/checkout': { 'v7.0.1': 'f'.repeat(40) }, 'actions/setup-node': { 'v7.2.0': SETUP_NODE },
+      'pnpm/action-setup': { 'v6.1.1': ACTION_SETUP } } })
     writeFileSync(join(root, '.github', 'workflows', 'fixture.yml'), VALID_WORKFLOW)
     writeFileSync(join(root, '.github', 'workflows', 'action-pins.json'), JSON.stringify(POLICIES.valid))
     process.chdir(root)
@@ -407,6 +410,22 @@ process.exit(1)
       'pnpm/action-setup': { 'v6.1.1': { tag: ANNOTATED, commit: PEELED }, 'v6.1.0': ANNOTATED },
     }, commitMissing: [ANNOTATED] })
     expect(verifyMain(args)).toBe(1)
+  })
+
+  it('accepts a pin on the commit an annotated tag peels to', () => {
+    // The workflow may pin either the tag object or its peeled commit; `cosign-installer@d7d6bc77…` is the peeled commit
+    // of v3.8.1, and the tag list still names v3.8.1 for it. The guard must not call the moved tag a missing commit.
+    const ANNOTATED = ACTION_SETUP
+    const PEELED = '73e46992e05b19abd31f2f3c20e0e7370d762115'
+    fakeTools({ tags: {
+      'actions/checkout': { 'v7.0.1': CHECKOUT },
+      'actions/setup-node': { 'v7.2.0': SETUP_NODE },
+      'pnpm/action-setup': { 'v6.1.1': { tag: ANNOTATED, commit: PEELED } },
+    } })
+    writeFileSync(join(root, '.github', 'workflows', 'fixture.yml'), VALID_WORKFLOW.replaceAll(ANNOTATED, PEELED))
+    writeFileSync(join(root, '.github', 'workflows', 'action-pins.json'), JSON.stringify(POLICIES.valid))
+    process.chdir(root)
+    expect(verifyMain(['--workflows', '.github/workflows', '--policy', '.github/workflows/action-pins.json', '--cache', 'cache'])).toBe(0)
   })
 
   it('refuses a recorded release whose tag moved to another commit', () => {
