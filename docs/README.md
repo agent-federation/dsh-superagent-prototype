@@ -72,6 +72,7 @@ These files do not need a number, but they are part of the record and are linked
 | [C-3 host/plugin trust boundary ADR](design/c3-host-plugin-trust-boundary-adr.md) | ADR | The trust boundary between the host and the plugin, and the decisions that follow from it. |
 | [Worker runtime ADR](design/worker-runtime-adr.md) | ADR | Why the worker runtime is shaped as it is, and what it does not isolate. |
 | [Agent configuration approval RFC](design/agent-config-mutation-approval.md) | RFC | A draft, unimplemented design for host-mediated approval of agent configuration mutations (#28). |
+| [FER Stage A PoC](experiments/2026-12-24-fer-stage-a-poc.md) | Experiment | The DSH ↔ FER protocol PoC: what ran, what the DSH validator checked, and what it does not prove. |
 | [Managed sandbox pilot](experiments/2026-12-23-managed-sandbox-pilot.md) | Experiment | The managed sandbox pilot: what was tested, what worked and what did not. |
 | [microVM B2a](experiments/2026-12-23-microvm-b2a.md) | Experiment | The microVM B2a vsock experiment and its result. |
 | [C-2 demo instance](runbooks/c2-demo-instance.md) | Runbook | Bringing up the C-2 demo instance and checking it. |
