@@ -12,11 +12,14 @@
  *
  * Three files:
  *
- * - `--manifest` is the release asset `dsh-runtime-release.json`, as published, byte for byte.
- * - `--evidence` is what the member observed on its own host: the certificate identity and issuer of the manifest bundle and of
- *   the image signature, the bytes the bundle's signature covered, the signature and image reference those checks were run
- *   against, and the digest, predicate and workflow read from the image attestation and the SBOM. The member records what
- *   `cosign verify-blob` and `cosign verify` answered; this verifier never speaks to Rekor, Fulcio or a registry.
+ * - `--manifest` is the release asset `dsh-runtime-release.json`, as published, byte for byte: the readable document.
+ * - `--evidence` carries the release's `dsh-runtime-release.signed.json` asset, base64, and the verifier requires it to be the
+ *   exact canonical bytes it derives from the parsed manifest. That asset is what the bundle covers; the readable document is not
+ *   signed, and a member never has to compare pretty-printed text with canonical bytes by hand.
+ *   It also records what the member observed on its own host: the certificate identity and issuer of the manifest bundle and of
+ *   the image signature, the signature and image reference those checks were run against, and the digest, predicate and workflow
+ *   read from the image attestation and the SBOM. The member records what `cosign verify-blob` over the signed asset and
+ *   `cosign verify` answered; this verifier never speaks to Rekor, Fulcio or a registry.
  * - `--identity` is the pinned trust anchor: publisher, repository, workflow file, the exact certificate SAN (null while the
  *   identity gate is open, which admits nothing) and the OIDC issuer.
  *
@@ -54,8 +57,8 @@ export const EvidenceFileSchema = z.object({
   schema: z.literal('dsh-runtime-release-evidence/v1'),
   manifest: z.object({
     bundle_asset: z.string(),
-    /** The exact bytes the bundle's signature covered, as text. */
-    signed_bytes: z.string().max(1_000_000),
+    /** The signed asset as published, base64: the release's `dsh-runtime-release.signed.json`, the file the bundle covers. */
+    signed_asset: z.object({ name: z.string(), base64: z.string().max(2_000_000) }).strict(),
     signature: z.object({ verified: z.boolean(), identity: Identity, issuer: Identity }).strict(),
   }).strict(),
   image: z.object({
@@ -136,10 +139,14 @@ export function verifyRelease(options: { manifest: string, evidence: EvidenceFil
     workflowPath: options.trust.workflow,
     repository: options.trust.repository,
   }
-  const signedBytes = manifestSignatureBytes(manifest).toString('utf8')
+  // The signed asset is decoded here, never taken as text: the bytes the bundle covered and the bytes this verifier derives from
+  // the parsed manifest must be the same bytes, or the signature proves nothing about the manifest that was admitted.
+  const signedAsset = Buffer.from(options.evidence.manifest.signed_asset.base64, 'base64')
+  const derived = manifestSignatureBytes(manifest)
   const evidence: RemoteEvidence = {
-    signed_bytes: signedBytes,
-    signed_bytes_checked: options.evidence.manifest.signed_bytes === signedBytes,
+    signed_bytes: signedAsset.toString('utf8'),
+    signed_bytes_checked: signedAsset.equals(derived),
+    signed_asset: options.evidence.manifest.signed_asset,
     signature: {
       verified: options.evidence.manifest.signature.verified,
       identity: options.evidence.manifest.signature.identity,

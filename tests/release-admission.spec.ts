@@ -4,14 +4,17 @@
  * decides; these tests never pull an image or touch a host, and the receipt they assert on is the only effect there is.
  */
 import { spawnSync } from 'node:child_process'
+import { generateKeyPairSync, sign as signBytes, verify } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { MANIFEST_BUNDLE_ASSET, MANIFEST_SCHEMA, ManifestError, manifestSignatureBytes, parseManifest, type ReleaseManifest } from '../src/release/manifest.ts'
+import { MANIFEST_BUNDLE_ASSET, MANIFEST_SCHEMA, MANIFEST_SIGNED_ASSET, SBOM_FORMAT, ManifestError, canonicalManifestText, manifestSignatureBytes, parseManifest, type ReleaseManifest } from '../src/release/manifest.ts'
 import { admitManifest, type Admission, type ExpectedIdentity, type MemberFacts, type RemoteEvidence } from '../src/release/policy.ts'
-import { DEFAULT_MEMBER, main, type EvidenceFile } from '../scripts/verify-release.ts'
+import { DEFAULT_MEMBER, MemberFileSchema, TrustAnchorSchema, main, verifyRelease, type EvidenceFile } from '../scripts/verify-release.ts'
+import { releaseManifest } from '../scripts/release-manifest.ts'
+import type { z } from 'zod'
 import { COMMIT, DIGEST, IDENTITY, IMAGE, mutated, validManifest } from './fixtures/release/manifest.ts'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -30,14 +33,19 @@ function evidenceFor(manifest: ReleaseManifest, overrides: Partial<{ signed_byte
   return {
     signed_bytes: manifestSignatureBytes(manifest).toString('utf8'),
     signed_bytes_checked: true,
+    signed_asset: signedAssetFor(manifest),
     signature: { verified: true, identity: IDENTITY, issuer: PINNED.issuer, bundle_present: true, ...overrides.signature },
     image_signature: { verified: true, identity: IDENTITY, issuer: PINNED.issuer, ...overrides.image_signature },
     attestation: { subject_digest: manifest.image.digest, predicate_type: 'https://slsa.dev/provenance/v1', workflow_ref: `${REPOSITORY}/${WORKFLOW}@refs/tags/v0.3.0`, source_commit: COMMIT, ...overrides.attestation },
-    sbom: { subject_digest: manifest.image.digest, format: 'spdx-json', ...overrides.sbom },
+    sbom: { subject_digest: manifest.image.digest, format: SBOM_FORMAT, ...overrides.sbom },
   }
 }
 
 const codes = (admission: Admission): string[] => admission.admitted ? [] : admission.refusals.map(refusal => refusal.code)
+
+/** The release's signed asset, as the evidence file carries it: base64 of the canonical signed body. */
+const signedAssetFor = (manifest: ReleaseManifest): RemoteEvidence['signed_asset'] =>
+  ({ name: MANIFEST_SIGNED_ASSET, base64: manifestSignatureBytes(manifest).toString('base64') })
 
 describe('remote admission of the valid release', () => {
   it('admits the valid release under the pinned identity', () => {
@@ -70,7 +78,8 @@ describe('remote admission refuses', () => {
   })
   it('a valid release whose bundle covered different bytes', () => {
     const manifest = parseManifest(validManifest())
-    const evidence = { ...evidenceFor(manifest), signed_bytes: '{"tampered":true}', signed_bytes_checked: false }
+    const tampered = Buffer.from('{"tampered":true}').toString('base64')
+    const evidence = { ...evidenceFor(manifest), signed_asset: { name: MANIFEST_SIGNED_ASSET, base64: tampered }, signed_bytes_checked: false }
     expect(codes(admitManifest(manifest, PINNED, MEMBER, evidence))).toContain('signature_mismatch')
   })
   it('a wrong certificate identity, even one from the same workflow file at another tag', () => {
@@ -152,9 +161,11 @@ describe('verify-release.ts over fixture files', () => {
   /** The evidence asset a member records for one release, as the file the verifier reads. */
   const evidenceFile = (manifest: ReleaseManifest, overrides: Parameters<typeof evidenceFor>[1] = {}): EvidenceFile => {
     const evidence = evidenceFor(manifest, overrides)
+    // The signed asset the member holds, exactly as the release published it: base64 of the canonical signed body.
+    const signed = { name: MANIFEST_SIGNED_ASSET, base64: manifestSignatureBytes(manifest).toString('base64') }
     const file: EvidenceFile = {
       schema: 'dsh-runtime-release-evidence/v1',
-      manifest: { bundle_asset: MANIFEST_BUNDLE_ASSET, signed_bytes: evidence.signed_bytes, signature: { verified: evidence.signature.verified, identity: evidence.signature.identity, issuer: evidence.signature.issuer } },
+      manifest: { bundle_asset: MANIFEST_BUNDLE_ASSET, signed_asset: signed, signature: { verified: evidence.signature.verified, identity: evidence.signature.identity, issuer: evidence.signature.issuer } },
       image: { reference: manifest.image.reference, signature: { verified: evidence.image_signature.verified, identity: evidence.image_signature.identity, issuer: evidence.image_signature.issuer }, attestation: evidence.attestation, sbom: evidence.sbom },
     }
     return file
@@ -177,7 +188,8 @@ describe('verify-release.ts over fixture files', () => {
   })
   it('refuses when the evidence covers different bytes than the manifest', () => {
     const manifest = parseManifest(validManifest())
-    const code = run(write('m2.json', validManifest()), { ...evidenceFile(manifest), manifest: { ...evidenceFile(manifest).manifest, signed_bytes: '{}' } }, write('t2.json', readFixture('trust-pinned.json')), null)
+    const tamperedSigned = { ...evidenceFile(manifest).manifest, signed_asset: { name: MANIFEST_SIGNED_ASSET, base64: Buffer.from('{}').toString('base64') } }
+    const code = run(write('m2.json', validManifest()), { ...evidenceFile(manifest), manifest: tamperedSigned }, write('t2.json', readFixture('trust-pinned.json')), null)
     expect(code).toBe(1)
   })
   it('refuses a manifest whose bytes do not match any evidence, and a tampered document', () => {
@@ -219,3 +231,67 @@ describe('verify-release.ts over fixture files', () => {
   })
 })
 
+
+/**
+ * The bytes a release actually signs (Issue #152 Slice 1, issue #166). The generator writes the readable document and the signed
+ * asset; a key signs the signed asset; the verifier decodes it and admits only when its bytes are exactly the ones it derives from
+ * the manifest. Nothing here derives evidence from the function under test: the signature is over the file the generator wrote,
+ * and the verifier rebuilds the document from that file.
+ */
+describe('a release signed over its asset', () => {
+  const signer = generateKeyPairSync('ed25519')
+  const directory = mkdtempSync(join(tmpdir(), 'release-sign-'))
+  const facts = (): Parameters<typeof releaseManifest>[0] => ({
+    version: '0.3.0', channel: 'production', sequence: 5, sha: COMMIT, tag: 'v0.3.0', ref: 'refs/tags/v0.3.0', sourceRef: 'refs/heads/main',
+    image: IMAGE, digest: DIGEST, baseImage: `docker.io/library/node@sha256:${'b2'.repeat(32)}`, identity: IDENTITY,
+    repository: 'agent-federation/dsh-superagent-prototype', runId: 1, runAttempt: 1, workflowRevision: COMMIT,
+    lockfileDigest: `sha256:${'c3'.repeat(32)}`, publishedAt: '2026-12-24T06:00:00.000Z',
+  })
+  // The release pipeline, as the workflow performs it: the generator writes both files, the key signs the signed asset, and the
+  // member holds the document plus the signature over the signed asset.
+  const release = (): { document: Buffer, signed: Buffer, signature: Buffer } => {
+    const manifest = releaseManifest(facts())
+    const signed = manifestSignatureBytes(manifest)
+    return { document: Buffer.from(canonicalManifestText(manifest)), signed, signature: signBytes(null, signed, signer.privateKey) }
+  }
+  const evidence = (signed: Buffer, verified: boolean): EvidenceFile => ({
+    schema: 'dsh-runtime-release-evidence/v1',
+    manifest: {
+      bundle_asset: MANIFEST_BUNDLE_ASSET,
+      signed_asset: { name: MANIFEST_SIGNED_ASSET, base64: signed.toString('base64') },
+      signature: { verified, identity: IDENTITY, issuer: 'https://token.actions.githubusercontent.com' },
+    },
+    image: {
+      reference: IMAGE,
+      signature: { verified: true, identity: IDENTITY, issuer: 'https://token.actions.githubusercontent.com' },
+      attestation: { subject_digest: DIGEST, predicate_type: 'https://slsa.dev/provenance/v1', workflow_ref: `${REPOSITORY}/${WORKFLOW}@refs/tags/v0.3.0`, source_commit: COMMIT },
+      sbom: { subject_digest: DIGEST, format: SBOM_FORMAT },
+    },
+  })
+  const trust = (identity: string | null): z.infer<typeof TrustAnchorSchema> => ({ schema: 'dsh-runtime-release-trust/v1', publisher: 'agent-federation', repository: REPOSITORY, workflow: '.github/workflows/release.yml', identity, issuer: 'https://token.actions.githubusercontent.com' })
+  const member: z.infer<typeof MemberFileSchema> = { schema: 'dsh-runtime-release-member/v1', platform: 'linux/amd64', node_version: '26.15.1', dsh_version: '0.3.0-rc.4', broker_protocol: '2', last_release_sequence: 4, rollback: null }
+  afterAll(() => rmSync(directory, { recursive: true, force: true }))
+
+  it('admits the release when the signature holds over the signed asset', () => {
+    const { document, signed, signature } = release()
+    expect(verify(null, signed, signer.publicKey, signature)).toBe(true)
+    const receipt = verifyRelease({ manifest: document.toString('utf8'), evidence: evidence(signed, true), trust: trust(IDENTITY), member })
+    expect(receipt.decision).toBe('admitted')
+    expect(receipt.refusals).toEqual([])
+  })
+  it('refuses a document edited after the signature, even with a bundle that still verifies', () => {
+    const { document, signed } = release()
+    // A digest swapped in the readable document: the signed bytes no longer describe it, so the signature covers another manifest.
+    const edited = document.toString('utf8').replace(DIGEST, `sha256:${'e5'.repeat(32)}`)
+    const receipt = verifyRelease({ manifest: edited, evidence: evidence(signed, true), trust: trust(IDENTITY), member })
+    expect(receipt.decision).toBe('refused')
+    expect(receipt.refusals.map(refusal => refusal.code)).toContain('signature_mismatch')
+  })
+  it('refuses a signed asset that is not the bytes the verifier derives, and admits nothing when the identity is unpinned', () => {
+    const { document, signed } = release()
+    const other = Buffer.from(manifestSignatureBytes(releaseManifest({ ...facts(), sha: 'f'.repeat(40) })))
+    expect(verifyRelease({ manifest: document.toString('utf8'), evidence: evidence(other, true), trust: trust(IDENTITY), member }).refusals.map(refusal => refusal.code)).toContain('signature_mismatch')
+    expect(verifyRelease({ manifest: document.toString('utf8'), evidence: evidence(signed, true), trust: trust(null), member }).refusals.map(refusal => refusal.code)).toContain('identity_unpinned')
+    void directory
+  })
+})

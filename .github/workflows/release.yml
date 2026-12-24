@@ -177,6 +177,11 @@ jobs:
           node-version: 26.15.1
           cache: pnpm
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+        with:
+          # Docker's containerd image store, which both buildx and `docker image inspect` understand: a locally built image keeps its
+          # RepoDigests, so a fixture signs the digest of the image it built exactly as a release signs the pushed one.
+          driver-opts: |
+            image-store=containerd
       - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
         with:
           cosign-release: v2.4.3
@@ -210,27 +215,31 @@ jobs:
         id: build
         env:
           CHANNEL: ${{ needs.plan.outputs.channel }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
         # A production release pushes the digest and its discovery tags; a fixture build opens no package tag at all: it loads the
         # image into the runner, where it is signed and attested exactly as a release image would be.
         run: |
           set -euo pipefail
-          version='${{ needs.plan.outputs.version }}'
-          image="ghcr.io/${{ github.repository_owner }}/dsh-superagent-worker"
+          image="ghcr.io/${REPOSITORY_OWNER}/dsh-superagent-worker"
           args=(--label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}"
-                --label "org.opencontainers.image.revision=${{ needs.plan.outputs.sha }}"
-                --label "org.opencontainers.image.version=${version}"
+                --label "org.opencontainers.image.revision=${SHA}"
+                --label "org.opencontainers.image.version=${VERSION}"
                 --label "io.agent-federation.broker-protocol=2"
                 --label "io.agent-federation.dsh-min=0.3.0-rc.4"
                 --label "io.agent-federation.runtime-kind=worker")
           if [ "$CHANNEL" = 'production' ]; then
-            args+=(--tag "${image}:v${version}" --tag "${image}:v${version%.*}" --push)
+            args+=(--tag "${image}:v${VERSION}" --tag "${image}:v${VERSION%.*}" --push)
           else
             args+=(--tag "${image}:fixture" --load)
           fi
           docker buildx build --file scripts/broker/Dockerfile "${args[@]}" .
           if [ "$CHANNEL" = 'production' ]; then
-            digest="$(docker buildx imagetools inspect "${image}:v${version}" --format '{{json .Manifest}}' | node -e 'let text="";process.stdin.on("data",part=>{text+=part}).on("end",()=>{process.stdout.write(JSON.parse(text).digest)})')"
+            digest="$(docker buildx imagetools inspect "${image}:v${VERSION}" --format '{{json .Manifest}}' | node -e 'let text="";process.stdin.on("data",part=>{text+=part}).on("end",()=>{process.stdout.write(JSON.parse(text).digest)})')"
           else
+            # The containerd image store keeps the RepoDigests of a locally built image; the fixture signs that digest, as a release
+            # signs the pushed one.
             digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "${image}:fixture" | sed 's/[^@]*@//')"
           fi
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::the build produced no image digest"; exit 1; }
@@ -245,6 +254,7 @@ jobs:
         env:
           IDENTITY: ${{ needs.plan.outputs.identity }}
           IMAGE: ${{ steps.build.outputs.image }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
         run: |
           set -euo pipefail
           # cosign requests its own OIDC token directly; no other token reaches the command.
@@ -253,19 +263,30 @@ jobs:
             [ "$attempt" = 3 ] && { echo "::error::cosign sign failed three times"; exit 1; }
             sleep 5
           done
-          cosign verify "$IMAGE" \
-            --certificate-identity "$IDENTITY" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          if [ "$CHANNEL" = 'production' ]; then
+            cosign verify "$IMAGE" \
+              --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          else
+            # A fixture's image exists only in this runner's store: the signature is checked there, and no request reaches ghcr.io.
+            cosign verify --local-image "$IMAGE" \
+              --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          fi
+          # cosign verified the signature above against exactly this identity: the run records that it did, in the step's outputs
+          # rather than only on a console line, so later steps and the summary can state it.
           echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
-          # cosign verified the signature above against exactly this identity: the run records that it did.
           echo "verified=true" >> "$GITHUB_OUTPUT"
       - name: Attest the image and its SBOM
         id: attest
         # Build provenance (SLSA v1) and the SBOM become attestations bound to the image digest, signed with the same keyless
-        # GitHub identity as the image signature. Provenance is traceable, not reproducible.
+        # GitHub identity as the image signature. Provenance is traceable, not reproducible. The SBOM is evidence only: published
+        # and attested, never an admission threshold.
         env:
           IMAGE: ${{ steps.build.outputs.image }}
           DIGEST: ${{ steps.build.outputs.digest }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          VERSION: ${{ needs.plan.outputs.version }}
           IDENTITY: ${{ needs.plan.outputs.identity }}
           WORKFLOW_REF: ${{ needs.plan.outputs.workflow_ref }}
         run: |
@@ -293,18 +314,36 @@ jobs:
               },
             }))
           ' "$DIGEST" > "$provenance"
-          cosign attest --yes --type slsaprovenance1 --predicate "$provenance" "$IMAGE"
           sbom="$(mktemp)"
-          node -e 'process.stdout.write(JSON.stringify({spdxVersion:"SPDX-2.3",name:process.env.GITHUB_REPOSITORY,packages:[]}))' > "$sbom"
-          cosign attest --yes --type spdxjson --predicate "$sbom" "$IMAGE"
+          # An SPDX predicate for the image digest. Its package list is the container's own base: the build inputs this job can state
+          # without a scanner, marked as such rather than presented as a complete inventory.
+          node -e '
+            const digest = process.argv[1]
+            process.stdout.write(JSON.stringify({
+              spdxVersion: "SPDX-2.3",
+              SPDXID: "SPDXRef-DOCUMENT",
+              name: process.env.GITHUB_REPOSITORY + "/dsh-superagent-worker",
+              packages: [{ SPDXID: "SPDXRef-Package-worker", name: "dsh-superagent-worker", versionInfo: process.env.VERSION ?? "", externalRefs: [{ referenceCategory: "PACKAGE-MANAGER", referenceType: "purl", referenceLocator: "pkg:oci/dsh-superagent-worker@" + digest }] }],
+              comment: "Build inputs only: this SBOM is assembled by the release workflow and is evidence, not a vulnerability inventory.",
+            }))
+          ' "$DIGEST" > "$sbom"
+          if [ "$CHANNEL" = 'production' ]; then
+            cosign attest --yes --type slsaprovenance1 --predicate "$provenance" "$IMAGE"
+            cosign attest --yes --type spdxjson --predicate "$sbom" "$IMAGE"
+          else
+            # A fixture attaches the same attestations to its local image, so both paths exercise the same steps.
+            cosign attest --yes --type slsaprovenance1 --predicate "$provenance" --no-upload "$IMAGE"
+            cosign attest --yes --type spdxjson --predicate "$sbom" --no-upload "$IMAGE"
+          fi
           # Fulcio and Rekor are eventually consistent: an attestation is signed before it can be read back. Each read is retried,
           # and a failure to read back fails the release rather than publishing evidence a member cannot verify.
+          verify_flags=()
+          [ "$CHANNEL" = 'production' ] || verify_flags=(--local-image)
           for type in https://slsa.dev/provenance/v1 https://spdx.dev/Document; do
             for attempt in 1 2 3 4 5 6; do
-              if cosign verify-attestation --type "$type" \
-                --certificate-identity "${{ needs.plan.outputs.identity }}" \
+              if cosign verify-attestation "${verify_flags[@]}" --type "$type" \
+                --certificate-identity "$IDENTITY" \
                 --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE"; then break; fi
-          echo "verified=true" >> "$GITHUB_OUTPUT"
               [ "$attempt" = 6 ] && { echo "::error::the $type attestation does not read back"; exit 1; }
               sleep 15
             done
@@ -312,11 +351,16 @@ jobs:
       - name: Download the attested evidence
         env:
           IMAGE: ${{ steps.build.outputs.image }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+        # The attestation assets are the DSSE envelopes a member reads: downloaded from the registry for a release, from the local
+        # store for a fixture.
         run: |
           set -euo pipefail
+          local_flags=()
+          [ "$CHANNEL" = 'production' ] || local_flags=(--local-image)
           for attempt in 1 2 3 4 5 6; do
-            if cosign download attestation --platform=linux/amd64 "$IMAGE" > sbom.attestation.json \
-              && cosign download attestation --platform=linux/amd64 --predicate-type https://slsa.dev/provenance/v1 "$IMAGE" > provenance.attestation.json; then break; fi
+            if cosign download attestation "${local_flags[@]}" --platform=linux/amd64 "$IMAGE" > sbom.attestation.json \
+              && cosign download attestation "${local_flags[@]}" --platform=linux/amd64 --predicate-type https://slsa.dev/provenance/v1 "$IMAGE" > provenance.attestation.json; then break; fi
             [ "$attempt" = 6 ] && { echo "::error::the image attestations do not read back"; exit 1; }
             sleep 15
           done
@@ -328,6 +372,7 @@ jobs:
           SHA: ${{ needs.plan.outputs.sha }}
           TAG: ${{ needs.plan.outputs.tag }}
           REF: ${{ needs.plan.outputs.oidc_ref }}
+          SOURCE_REF: ${{ github.event_name == 'push' && 'refs/heads/main' || github.ref }}
           IMAGE: ${{ steps.build.outputs.image }}
           DIGEST: ${{ steps.build.outputs.digest }}
           BASE_IMAGE: ${{ steps.base.outputs.base_image }}
@@ -338,7 +383,8 @@ jobs:
                 --image "$IMAGE" --digest "$DIGEST" --base-image "$BASE_IMAGE" --identity "$IDENTITY"
                 --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
                 --workflow-revision "$GITHUB_SHA")
-          node --experimental-strip-types scripts/release-manifest.ts "${args[@]}" --out dsh-runtime-release.json
+          node --experimental-strip-types scripts/release-manifest.ts "${args[@]}" --source-ref "$SOURCE_REF" \
+            --out dsh-runtime-release.json --signed dsh-runtime-release.signed.json
       - name: Sign the manifest
         env:
           IDENTITY: ${{ needs.plan.outputs.identity }}
@@ -346,10 +392,12 @@ jobs:
         # bundle that covers anything else. The bundle is verified against the identity this run's certificate actually carries.
         run: |
           set -euo pipefail
-          cosign sign-blob --yes --bundle dsh-runtime-release.sigstore.json dsh-runtime-release.json
+          # The bundle covers the canonical signed body, never the published document: the verifier recomputes those bytes from the
+          # parsed manifest, so this is the file whose exact bytes a member's cosign verify-blob checks.
+          cosign sign-blob --yes --bundle dsh-runtime-release.sigstore.json dsh-runtime-release.signed.json
           cosign verify-blob --bundle dsh-runtime-release.sigstore.json \
             --certificate-identity "$IDENTITY" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com dsh-runtime-release.json
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com dsh-runtime-release.signed.json
       - name: Publish the release
         id: publish
         env:
@@ -359,7 +407,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          assets=(dsh-runtime-release.json dsh-runtime-release.sigstore.json sbom.attestation.json provenance.attestation.json)
+          assets=(dsh-runtime-release.json dsh-runtime-release.signed.json dsh-runtime-release.sigstore.json sbom.attestation.json provenance.attestation.json)
           case "$CHANNEL" in
             production)
               # The tag already exists: the release is created on it, and a tag that already has a release is refused.
@@ -377,6 +425,7 @@ jobs:
           name: dsh-runtime-release-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.channel }}
           path: |
             dsh-runtime-release.json
+            dsh-runtime-release.signed.json
             dsh-runtime-release.sigstore.json
             sbom.attestation.json
             provenance.attestation.json

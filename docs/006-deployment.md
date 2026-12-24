@@ -141,7 +141,8 @@ The Worker image is released by `.github/workflows/release.yml`: a `v*` tag push
 environment's approval, builds the image once from that commit, pushes it to public-read
 `ghcr.io/agent-federation/dsh-superagent-worker` **by digest**, signs the digest keylessly with Cosign (GitHub OIDC, no
 long-lived key), attests build provenance and the SPDX SBOM, and publishes the signed `dsh-runtime-release.json` manifest —
-with its `dsh-runtime-release.sigstore.json` bundle, the provenance and SBOM attestations — as GitHub Release assets. Slice 1
+with its `dsh-runtime-release.signed.json` (the bytes the bundle covers), its `dsh-runtime-release.sigstore.json` bundle and the
+`provenance.attestation.json` / `sbom.attestation.json` DSSE envelopes — as GitHub Release assets. Slice 1
 publishes and verifies only: it does not pull the image, restart a runtime or write `cordis.patch.yml`. The host updater is
 Slice 2.
 
@@ -163,11 +164,14 @@ references are recorded — not bit-for-bit reproducible builds.
 | `source` | Repository, commit, branch ref, the workflow file and the ref its certificate carried (`refs/tags/vX.Y.Z` for a release, `refs/heads/<branch>` for a fixture), and the workflow run id and attempt |
 | `build` | The workflow file's own revision, the base image pinned by digest, the lockfile digest and the builder |
 | `image` | The `ghcr.io/...@sha256:<digest>` reference, the digest, discovery tags and the OCI/agent-federation labels |
-| `artifacts` | The manifest bundle, the image signature's reference and identity, the provenance attestation and the SBOM, each with its subject digest |
+| `artifacts` | The manifest bundle, the image signature's reference and identity, and the provenance and SBOM attestation assets — the published DSSE envelopes (`application/vnd.dsse.envelope.v1+json`) — each with its subject digest |
 | `publisher` | The publisher id, its OIDC issuer, and the certificate identity (null until it is pinned) |
 
 The signed bytes are the canonical JSON of the manifest without `publisher.identity`: the identity is the verifier's pinned
-expectation, so signing it would let a manifest choose the identity it is admitted under. A tag is a discovery label only; the
+expectation, so signing it would let a manifest choose the identity it is admitted under. They are published as their own asset,
+`dsh-runtime-release.signed.json`, and that is the file the Sigstore bundle covers: the readable `dsh-runtime-release.json` is
+pretty-printed for people and is not itself signed. A member never compares text by hand; the verifier decodes the signed asset
+and requires it to be exactly the bytes it derives from the parsed manifest. A tag is a discovery label only; the
 digest is the source of truth and `latest` is never referenced.
 
 ### Verifying before anything is pulled
@@ -184,11 +188,11 @@ Remote admission is read-only and fail-closed: it pulls no image, writes no stat
   "workflow": ".github/workflows/release.yml", "identity", "issuer" }`. `identity` is the **exact** certificate SAN, or `null`
   while the identity gate is open — and nothing is admitted while it is null. The issuer is
   `https://token.actions.githubusercontent.com`.
-- `--evidence evidence.json` is what the member observed with its own tools: the certificate identity and issuer that
-  `cosign verify-blob` and `cosign verify` reported, the exact bytes the bundle's signature covered, the image reference those
-  checks were run against, and the digest, predicate and workflow read from the image attestation and the SBOM. The verifier
-  compares the bundle's bytes with the bytes it derives from the parsed manifest, so a bundle over another document proves
-  nothing here.
+- `--evidence evidence.json` carries the `dsh-runtime-release.signed.json` asset as base64 and what the member observed with its
+  own tools: the certificate identity and issuer that `cosign verify-blob` over that asset and `cosign verify` reported, the
+  image reference those checks were run against, and the digest, predicate and workflow read from the image attestation and the
+  SBOM. The verifier decodes the signed asset and requires it to be the bytes it derives from the parsed manifest, so a bundle
+  over another document proves nothing here.
 - `--member member.json` is the member's own facts: platform, Node, DSH, broker protocol, the highest `release_sequence` it
   accepted and, only as explicit operator input, a rollback target. Without it the accepted v1 defaults are assumed and no
   release is known to be accepted; the receipt names that assumption.

@@ -10,7 +10,7 @@
  * The refusals are closed codes. Every one is fail-closed: an unreadable or missing value refuses the manifest rather than
  * skipping the check, because a skipped check is an admitted release.
  */
-import { parseSemVer, satisfies, compareProtocol, isPrerelease, type ReleaseManifest } from './manifest.ts'
+import { MANIFEST_SIGNED_ASSET, parseSemVer, satisfies, compareProtocol, isPrerelease, type ReleaseManifest } from './manifest.ts'
 
 /** The expected signer identity: one workflow file at one ref, whose issuer is GitHub Actions. */
 export interface ExpectedIdentity {
@@ -41,6 +41,8 @@ export interface RemoteEvidence {
   signed_bytes: string
   /** Whether the caller compared `signed_bytes` with the bytes it derived from the parsed manifest. */
   signed_bytes_checked: boolean
+  /** The signed asset the member holds, by name and content; the bundle must cover exactly these bytes. */
+  signed_asset: { name: string, base64: string }
   signature: { verified: boolean, identity: string, issuer: string, bundle_present: boolean }
   image_signature: { verified: boolean, identity: string, issuer: string }
   attestation: { subject_digest: string, predicate_type: string, workflow_ref: string, source_commit: string }
@@ -115,6 +117,9 @@ export function admitManifest(manifest: ReleaseManifest, identity: ExpectedIdent
 
   if (!evidence.signature.bundle_present) refuse('bundle_missing', 'the Sigstore bundle asset is absent')
   if (!evidence.signed_bytes_checked) refuse('signature_mismatch', 'the bundle covers different bytes than the parsed manifest')
+  // The signed asset is part of the evidence, not an optional extra: a member that does not hold the bytes the bundle covers has
+  // nothing whose signature it can check against this manifest.
+  if (evidence.signed_asset.name !== MANIFEST_SIGNED_ASSET) refuse('bundle_missing', `the signed asset ${JSON.stringify(evidence.signed_asset.name)} is not ${MANIFEST_SIGNED_ASSET}`)
   if (!evidence.signature.verified) refuse('signature_invalid', 'the manifest signature does not verify')
 
   if (evidence.image_signature.identity !== evidence.signature.identity) refuse('image_signature_invalid', `the image was signed by ${JSON.stringify(evidence.image_signature.identity)}, not ${JSON.stringify(evidence.signature.identity)}`)

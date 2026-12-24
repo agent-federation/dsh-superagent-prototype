@@ -6,9 +6,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { lockfileDigest, main as generatorMain, releaseManifest, workspacePath } from '../scripts/release-manifest.ts'
+import { lockfileDigest, main as generatorMain, workspacePath } from '../scripts/release-manifest.ts'
 import {
-  MANIFEST_ASSET, MANIFEST_BUNDLE_ASSET, MANIFEST_SCHEMA, ManifestError, canonicalManifestText, compareSemVer,
+  MANIFEST_ASSET, MANIFEST_BUNDLE_ASSET, MANIFEST_SCHEMA, MANIFEST_SIGNED_ASSET, ManifestError, canonicalManifestText, compareSemVer,
   isPrerelease, manifestDigest, manifestSignatureBytes, parseManifest, parseManifestText, parseSemVer, satisfies, signedManifestBody,
 } from '../src/release/manifest.ts'
 import { COMMIT, DIGEST, IDENTITY, IMAGE, mutated, validManifest } from './fixtures/release/manifest.ts'
@@ -129,39 +129,49 @@ describe('manifest signed bytes', () => {
     expect(manifestDigest(parseManifestText(text))).toBe(manifestDigest(manifest))
     expect(MANIFEST_ASSET).toBe('dsh-runtime-release.json')
   })
+})
+
 describe('release-manifest.ts, the asset writer', () => {
   const commit = COMMIT
   const digest = `sha256:${'a1'.repeat(32)}`
   const args = (extra: string[]): string[] => [
     '--version', '0.3.0', '--channel', 'fixture', '--sequence', '5', '--sha', commit, '--tag', '0.3.0',
-    '--ref', 'refs/tags/v0.3.0', '--image', `ghcr.io/agent-federation/dsh-superagent-worker@${digest}`, '--digest', digest,
+    '--ref', 'refs/heads/main', '--source-ref', 'refs/heads/main',
+    '--image', `ghcr.io/agent-federation/dsh-superagent-worker@${digest}`, '--digest', digest,
     '--base-image', `docker.io/library/node@sha256:${'b2'.repeat(32)}`, '--identity', IDENTITY,
     '--repository', 'agent-federation/dsh-superagent-prototype', '--run-id', '1', '--run-attempt', '1',
     '--workflow-revision', commit, '--published-at', '2026-12-24T06:00:00.000Z', ...extra,
   ]
-  it('writes the fixture manifest the dispatch environment actually produces, under its branch ref', () => {
-    // The dispatch plan passes the ref its certificate carries: refs/heads/main, not the tag a release would use.
+  /** Runs the CLI in a scratch workspace, as the workflow runs it, and answers the paths it wrote. */
+  const writer = (extra: string[], body: (directory: string) => void): void => {
     const directory = mkdtempSync(join(tmpdir(), 'release-manifest-'))
     const cwd = process.cwd()
     try {
       process.chdir(directory)
       writeFileSync('pnpm-lock.yaml', 'lockfileVersion: 9\n')
-      const facts = { version: '0.3.0', channel: 'fixture' as const, sequence: 5, sha: commit, tag: '0.3.0', ref: 'refs/heads/main',
-      image: `ghcr.io/agent-federation/dsh-superagent-worker@${digest}`, digest, baseImage: `docker.io/library/node@sha256:${'b2'.repeat(32)}`,
-      identity: IDENTITY, repository: 'agent-federation/dsh-superagent-prototype', runId: 1, runAttempt: 1, workflowRevision: commit,
-      lockfileDigest: `sha256:${'c3'.repeat(32)}`, publishedAt: '2026-12-24T06:00:00.000Z' }
-    const manifest = releaseManifest(facts)
-    expect(manifest.source.workflow.ref).toBe('refs/heads/main')
-    expect(manifest.image.digest).toBe(digest)
-    expect(manifest.source.workflow.ref).toBe('refs/heads/main')
-    expect(manifest.publisher.identity).toBeNull()
-    expect(manifest.image.tags.includes('latest')).toBe(false)
-    // The fixture's own CLI writes that manifest from a branch ref: the dispatch path is executable, and admission still
-    // refuses it because the admission policy requires the release tag.
-    expect(generatorMain(args(['--ref', 'refs/heads/main', '--out', 'fixture.json']))).toBe(0)
-    const written = parseManifestText(readFileSync(join(directory, 'fixture.json'), 'utf8'))
-    expect(written.source.workflow.ref).toBe('refs/heads/main')
+      body(directory)
     } finally { process.chdir(cwd); rmSync(directory, { recursive: true, force: true }) }
+  }
+  it('writes the fixture manifest the dispatch environment produces, and the exact bytes its bundle covers', () => {
+    writer([], directory => {
+      expect(generatorMain(args(['--out', 'dsh-runtime-release.json', '--signed', MANIFEST_SIGNED_ASSET]))).toBe(0)
+      const document = readFileSync(join(directory, 'dsh-runtime-release.json'), 'utf8')
+      const signed = readFileSync(join(directory, MANIFEST_SIGNED_ASSET))
+      const manifest = parseManifestText(document)
+      // The document is the readable form; the signed asset is the canonical body the verifier recomputes, and the two differ on
+      // purpose: only the signed asset is covered by the bundle.
+      expect(document.endsWith('\n')).toBe(true)
+      expect(manifest.source.workflow.ref).toBe('refs/heads/main')
+      expect(manifest.source.ref).toBe('refs/heads/main')
+      expect(manifest.publisher.identity).toBeNull()
+      expect(signed.equals(manifestSignatureBytes(manifest))).toBe(true)
+      expect(signed.toString('utf8') === document).toBe(false)
+      // The evidence assets are the ones the release publishes, by name and type.
+      expect(manifest.artifacts.attestation.asset).toBe('provenance.attestation.json')
+      expect(manifest.artifacts.sbom.asset).toBe('sbom.attestation.json')
+      expect(manifest.artifacts.sbom.format).toBe('dsse-in-toto')
+      expect(manifest.artifacts.sbom.media_type).toBe('application/vnd.dsse.envelope.v1+json')
+    })
   })
   it('refuses a CLI path that is absolute or leaves the workspace, and accepts a relative one', () => {
     expect(() => workspacePath('/etc/passwd')).toThrow(/relative workspace path/)
@@ -169,32 +179,24 @@ describe('release-manifest.ts, the asset writer', () => {
     expect(workspacePath('pnpm-lock.yaml')).toBe(join(process.cwd(), 'pnpm-lock.yaml'))
     expect(lockfileDigest('pnpm-lock.yaml')).toMatch(/^sha256:[0-9a-f]{64}$/)
   })
-  it('takes a production manifest only under its own release tag, and a rehearsal one under any tag ref it recorded', () => {
-    // The tag rule belongs to the channel: a production release is published only under its own vX.Y.Z tag.
-    expect(generatorMain(args(['--channel', 'production', '--ref', 'refs/tags/v0.3.1', '--out', '-']))).toBe(1)
-    expect(generatorMain(args(['--channel', 'production', '--ref', 'refs/tags/v0.3.0', '--out', '-']))).toBe(0)
-    // A fixture or rehearsal records the ref its run used; the signature, not the text, decides what it may claim.
-    expect(generatorMain(args(['--ref', 'refs/tags/v0.3.1', '--out', '-']))).toBe(0)
-    expect(generatorMain(args(['--channel', 'rehearsal', '--ref', 'refs/tags/rehearsal-v0.3.0', '--out', '-']))).toBe(0)
+  it('takes a production manifest only under its own release tag, and a fixture only at the branch it runs on', () => {
+    writer([], () => {
+      expect(generatorMain(args(['--channel', 'production', '--ref', 'refs/tags/v0.3.1', '--out', '-']))).toBe(1)
+      expect(generatorMain(args(['--channel', 'production', '--ref', 'refs/tags/v0.3.0', '--out', '-']))).toBe(0)
+      // The fixture's certificate names the branch, never a tag.
+      expect(generatorMain(args(['--ref', 'refs/tags/v0.3.0', '--out', '-']))).toBe(1)
+      expect(generatorMain(args(['--out', '-']))).toBe(0)
+    })
   })
   it('writes the asset to a workspace path and refuses to write outside it', () => {
-    const directory = mkdtempSync(join(tmpdir(), 'release-manifest-'))
-    const cwd = process.cwd()
-    try {
-      process.chdir(directory)
+    writer([], directory => {
       expect(generatorMain(args(['--lockfile', '../outside.yaml', '--out', '-']))).toBe(1)
       expect(generatorMain(args(['--out', '/tmp/absolute.json']))).toBe(1)
-    } finally { process.chdir(cwd); rmSync(directory, { recursive: true, force: true }) }
+      expect(generatorMain(args(['--out', 'ok.json']))).toBe(0)
+      expect(readFileSync(join(directory, 'ok.json'), 'utf8').length > 0).toBe(true)
+    })
   })
 })
-})
-
-/**
- * The release workflow's static contract (Issue #152 Slice 1, issue #166). These are the facts a workflow file states about
- * itself, checked as text and as parsed YAML: which events start it, that a plan failure happens before anything signs, that
- * every signing identity comes from the event's ref rather than a version a manifest claims, and that no step mutates a host.
- * The workflow still runs only in Actions; these assertions catch a plan that cannot produce a release before a tag is pushed.
- */
 describe('release.yml, the release workflow', () => {
   const workflow = readFileSync(join(process.cwd(), '.github', 'workflows', 'release.yml'), 'utf8')
   // The plan job ends where the release job's comment begins; the release job is everything after it.

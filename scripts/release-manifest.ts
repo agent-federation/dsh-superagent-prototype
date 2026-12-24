@@ -1,19 +1,25 @@
 #!/usr/bin/env node
 /**
- * Writes the `dsh-runtime-release.json` manifest of one runtime release (Issue #152 Slice 1, issue #166).
+ * Writes the manifest of one runtime release (Issue #152 Slice 1, issue #166): the document a person reads, and the exact bytes
+ * its Sigstore bundle covers.
  *
- *   node scripts/release-manifest.ts --version 0.3.0 --channel fixture|rehearsal|production \
- *     --sequence 5 --sha <commit> --tag <tag> --ref refs/tags/<tag> --image <image@digest> --digest <sha256:...> \
+ *   node scripts/release-manifest.ts --version 0.3.0 --channel fixture|production --sequence <n> --sha <commit> --tag <tag> \
+ *     --ref refs/tags/v<version> --source-ref refs/heads/main --image <name@digest> --digest <sha256:...> \
  *     --base-image <base@digest> --identity <certificate SAN> --repository owner/name --run-id <id> --run-attempt <n> \
- *     --workflow-revision <commit> [--lockfile pnpm-lock.yaml] [--published-at <ISO timestamp>] --out dsh-runtime-release.json
+ *     --workflow-revision <commit> [--lockfile pnpm-lock.yaml] [--published-at <ISO timestamp>] \
+ *     --out dsh-runtime-release.json --signed dsh-runtime-release.signed.json
+ *
+ * `--out` is the published document, pretty-printed and stable for a person to read. `--signed` is the canonical signed body:
+ * RFC 8785 canonical JSON of the manifest without `publisher.identity`, the same bytes `manifestSignatureBytes` derives, so a
+ * member's `cosign verify-blob` over the signed asset and the verifier's recomputation of those bytes cover one document.
  *
  * The release workflow runs this after it has built, signed and attested the image, so every field is a fact the run observed
  * rather than an input a caller may invent: the digest comes from the pushed (or loaded) image, the identity from the
  * certificate cosign verified, the base image from the registry lookup. The manifest is validated by `parseManifest` before it
- * is written, so the workflow cannot publish a document the verifier would refuse to read. Writes exactly one file (or stdout
- * with `--out -`) and nothing else: it signs nothing, publishes nothing and touches no host.
+ * is written, so the workflow cannot publish a document the verifier would refuse to read. It writes those files and nothing
+ * else: it signs nothing, publishes nothing and touches no host.
  *
- * Exit status: 0 the manifest was written, 1 the facts do not form a valid manifest, 2 bad invocation.
+ * Exit status: 0 the files were written, 1 the facts do not form a valid manifest, 2 bad invocation.
  */
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -22,13 +28,16 @@ import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
   GITHUB_OIDC_ISSUER, MANIFEST_BUNDLE_ASSET, MANIFEST_COMPONENT, MANIFEST_SCHEMA, PLATFORM, RUNTIME_KIND,
-  ManifestError, canonicalManifestText, parseManifest, type ReleaseManifest,
+  ManifestError, PROVENANCE_ASSET, SBOM_ASSET, SBOM_FORMAT, canonicalManifestText, manifestSignatureBytes, parseManifest,
+  type ReleaseManifest,
 } from '../src/release/manifest.ts'
-
-const USAGE = 'usage: release-manifest.ts --version <X.Y.Z> --channel fixture|rehearsal|production --sequence <n> --sha <commit> --tag <tag> --ref <ref> --image <name@sha256:...> --digest <sha256:...> --base-image <name@sha256:...> --identity <SAN> --repository owner/name --run-id <id> --run-attempt <n> --workflow-revision <commit> [--lockfile <path>] [--published-at <ISO>] --out <path|->'
+const USAGE = 'usage: release-manifest.ts --version <X.Y.Z> --channel fixture|production --sequence <n> --sha <commit> --tag <tag> --ref <ref> --source-ref refs/heads/<branch> --image <name@sha256:...> --digest <sha256:...> --base-image <name@sha256:...> --identity <SAN> --repository owner/name --run-id <id> --run-attempt <n> --workflow-revision <commit> [--lockfile <path>] [--published-at <ISO>] --out <path|-> --signed <path>'
 
 /** The channels a manifest may be written for. A fixture is evidence only; only production is a consumable release. */
-export const CHANNELS = ['fixture', 'rehearsal', 'production'] as const
+/** The media type of both attestation assets: a DSSE envelope. */
+const ATTESTATION_MEDIA_TYPE = 'application/vnd.dsse.envelope.v1+json' as const
+
+export const CHANNELS = ['fixture', 'production'] as const
 export type Channel = typeof CHANNELS[number]
 
 /** The facts one run observed, named as the CLI receives them. */
@@ -47,6 +56,8 @@ export interface ManifestFacts {
   runId: number
   runAttempt: number
   workflowRevision: string
+  /** The branch ref the run started from (`refs/heads/<branch>`), as the source facts record it. */
+  sourceRef: string
   lockfileDigest: string
   publishedAt: string
 }
@@ -69,7 +80,7 @@ export function releaseManifest(facts: ManifestFacts): ReleaseManifest {
     source: {
       repository: facts.repository,
       commit: facts.sha,
-      ref: 'refs/heads/main',
+      ref: facts.sourceRef,
       workflow: { name: 'Release', ref: facts.ref, path: '.github/workflows/release.yml' },
       run: { id: facts.runId, attempt: facts.runAttempt },
     },
@@ -92,8 +103,9 @@ export function releaseManifest(facts: ManifestFacts): ReleaseManifest {
     artifacts: {
       manifest_bundle: MANIFEST_BUNDLE_ASSET,
       image_signature: { reference: facts.image, identity: facts.identity },
-      attestation: { predicate_type: 'https://slsa.dev/provenance/v1', subject_digest: facts.digest, asset: `${repository.slice(repository.lastIndexOf('/') + 1)}.intoto.jsonl` },
-      sbom: { format: 'spdx-json', subject_digest: facts.digest, asset: `${repository.slice(repository.lastIndexOf('/') + 1)}.spdx.json` },
+      // The assets the release publishes: the DSSE attestation envelopes downloaded from the registry, not raw predicates.
+      attestation: { predicate_type: 'https://slsa.dev/provenance/v1', subject_digest: facts.digest, asset: PROVENANCE_ASSET, media_type: ATTESTATION_MEDIA_TYPE },
+      sbom: { format: SBOM_FORMAT, subject_digest: facts.digest, asset: SBOM_ASSET, media_type: ATTESTATION_MEDIA_TYPE },
     },
     publisher: { id: facts.repository.split('/')[0]!.toLowerCase(), identity: null, issuer: GITHUB_OIDC_ISSUER },
   })
@@ -126,10 +138,10 @@ export function main(argv: readonly string[], now = (): string => new Date().toI
       version: { type: 'string' }, channel: { type: 'string' }, sequence: { type: 'string' }, sha: { type: 'string' }, tag: { type: 'string' },
       ref: { type: 'string' }, image: { type: 'string' }, digest: { type: 'string' }, 'base-image': { type: 'string' }, identity: { type: 'string' },
       repository: { type: 'string' }, 'run-id': { type: 'string' }, 'run-attempt': { type: 'string' }, 'workflow-revision': { type: 'string' },
-      lockfile: { type: 'string' }, 'published-at': { type: 'string' }, out: { type: 'string' },
+      lockfile: { type: 'string' }, 'source-ref': { type: 'string' }, 'published-at': { type: 'string' }, out: { type: 'string' }, signed: { type: 'string' },
     } }))
   } catch { process.stderr.write(`${USAGE}\n`); return 2 }
-  const required = ['version', 'channel', 'sequence', 'sha', 'tag', 'ref', 'image', 'digest', 'base-image', 'identity', 'repository', 'run-id', 'run-attempt', 'workflow-revision', 'out']
+  const required = ['version', 'channel', 'sequence', 'sha', 'tag', 'ref', 'source-ref', 'image', 'digest', 'base-image', 'identity', 'repository', 'run-id', 'run-attempt', 'workflow-revision']
   const missing = required.filter(name => !values[name])
   if (missing.length > 0) { process.stderr.write(`${USAGE}\nmissing: ${missing.join(', ')}\n`); return 2 }
   const channel = values.channel as Channel
@@ -141,10 +153,11 @@ export function main(argv: readonly string[], now = (): string => new Date().toI
     process.stderr.write('release-manifest: --sequence, --run-id and --run-attempt must be integers\n'); return 2
   }
   try {
-    // A production release tag is v<version>; a rehearsal tag is rehearsal-v<version>; a fixture has no tag of its own.
+    // A production release is published under its own tag; a fixture records the tag a release of this version would use, while
+    // the ref its certificate carries is the branch it was dispatched at.
     if (channel === 'production' && values.ref !== `refs/tags/v${String(values.version)}`) throw new Error(`a production release tag is refs/tags/v${String(values.version)}, not ${String(values.ref)}`)
-    // A rehearsal's manifest records the ref the run built; the verifier compares the signed bytes, so the ref a manifest
-    // claims only has to be the one that run used.
+    if (channel === 'production' && !String(values['source-ref']).startsWith('refs/heads/')) throw new Error('--source-ref is the branch the release was built from (refs/heads/...)')
+    if (channel === 'fixture' && !String(values.ref).startsWith('refs/heads/')) throw new Error(`a fixture signs at the branch it runs on, not ${String(values.ref)}`)
     const manifest = releaseManifest({
       version: values.version!,
       channel,
@@ -160,12 +173,17 @@ export function main(argv: readonly string[], now = (): string => new Date().toI
       runId,
       runAttempt,
       workflowRevision: values['workflow-revision']!,
+      sourceRef: values['source-ref']!,
       lockfileDigest: lockfileDigest(values.lockfile ?? 'pnpm-lock.yaml'),
       publishedAt: values['published-at'] ?? now(),
     })
-    const text = canonicalManifestText(manifest)
-    if (values.out === '-') process.stdout.write(text)
-    else writeFileSync(workspacePath(values.out ?? ''), text)
+    // Two files, two jobs: the document a person reads, and the exact bytes the Sigstore bundle covers. The workflow signs the
+    // second and publishes both, so a member's `cosign verify-blob` over that asset covers the bytes the verifier recomputes.
+    if (values.signed) writeFileSync(workspacePath(values.signed), manifestSignatureBytes(manifest))
+    if (values.out === '-') process.stdout.write(canonicalManifestText(manifest))
+    else if (values.out) writeFileSync(workspacePath(values.out), canonicalManifestText(manifest))
+    // An invocation that names neither output would write nothing: refuse it rather than publish an unsigned release quietly.
+    if (!values.out && !values.signed) throw new Error('nothing to write: pass --out, --signed or both')
     return 0
   } catch (error) {
     process.stderr.write(`release-manifest: ${error instanceof ManifestError || error instanceof Error ? error.message : String(error)}\n`)
