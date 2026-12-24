@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/** @module federation-verify */
 /**
  * The operator's federation verifier (#162, and the trust lifecycle of #181, slice 3 of the #171 decision).
  *

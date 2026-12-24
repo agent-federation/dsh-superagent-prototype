@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/** @module federation-watch */
 /**
  * The operator's federation watcher (#181, slice 3 of the #171 decision; 018 section 6).
  *
