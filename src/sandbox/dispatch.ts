@@ -27,9 +27,9 @@
  * narrows no credential (K-11.3). The signature detects truncation and rollback; a holder of the key
  * can still forge the file, which is the credential-domain residual D9 accepts.
  */
-import { createHmac, randomBytes } from 'node:crypto'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { RECORD_MODE } from './records.ts'
 
 /** The ledger states of a dispatch ticket: issued, started (the linearization point), then settled or failed; a ticket revoked before its start stays revoked. */
@@ -162,6 +162,12 @@ export interface WatermarkBody { v: 1; revision: number; revocationEpoch: number
 export const signWatermark = (body: WatermarkBody, key: Buffer): string =>
   `hmac-sha256:${createHmac('sha256', key).update(JSON.stringify(body)).digest('hex')}`
 
+/** Compares two signatures in constant time, so a mismatch says nothing about how much of one was right. */
+export const sameSignature = (expected: string, given: string): boolean => {
+  const left = Buffer.from(expected, 'utf8'), right = Buffer.from(given, 'utf8')
+  return left.length === right.length && left.length > 0 && timingSafeEqual(left, right)
+}
+
 /** The digest of a published watermark: its body, its signature and the previous digest, so a rollback cannot be replayed as new. */
 export const watermarkDigest = (body: WatermarkBody, signature: string, previous?: string): string =>
   stableDigest(`${JSON.stringify(body)}\n${signature}\n${previous ?? ''}`)
@@ -179,6 +185,8 @@ export class WatermarkFileProbe implements FreshnessProbe {
   constructor(readonly path: string, private readonly key: Buffer) {}
 
   read(): Watermark | WatermarkFailure {
+    const problem = this.locationProblem()
+    if (problem !== undefined) return watermarkFailure(problem)
     let text: string
     try {
       const stats = lstatSync(this.path)
@@ -192,6 +200,17 @@ export class WatermarkFileProbe implements FreshnessProbe {
       return watermarkFailure(code === 'ENOENT' ? ABSENT : `The freshness watermark is unreadable: ${String(error)}`)
     }
     return this.parse(text)
+  }
+
+  /**
+   * The watermark's location must be a plain absolute path inside its own directory: the path comes from the
+   * deployment's state directory, never from a request, and a relative or traversal segment would let this
+   * probe read or replace a file outside the credential directory.
+   */
+  private locationProblem(): string | undefined {
+    if (!isAbsolute(this.path) || this.path.split('/').includes('..')) return 'The freshness watermark path is not an absolute path without parent segments'
+    if (basename(this.path) === '..' || basename(this.path) === '.' || basename(this.path).length === 0) return 'The freshness watermark path names no file'
+    return undefined
   }
 
   /** Verifies an already-read watermark body and signature. */
@@ -211,7 +230,7 @@ export class WatermarkFileProbe implements FreshnessProbe {
       || typeof parsed.signature !== 'string' || (parsed.previous !== undefined && typeof parsed.previous !== 'string'))
       return watermarkFailure('The freshness watermark is incomplete')
     const body: WatermarkBody = { v: 1, revision, revocationEpoch: epoch, updatedAt: raw.updatedAt }
-    if (signWatermark(body, this.key) !== parsed.signature)
+    if (!sameSignature(signWatermark(body, this.key), parsed.signature))
       return watermarkFailure('The freshness watermark signature does not verify')
     return { ok: true, revision, digest: watermarkDigest(body, parsed.signature, parsed.previous) }
   }
@@ -239,11 +258,15 @@ export class WatermarkFileProbe implements FreshnessProbe {
 
   /** Writes one watermark body atomically: fsync the temp file, rename it into place. */
   private write(body: Omit<WatermarkBody, 'v' | 'updatedAt'>, at: number, previous: string | undefined): Watermark {
-    mkdirSync(dirname(this.path), { recursive: true, mode: WATERMARK_DIRECTORY_MODE })
+    const problem = this.locationProblem()
+    if (problem !== undefined) throw new DispatchRefusal('authorization_stale', problem)
+    // The temp file lives in the watermark's own private directory (0600), never beside it.
+    const directory = dirname(this.path)
+    mkdirSync(directory, { recursive: true, mode: WATERMARK_DIRECTORY_MODE })
     const full: WatermarkBody = { v: 1, revision: body.revision, revocationEpoch: body.revocationEpoch, updatedAt: at }
     const signature = signWatermark(full, this.key)
     const content = `${JSON.stringify({ body: full, signature, previous })}\n`
-    const temporary = `${this.path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+    const temporary = join(directory, `.${basename(this.path)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`)
     const fd = openSync(temporary, 'wx', RECORD_MODE)
     try {
       writeSync(fd, content)

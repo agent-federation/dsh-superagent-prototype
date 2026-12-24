@@ -874,9 +874,9 @@ The freshness source is a **host-owned, signed, monotonic watermark file**, the 
 | Path | `<stateDir>/credentials/freshness-watermark.json` |
 | Owner and modes | The credential account owns the file (0600) and its directory (0700); this deployment runs the dispatch authority under that account |
 | Content | `{body: {v: 1, revision, revocationEpoch, updatedAt}, signature, previous}` |
-| Signature | `hmac-sha256:` over the compact JSON of `body` |
+| Signature | `hmac-sha256:` over the compact JSON of `body`, compared in constant time |
 | Commit | fsync a temp file, then rename it into place, under the revocation barrier |
-| Read | Under the revocation barrier, before every decision and every start |
+| Read | Under the revocation barrier, before every decision and every start; the path must be absolute and free of `..` segments |
 
 The probe is fail-closed. It refuses — `authorization_stale`, never an extension — when the file is
 missing, is not a regular file, is not owned by the service user, is readable or writable by another

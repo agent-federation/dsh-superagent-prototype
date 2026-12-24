@@ -1,9 +1,9 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  DispatchAuthority, DispatchRefusal, WatermarkFileProbe, newDispatchNonce, newDispatchTicketId, operationDigestOf, sameTuple,
+  DispatchAuthority, DispatchRefusal, WatermarkFileProbe, newDispatchNonce, newDispatchTicketId, operationDigestOf, sameSignature, sameTuple,
   signWatermark, type AuthorizationTuple, type DispatchLedgerEntry, type FreshnessProbe, type WatermarkBody,
 } from '../src/sandbox/dispatch.ts'
 
@@ -248,6 +248,33 @@ describe('authorization freshness and the watermark', () => {
     // A missing file refuses.
     rmSync(w.path)
     expect(probe.read()).toMatchObject({ ok: false, code: 'authorization_stale' })
+  })
+
+  it('compares watermark signatures in constant time and refuses a malformed or truncated one', () => {
+    expect(sameSignature('hmac-sha256:abc', 'hmac-sha256:abc')).toBe(true)
+    expect(sameSignature('hmac-sha256:abc', 'hmac-sha256:abd')).toBe(false)
+    expect(sameSignature('hmac-sha256:abc', 'hmac-sha256:ab')).toBe(false)
+    expect(sameSignature('hmac-sha256:abc', '')).toBe(false)
+    expect(sameSignature('', '')).toBe(false)
+    // A truncated signature in the file refuses like any other mismatch.
+    const w = world()
+    const text = JSON.parse(readFileSync(w.path, 'utf8')) as { body: unknown; signature: string }
+    writeFileSync(w.path, `${JSON.stringify({ ...text, signature: text.signature.slice(0, -2) })}\n`, { mode: 0o600 })
+    chmodSync(w.path, 0o600)
+    expect(w.watermark.read()).toMatchObject({ ok: false, code: 'authorization_stale' })
+  })
+
+  it('confines the watermark to an absolute path without parent segments', () => {
+    const w = world()
+    // A relative or traversal path is not a watermark location: it would read or replace a file elsewhere.
+    for (const path of ['credentials/freshness-watermark.json', `${w.root}/credentials/../../etc/passwd`, `${w.root}/credentials/`])
+      expect(new WatermarkFileProbe(path, KEY).read()).toMatchObject({ ok: false, code: 'authorization_stale' })
+    expect(() => new WatermarkFileProbe(`${w.root}/../x.json`, KEY).publish({ revision: 9, revocationEpoch: 0 }, NOW))
+      .toThrow(/absolute path/)
+    // The legitimate location still reads and writes, and its temp file never escapes the directory.
+    expect(w.watermark.read()).toMatchObject({ ok: true })
+    expect(w.watermark.publish({ revision: 5, revocationEpoch: 0 }, NOW + 1)).toMatchObject({ ok: true, revision: 5 })
+    expect(readdirSync(dirname(w.path)).filter(name => name.endsWith('.tmp'))).toEqual([])
   })
 
   it('a failed freshness probe refuses the decision and the start, and never extends a ticket', () => {
