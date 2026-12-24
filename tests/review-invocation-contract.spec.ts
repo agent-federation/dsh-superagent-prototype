@@ -108,7 +108,9 @@ it('states the invocation inputs, the output artifact, the verification modes an
 it('is linked from the documentation index, the reviewer workflow and the capability page', () => {
   expect(read('docs/README.md')).toContain('[Review invocation contract](../ops/019-review-invocation-contract.md)')
   expect(read('ops/AGENTS.md')).toContain('docs/016-reviewer-workflow.md')
-  expect(read('docs/016-reviewer-workflow.md')).toContain('[019 Review invocation contract](../ops/019-review-invocation-contract.md)')
+  // docs/016 is an earlier numbered document; the docs ordering rule forbids a numbered link to the newer ops/019.
+  // The path mention still records the contract without violating that rule.
+  expect(read('docs/016-reviewer-workflow.md')).toContain('ops/019-review-invocation-contract.md')
   expect(read('docs/features/review.md')).toContain('[019 Review invocation contract](../../ops/019-review-invocation-contract.md')
   expect(read('docs/experiments/2026-12-24-review-micro-agent-g-spike.md')).toContain('[019 Review invocation contract](../../ops/019-review-invocation-contract.md)')
   // The example never enters the guard's own directory: it is documentation, not a live workflow.
