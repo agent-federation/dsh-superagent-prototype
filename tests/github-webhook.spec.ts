@@ -15,7 +15,7 @@ import { CLAIM_LEASE_MS, DELIVERY_MAX_RECORDS, DELIVERY_RETENTION_MS, deliveryDi
 import { acceptWebhookSave, listen as listenRaw, READ_LIMIT, rotationExpired, serve as serveRaw, webhookSaveRule, WebhookSettingsSchema } from '../src/sources/github-webhook-ingress.ts'
 import { pollRound, ROUND_STEPS, WAKE_POLL_MS, watch, WEBHOOK_BLOCK_DEFAULTS, WEBHOOK_FIELDS, type RoundStep } from '../src/sources/github.ts'
 import { ROTATION_GRACE_MS } from '../src/sources/github-webhook.ts'
-import { body, closeTestHosts, config, delivery, NOW, SECRETS, sign, testHost } from './fixtures/webhook.ts'
+import { APP_IDS, body, closeTestHosts, config, delivery, NOW, SECRETS, sign, testHost } from './fixtures/webhook.ts'
 import { SettingsSchema } from '../src/policy.ts'
 
 const GUID = '0f8fad5b-d9cb-469f-a165-70867728950e'
@@ -60,7 +60,7 @@ function post(port: number, path: string, value: { body: Buffer; signature: stri
   return new Promise((resolve, reject) => {
     const outgoing = request({ host: '127.0.0.1', port, path, method: 'POST', headers: { 'content-type': 'application/json',
       'x-github-event': value.event ?? 'issues', 'x-github-delivery': value.delivery ?? GUID,
-      'x-github-hook-installation-target-type': 'app', 'x-github-hook-installation-target-id': '1234',
+      'x-github-hook-installation-target-type': 'integration', 'x-github-hook-installation-target-id': '1234',
       'x-hub-signature-256': value.signature } }, response => {
       const chunks: Buffer[] = []
       response.on('data', (chunk: Buffer) => chunks.push(chunk))
@@ -102,6 +102,7 @@ describe('delivery admission', () => {
     ['a delivery id outside the charset', { delivery: 'bad id' }, 400, 'malformed', undefined],
     ['a repository hook instead of an App hook', { targetType: 'repository' }, 403, 'wrongInstallation', undefined],
     ['another App', { targetId: '4321' }, 403, 'wrongInstallation', undefined],
+    ['a payload naming another App', { body: Buffer.from(body(APP_IDS.installation, 'acme/widgets', 'created', APP_IDS.other)) }, 403, 'wrongInstallation', undefined],
     ['another installation of the App', { body: Buffer.from(body(78)) }, 403, 'wrongInstallation', undefined],
     ['a foreign repository', { body: Buffer.from(body(77, 'evil/other')) }, 403, 'wrongScope', undefined],
     ['no scope configured', {}, 403, 'wrongScope', { repository: '', organization: '' }],
@@ -112,6 +113,15 @@ describe('delivery admission', () => {
     expect(h.records()).toEqual([])
     expect(h.stored(KV.webhook.status)!.rejected[reason as 'badSignature']).toBe(1)
     expect(h.stored(KV.webhook.status)!.last).toMatchObject({ status, reason })
+  })
+  it('accepts a delivery whose installation carries no app_id', () => {
+    const h = testHost()
+    const text = body(APP_IDS.installation, 'acme/widgets', 'created', null)
+    expect(h.ingress.admit(delivery({ body: Buffer.from(text), signature: sign(text) }), NOW)).toEqual({ status: 202 })
+  })
+  it("accepts GitHub's legacy target-type name for App deliveries", () => {
+    const h = testHost()
+    expect(h.ingress.admit(delivery({ targetType: 'app' }), NOW)).toEqual({ status: 202 })
   })
   it('processes the same delivery id once a valid delivery arrives after a refusal', () => {
     const h = testHost()
@@ -130,6 +140,12 @@ describe('delivery admission', () => {
     expect(answers.filter(answer => answer.status === 202)).toHaveLength(120)
     expect(answers.at(-1)).toEqual({ status: 429, reason: 'rateLimited' })
     expect(h.records()).toHaveLength(120)
+  })
+  it('accepts a signed ping without an installation object', () => {
+    const h = testHost()
+    const text = JSON.stringify({ zen: 'Design for failure.' })
+    expect(h.ingress.admit(delivery({ event: 'ping', body: Buffer.from(text), signature: sign(text) }), NOW)).toEqual({ status: 202 })
+    expect(h.stored(KV.webhook.status)).toMatchObject({ ignored: 1 })
   })
   it('wakes on the events the allow-list names and records a ping as ignored', () => {
     const h = testHost()

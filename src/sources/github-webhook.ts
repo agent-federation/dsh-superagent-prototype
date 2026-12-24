@@ -146,7 +146,7 @@ export function ignorable(event: string, action?: string): boolean {
   return false
 }
 const PayloadSchema = z.looseObject({
-  installation: z.looseObject({ id: z.number() }).nullish(),
+  installation: z.looseObject({ id: z.number(), app_id: z.number().optional() }).nullish(),
   repository: z.looseObject({ full_name: z.string().nullish(), owner: z.looseObject({ login: z.string().nullish() }).nullish() }).nullish(),
   action: z.string().nullish(),
   organization: z.looseObject({ login: z.string().nullish() }).nullish(),
@@ -162,7 +162,7 @@ export interface DeliveryRequest {
   event: string
   /** `X-GitHub-Hook-Installation-Target-Type`: `app` for an App delivery, `repository` for a per-repository hook. */
   targetType: string
-  /** `X-GitHub-Hook-Installation-Target-ID`, the App id. */
+  /** `X-GitHub-Hook-Installation-Target-ID`: the organization/user the App is installed on, not its App id. */
   targetId: string
   /** `X-Hub-Signature-256`. */
   signature: string
@@ -226,18 +226,34 @@ export class WebhookIngress {
     const payload = PayloadSchema.safeParse(parsed)
     if (!payload.success) return this.reject('malformed', now)
     const content = payload.data
-    // Installation context: our own App, its App-type hook and its installation, before any record exists.
+    // Installation context: our own App and its installation, before any record exists. The installation-target header
+    // carries the organization/user id, not the App id, so the App identity is read from the signed payload instead.
+    // A `ping` may carry no installation object; the HMAC already proves it came from this App's hook, and a ping only
+    // records an ignored delivery. When a ping does carry one, it is checked like any other delivery.
+    const ping = request.event === 'ping'
+    const installation = content.installation
+    const targetType = request.targetType.toLowerCase()
     const targetId = /^\d+$/.test(request.targetId.trim()) ? Number(request.targetId.trim()) : undefined
-    if (!settings.appId || !settings.installationId || request.targetType.toLowerCase() !== 'app' || targetId !== settings.appId
-      || content.installation?.id !== settings.installationId) return this.reject('wrongInstallation', now)
-    // Scope: the repository or owner the poller watches, evaluated with the poller's own admission rule.
+    // GitHub delivers App hooks with target type `integration` (and older/compatible names use `app`); the target id
+    // is the App id. A ping may carry no installation object: the HMAC already proves it came from this App's hook.
+    if (!settings.appId || !settings.installationId || (targetType !== 'integration' && targetType !== 'app')
+      || targetId !== settings.appId
+      || (!ping && installation === null) || (!ping && installation === undefined)
+      || (installation !== null && installation !== undefined
+        && (installation.id !== settings.installationId
+          || (installation.app_id !== undefined && installation.app_id !== settings.appId))))
+      return this.reject('wrongInstallation', now)
+    // Scope: the repository or owner the poller watches, evaluated with the poller's own admission rule. A ping may
+    // carry neither; it records an ignored delivery and wakes nothing, so it does not need a scope.
     const full = content.repository?.full_name ?? ''
     const owner = content.repository?.owner?.login ?? content.organization?.login ?? ''
-    if (!settings.scope) return this.reject('wrongScope', now)
-    if (settings.organization) {
-      // A delivery without its repository, for another owner, or from a repository the Source does not read is refused.
-      if (!full || !owner || !sameName(owner, settings.scope) || !settings.admitted(full)) return this.reject('wrongScope', now)
-    } else if (!full || !sameName(full, settings.scope)) return this.reject('wrongScope', now)
+    if (!ping) {
+      if (!settings.scope) return this.reject('wrongScope', now)
+      if (settings.organization) {
+        // A delivery without its repository, for another owner, or from a repository the Source does not read is refused.
+        if (!full || !owner || !sameName(owner, settings.scope) || !settings.admitted(full)) return this.reject('wrongScope', now)
+      } else if (!full || !sameName(full, settings.scope)) return this.reject('wrongScope', now)
+    }
     const event = request.event
     const action = typeof content.action === 'string' ? content.action : undefined
     const id = request.delivery
