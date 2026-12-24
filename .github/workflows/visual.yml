@@ -56,7 +56,9 @@ jobs:
       - name: Install
         run: |
           pnpm install --frozen-lockfile
-          pnpm add --ignore-workspace-root-check --lockfile=false --save-dev esbuild@0.25.12
+          # Its build script links the platform binary; a separate install keeps the workspace's lockfile untouched.
+          pnpm add --ignore-workspace-root-check --lockfile=false --allow-build=esbuild --save-dev esbuild@0.25.12
+          git checkout -- pnpm-workspace.yaml 2>/dev/null || true
       # The browser is installed here, on the CI runner, and nowhere else: Worker sandboxes get no browser from this job.
       #
       # A browser dependency in package.json would land in the lockfile the check job installs and in every Worker
