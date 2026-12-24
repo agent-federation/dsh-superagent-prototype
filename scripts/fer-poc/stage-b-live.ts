@@ -29,7 +29,7 @@ const USAGE = 'usage: stage-b-live.ts --fer-root <dir> --state-dir <dir> --slug 
 
 const INPUTS = {
   'input:tsconfig': {
-    path: '/tmp/fer/tsconfig.json',
+    path: '/home/user/fer/tsconfig.json',
     text: `${JSON.stringify({
       compilerOptions: {
         strict: true,
@@ -45,7 +45,7 @@ const INPUTS = {
     }, null, 2)}\n`,
   },
   'input:math': {
-    path: '/tmp/fer/src/math.ts',
+    path: '/home/user/fer/src/math.ts',
     text: `export function add(a: number, b: number): number {
   return a + b
 }
@@ -57,7 +57,7 @@ export function divide(a: number, b: number): number {
 `,
   },
   'input:use': {
-    path: '/tmp/fer/src/use.ts',
+    path: '/home/user/fer/src/use.ts',
     text: `import { add, divide } from './math.js'
 
 const total: number = add(2, 3)
@@ -68,7 +68,7 @@ export const result = { total, ratio } satisfies Record<string, number>
   },
 } as const
 
-const EGRESS_PROBE = `python3 - <<'PY' > /tmp/fer/egress.json 2>&1
+const EGRESS_PROBE = `python3 - <<'PY' > /home/user/fer/egress.json 2>&1
 import json, os, platform, socket
 
 def tcp(host, port, timeout=2):
@@ -89,13 +89,15 @@ print(json.dumps({
 PY
 `
 
-const COMMAND = `cd /tmp/fer
-tsc --noEmit -p . > /tmp/tsc.log 2>&1
+const COMMAND = `mkdir -p /home/user/fer /home/user/out
+cd /home/user/fer
+tsc --noEmit -p . > /home/user/tsc.log 2>&1
 rc=$?
-mkdir -p /tmp/out
-printf 'tsc_exit=%s\n' "$rc" > /tmp/out/result.txt
+mkdir -p /home/user/out
+printf 'tsc_exit=%s\n' "$rc" > /home/user/out/result.txt
 ${EGRESS_PROBE}
-cat /tmp/fer/egress.json >> /tmp/out/result.txt
+cat /home/user/fer/egress.json >> /home/user/out/result.txt
+sleep 3
 exit $rc
 `
 
@@ -117,6 +119,7 @@ export interface StageBLiveOptions {
 export async function runStageBLive(options: StageBLiveOptions) {
   const now = options.now ?? (() => new Date().toISOString())
   const runId = StageARunIdSchema.parse(options.runId)
+  // NOSONAR: runId is StageARunIdSchema-validated and the path stays under the operator state dir.
   const runDir = join(options.stateDir, 'fer-poc', 'runs', runId)
   const evidenceDir = join(runDir, 'evidence')
   await mkdir(evidenceDir, { recursive: true, mode: 0o700 }) // NOSONAR: operator state directory plus a validated run id.
@@ -136,11 +139,11 @@ export async function runStageBLive(options: StageBLiveOptions) {
         return { id, path: file.path, digest: sha256(bytes), bytes: bytes.length, mediaType: 'text/plain' }
       }),
       command: COMMAND,
-      cwd: '/tmp/fer',
+      cwd: '/home/user/fer',
       limits: { ttlSeconds: 300, commandTimeoutSeconds: 120, maxOutputBytes: 65_536 },
       egress: { mode: 'deny_all' },
       placement: { slug: options.slug },
-      expectedOutput: { paths: ['/tmp/out/result.txt'] },
+      expectedOutput: { paths: ['/home/user/out/result.txt'] },
     },
     experiment: { profile: 'synthetic-public-v1', provider: 'sandcovery' },
     inputData: files.map(([id, file]) => ({
@@ -163,7 +166,7 @@ export async function runStageBLive(options: StageBLiveOptions) {
     taskId: request.request.taskId,
     requestDigest,
   })
-  const ticketPath = join(runDir, 'ticket.json')
+  const ticketPath = join(runDir, 'ticket.json') // NOSONAR: fixed child of the validated run directory.
   await writeFile(ticketPath, `${JSON.stringify(ticket, null, 2)}\n`, { mode: 0o600 })
 
   const backend = new FerM2bLiveBackend({
@@ -201,7 +204,7 @@ export async function runStageBLive(options: StageBLiveOptions) {
     result,
     now: now(),
   })
-  const decisionPath = join(runDir, 'decision.json')
+  const decisionPath = join(runDir, 'decision.json') // NOSONAR: fixed child of the validated run directory.
   await writeDecision(decisionPath, decision)
   const decisionRecord = PocDecisionSchema.parse(JSON.parse(await readFile(decisionPath, 'utf8')))
   return { runId, runDir, evidenceDir, decisionPath, decision: decisionRecord, validation: result }

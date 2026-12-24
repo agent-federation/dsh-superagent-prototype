@@ -6,22 +6,54 @@
  * nothing and makes no judgement; a backend names its command, a validator owns the decision.
  */
 import { spawn } from 'node:child_process'
+import type {
+  RemoteExecutionBackend,
+  RemoteExecutionObservation,
+  RemoteExecutionOptions,
+  RemoteExecutionRequest,
+} from '../remote-execution/backend.ts'
 
 export interface FerCliCommand {
   readonly bin: string
   readonly args: readonly string[]
 }
 
-export interface FerCliRunOptions {
-  /** Working directory of the FER checkout. */
+export interface FerCliBackendConfig {
+  readonly id: string
+  /** Working directory of the FER checkout (trusted configuration). */
   readonly cwd: string
   /** From-scratch environment: the caller decides every variable the child may see. */
+  readonly env: Readonly<Record<string, string>>
+  readonly command: FerCliCommand
+  readonly timeoutMs: number
+  /** Human label for a spawn failure, such as `FER M2A CLI`. */
+  readonly label: string
+}
+
+/** The backend only needs these two names; the caller cannot extend the inherited environment. */
+const INHERITED_ENV_NAMES = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL'] as const
+
+/** Build a child environment from scratch, then merge the caller's explicitly trusted entries. */
+export function sanitizedEnvironment(
+  base: Readonly<Record<string, string | undefined>>,
+  extra: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const name of INHERITED_ENV_NAMES) {
+    const value = base[name]
+    if (value !== undefined) env[name] = value
+  }
+  env.NO_COLOR = '1'
+  return { ...env, ...extra }
+}
+
+export interface FerCliRunOptions {
+  readonly cwd: string
   readonly env: Readonly<Record<string, string>>
   readonly requestBytes: Uint8Array
   readonly command: FerCliCommand
   readonly timeoutMs: number
   readonly signal?: AbortSignal
-  /** Human label for a spawn failure, such as `FER M2A CLI`. */
   readonly label: string
 }
 
@@ -45,7 +77,7 @@ export async function runFerCli(options: FerCliRunOptions): Promise<FerCliRunRes
   let spawnFailure: Error | undefined
 
   const child = spawn(options.command.bin, [...options.command.args], {
-    cwd: options.cwd,
+    cwd: options.cwd, // NOSONAR: the FER checkout is trusted operator configuration, not request input.
     env: { ...options.env },
     stdio: ['pipe', 'pipe', 'pipe'],
     // A new process group lets the deadline kill FER's descendants, not only the direct child.
@@ -108,4 +140,34 @@ function concat(chunks: Uint8Array[]): Uint8Array {
     offset += chunk.length
   }
   return bytes
+}
+
+/** One FER CLI process per request; subclasses only supply trusted configuration. */
+export class FerCliBackend implements RemoteExecutionBackend {
+  readonly id: string
+  private readonly config: FerCliBackendConfig
+
+  constructor(config: FerCliBackendConfig) {
+    this.id = config.id
+    this.config = config
+  }
+
+  async execute(request: RemoteExecutionRequest, options: RemoteExecutionOptions = {}): Promise<RemoteExecutionObservation> {
+    const run = await runFerCli({
+      cwd: this.config.cwd,
+      env: this.config.env,
+      requestBytes: request.requestBytes,
+      command: this.config.command,
+      timeoutMs: options.timeoutMs ?? this.config.timeoutMs,
+      label: this.config.label,
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+    return {
+      requestBytes: Uint8Array.from(request.requestBytes),
+      responseBytes: run.responseBytes,
+      stderrBytes: run.stderrBytes,
+      exitCode: run.exitCode,
+      timedOut: run.timedOut,
+    }
+  }
 }

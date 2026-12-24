@@ -14,7 +14,7 @@ import type {
   RemoteExecutionOptions,
   RemoteExecutionRequest,
 } from '../remote-execution/backend.ts'
-import { runFerCli, type FerCliCommand } from './fer-cli-runner.ts'
+import { FerCliBackend, type FerCliCommand, sanitizedEnvironment } from './fer-cli-runner.ts'
 
 export interface FerM2aBackendOptions {
   /** Path to the `fer-poc` checkout that holds `src/mvp/m2a/cli.ts`. */
@@ -35,57 +35,32 @@ const DEFAULT_TIMEOUT_MS = 120_000
 
 const encoder = new TextEncoder()
 
-function sanitizedEnvironment(base: Readonly<Record<string, string | undefined>>, extra: Readonly<Record<string, string>>): Record<string, string> {
-  // Built from scratch: an inherited variable reaches FER only if it is named here.
-  const env: Record<string, string> = {}
-  for (const name of ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL']) {
-    const value = base[name]
-    if (value !== undefined) env[name] = value
-  }
-  env.NO_COLOR = '1'
-  env.FER_MVP_PROVIDER = 'fake'
-  return { ...env, ...extra }
-}
-
 /** The `fer.mvp/0` M2A backend: one subprocess per request, raw bytes captured, no judgement. */
 export class FerM2aBackend implements RemoteExecutionBackend {
   readonly id = 'fer-m2a'
-  private readonly options: FerM2aBackendOptions
-  private readonly bunBinary: string
-  private readonly timeoutMs: number
-  private readonly env: Record<string, string>
+  private readonly inner: FerCliBackend
 
   constructor(options: FerM2aBackendOptions) {
-    this.options = options
     if (!options.command) {
       const cli = join(options.ferRoot, 'src/mvp/m2a/cli.ts')
       if (!existsSync(cli)) throw new Error(`FER M2A CLI not found at ${cli}`)
     }
-    this.bunBinary = options.bunBinary ?? 'bun'
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
-    this.env = sanitizedEnvironment(process.env, {
-      FER_MVP_LIFECYCLE: options.lifecyclePath,
-      ...options.env,
+    this.inner = new FerCliBackend({
+      id: 'fer-m2a',
+      cwd: options.ferRoot,
+      env: sanitizedEnvironment(process.env, {
+        FER_MVP_PROVIDER: 'fake',
+        FER_MVP_LIFECYCLE: options.lifecyclePath,
+        ...options.env,
+      }),
+      command: options.command ?? { bin: options.bunBinary ?? 'bun', args: ['run', 'src/mvp/m2a/cli.ts'] },
+      timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      label: 'FER M2A CLI',
     })
   }
 
   async execute(request: RemoteExecutionRequest, options: RemoteExecutionOptions = {}): Promise<RemoteExecutionObservation> {
-    const run = await runFerCli({
-      cwd: this.options.ferRoot,
-      env: this.env,
-      requestBytes: request.requestBytes,
-      command: this.options.command ?? { bin: this.bunBinary, args: ['run', 'src/mvp/m2a/cli.ts'] },
-      timeoutMs: options.timeoutMs ?? this.timeoutMs,
-      label: 'FER M2A CLI',
-      ...(options.signal ? { signal: options.signal } : {}),
-    })
-    return {
-      requestBytes: Uint8Array.from(request.requestBytes),
-      responseBytes: run.responseBytes,
-      stderrBytes: run.stderrBytes,
-      exitCode: run.exitCode,
-      timedOut: run.timedOut,
-    }
+    return this.inner.execute(request, options)
   }
 }
 
