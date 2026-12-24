@@ -55,6 +55,10 @@ describe('review micro-agent G-spike', () => {
     expect(result.bundle.producerClaim.digest).toMatch(/^sha256:[0-9a-f]{64}$/)
     expect(result.bundle.record.reviewFingerprint).toBe(result.bundle.producerClaim.digest)
     expect(result.bundle.producerClaim.raw).toContain('key_issues_to_review')
+    // Positive control for the usage check: resultOf must carry the record's usage, and the unmodified bundle must pass.
+    expect(result.bundle.result.usage?.totalTokens).toBe(150)
+    expect(resultOf(result.bundle.record).usage).toEqual(result.bundle.record.usage)
+    expect(result.verdict.checks.find(item => item.id === 'budget/usage')).toMatchObject({ ok: true })
     // The job paths are exactly the paths derived from the host's diff; the envelope cannot add one.
     expect(result.bundle.delegation.payload.scope.paths).toEqual(['src/math.ts'])
     expect(result.bundle.job.diff).toContain('+++ b/src/math.ts')

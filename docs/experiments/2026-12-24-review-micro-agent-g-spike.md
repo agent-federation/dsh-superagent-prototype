@@ -94,7 +94,7 @@ The rule is explicit, not implied by acceptance criteria.
 | Id | Check |
 | --- | --- |
 | P1-1 | An expired or replayed delegation cannot be revived against another head |
-| P1-2 | A successful result whose reported usage exceeds the delegated `maxTokens` is refused |
+| P1-2 | A successful result whose reported usage exceeds the delegated `maxTokens`, or omits usage entirely, is refused |
 | P1-3 | A denial names the actor, delegation id, subject, scope and reason |
 | P1-4 | No supplied secret or credential value appears in the bundle |
 | P1-5 | The receipt lists checks, not a single boolean |
@@ -206,7 +206,7 @@ The offline verifier reads only the bundle and checks:
   and scope;
 - the job's repository, PR, base and head equal the delegated scope;
 - the job's engine name, version and model equal the delegated subject;
-- the job budget equals the delegated budget, and the reported usage does not exceed it;
+- the job budget equals the delegated budget, the reported usage is present, and it does not exceed the budget;
 - the job's changed paths (from `git diff`) equal the delegated paths;
 - the record names the delegated comparison and engine, and its key and fingerprint match the job;
 - `record.findingsDigest` recomputes from the normalized result;
