@@ -100,7 +100,7 @@ export async function capture(request: CaptureRequest): Promise<CaptureResult> {
   const { root, browser, out, log = false, verbose = false } = request
   assertCheckout(root)
   const entry = entryOf(root)
-  const page = await buildPage(root, entry)
+  const page = await buildPage(root, entry, jsxMode(root))
   const { server, url } = await serve(page)
   let point: CapturePoint | undefined
   try {
@@ -156,13 +156,13 @@ function serve(page: string): Promise<{ server: Server; url: string }> {
  * Bundle the panel and the fixture page into one self-contained HTML document: the panel's stylesheet is inlined (`?raw`
  * imports resolve to its text, as tsdown and vitest do) and the theme tokens are written into the head.
  */
-export async function buildPage(root: string, entry: string): Promise<string> {
+export async function buildPage(root: string, entry: string, jsx = 'automatic'): Promise<string> {
   const require = createRequire(join(root, 'package.json'))
   const esbuild = require('esbuild')
   const styles = readFileSync(join(root, 'src/client/client.css'), 'utf8')
   // Plugins are only available to the asynchronous build, so the page is built once each capture starts.
   const result = await esbuild.build({
-    entryPoints: [entry], bundle: true, write: false, format: 'iife', platform: 'browser', target: 'es2022', jsx: 'automatic',
+    entryPoints: [entry], bundle: true, write: false, format: 'iife', platform: 'browser', target: 'es2022', jsx,
     minify: false, legalComments: 'none', logLevel: 'silent', loader: { '.css': 'empty' },
     // React decides between its development and production builds by this flag; the page has no environment of its own.
     define: { [['process', 'env', 'NODE_ENV'].join('.')]: '"production"' },
@@ -211,6 +211,14 @@ html, body { margin: 0; width: ${width}px; height: ${height}px; background: var(
 </body>
 </html>
 `
+}
+
+/**
+ * How to compile the panel's TSX. The automatic runtime needs `react/jsx-runtime`, which the checkout resolves; the classic
+ * runtime needs React itself, which a checkout with an incomplete install may not resolve from its entry point.
+ */
+function jsxMode(root: string): 'automatic' | 'transform' {
+  try { createRequire(join(root, 'package.json')).resolve('react/jsx-runtime'); return 'automatic' } catch { return 'transform' }
 }
 
 /** The fixture's entry module: the checkout's own when it carries one, else the copy this script ships beside itself. */
