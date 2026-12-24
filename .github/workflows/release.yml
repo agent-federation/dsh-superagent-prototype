@@ -284,6 +284,7 @@ jobs:
           IMAGE: ${{ steps.build.outputs.image }}
           DIGEST: ${{ steps.build.outputs.digest }}
           VERSION: ${{ needs.plan.outputs.version }}
+          IDENTITY: ${{ needs.plan.outputs.identity }}
           WORKFLOW_REF: ${{ needs.plan.outputs.workflow_ref }}
         run: |
           set -euo pipefail

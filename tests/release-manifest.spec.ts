@@ -246,6 +246,24 @@ describe('release.yml, the release workflow', () => {
     expect(release.includes('id-token: write')).toBe(true)
     expect(workflow.includes('pull_request_target')).toBe(false)
   })
+  it('declares every variable a step reads, so no step fails under set -u', () => {
+    // A step only sees the env its own block declares plus the runner's variables; a name it reads and does not declare is a
+    // production failure the first time the step runs.
+    const runner = new Set(['GITHUB_REPOSITORY', 'GITHUB_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_REF', 'GITHUB_REF_NAME', 'GITHUB_OUTPUT', 'GITHUB_STEP_SUMMARY', 'GITHUB_WORKSPACE', 'HOME'])
+    const steps = release.split('      - name: ').slice(1)
+    const undeclared: string[] = []
+    for (const step of steps) {
+      const name = step.slice(0, step.indexOf('\n'))
+      const body = flatten(step)
+      const declared = new Set([...body.matchAll(/^([A-Z_][A-Z0-9_]*): /gm)].map(match => match[1]!))
+      const assigned = new Set([...step.matchAll(/^\s*([A-Z_][A-Z0-9_]*)=/gm)].map(match => match[1]!))
+      for (const match of step.matchAll(/\$\{([A-Z_][A-Z0-9_]*)\}|\$([A-Z_][A-Z0-9_]*)\b/g)) {
+        const variable = match[1] ?? match[2]!
+        if (!declared.has(variable) && !assigned.has(variable) && !runner.has(variable)) undeclared.push(`${name}: ${variable}`)
+      }
+    }
+    expect(undeclared).toEqual([])
+  })
   it('touches no host: no profile, patch, pull or restart in any step', () => {
     // The header and the summary say what the workflow does not do; no step may do any of it.
     // Every line a step executes, ignoring the summary text that states the same negative.
