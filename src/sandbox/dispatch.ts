@@ -27,7 +27,7 @@
  * narrows no credential (K-11.3). The signature detects truncation and rollback; a holder of the key
  * can still forge the file, which is the credential-domain residual D9 accepts.
  */
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { RECORD_MODE } from './records.ts'
@@ -101,7 +101,7 @@ export const newDispatchTicketId = (): string => `t-${randomBytes(16).toString('
 export const newDispatchNonce = (): string => randomBytes(24).toString('hex')
 
 /** A stable digest of any text; the ledger and the audit row carry this and never the payload. */
-export const stableDigest = (text: string): string => createHmac('sha256', 'dsh-dispatch-digest').update(text).digest('hex')
+export const stableDigest = (text: string): string => createHash('sha256').update('dsh-dispatch-digest\0').update(text).digest('hex')
 
 /**
  * The operation identity a ticket covers: the operation, its Assignment generation and its payload. Two
