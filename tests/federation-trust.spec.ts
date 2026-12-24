@@ -8,7 +8,7 @@
  *
  * No test writes a pin, accepts a proposal or starts a CLI: those are #180/#181.
  */
-import { createHash, createPrivateKey, sign as signBytes } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, sign as signBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -16,7 +16,7 @@ import { canonicalBytes } from '../src/packs/jcs.ts'
 import { announcementContentDigest, parseAnnouncement } from '../src/federation/announcement.ts'
 import { duplicateMembers, firstValueEnd } from '../src/federation/dupjson.ts'
 import {
-  currentKey, documentSignatureBytes, isUsable, overlaps, pinDigest, readPin, readPinDirectory, transitionDigest, trustUpdateDigest,
+  canonicalPublicKey, currentKey, documentSignatureBytes, isUsable, overlaps, pinDigest, readPin, readPinDirectory, transitionDigest, trustUpdateDigest,
   verifyDocumentSignature, verifyProposal, type Pin, type ProposalReview, type TrustTransition, type TrustUpdate,
 } from '../src/federation/trust.ts'
 
@@ -529,5 +529,92 @@ describe('verifyProposal: attribution and stability', () => {
     expect(refused.receipts[0]!.acceptable).toBe(false)
     expect(refused.receipts[0]!.checkedAgainst).toEqual({ version: 3, digest: pinDigest(P3) })
     expect(review.receipts[0]!.checkedAgainst).toEqual({ version: 2, digest: pinDigest(P2) })
+  })
+})
+
+describe('key identity, not key encoding', () => {
+  /** The same test key as `k-2026-a`, exported as SPKI PEM: one key, two spellings. */
+  const pem = (seedByte: number): string =>
+    createPublicKey(signingKey(seedByte)).export({ type: 'spki', format: 'pem' }).toString()
+
+  it('reads one public key registered under two spellings as one key', () => {
+    const alias = { keyId: 'k-alias', publicKey: pem(1), from: '2026-12-01T00:00:00.000Z', until: null, acceptedAt: '2026-12-01T00:00:00.000Z' }
+    expect(readPin({ ...P1, keys: [P1.keys[0]!, { ...alias, from: '2026-12-02T00:00:00.000Z' }] }))
+      .toMatchObject({ ok: false, failure: 'pin_invalid', detail: 'one public key is registered under two keyIds' })
+    // canonicalPublicKey answers the raw bytes whatever encoding it was given
+    expect(canonicalPublicKey(pem(1))).toBe(keys.keys['k-2026-a'])
+    expect(canonicalPublicKey(keys.keys['k-2026-a']!)).toBe(keys.keys['k-2026-a'])
+    expect(canonicalPublicKey(' not a key ')).toBeUndefined()
+  })
+
+  it('refuses a proposal that adds a PEM alias of an accepted key, and a proposal signed only through an alias', () => {
+    const base = unsigned(json('V-KEY')) as { keys: Record<string, unknown>[] }
+    const aliased = signedBy<TrustUpdate>({ ...base, keys: [base.keys[0]!, { keyId: 'k-dup-a', publicKey: pem(2), from: '2026-12-24T07:00:00.000Z', until: null }] }, K1)
+    expect(verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [JSON.stringify(aliased)] }).receipts[0])
+      .toMatchObject({ acceptable: false, failure: 'key_set_conflict', detail: expect.stringContaining('reuses an accepted public key') })
+    // a revoked key's material is not usable again under another keyId: the same bytes sign, and the alias is the same key
+    const revokedAlias = signedBy<TrustUpdate>({ ...base, keys: [{ ...base.keys[0]!, publicKey: pem(1) }, base.keys[1]!] }, K1)
+    expect(verifyProposal({ pin: P1, now: REVIEW_NOW, documents: [JSON.stringify(revokedAlias)] }).receipts[0])
+      .toMatchObject({ acceptable: false, failure: 'key_set_conflict' })
+  })
+})
+
+describe('the pin\'s own consistency rules', () => {
+  it('accepts revocations in tuple order across keys and refuses them out of order', () => {
+    // two revocations of different keys: the sort is (keyId, effectiveAt), so the later key may fall earlier in time
+    const ordered = { ...P3, revoked: [
+      { keyId: 'k-2026-a', effectiveAt: '2026-12-27T00:00:00.000Z', reason: 'rotation' as const, supersededBy: 'k-2027-b' },
+      { keyId: 'k-2027-b', effectiveAt: '2026-12-26T00:00:00.000Z', reason: 'other' as const },
+    ] }
+    expect(readPin(ordered).ok).toBe(true)
+    expect(readPin({ ...ordered, revoked: [ordered.revoked[1]!, ordered.revoked[0]!] }))
+      .toMatchObject({ ok: false, failure: 'pin_invalid', detail: expect.stringContaining('not sorted') })
+  })
+
+  it('validates scope identifiers as owner/name', () => {
+    expect(readPin({ ...P1, scope: { include: ['not-a-repository'], exclude: [] } })).toMatchObject({ ok: false, failure: 'pin_invalid' })
+  })
+})
+
+describe('verifyProposal: batch and time gates', () => {
+  it('refuses a transition that has already expired', () => {
+    const late = at('2026-12-26T00:00:00.000Z')
+    expect(verifyProposal({ pin: P2, now: late, documents: [read('V-TRANS')], accepted: acceptedE1 }).receipts[0])
+      .toMatchObject({ acceptable: false, failure: 'expired_key', detail: expect.stringContaining('expired') })
+    expect(verifyProposal({ pin: P2, now: at('2026-12-24T06:30:00.000Z'), documents: [read('V-TRANS')], accepted: acceptedE1 }).receipts[0]!.acceptable).toBe(true)
+  })
+
+  it('binds the transition to the accepted epoch binding when the record names it', () => {
+    const binding = (json('V-TRANS') as { transition: { epochKey: string } }).transition.epochKey
+    expect(verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [read('V-TRANS')], accepted: { ...acceptedE1, epochKey: binding } }).receipts[0])
+      .toMatchObject({ acceptable: true })
+    expect(verifyProposal({ pin: P2, now: REVIEW_NOW, documents: [read('V-TRANS')], accepted: { ...acceptedE1, epochKey: 'e'.repeat(64) } }).receipts[0])
+      .toMatchObject({ acceptable: false, failure: 'transition_mismatch', detail: expect.stringContaining('epoch binding') })
+  })
+
+  it('refuses two keys that would outlive the bound together even when neither overlaps the pin', () => {
+    // P-1's predecessor ends long before these two; both are new and both end far after one another
+    const base = unsigned(json('V-KEY')) as { keys: Record<string, unknown>[] }
+    const pair = signedBy<TrustUpdate>({ ...base, keys: [base.keys[0]!, base.keys[1]!, {
+      keyId: 'k-2028-c', publicKey: keys.keys['k-2028-c'], from: '2026-12-24T05:00:00.000Z', until: '2027-01-15T00:00:00.000Z' }] }, K1)
+    expect(verifyProposal({ pin: P1, now: REVIEW_NOW, documents: [JSON.stringify(pair)] }).receipts[0])
+      .toMatchObject({ acceptable: false, failure: 'overlap_unbounded' })
+  })
+
+  it('refuses two proposed keys that start at one instant', () => {
+    const base = unsigned(json('V-KEY')) as { keys: Record<string, unknown>[] }
+    // both new keys are short-lived, so only the shared start can be what refuses the proposal
+    const sameStart = signedBy<TrustUpdate>({ ...base, keys: [base.keys[0]!, { ...base.keys[1]!, until: '2026-12-25T00:00:00.000Z' }, {
+      keyId: 'k-2028-c', publicKey: keys.keys['k-2028-c'], from: base.keys[1]!.from, until: '2026-12-26T00:00:00.000Z' }] }, K1)
+    expect(verifyProposal({ pin: P1, now: REVIEW_NOW, documents: [JSON.stringify(sameStart)] }).receipts[0])
+      .toMatchObject({ acceptable: false, failure: 'key_set_conflict', detail: expect.stringContaining('two keys start') })
+  })
+
+  it('refuses a second update in one batch that would change what an earlier receipt already changed', () => {
+    const first = read('V-KEY')
+    const second = JSON.stringify(signedBy<TrustUpdate>(unsigned(json('V-KEY')), K1))
+    const review = verifyProposal({ pin: P1, now: REVIEW_NOW, documents: [first, second] })
+    expect(review.receipts.map(receipt => [receipt.acceptable, receipt.failure ?? null])).toEqual([[true, null], [false, 'key_set_conflict']])
+    expect(review.newKeys).toEqual(['k-2027-b'])
   })
 })

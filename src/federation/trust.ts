@@ -79,18 +79,19 @@ const Timestamp = z.string().refine(value => {
 }, 'Use an ISO-8601 UTC timestamp with millisecond precision')
 
 const Digest = z.string().regex(/^[0-9a-f]{64}$/, 'Use a lowercase hex SHA-256 digest')
-const Identifier = z.string().trim().min(1).max(120)
+const Identifier = z.string().refine(value => value.trim().length > 0 && value.length <= 120, 'Use 1 to 120 characters')
+const Repository = z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'Use owner/name')
 
 /** A declared scope: at least one included repository, and an optional exclusion list of the same shape as #162's. */
 export const PinScopeSchema = z.object({
-  include: z.array(Identifier).min(1),
-  exclude: z.array(Identifier),
+  include: z.array(Repository).min(1),
+  exclude: z.array(Repository),
 }).strict()
 export type PinScope = z.infer<typeof PinScopeSchema>
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 
-/** A usable Ed25519 key, or `undefined` when the value is neither PEM nor exactly 32 base64url bytes. */
+/** A usable Ed25519 key, or `undefined` when the value is neither PEM nor exactly 32 unpadded base64url bytes. */
 function ed25519Key(value: string): ReturnType<typeof createPublicKey> | undefined {
   try {
     if (value.includes('-----BEGIN PUBLIC KEY-----')) {
@@ -103,13 +104,22 @@ function ed25519Key(value: string): ReturnType<typeof createPublicKey> | undefin
   } catch { return undefined }
 }
 
-/** A public key in canonical form — the trimmed PEM text or the 32 base64url bytes — or `undefined` when unusable. */
-export function canonicalPublicKey(value: string): string | undefined {
-  if (ed25519Key(value) === undefined) return undefined
-  return value.includes('-----BEGIN PUBLIC KEY-----') ? value.trim() : value
+/**
+ * The identity of a public key: its 32 raw Ed25519 bytes in base64url, whatever encoding the document used. PEM and raw base64url for the same
+ * key answer the same string, so two entries that name one key under two spellings are one key, not two.
+ */
+function keyMaterial(value: string): string | undefined {
+  const key = ed25519Key(value)
+  if (key === undefined) return undefined
+  return key.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64url')
 }
 
-const PublicKey = z.string().trim().refine(value => canonicalPublicKey(value) !== undefined,
+/** A public key in canonical form — its 32 raw bytes in base64url — or `undefined` when unusable. */
+export function canonicalPublicKey(value: string): string | undefined {
+  return keyMaterial(value)
+}
+
+const PublicKey = z.string().refine(value => canonicalPublicKey(value) !== undefined,
   'Use an Ed25519 public key: PEM, or 32 raw bytes in base64url')
 
 /** The first Zod issues, as one sentence with their paths. */
@@ -310,8 +320,9 @@ function checkSemantics(pin: Pin): TrustRefusal | undefined {
   for (const key of pin.keys) {
     if (keyIds.has(key.keyId)) return refuse('pin_invalid', `${key.keyId} appears twice`)
     keyIds.add(key.keyId)
-    if (publicKeys.has(key.publicKey)) return refuse('pin_invalid', 'one public key is registered under two keyIds')
-    publicKeys.add(key.publicKey)
+    const material = keyMaterial(key.publicKey)!
+    if (publicKeys.has(material)) return refuse('pin_invalid', 'one public key is registered under two keyIds')
+    publicKeys.add(material)
     if (starts.has(key.from)) return refuse('pin_invalid', `two keys start at ${key.from}, so no key is uniquely current`)
     starts.add(key.from)
     if (Date.parse(key.from) > Date.parse(key.acceptedAt)) return refuse('pin_invalid', `${key.keyId} starts at ${key.from}, after it was accepted at ${key.acceptedAt}`)
@@ -328,7 +339,8 @@ function checkSemantics(pin: Pin): TrustRefusal | undefined {
     const earlier = pin.revoked.slice(0, index)
     if (earlier.some(candidate => candidate.keyId === entry.keyId)) return refuse('pin_invalid', `${entry.keyId} is revoked twice`)
     const previous = earlier.at(-1)
-    if (previous && (previous.keyId > entry.keyId || previous.effectiveAt > entry.effectiveAt))
+    if (previous && (previous.keyId > entry.keyId
+      || (previous.keyId === entry.keyId && previous.effectiveAt > entry.effectiveAt)))
       return refuse('pin_invalid', 'revocations are not sorted by (keyId, effectiveAt)')
   }
   return undefined
@@ -478,6 +490,8 @@ export interface AcceptedContent {
   readonly generation: number
   readonly contentDigest: string
   readonly epoch: number
+  /** The `epochKey` the accepted epoch is bound to; a transition that introduces the next epoch must name it. */
+  readonly epochKey?: string
   /** The successor an accepted transition promoted, when one did. */
   readonly nextKeyId?: string | null
   /** The digest of the transition that promoted it, once its revision closed the window. */
@@ -604,6 +618,7 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
       const binding = transition.transition
       if (Date.parse(transition.issuedAt) > instant + ISSUED_SKEW_MS) { refuse(kind, digest, signerId, 'issued_in_future', 'issuedAt is in the future'); continue }
       if (Date.parse(transition.expiresAt) <= Date.parse(transition.issuedAt)) { refuse(kind, digest, signerId, 'invalid_schema', 'expiresAt is not after issuedAt'); continue }
+      if (Date.parse(transition.expiresAt) <= instant) { refuse(kind, digest, signerId, 'expired_key', 'the transition expired before it was reviewed'); continue }
       if (binding.from.keyId !== signerId) { refuse(kind, digest, signerId, 'transition_mismatch', 'from.keyId must be the signing key'); continue }
       if (binding.next.keyId === signerId) { refuse(kind, digest, signerId, 'transition_mismatch', 'a transition must promote a different key'); continue }
       if (binding.next.generation <= binding.from.generation) { refuse(kind, digest, signerId, 'transition_mismatch', 'the promoted generation must be higher than the replaced one'); continue }
@@ -613,6 +628,9 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
       if (accepted.keyId !== signerId) { refuse(kind, digest, signerId, 'not_epoch_owner', `${signerId} does not own the accepted epoch (${accepted.keyId})`); continue }
       if (binding.from.generation !== accepted.generation || binding.from.contentDigest !== accepted.contentDigest)
         { refuse(kind, digest, signerId, 'transition_mismatch', 'from does not name the last accepted content'); continue }
+      // when the accept record carries the epoch binding, the transition must introduce it: an epochKey for another epoch is a different rotation
+      if (accepted.epochKey !== undefined && binding.epochKey !== accepted.epochKey)
+        { refuse(kind, digest, signerId, 'transition_mismatch', 'epochKey does not name the accepted epoch binding'); continue }
       if (accepted.nextKeyId === binding.next.keyId && accepted.transition === digest)
         { refuse(kind, digest, signerId, 'already_accepted', 'this transition already closed the accepted epoch'); continue }
       if (acceptedTransition !== undefined) { refuse(kind, digest, signerId, 'transition_accepted', 'one accepted transition per review'); continue }
@@ -640,6 +658,14 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
       accept(kind, digest, signerId, 'none', 'the pin already accepted this trust update', 'stale_proposal')
       continue
     }
+    // one effect per object in the batch: a second update that would add a key or append a revocation an earlier receipt already holds would
+    // make the review describe two different pins, so it is refused rather than merged silently
+    const duplicate = added.find(key => key.keyId in acceptedKeys) ?? appended.find(entry => entry.keyId in acceptedRevocations)
+    if (duplicate !== undefined) {
+      const clash = added.some(key => key.keyId === duplicate.keyId) ? 'key_set_conflict' : 'revocation_conflict'
+      refuse(kind, digest, signerId, clash, `${duplicate.keyId} is already changed by an earlier receipt in this review`)
+      continue
+    }
     for (const key of added) acceptedKeys[key.keyId] = { keyId: key.keyId, publicKey: key.publicKey, from: key.from, until: key.until }
     for (const entry of appended) acceptedRevocations[entry.keyId] = { ...entry }
     accept(kind, digest, signerId, added.length > 0 ? 'add_keys' : 'revoke_key')
@@ -664,15 +690,16 @@ function reviewUpdate(pin: Pin, update: TrustUpdate, now: number): { failure: Tr
   const problem = (failure: TrustFailure, detail: string): void => { if (problems.length < 8) problems.push({ failure, detail }) }
   const keyIds = new Set<string>()
   const publicKeys = new Set<string>()
-  const acceptedPublicKeys = new Set(pin.keys.map(key => key.publicKey))
+  const acceptedPublicKeys = new Set(pin.keys.map(key => keyMaterial(key.publicKey)!))
   for (const proposed of update.keys) {
-    if (keyIds.has(proposed.keyId) || publicKeys.has(proposed.publicKey)) { problem('key_set_conflict', `${proposed.keyId} is registered twice or reuses a public key`); continue }
+    const material = keyMaterial(proposed.publicKey)!
+    if (keyIds.has(proposed.keyId) || publicKeys.has(material)) { problem('key_set_conflict', `${proposed.keyId} is registered twice or reuses a public key`); continue }
     keyIds.add(proposed.keyId)
-    publicKeys.add(proposed.publicKey)
+    publicKeys.add(material)
     const known = pin.keys.find(key => key.keyId === proposed.keyId)
     if (known !== undefined) {
       if (known.publicKey !== proposed.publicKey || known.from !== proposed.from) problem('key_set_conflict', `${proposed.keyId} changes an accepted key`)
-    } else if (acceptedPublicKeys.has(proposed.publicKey)) {
+    } else if (acceptedPublicKeys.has(material)) {
       problem('key_set_conflict', `${proposed.keyId} reuses an accepted public key`)
     }
     if (proposed.until !== null && Date.parse(proposed.until) <= Date.parse(proposed.from)) problem('key_set_conflict', `${proposed.keyId} ends before it starts`)
@@ -705,23 +732,36 @@ function reviewUpdate(pin: Pin, update: TrustUpdate, now: number): { failure: Tr
     const revokedHere = update.revoked.some(entry => entry.keyId === known.keyId && Date.parse(entry.effectiveAt) <= Date.parse(update.publishedAt))
     if (!revokedHere) problem('key_set_conflict', `${proposed.keyId} changes its validity end without an effective revocation`)
   }
-  // The hard overlap bound (018 section 8.1): a new key may not share more than OVERLAP_MAX_MS with a key the pin still accepts. The overlap is
-  // bounded at both ends by what the proposal actually records: a short-lived new key overlaps nobody for longer than it lives, and a
-  // predecessor that the proposal itself retires stops overlapping at that instant.
-  for (const proposed of update.keys) {
-    if (pin.keys.some(known => known.keyId === proposed.keyId)) continue
-    const proposedEnd = proposed.until === null ? Number.POSITIVE_INFINITY : Date.parse(proposed.until)
-    for (const known of pin.keys) {
-      const knownEnd = Math.min(
-        known.until === null ? Number.POSITIVE_INFINITY : Date.parse(known.until),
-        earliest(pin.revoked.filter(entry => entry.keyId === known.keyId).map(entry => entry.effectiveAt)),
-        earliest(update.revoked.filter(entry => entry.keyId === known.keyId).map(entry => entry.effectiveAt)),
-      )
-      const start = Math.max(Date.parse(known.from), Date.parse(proposed.from))
-      const end = Math.min(knownEnd, proposedEnd)
+  // The batch as a whole: the pin an acceptance would produce must be one the verifier reads back. So the proposed key set is checked for what
+  // `readPin` refuses (a repeated boundary start, two keyIds for one key material — checked above), and every pair of keys the acceptance would
+  // leave accepted, proposed or pinned, must share at most OVERLAP_MAX_MS. Checking a proposed key only against the pin would let one proposal
+  // add two mutually open-ended keys, or two that outlive the bound together once the predecessor retires.
+  const pinKeys = new Map(pin.keys.map(key => [key.keyId, key]))
+  const ending = (keyId: string, until: string | null): number => Math.min(
+    until === null ? Number.POSITIVE_INFINITY : Date.parse(until),
+    earliest(pin.revoked.filter(entry => entry.keyId === keyId).map(entry => entry.effectiveAt)),
+    earliest(update.revoked.filter(entry => entry.keyId === keyId).map(entry => entry.effectiveAt)),
+  )
+  for (const [index, left] of update.keys.entries()) {
+    // two accepted keys starting at one instant leave no unique current key, so the pin an acceptance would produce is one readPin refuses
+    if (update.keys.findIndex(other => other.from === left.from) !== index)
+      problem('key_set_conflict', `two keys start at ${left.from}, so no key is uniquely current`)
+    for (const right of update.keys.slice(index + 1)) {
+      const start = Math.max(Date.parse(left.from), Date.parse(right.from))
+      const end = Math.min(ending(left.keyId, left.until), ending(right.keyId, right.until))
       if (end <= start) continue
       if (!Number.isFinite(end) || end - start > OVERLAP_MAX_MS)
-        problem('overlap_unbounded', `${proposed.keyId} would overlap ${known.keyId} beyond the ${OVERLAP_MAX_MS / 3_600_000} h bound`)
+        problem('overlap_unbounded', `${left.keyId} and ${right.keyId} would overlap beyond the ${OVERLAP_MAX_MS / 3_600_000} h bound`)
+    }
+    // pairs where the other end is a pinned key the acceptance keeps
+    if (pinKeys.has(left.keyId)) continue
+    for (const other of pin.keys) {
+      if (!keyIds.has(other.keyId)) continue
+      const pairStart = Math.max(Date.parse(left.from), Date.parse(other.from))
+      const pairEnd = Math.min(ending(left.keyId, left.until), ending(other.keyId, other.until))
+      if (pairEnd <= pairStart) continue
+      if (!Number.isFinite(pairEnd) || pairEnd - pairStart > OVERLAP_MAX_MS)
+        problem('overlap_unbounded', `${left.keyId} would overlap ${other.keyId} beyond the ${OVERLAP_MAX_MS / 3_600_000} h bound`)
     }
   }
   return problems
