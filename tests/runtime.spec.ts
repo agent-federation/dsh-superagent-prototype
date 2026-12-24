@@ -701,12 +701,13 @@ it('reports a Source that was switched on as starting until its next pass report
   await save(false)
   runtime.context(githubKind).report('github', { state: 'paused', detail: 'Off', code: 'sourceOff' })
   await save(true)
-  expect(await github()).toEqual([{ name: 'github', state: 'starting', detail: '' }])
+  // The GitHub Source's own entry plus the Webhook entry of its optional ingress (docs/018), which no pass reports.
+  expect(await github()).toEqual([{ name: 'github', state: 'starting', detail: '' }, { name: 'webhook', state: 'starting', detail: '' }])
   // A part that reports something else, such as a missing CLI, keeps its report: no pass may come to replace it.
   await save(false)
   runtime.context(githubKind).report('github', { state: 'paused', detail: 'x', code: 'feishuCliUnset' })
   await save(true)
-  expect(await github()).toEqual([expect.objectContaining({ code: 'feishuCliUnset' })])
+  expect(await github()).toEqual([expect.objectContaining({ code: 'feishuCliUnset' }), { name: 'webhook', state: 'starting', detail: '' }])
 })
 
 it('records each settings save with its policy change and the open tickets told about it', async () => {

@@ -12,9 +12,11 @@ import type { GithubComment, GithubIssue, PullRef } from './github-trigger.ts'
 import { CommitSchema, commitTime, regretFact, revertReferences } from './github-regret.ts'
 import { observePull, pullRef, pullsOf, readPull, type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
+import { DEFAULT_WEBHOOK_PORT, KEEPER_INTERVAL_MS, keepDeliveries, takeWake, type WakeFamily } from './github-webhook.ts'
+import type { SourceRegistry } from './registry.ts'
 import { KV, type Key } from '../kv.ts'
 import { bounded, cursorAt, pause, POLL_CONCURRENCY, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
-import type { Localized, SourceKind } from './kind.ts'
+import type { FieldSpec, Localized, SourceKind } from './kind.ts'
 import { z } from 'zod'
 
 export { commentTrigger, type GithubComment } from './github-trigger.ts'
@@ -24,7 +26,96 @@ const NotificationSchema = z.looseObject({
   updated_at: z.string().nullish(),
 })
 
-const GithubConfigSchema = GithubAccountsSchema.extend({ pollSeconds: z.number().int().min(60).max(3600).default(60),
+/** Every default of the `webhooks` block, so a stored settings value never lacks a field. */
+export const WEBHOOK_BLOCK_DEFAULTS = { enabled: false, port: DEFAULT_WEBHOOK_PORT, path: '/github/webhook', secretRef: 'GITHUB_WEBHOOK_SECRET',
+  secretPreviousRef: '', secretPreviousUntil: '' }
+/**
+ * The `webhooks` block of the GitHub Source settings. A GitHub App webhook secret is a credential the deployment sets;
+ * settings carry its reference only, never its value (docs/018-github-webhooks.md).
+ */
+export const WebhookBlockSchema = z.object({
+  enabled: z.boolean().default(false),
+  /** Fixed loopback port: 1024-65535, 0 refused. */
+  port: z.number().int().min(1024).max(65535).default(DEFAULT_WEBHOOK_PORT),
+  path: z.string().startsWith('/').max(200).default('/github/webhook'),
+  secretRef: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).max(128).default('GITHUB_WEBHOOK_SECRET'),
+  secretPreviousRef: z.string().regex(/^$|^[A-Za-z_][A-Za-z0-9_]*$/).max(128).default(''),
+  secretPreviousUntil: z.string().default(''),
+  dropOverlap: z.boolean().optional(),
+  appId: z.number().int().positive().optional(),
+  installationId: z.number().int().positive().optional(),
+}).superRefine((value, issue) => {
+  if (value.enabled && (!value.appId || !value.installationId))
+    issue.addIssue({ code: 'custom', message: 'An enabled webhook ingress needs appId and installationId', path: ['enabled'] })
+  if (value.secretPreviousRef && value.secretRef === value.secretPreviousRef)
+    issue.addIssue({ code: 'custom', message: 'The current and previous webhook secrets must differ', path: ['secretPreviousRef'] })
+  if (value.secretPreviousRef && !value.secretPreviousUntil)
+    issue.addIssue({ code: 'custom', message: 'A previous webhook secret needs the instant its rotation grace ends', path: ['secretPreviousRef'] })
+})
+export type WebhookBlock = z.infer<typeof WebhookBlockSchema>
+/** The `webhooks` block a binding admits with: the stored block, whose optional ids a binding requires. */
+export type GithubWebhookSettings = WebhookBlock & { secretPreviousUntil: string }
+/** The admission settings one delivery is checked against; the ingress core consumes them as plain data. */
+export interface WebhookAdmission {
+  /** Secret slots in verification order; an empty slot admits nothing. */
+  secrets: { name: 'secretRef' | 'secretPreviousRef'; value: string | undefined }[]
+  appId: number
+  installationId: number
+  /** `owner/name` in repository mode, the owner in organization mode; empty when neither is set. */
+  scope: string
+  organization: boolean
+  admitted(full: string): boolean
+}
+/**
+ * Reads the admission settings of the GitHub Source from its stored configuration: the `webhooks` block's ids and
+ * secret references plus the resolved secret values, and the Source's own repository or organization scope evaluated
+ * with the poller's admission rule, so the ingress can never admit a delivery the poller does not watch.
+ */
+export function webhookAdmission(sources: Pick<SourceRegistry, 'instance'>,
+  values: Partial<Record<'secretRef' | 'secretPreviousRef', string>> = {}): WebhookAdmission {
+  const stored = (sources.instance('github')?.config ?? {}) as Record<string, unknown>
+  const webhooks = (stored.webhooks ?? {}) as Record<string, unknown>
+  const text = (value: unknown): string => typeof value === 'string' ? value : ''
+  const positive = (value: unknown): number => typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : 0
+  const rows = (value: unknown): { repository: string }[] => Array.isArray(value)
+    ? value.flatMap(row => typeof row === 'object' && row !== null && typeof (row as { repository?: unknown }).repository === 'string'
+      ? [{ repository: (row as { repository: string }).repository }] : []) : []
+  const repository = text(stored.repository)
+  const organization = text(stored.organization)
+  return {
+    secrets: (['secretRef', 'secretPreviousRef'] as const).map(name => ({ name, value: values[name] })),
+    appId: positive(webhooks.appId),
+    installationId: positive(webhooks.installationId),
+    scope: repository || organization,
+    organization: !!organization && !repository,
+    admitted: full => !organization || !repository ? true
+      : repositoryAdmitted(full, { repositories: rows(stored.repositories), excludedRepositories: rows(stored.excludedRepositories) }),
+  }
+}
+
+/** The fields the panel form shows for the `webhooks` block of the GitHub Source. */
+const l = (zh: string, en: string): Localized => ({ zh, en })
+export const WEBHOOK_FIELDS: FieldSpec[] = [
+  { key: 'enabled', type: 'switch', label: l('Webhook 入口', 'Webhook ingress'),
+    hint: l('打开后，GitHub App 的投递在这里校验并唤醒轮询；还要求启用 github-webhook 插件行，保存后重启 dsh-superagent。轮询始终是唯一的读取方。', 'Once on, GitHub App deliveries are verified here and wake polling; the github-webhook plugin row must be active too, and saving restarts dsh-superagent. Polling stays the only reader.') },
+  { key: 'port', type: 'number', min: 1024, max: 65535, advanced: true, label: l('回环端口', 'Loopback port'),
+    hint: l('固定端口，只监听 127.0.0.1；端口被占用时入口报错，轮询不受影响。', 'A fixed port, bound on 127.0.0.1 only; when it is taken the ingress reports an error and polling is unaffected.') },
+  { key: 'path', type: 'text', pattern: '/[A-Za-z0-9/_-]*', advanced: true, label: l('投递路径', 'Delivery path') },
+  { key: 'secretRef', type: 'text', label: l('密钥引用', 'Secret reference'),
+    hint: l('凭据引用名，不是密钥本身；未设置时入口不启动。', 'A credential reference name, never the secret; while it is unset the ingress does not start.') },
+  { key: 'secretPreviousRef', type: 'text', advanced: true, label: l('上一个密钥引用', 'Previous secret reference'),
+    hint: l('轮换时保留 24 小时，两个密钥都能校验投递；提前清除要显式确认。', 'Kept for 24 hours during a rotation, when both secrets verify deliveries; clearing it early needs an explicit acknowledgement.') },
+  { key: 'appId', type: 'number', min: 1, max: 999999999, label: l('GitHub App ID', 'GitHub App ID') },
+  { key: 'installationId', type: 'number', min: 1, max: 999999999, label: l('安装 ID', 'Installation ID'),
+    hint: l('投递必须来自这个 App 的这个安装，仓库或组织范围也必须在监听范围内。', 'A delivery must come from this installation of this App, and its repository or owner must be within the watched scope.') },
+]
+
+/** The GitHub Source's settings, its `webhooks` block included. */
+const GithubConfigSchema = GithubAccountsSchema.extend({
+  // The webhook ingress's block: credential references and the App identity, never a secret value (docs/018). The
+  // ingress module reads it with `webhookSettings`; this schema is the only place its shape is validated on save.
+  webhooks: z.lazy(() => WebhookBlockSchema).default(() => WEBHOOK_BLOCK_DEFAULTS),
+  pollSeconds: z.number().int().min(60).max(3600).default(60),
   failuresBeforeError: z.number().int().min(1).max(20).default(3),
   observeIssues: z.boolean().default(false), observePulls: z.boolean().default(false), observeComments: z.boolean().default(false),
   observeCi: z.boolean().default(false),
@@ -41,7 +132,7 @@ export type GithubConfig = z.infer<typeof GithubConfigSchema>
 const OBSERVED = { issues: 'observeIssues', pulls: 'observePulls', comments: 'observeComments', ci: 'observeCi' } as const
 type Scope = keyof typeof OBSERVED
 /** True when a repository passes the organization-mode allow/deny filters; deny-list entries win over allow-list entries. */
-export function repositoryAdmitted(full: string, config: Pick<GithubConfig, 'repositories' | 'excludedRepositories'>): boolean {
+export function repositoryAdmitted(full: string, config: { repositories: readonly { repository: string }[]; excludedRepositories: readonly { repository: string }[] }): boolean {
   if (config.excludedRepositories.some(row => sameName(row.repository, full))) return false
   return !config.repositories.length || config.repositories.some(row => sameName(row.repository, full))
 }
@@ -63,6 +154,7 @@ export const githubKind: SourceKind<GithubConfig> = {
       hint: { zh: '写作 owner。组织模式接收这个组织任何仓库里发给智能体的通知，以及带准入标签的 Issue，并跟随它参与的讨论；保存时检查智能体账号能读到组织，然后重启 dsh-superagent。', en: 'Written owner. Organization mode receives the agent\'s notifications in every repository of this owner and Issues carrying an admission label, and follows the discussions it takes part in; saving checks that the agent account can read the organization, then restarts dsh-superagent.' } },
     { key: 'cli', type: 'text', label: { zh: '智能体的 GitHub CLI', en: 'Agent GitHub CLI' },
       hint: { zh: '命令名或绝对路径，通常是用 GH_CONFIG_DIR 登录智能体账号的 gh 包装脚本。智能体以它登录的账号行事，执行器以 gh 调用它。保存时检查它登录的账号能否推送到仓库，然后重启 dsh-superagent。', en: 'A command name or absolute path, usually a gh wrapper signed in to the agent account through GH_CONFIG_DIR. The agent acts as the account it is signed in to, and the Executor calls it as gh. Saving checks that this account can push to the repository, then restarts dsh-superagent.' } },
+    ...WEBHOOK_FIELDS.filter(field => field.advanced).map(field => ({ ...field, key: `webhooks.${field.key}` })),
     { key: 'pollSeconds', type: 'number', advanced: true, min: 60, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' }, hint: { zh: 'GitHub 要求更长间隔时以 GitHub 为准。', en: 'A longer interval requested by GitHub wins.' } },
     { key: 'failuresBeforeError', type: 'number', advanced: true, min: 1, max: 20, label: { zh: '连续失败几次后报告异常', en: 'Failed polls before reporting an error' }, hint: { zh: '单次网络中断会在下一次轮询时自动重试，不必报告。', en: 'A single network interruption is retried on the next poll and need not be reported.' } },
     { key: 'observeIssues', type: 'switch', label: { zh: '接收仓库里的新 Issue', en: 'Receive new Issues in the repository' },
@@ -76,6 +168,7 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'labels', type: 'rows', label: { zh: '接收这些标签的 Issue/PR', en: 'Accept Issues/PRs with these labels' },
       hint: { zh: '从“接收仓库里的新 Issue/PR”流和组织 Issue 流里，只接收带有其中任一标签、且没有 @ 智能体的 Issue/PR。带 needs-human 的 Issue 不接收。留空则不过滤。@ 智能体的请求始终接收。', en: 'From the new-Issue/PR streams and the organization issue stream, only receive unaddressed Issues/PRs carrying one of these labels. Issues labelled needs-human are not admitted. Empty means no filter; a mention of the agent is always received.' },
       columns: [{ key: 'label', type: 'text', label: { zh: '标签', en: 'Label' }, pattern: '[A-Za-z0-9_.-]+' }] },
+    ...WEBHOOK_FIELDS.filter(field => !field.advanced).map(field => ({ ...field, key: `webhooks.${field.key}` })),
     { key: 'repositories', type: 'rows', label: { zh: '只接收这些仓库', en: 'Only receive these repositories' },
       hint: { zh: '组织模式下只接收名单里仓库的通知和 Issue；留空表示整个组织。只过滤新通知和新 Issue，不影响智能体已参与的讨论和工单。仓库模式忽略此项。', en: 'In organization mode, only receive notifications and Issues from repositories on this list; empty means the whole organization. Filters new notifications and Issues only and does not affect discussions or tickets the agent already takes part in. Ignored in repository mode.' },
       columns: [{ key: 'repository', type: 'text', label: { zh: '仓库', en: 'Repository' }, pattern: '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' }] },
@@ -88,7 +181,7 @@ export const githubKind: SourceKind<GithubConfig> = {
     const row = scopeOf(meta)
     return { listened: true, observed: row !== undefined && (config[OBSERVED[row]] || (row === 'issues' && !!config.organization)), ...row ? { row } : {} }
   },
-  health: ['github'],
+  health: ['github', 'webhook'],
   channel: { send: sendGithub, link: githubLink },
   threadContext: githubThreadContext,
   // A page URL or a qualified `owner/name#12` names its Issue or PR in any repository; a bare `#12` or `12` names Thread 12
@@ -172,16 +265,25 @@ export function pollFailure(failures: number, threshold: number, error: unknown)
   if (rateLimited(error)) return health('error', 'rateLimit', { error: String(error) })
   return failures >= threshold ? health('error', 'pollFailures', { count: String(failures), error: String(error) }) : undefined
 }
+/**
+ * Delay before a round a delivery wakes, while it waits for this polling round to end: the source is busy, and the wake
+ * only brings the next round forward, so it must not start a second one beside this one.
+ */
+export const WAKE_SETTLE_MS = 1000
 async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   let interval = 60
   let failures = 0
+  /** Families the next round reads first, from a webhook wake; empty means a round in its normal order. */
+  let woken: WakeFamily[] = []
   await ctx.ready
   // Setup restarts dsh-superagent once it resolves the accounts; until then nothing is polled.
   if (!ctx.configured()) { ctx.report('github', health('paused', 'setupPending')); return }
   while (!signal.aborted) {
     const config = ctx.config<GithubConfig>(SOURCE)
+    const wokenNow = woken
+    woken = []
     try {
-      if (config) interval = await pollRound(ctx, signal)
+      if (config) interval = await pollRound(ctx, signal, undefined, wokenNow)
       else ctx.report('github', health('paused', 'sourceOff'))
       failures = 0
     } catch (error) {
@@ -197,7 +299,8 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
       const failed = pollFailure(failures, config?.failuresBeforeError ?? 1, error)
       if (!signal.aborted && failed) ctx.report('github', failed)
     }
-    await pause(Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60) * 1000, signal)
+    woken = takeWake(ctx)?.families ?? []
+    await pause(woken.length ? WAKE_SETTLE_MS : Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60) * 1000, signal)
   }
 }
 interface Round {
@@ -490,13 +593,34 @@ async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
  * (24h+) threads are recorded only on the thread and in health detail.
  * @returns the effective polling interval in seconds: GitHub's requested interval or `pollSeconds`, doubled while the budget guard is active.
  */
-export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promise<number> {
+/** One step of a polling round; `family` names the wake family that can add work to it, so a wake may start it first. */
+export interface RoundStep { family?: WakeFamily; run(ctx: SourceContext, round: Round, signal?: AbortSignal): Promise<unknown> }
+/** The steps of a full round in their normal order: notifications, repository streams, ticket pull requests, reverts, threads. */
+export const ROUND_STEPS: readonly RoundStep[] = [
+  { family: 'notifications', run: (ctx, round) => pollNotifications(ctx, round) },
+  { family: 'repository', run: (ctx, round) => pollRepository(ctx, round) },
+  { family: 'repository', run: (ctx, round, signal) => pollTicketPulls(ctx, signal, round) },
+  { family: 'repository', run: (ctx, round, signal) => pollReverts(ctx, signal, round) },
+  { family: 'threads', run: (ctx, round, signal) => pollThreads(ctx, signal, round) },
+]
+export async function pollRound(ctx: SourceContext, signal?: AbortSignal, steps?: readonly RoundStep[], wake: readonly WakeFamily[] = []): Promise<number> {
   const round = newRound(signal)
-  const notified = await pollNotifications(ctx, round).then(value => ({ value }), (error: unknown) => ({ error }))
-  await pollRepository(ctx, round)
-  await pollTicketPulls(ctx, signal, round)
-  await pollReverts(ctx, signal, round)
-  await pollThreads(ctx, signal, round)
+  // The keeper: a record past its retention is dropped about once a minute and at startup, so storage stays bounded
+  // after a restart, and the delivery family's own cap refuses rather than this sweep racing it.
+  const started = Date.parse(round.started)
+  const lastSweep = Date.parse(ctx.state.get(KV.webhook.tracked)?.lastSweep ?? '')
+  if (!Number.isFinite(lastSweep) || started - lastSweep >= KEEPER_INTERVAL_MS) {
+    try { keepDeliveries(ctx, started) } catch (error) { round.failures.push(`webhook retention: ${String(error)}`) }
+  }
+  let notified: { value: { count: number; interval: number } } | { error: unknown } = { value: { count: 0, interval: 60 } }
+  // A webhook wake only brings the families its event can add work to forward; every other step still runs in this
+  // round, so a wake never skips a read — it decides the order, never which Triggers exist.
+  const ordered = (steps ?? ROUND_STEPS).filter(step => step.family && wake.includes(step.family)).concat((steps ?? ROUND_STEPS).filter(step => !step.family || !wake.includes(step.family)))
+  for (const step of ordered) {
+    if (stopped(ctx, round)) break
+    if (step.family === 'notifications') notified = await step.run(ctx, round).then(value => ({ value: value as { count: number; interval: number } }), (error: unknown) => ({ error }))
+    else await step.run(ctx, round)
+  }
   if (round.remaining !== undefined) ctx.state.set(KV.github.budget, round.remaining)
   if ('error' in notified) throw notified.error
   const { count, interval } = notified.value

@@ -165,10 +165,13 @@ it('lists each Source\'s bots next to its people and saves them, and sets the Gi
   await click(tab(zh['tab.settings']))
   // The GitHub Source receives only what is addressed to the agent until a switch opens a scope of the repository.
   const github = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent === 'GitHub')!
+  // The webhook ingress switch is off by default and joins the receiving switches of the GitHub card (docs/018).
   expect([...github.querySelectorAll('.dt-switch-row')].map(row => row.textContent)).toEqual(['接收仓库里的新 Issue', '接收仓库里的新 PR',
-    '接收仓库里的评论', '接收默认分支的 CI'])
-  expect([...github.querySelectorAll('[role="switch"]')].slice(1).map(item => item.getAttribute('aria-checked'))).toEqual(['false', 'false',
-    'false', 'false'])
+    '接收仓库里的评论', '接收默认分支的 CI', 'Webhook 入口'])
+  // Every switch of the card is off until the person moves it, and the webhook ingress is one of them (docs/018).
+  expect([...github.querySelectorAll('.dt-switch-row')].map(row => [row.textContent, row.querySelector('[role="switch"]')
+    ?.getAttribute('aria-checked')])).toEqual([['接收仓库里的新 Issue', 'false'], ['接收仓库里的新 PR', 'false'],
+    ['接收仓库里的评论', 'false'], ['接收默认分支的 CI', 'false'], ['Webhook 入口', 'false']])
   await click(find(zh['term.eval'], '.dt-settings-link'))
   const lists = () => all('.dt-part > .dt-field .dt-subhead .dt-field-head').map(head => head.firstChild?.textContent)
   const list = (label: string) => all('.dt-part > .dt-field').find(item => item.textContent?.startsWith(label))!
@@ -202,7 +205,7 @@ it('shows the GitHub Source\'s switches for what it receives across the reposito
   expect([...github.querySelectorAll('.dt-switch-row')].map(row => [row.textContent, row.querySelector('[role="switch"]')
     ?.getAttribute('aria-checked')])).toEqual([['Receive new Issues in the repository', 'true'],
     ['Receive new pull requests in the repository', 'false'], ['Receive comments in the repository', 'false'],
-    ['Receive the default branch\'s CI', 'true']])
+    ['Receive the default branch\'s CI', 'true'], ['Webhook ingress', 'false']])
   await click(find('Receive comments in the repository', '[role="switch"]'))
   await act(async () => { github.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
   expect(server.settings.sources.github!.config).toMatchObject({ observeIssues: true, observeComments: true, observeCi: true })

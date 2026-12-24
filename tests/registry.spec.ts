@@ -27,7 +27,9 @@ describe('Source registry', () => {
     expect(sources.instances()).toEqual([
       { id: 'github', kind: 'github', enabled: true, config: { repository: '', cli: '', pollSeconds: 60, failuresBeforeError: 3,
         observeIssues: false, observePulls: false, observeComments: false, observeCi: false, organization: '',
-        labels: [{ label: 'ready-for-agent' }, { label: 'agent-ready' }], repositories: [], excludedRepositories: [] }, installed: true },
+        labels: [{ label: 'ready-for-agent' }, { label: 'agent-ready' }], repositories: [], excludedRepositories: [],
+        webhooks: { enabled: false, port: 8137, path: '/github/webhook', secretRef: 'GITHUB_WEBHOOK_SECRET', secretPreviousRef: '',
+          secretPreviousUntil: '' } }, installed: true },
       { id: 'probe', kind: 'probe', enabled: false, config: { interval: 9 }, installed: true },
       { id: 'retired', kind: 'retired', enabled: true, config: { x: 1 }, installed: false },
     ])

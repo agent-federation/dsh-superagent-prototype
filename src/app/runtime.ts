@@ -18,6 +18,8 @@ import { lockSync } from 'proper-lockfile'
 import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
+import { WEBHOOK_HEALTH } from '../sources/github-webhook.ts'
+import { githubKind } from '../sources/github.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
@@ -273,6 +275,11 @@ export class Runtime extends Service implements SourceHost {
   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
   get lifetime(): AbortSignal { return this.stopped.signal }
   context(kind: { kind: string; health: readonly string[] }): SourceContext { return sourceContextOf(this.sourceDeps, kind) }
+  // The webhook ingress plugin claims its own health entry on each load, so it gets a fresh context over the same state
+  // whose reports go to the Webhook entry; the GitHub Source's own entries stay with the GitHub Source plugin.
+  webhookContext(): SourceContext {
+    return sourceContextOf(this.sourceDeps, { kind: 'github', health: [WEBHOOK_HEALTH] })
+  }
   /** Resolved deployment; throws while waiting for setup (`!configured()`). */
   get deployment(): Deployment { return this.setup.deployment }
   configured(): boolean { return this.setup.configured() }

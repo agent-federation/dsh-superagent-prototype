@@ -14,6 +14,9 @@ export const HEALTH_TEXT = {
   feishuCliUnset: 'The Source is on, and its bot lark-cli is not set',
   feishuBotMissing: 'Waiting for the Feishu bot',
   telegramCredentialUnset: 'The Telegram Source is on, and its bot credential {ref} is not set',
+  webhookSecretUnset: 'The Webhook ingress is on, and its secret {ref} is not set',
+  webhookBindFailed: 'The Webhook ingress could not bind 127.0.0.1:{port}: {error}',
+  webhookAtCapacity: 'The Webhook ingress holds its {cap} delivery records; a delivery is retried after {retryAt}',
   pollFailures: '{count} consecutive failed polls; last: {error}',
   rateLimit: 'GitHub rate limit exceeded: {error}',
   budgetGuard: 'GitHub rate-limit headroom is low ({remaining} remaining); polling every {interval}s',
@@ -25,6 +28,12 @@ export function health(state: Health['state'], code: HealthCode, values: Record<
 }
 export interface SourceHost {
   readonly sources: SourceRegistry
+  /**
+   * The GitHub Source's webhook context, built on request so the ingress plugin exists only while its row loads: it
+   * reports the Webhook health entry and reads the GitHub Source's configuration through the same seam. A host without
+   * the ingress plugin, such as a test fixture, need not provide it.
+   */
+  webhookContext?(): SourceContext
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
 }

@@ -60,6 +60,7 @@ The numbers are stable IDs, not a sequence. A later number can describe an older
 | 015 | [Configuration mutation guard](015-configuration-mutation-guard.md) | Design record | Every configuration and policy mutation path, the operator checks, the approval reason and the attributable record. |
 | 016 | [Reviewer workflow](016-reviewer-workflow.md) | Design record | Independent review of the agent's pull requests: head pinning, refusals, the delta on re-review, and why the result is advisory. |
 | 017 | [Prompt packs](017-prompt-packs.md) | Design record | Slice A of the role prompt-pack contract: the artifact, the role allow-list, RFC 8785 canonical identities, the baseline check and the read-only surfaces. |
+| 018 | [GitHub webhook ingress](018-github-webhooks.md) | Design record | The optional wake-only GitHub App webhook ingress: admission, the atomic `in_flight → wake → done` claim, rotation, the two switches, the loopback listener, and 24-hour/4096-record retention. Slice 1 is implemented; public exposure is open. |
 
 ## Design records, evidence and runbooks
 
