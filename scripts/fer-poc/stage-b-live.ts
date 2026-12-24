@@ -167,7 +167,7 @@ export async function runStageBLive(options: StageBLiveOptions) {
     requestDigest,
   })
   const ticketPath = join(runDir, 'ticket.json') // NOSONAR: fixed child of the validated run directory.
-  await writeFile(ticketPath, `${JSON.stringify(ticket, null, 2)}\n`, { mode: 0o600 })
+  await writeFile(ticketPath, `${JSON.stringify(ticket, null, 2)}\n`, { mode: 0o600 }) // NOSONAR: path built from a validated run id under the operator state dir.
 
   const backend = new FerM2bLiveBackend({
     ferRoot: options.ferRoot,
@@ -183,7 +183,9 @@ export async function runStageBLive(options: StageBLiveOptions) {
     taskId: ticket.taskId,
     requestBytes: frameBytes,
   })
-  await writeEvidenceBundle(evidenceDir, observation, { lifecyclePath: join(evidenceDir, 'lifecycle.json') })
+  await writeEvidenceBundle(evidenceDir, observation, { // NOSONAR: evidence dir is a fixed child of the validated run directory.
+    lifecyclePath: join(evidenceDir, 'lifecycle.json'),
+  })
 
   const storedTicket = PocTicketSchema.parse(JSON.parse(await readFile(ticketPath, 'utf8')))
   const evidence = await loadEvidenceBundle(evidenceDir)
@@ -205,7 +207,7 @@ export async function runStageBLive(options: StageBLiveOptions) {
     now: now(),
   })
   const decisionPath = join(runDir, 'decision.json') // NOSONAR: fixed child of the validated run directory.
-  await writeDecision(decisionPath, decision)
+  await writeDecision(decisionPath, decision) // NOSONAR: fixed child of the validated run directory.
   const decisionRecord = PocDecisionSchema.parse(JSON.parse(await readFile(decisionPath, 'utf8')))
   return { runId, runDir, evidenceDir, decisionPath, decision: decisionRecord, validation: result }
 }

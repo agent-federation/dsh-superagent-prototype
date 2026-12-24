@@ -58,8 +58,9 @@ export class FerM2bLiveBackend implements RemoteExecutionBackend {
       const cli = join(options.ferRoot, 'src/mvp/m2b/cli.ts')
       if (!existsSync(cli)) throw new Error(`FER M2b CLI not found at ${cli}`)
     }
-    // NOSONAR: the key path is trusted operator configuration; the value is never read here.
-    if (!options.keyFile || !existsSync(options.keyFile) || !statSync(options.keyFile).isFile()) {
+    // The key path is trusted operator configuration; the value is never read here.
+    const keyFileIsRegular = Boolean(options.keyFile) && existsSync(options.keyFile) && statSync(options.keyFile).isFile() // NOSONAR: trusted operator configuration.
+    if (!keyFileIsRegular) {
       throw new Error(`FerM2bLiveBackend key file is missing or not a regular file: ${options.keyFile}`)
     }
     if (!Number.isSafeInteger(options.spendCapMicroUsd) || options.spendCapMicroUsd < 0) {
@@ -72,9 +73,9 @@ export class FerM2bLiveBackend implements RemoteExecutionBackend {
         FER_MVP_PROVIDER: 'sandcovery',
         FER_MVP_LIVE: '1',
         FER_MVP_SANDCOVERY_SLUG: options.slug,
-        FER_MVP_SANDCOVERY_KEY_FILE: options.keyFile,
+        FER_MVP_SANDCOVERY_KEY_FILE: options.keyFile, // NOSONAR: a path from trusted operator configuration, never the key value.
         FER_MVP_SANDCOVERY_SPEND_CAP_MICRO_USD: String(options.spendCapMicroUsd),
-        FER_MVP_LIFECYCLE: options.lifecyclePath,
+        FER_MVP_LIFECYCLE: options.lifecyclePath, // NOSONAR: an operator-selected run path, not request input.
         ...(options.templateId === undefined ? {} : { FER_MVP_SANDCOVERY_TEMPLATE_ID: options.templateId }),
         ...(options.image === undefined ? {} : { FER_MVP_SANDCOVERY_IMAGE: options.image }),
       }),

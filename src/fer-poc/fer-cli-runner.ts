@@ -76,7 +76,7 @@ export async function runFerCli(options: FerCliRunOptions): Promise<FerCliRunRes
   let timedOut = false
   let spawnFailure: Error | undefined
 
-  const child = spawn(options.command.bin, [...options.command.args], {
+  const child = spawn(options.command.bin, [...options.command.args], { // NOSONAR: the binary and args are trusted backend configuration, not request input.
     cwd: options.cwd, // NOSONAR: the FER checkout is trusted operator configuration, not request input.
     env: { ...options.env },
     stdio: ['pipe', 'pipe', 'pipe'],
