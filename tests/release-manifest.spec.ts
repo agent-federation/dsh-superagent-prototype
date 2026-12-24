@@ -246,14 +246,17 @@ describe('release.yml, the release workflow', () => {
     expect(release.includes('id-token: write')).toBe(true)
     expect(workflow.includes('pull_request_target')).toBe(false)
   })
-  it('selects each attestation asset by its predicate type, as DSSE envelopes', () => {
+  it('selects the attestation assets from the downloaded DSSE set', () => {
     const step = release.split('      - name: ').find(candidate => candidate.startsWith('Download the attested evidence'))
     expect(step).toBeDefined()
     const body = flatten(step!)
-    // cosign download emits DSSE envelopes: the predicate type selects the attestation, and nothing parses a top-level predicateType.
-    expect(body.includes('--predicate-type https://slsa.dev/provenance/v1')).toBe(true)
-    expect(body.includes('--predicate-type https://spdx.dev/Document')).toBe(true)
-    expect(body.includes('predicateType ===')).toBe(false)
+    // download the set once, then select by the decoded payload predicateType; the predicate-type download filter
+    // returned no attestations on the registry/image combination used by the tag run.
+    expect(body.includes('cosign download attestation --platform=linux/amd64 "$IMAGE"')).toBe(true)
+    expect(body.includes('--predicate-type')).toBe(false)
+    expect(body.includes('https://slsa.dev/provenance/v1')).toBe(true)
+    expect(body.includes('https://spdx.dev/Document')).toBe(true)
+    expect(body.includes('predicateType')).toBe(true)
     for (const asset of ['provenance.attestation.json', 'sbom.attestation.json']) expect(body.includes(asset), asset).toBe(true)
   })
   it('declares every variable a step reads, so no step fails under set -u', () => {
