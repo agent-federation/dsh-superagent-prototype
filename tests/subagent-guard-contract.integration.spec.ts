@@ -3,25 +3,26 @@
  *
  * This spec pins the vendored `0.3.0-rc.4` registry tarball (its SHA-256 is asserted below) and registers the
  * package's real `apply()` where the Worker preset loads it. The composition keeps the production pieces the
- * boundary runs through — `ToolsService` with the shipped native registry, the real `Sessions` decoration
- * (`workOnly` guard and the capability-denial counter) over a real Store — and doubles only what sits behind the
- * boundary: the `ctx.subagents` provider (a recording stub standing in for the `spawn` backend) and the `llm`
- * route resolver. That is what lets a test observe "no provider call, no child" without starting a model.
+ * boundary runs through — `ToolsService` with the shipped native registry, `Sessions.install()` and its
+ * `agent/created` decoration (`workOnly`, the capability-denial counter) over a real Store — and doubles what sits
+ * behind the boundary: the `ctx.subagents` provider (a recording stub in the `spawn` backend's shape), the
+ * `llm` route resolver, and the Session factory (a `sessionController` that records every Session it creates and
+ * announces the Agent for it). That is what lets a test observe "no provider call, no child Session" without
+ * starting a model or a deployment.
  *
- * What P0 had to answer: which arguments the guard sees. This spec's guards are installed on an Agent's own scope
- * when DSH announces it; then, in the same creation event `Sessions.install()` subscribes to, the production
- * decoration appends `workOnly` to the same scope. `ToolsService.checkGuards` runs a scope's guards in insertion
- * order, so the inspector sees every delegation first and `workOnly` decides after it; a second recorder shows what
- * that guard left for the rest. Either way the guards hold the frozen, model-supplied argument object
- * before the tool parses it, and the assertions below read that record: the real tool declares `provider`, `model`
- * and `reasoning_effort` (snake_case effort). The ordering proof runs under a Session the production decoration leaves
- * uncapped, with a `workOnly` stand-in in that guard's position — the only way to observe the policy's own input.
+ * What P0 had to answer: which arguments the guard sees. This spec's guards are installed on an Agent's own scope as
+ * DSH announces it, in the same `agent/created` event the production decoration runs from; `ToolsService.checkGuards`
+ * runs a scope's guards in insertion order, so the inspector sees a delegation before `workOnly` is appended. The
+ * assertions read that record: the real tool declares `provider`, `model` and `reasoning_effort` (snake_case
+ * effort), and the guards hold the frozen, model-supplied argument object before the tool parses it. The ordering
+ * test runs one delegation through a Session whose scope carries a `workOnly` stand-in in the production guard's
+ * position and records which guard answered first; the production guard's own behaviour is shown by the recorder
+ * that runs after it.
  *
- * Two stand-ins, named where they decide: the delegation policy (a scope guard for the R2 guard the ticket keeps out
- * of scope, admitting the listed pairs and the Worker's own pair) and the `llm` route resolver (a recording resolver
- * that fails on demand). The inspector refuses raw forms the tool could read in more than one way — an unknown sibling
- * field, both effort spellings, a non-string or half pair — and the route the tool resolved is admitted only when it is
- * exactly the route that was listed.
+ * Three stand-ins, named where they decide: the delegation policy (a scope guard for the R2 guard the ticket keeps out
+ * of scope — it refuses raw forms the tool could read in more than one way and admits only an exact listed pair or the
+ * Worker's own pair), the `llm` resolver (which fails on demand, as an adapter does for an unknown route), and the
+ * provider stub, which creates a Session for every child it starts.
  */
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -59,15 +60,13 @@ const MASTER_ID = 'orchestrator-p0'
 const TICKET_ID = 'ticket-p0'
 const WORKER_ID = `worker-${TICKET_ID}`
 const PROVIDER = 'spawn'
+/** The Session the ordering test delegates from: under the Worker's chain, so the production guard binds it. */
+const ORDERED_ID = 'worker-p0-ordered'
 const REVIEWER_ID = 'review-p0'
-/** The independent top-level Session the ordering proof runs under. */
-const INDEPENDENT_ID = 'independent-p0'
 const repoRoot = new URL('..', import.meta.url)
 const require = createRequire(import.meta.url)
 
 /** One frozen argument object the guard chain was shown, and whether a guard refused it. */
-/** One tool result as the pipeline returns it. */
-type ToolResult = Awaited<ReturnType<ReturnType<typeof toolExecutor>>>
 type Seen = { name: string; arguments: Record<string, unknown>; frozen: boolean; via: 'inspector' | 'policy' | 'provider' | 'after' | 'refusal' }
 
 /** The fields the real tool's schema declares; anything else in a delegation is an unknown sibling. */
@@ -142,15 +141,19 @@ describe('R2 P0: pinned dsh-tool-subagent guard boundary', () => {
   const resolved: unknown[] = []
   /** Routes the `llm` resolver cannot resolve while a test says so, as real adapters cannot resolve an unknown pair. */
   let unresolved: (route: { provider?: unknown; model?: unknown }) => boolean = () => false
-  /** The Worker Agents that carry a workOnly stand-in ahead of the policy, and the requests it admits. */
+  /** The Agents that carry a workOnly stand-in ahead of the policy, and whether it admits their calls. */
   const policyFirst = new WeakSet<object>()
   let admitWorkerRoute = false
   /** The guards of the most recent delegation, in the order they ran. */
   let order: string[] = []
-  /** What a delegation through the workOnly stand-in returned, and the order of the guards it ran. */
-  let ordering: { result: ToolResult; order: string[]; arguments?: Record<string, unknown>; frozen?: boolean } | undefined
+  /** The Session with a workOnly stand-in ahead of this spec's guards, which the ordering test runs. */
+  let previewed: Agent | undefined
+  /** The key the ordering Session is minted over, marked before creation for the workOnly stand-in. */
+  let orderingKey: object | undefined
   /** Every Session id the Session writer was asked to create: a child Session would appear here. */
   const sessionsCreated: string[] = []
+  /** The route each child Session was created under, as the factory recorded it. */
+  const childRoutes = new Map<string, { provider: string; model: string }>()
   /** What the guard after the production `workOnly` guard was shown for the most recent delegation. */
   const lastAfter = (): Record<string, unknown> | undefined => seen.filter(entry => entry.via === 'after').at(-1)?.arguments
 
@@ -196,7 +199,16 @@ describe('R2 P0: pinned dsh-tool-subagent guard boundary', () => {
         const route = spec.agentOptions as { provider: string; model: string }
         seen.push({ name: 'subagent/provider', arguments: { provider: route.provider, model: route.model }, frozen: true, via: 'provider' })
         started.push(spec)
-        return { childId: `child-${started.length}` as never, name: `agent-${started.length}`, result: Promise.resolve({ output: [], stopReason: 'completed' as const }), dispose: async () => {} }
+        // A real backend's child is a Session the factory creates; modelling it here is what makes "no Session on a
+        // denied call" an assertion with something to compare against.
+        const childId = `child-${started.length}`
+        await root.sessionController.create({ sessionId: childId as never, workspaceId: ticketDir as never })
+        childRoutes.set(childId, { provider: route.provider, model: route.model })
+        queueMicrotask(() => {
+          const child = agents.get(childId)
+          if (child !== undefined) root.serial(scopeTarget(child, child), 'agent/created', { agent: child, source: 'startup' }).catch(() => {})
+        })
+        return { childId: childId as never, name: `agent-${started.length}`, result: Promise.resolve({ output: [], stopReason: 'completed' as const }), dispose: async () => {} }
       },
     })
     root.reflect.provide('llm', { resolveCallConfig: async (route: { provider?: unknown; model?: unknown }) => {
@@ -211,18 +223,24 @@ describe('R2 P0: pinned dsh-tool-subagent guard boundary', () => {
 
     // DSH's factory announces each Agent it creates; this one first records the Session as created. Nothing else in
     // this composition creates a Session, so the list is every child that exists.
+    /** The Agent the factory announces for each child Session it creates, made ahead of the tests. */
+    const childPrototypes = new Map<string, Agent>()
+    /** A Session the factory creates for a provider's child, under the preset scope its chain starts from. */
+    let makeChildSession: (sessionId: string) => Promise<Agent>
+    const agentFor = (sessionId: string): Agent | undefined => agents.get(sessionId)
     root.reflect.provide('sessionController', {
-      resolveAgent: async () => ({ error: { code: 'session/not-found' } }),
-      create: async ({ sessionId }: { sessionId: string }) => { sessionsCreated.push(sessionId) },
+      resolveAgent: async (sessionId: string) => { const agent = agentFor(sessionId); return agent === undefined ? { error: { code: 'session/not-found' } } : { agent } },
+      create: async ({ sessionId }: { sessionId: string }) => {
+        sessionsCreated.push(sessionId)
+        if (childPrototypes.has(sessionId) && !agents.has(sessionId)) agents.set(sessionId, childPrototypes.get(sessionId)!)
+        // Later the factory announces the Agent, as DSH's does once the Session it created is in place.
+      },
       rename: async () => {},
     })
 
-    // Every Agent this composition creates is made by the fixture below, which records what the production decoration
-    // decides and then applies it — exactly the creation event `Sessions.install()` subscribes to.
-    const createdListeners: ((payload: { agent: Agent }) => unknown)[] = []
-    root.on('agent/created', (payload: { agent: Agent }) => { for (const listener of createdListeners) listener(payload); return undefined })
-
     sessions = new Sessions(host.host)
+    // The production listeners, the `agent/created` decoration among them: every Agent below is announced to them.
+    sessions.install()
 
     /** A scope with the services a composition context injects; no key leaves it the root context. */
     const scopedCtx = async (key: object | undefined, parent?: object, inject: string[] = ['tools', 'systemPrompt', 'skills']): Promise<Context> => {
@@ -230,6 +248,15 @@ describe('R2 P0: pinned dsh-tool-subagent guard boundary', () => {
       let scoped: Context | undefined
       await (scope?.ctx ?? root).plugin({ inject, apply(pluginCtx: Context) { scoped = pluginCtx } })
       return scoped!
+    }
+
+    makeChildSession = async (sessionId: string): Promise<Agent> => {
+      const agent = { id: sessionId, status: 'running', options: {}, model: { current: () => undefined },
+        session: { id: sessionId, header: { id: sessionId, origin: 'subagent', parentSession: WORKER_ID, delegationDepth: 1, isSeeded: false, cwd: ticketDir },
+          snapshotEvents: () => [], requestHeader: () => undefined, append: () => {} } } as unknown as Agent
+      const childCtx = await scopedCtx(agent, presetKey, ['tools', 'systemPrompt', 'skills'])
+      ;(agent as unknown as { ctx: Context }).ctx = childCtx
+      return agent
     }
 
     // The worker preset scope composes the real tool for model selection, as `cordis.patch.yml` does
@@ -296,10 +323,11 @@ describe('R2 P0: pinned dsh-tool-subagent guard boundary', () => {
         if (execution === undefined || execution.name !== 'subagent') return undefined
         order.push('stand-in')
         const route = asRecord(execution.arguments)
-        const admitted = admitWorkerRoute && typeof route.provider === 'string' && typeof route.model === 'string'
-          && pair({ provider: route.provider, model: route.model }) === pair(WORKER_ROUTE)
+        const admitted = admitWorkerRoute && pair({ provider: String(route.provider), model: String(route.model) }) === pair(WORKER_ROUTE)
         return admitted ? undefined : 'Capability denied: the stated Worker route is not listed for this Ticket'
       }
+      // The Agent's scope carries this spec's guards from creation; the production decoration follows in the same
+      // `agent/created` event, appended to the same scope, whichever of the two listeners subscribed first.
       let created = () => {}
       created = root.on('agent/created', (payload: { agent: Agent }) => {
         if (payload.agent !== agent) return undefined
@@ -310,39 +338,19 @@ describe('R2 P0: pinned dsh-tool-subagent guard boundary', () => {
         agentCtx.tools.guard(afterWorkOnly)
         return undefined
       })
-      createdListeners.push(async payload => {
-        if (payload.agent !== agent) return
-        await (sessions as unknown as { decorate(created: Agent): Promise<void> }).decorate(agent)
-        created()
-      })
+      // Unsubscribed by its own first call; the production decoration then handles the same event.
       await root.serial(scopeTarget(agent, agent), 'agent/created', { agent, source: 'startup' })
       return agent
     }
 
     worker = await makeAgent(WORKER_ID, { id: WORKER_ID, agentPreset: WORKER_PRESET, isSeeded: false, cwd: ticketDir })
     reviewer = await makeAgent(REVIEWER_ID, { id: REVIEWER_ID, agentPreset: REVIEWER_PRESET, isSeeded: false, cwd: ticketDir })
-    // The ordering proof needs a Session the production decoration does not cap, so its delegations are the spec's
-    // guards' to decide. A Session with no parent is independent only when no dsh-superagent preset marks it, so the
-    // ordering proof runs under a profile Session id; the tool is reachable there through the preset's own scope.
-    root.reflect.provide('sessionPersistence', { stat: async (id: string) => id === INDEPENDENT_ID
-      ? { header: { id, isSeeded: false, cwd: stateDir } } : undefined })
-    // The stand-in is registered at creation, so the Agent is marked before it exists: it is minted over the key.
-    const previewedKey: object = {}
-    policyFirst.add(previewedKey)
-    const previewed = await makeAgent(INDEPENDENT_ID, { id: INDEPENDENT_ID, isSeeded: false, cwd: stateDir }, undefined, 0, previewedKey)
-    admitWorkerRoute = true
-    order = []
-    seen.length = 0
-    const previewedResult = await exec(previewed, 'subagent', { description: 'delegate', prompt: 'x', ...WORKER_ROUTE })
-    const previewedOrder = [...order]
-    admitWorkerRoute = false
-    const previewedArguments = seen.filter(entry => entry.via === 'after').at(-1)?.arguments
-    const previewedFrozen = seen.filter(entry => entry.via === 'inspector').at(-1)?.frozen
-    // The fixture's own delegation must leave nothing for the suite's records.
-    started.length = 0
-    resolved.length = 0
-    seen.length = 0
-    ordering = { result: previewedResult, order: previewedOrder, arguments: previewedArguments, frozen: previewedFrozen }
+    // The ordering test runs one delegation through a Session whose chain is this Worker's, so the production guard
+    // binds it without a depth cap; its scope bears a workOnly stand-in in the production guard's position.
+    orderingKey = {}
+    policyFirst.add(orderingKey)
+    previewed = await makeAgent(ORDERED_ID, { id: ORDERED_ID, agentPreset: WORKER_PRESET, isSeeded: false,
+      cwd: ticketDir, parentSession: WORKER_ID, delegationDepth: 1 }, undefined, 1, orderingKey)
   })
 
   afterAll(async () => {
@@ -397,9 +405,9 @@ describe('R2 P0: pinned dsh-tool-subagent guard boundary', () => {
     expect(spec.agentOptions?.provider).toBe(route.provider)
     expect(spec.agentOptions?.model).toBe(route.model)
     expect(String(spec.agentOptions?.reasoningEffort)).toBe(EFFORT)
-    // No child Session was created behind the provider's back: the provider start is the only creation path and the
-    // Session writer, which is where DSH's factory would record one, stayed untouched.
-    expect(sessionsCreated).toHaveLength(0)
+    // The one Session created is the provider's child, under exactly the route the tool resolved.
+    expect(sessionsCreated).toEqual(['child-1'])
+    expect(childRoutes.get('child-1')).toEqual({ provider: route.provider, model: route.model })
   })
 
   it("shows the production workOnly guard acting on a delegation, before any child exists", async () => {
@@ -450,11 +458,12 @@ describe('R2 P0: pinned dsh-tool-subagent guard boundary', () => {
 
   it('refuses a delegation from a review Session before the provider is called', async () => {
     const before = started.length
+    const childrenBefore = sessionsCreated.length
     const result = await exec(reviewer, 'subagent', { description: 'delegate', prompt: 'x', ...LISTED[0] })
     expect(result.isError).toBe(true)
     expect(resultText(result)).toContain('Capability denied: subagent is not available to the reviewer')
     expect(started.length).toBe(before)
-    expect(sessionsCreated).toHaveLength(0)
+    expect(sessionsCreated.length).toBe(childrenBefore)
   })
 
   it('fails closed on malformed, missing, non-string and ambiguous selections', async () => {
@@ -486,14 +495,26 @@ describe('R2 P0: pinned dsh-tool-subagent guard boundary', () => {
     expect(sessionsCreated.length).toBe(childrenBefore)
   })
 
-  it("runs the guards this composition holds in insertion order, and shows them the same frozen arguments", () => {
-    // Built in beforeAll, where the Agent factory lives: a Session under this preset with a workOnly stand-in in the
-    // production guard's position. The production decoration leaves such a Session uncapped, so these are the only
-    // guards in play — and their recorded order is the order `ToolsService.checkGuards` actually ran them.
-    expect(ordering?.order).toEqual(['stand-in', 'inspector', 'after'])
-    expect(ordering?.result.isError, ordering === undefined ? undefined : resultText(ordering.result)).toBe(false)
-    // Both guards after the stand-in hold the same frozen object, unchanged: the route the call named.
-    expect(ordering?.arguments).toEqual({ description: 'delegate', prompt: 'x', ...WORKER_ROUTE })
-    expect(ordering?.frozen).toBe(true)
+  it("runs this composition's guards in insertion order and shows them the same frozen arguments", async () => {
+    // The Session built in beforeAll carries a workOnly stand-in ahead of this spec's guards; here it runs one
+    // delegation past it, and records which guard answered first.
+    expect(previewed, 'the ordering Session exists').toBeDefined()
+    admitWorkerRoute = true
+    try {
+      order = []
+      seen.length = 0
+      started.length = 0
+      resolved.length = 0
+      sessionsCreated.length = 0
+      const result = await exec(previewed!, 'subagent', { description: 'delegate', prompt: 'x', ...WORKER_ROUTE })
+      expect(result.isError, resultText(result)).toBe(false)
+      expect(order).toEqual(['stand-in', 'inspector', 'after'])
+      // Both guards after the stand-in hold the same frozen object, unchanged, and each sees the route the call named.
+      const after = seen.filter(entry => entry.via === 'after').at(-1)
+      expect(after?.arguments).toEqual({ description: 'delegate', prompt: 'x', ...WORKER_ROUTE })
+      expect(seen.filter(entry => entry.via === 'inspector').at(-1)?.frozen).toBe(true)
+    } finally {
+      admitWorkerRoute = false
+    }
   })
 })
