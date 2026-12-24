@@ -233,7 +233,7 @@ describe('release.yml, the release workflow', () => {
     const jobs = flatten(release)
     // The image signature, the attestations and their download exist only for a release; a fixture signs only the manifest blob.
     const steps = release.split('      - name: ')
-    for (const name of ['Log in to GHCR', 'Sign the image digest keylessly', 'Attest the image and its SBOM', 'Download the attested evidence']) {
+    for (const name of ['Log in to GHCR', 'Sign the image digest keylessly', 'Attest the image and its SBOM', 'Collect the verified attestations']) {
       const step = steps.find(candidate => candidate.startsWith(name))
       expect(step, name).toBeDefined()
       expect(step!.split('\n').slice(0, 6).join('\n').includes("if: needs.plan.outputs.channel == 'production'"), name).toBe(true)
@@ -246,18 +246,15 @@ describe('release.yml, the release workflow', () => {
     expect(release.includes('id-token: write')).toBe(true)
     expect(workflow.includes('pull_request_target')).toBe(false)
   })
-  it('selects the attestation assets from the downloaded DSSE set', () => {
-    const step = release.split('      - name: ').find(candidate => candidate.startsWith('Download the attested evidence'))
+  it('collects the verified in-toto attestations when registry download is unavailable', () => {
+    const step = release.split('      - name: ').find(candidate => candidate.startsWith('Collect the verified attestations'))
     expect(step).toBeDefined()
     const body = flatten(step!)
-    // download the set once, then select by the decoded payload predicateType; the predicate-type download filter
-    // returned no attestations on the registry/image combination used by the tag run.
-    expect(body.includes('cosign download attestation --platform=linux/amd64 "$source"')).toBe(true)
-    expect(body.includes(':v${VERSION}')).toBe(true)
-    expect(body.includes('cosign download attestation --platform=linux/amd64 --predicate-type')).toBe(false)
+    expect(body.includes('cosign verify-attestation')).toBe(true)
+    expect(body.includes('--type "$type"')).toBe(true)
     expect(body.includes('https://slsa.dev/provenance/v1')).toBe(true)
     expect(body.includes('https://spdx.dev/Document')).toBe(true)
-    expect(body.includes('predicateType')).toBe(true)
+    expect(body.includes('cosign download attestation')).toBe(false)
     for (const asset of ['provenance.attestation.json', 'sbom.attestation.json']) expect(body.includes(asset), asset).toBe(true)
   })
   it('declares every variable a step reads, so no step fails under set -u', () => {

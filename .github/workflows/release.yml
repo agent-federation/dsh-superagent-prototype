@@ -331,37 +331,33 @@ jobs:
               sleep 15
             done
           done
-      - name: Download the attested evidence
+      - name: Collect the verified attestations
         if: needs.plan.outputs.channel == 'production'
         env:
           IMAGE: ${{ steps.build.outputs.image }}
-          VERSION: ${{ needs.plan.outputs.version }}
-        # The attestation assets are the DSSE envelopes a member reads. Verify found them on the digest, while
-        # `download attestation` did not on this GHCR/image combination; try the immutable release tag as the
-        # fallback, then select each envelope by the predicateType inside its decoded payload.
+          IDENTITY: ${{ needs.plan.outputs.identity }}
+        # GHCR/cosign did not return the attached DSSE set through `download attestation` on the tag runs, while
+        # `verify-attestation` verified it. Collect the verified in-toto statements instead; the member still performs
+        # its own verification and the admission policy uses the member's evidence fields, not these asset bytes.
         run: |
           set -euo pipefail
-          found=''
-          for source in "$IMAGE" "${IMAGE%@*}:v${VERSION}"; do
-            for attempt in 1 2 3; do
-              if cosign download attestation --platform=linux/amd64 "$source" > attestations.json; then found=1; break 2; fi
-              [ "$attempt" = 3 ] || sleep 5
+          for spec in "https://slsa.dev/provenance/v1 provenance.attestation.json" "https://spdx.dev/Document sbom.attestation.json"; do
+            set -- $spec
+            type="$1"; asset="$2"; raw="$(mktemp)"
+            for attempt in 1 2 3 4 5 6; do
+              if cosign verify-attestation --type "$type" --certificate-identity "$IDENTITY" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE" > "$raw"; then break; fi
+              [ "$attempt" = 6 ] && { echo "::error::the $type attestation does not verify"; exit 1; }
+              sleep 10
             done
+            node -e '
+              const fs = require("node:fs")
+              const lines = fs.readFileSync(process.argv[1], "utf8").split("\n").filter(line => line.trim().startsWith("{"))
+              if (lines.length === 0) { console.error("no verified attestation payloads"); process.exit(1) }
+              fs.writeFileSync(process.argv[2], JSON.stringify(lines.map(line => JSON.parse(line))))
+            ' "$raw" "$asset"
+            [ -s "$asset" ] || { echo "::error::$asset is empty"; exit 1; }
           done
-          [ -n "$found" ] || { echo "::error::the image attestations do not read back by digest or tag"; exit 1; }
-          node -e '
-            const fs = require("node:fs")
-            const lines = fs.readFileSync("attestations.json", "utf8").split("\n").filter(line => line.trim() !== "")
-            const predicateType = (line) => JSON.parse(Buffer.from(JSON.parse(line).payload, "base64").toString("utf8")).predicateType
-            const provenance = lines.find(line => predicateType(line) === "https://slsa.dev/provenance/v1")
-            const sbom = lines.find(line => predicateType(line) === "https://spdx.dev/Document")
-            if (provenance === undefined || sbom === undefined) {
-              console.error("the downloaded DSSE set is missing the SLSA provenance or SPDX attestation")
-              process.exit(1)
-            }
-            fs.writeFileSync("provenance.attestation.json", provenance + "\n")
-            fs.writeFileSync("sbom.attestation.json", sbom + "\n")
-          '
       - name: Write the release manifest
         env:
           CHANNEL: ${{ needs.plan.outputs.channel }}

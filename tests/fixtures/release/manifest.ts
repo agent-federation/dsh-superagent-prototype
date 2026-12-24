@@ -7,7 +7,7 @@ import {
 } from '../../../src/release/manifest.ts'
 
 /** The media type of both attestation assets. */
-const DSSE = 'application/vnd.dsse.envelope.v1+json' as const
+const IN_TOTO = 'application/vnd.in-toto+json' as const
 
 export const COMMIT = 'd0b1ea43b98dd0e7ae3eae7a10ba1421f840fdc4'
 export const DIGEST = `sha256:${'a1'.repeat(32)}`
@@ -56,8 +56,8 @@ export function validManifest(): ReleaseManifest {
     artifacts: {
       manifest_bundle: MANIFEST_BUNDLE_ASSET,
       image_signature: { reference: IMAGE, identity: IDENTITY },
-      attestation: { predicate_type: 'https://slsa.dev/provenance/v1', subject_digest: DIGEST, asset: PROVENANCE_ASSET, media_type: DSSE },
-      sbom: { format: SBOM_FORMAT, subject_digest: DIGEST, asset: SBOM_ASSET, media_type: DSSE },
+      attestation: { predicate_type: 'https://slsa.dev/provenance/v1', subject_digest: DIGEST, asset: PROVENANCE_ASSET, media_type: IN_TOTO },
+      sbom: { format: SBOM_FORMAT, subject_digest: DIGEST, asset: SBOM_ASSET, media_type: IN_TOTO },
     },
     // The trust anchor is pinned to the release certificate identity this fixture is signed by; the fixture's own publisher identity
     // stays null because the signed bytes never carry it.
