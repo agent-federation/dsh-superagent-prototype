@@ -123,7 +123,7 @@ bundle. This proves the chain and the checks, not a production trust anchor: a d
 ## Evidence and reproducibility
 
 The bundle records `source { branch, commit, dirty }`. The first delta run was produced while the tree was dirty; the
-P0-7 clean rerun is `feat/221-review-micro-agent-spike@50f9cc8` with `dirty: false`, and it is the run recorded below.
+P0-7 clean rerun is `feat/221-review-micro-agent-spike@492c456` with `dirty: false`, and it is the run recorded below.
 
 One command from the repository root:
 
@@ -158,10 +158,10 @@ Result from the run in this revision:
 | Record key | `acme/widgets#42@71587ff0f58bc4b79b315ccff7b7828b2db8a24c..3c62bff974fcb9dad1bcf1b1fa1138e7009b2fa1:43d3ab00c5f7a42b` |
 | Engine fingerprint | `43d3ab00c5f7a42b` |
 | `engine` / `engineVersion` / `engineName` | `pr-agent` / `0.51.0` / `pr-agent@0.51.0` |
-| `findingsDigest` | `bc45978e6a4e5bd5e7df8bd7a4489bf40b3088085acc4f6cc17f79e05081b756` |
+| `findingsDigest` | `23e5d9fd4459b26d6f2d8b8cdb2d46969a4b4247c888f9d023507b6463040a49` |
 | `reviewFingerprint` | `sha256:9456ab9e5c4cd5ada1ff71e74ef79094e4bd34066c1bbaa6066b2e89108957fb` |
-| Delegation digest | `sha256:f7b256efeffdf505b1377d7f663ac1aca90db6667c3b36647a14341c3be77e21` |
-| Source | `feat/221-review-micro-agent-spike@50f9cc8`, `dirty: false` |
+| Delegation digest | `sha256:f8a1a9337cb79d03a05002ae90cd7f0dc8eb33f36afc9991976e9e4d3ed5e2a9` |
+| Source | `feat/221-review-micro-agent-spike@492c456`, `dirty: false` |
 | `publishable` / `status` | `true` / `findings` |
 
 The finding was mapped to the contract's `major` severity; PR-Agent has no per-finding severity. `findingsDigest` is an
