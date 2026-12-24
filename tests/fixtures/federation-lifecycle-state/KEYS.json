@@ -1,0 +1,14 @@
+{
+  "instanceId": "ci-trust-lifecycle",
+  "scope": {
+    "include": [
+      "agent-federation/blind-lab"
+    ],
+    "exclude": []
+  },
+  "keys": {
+    "k-2026-a": "qelEQWhN8vhMZkTYtmcll2j2qAK0PhifbgPCsOFK9yk",
+    "k-2027-b": "imabPkFyFfmMCz972zofK8-mO7YjZP5wcZqHHVL0RF4",
+    "k-2028-c": "iqoiVBYHnLaiia-ovXom9XFNw0RwvlbhmaEoFyacJoY"
+  }
+}

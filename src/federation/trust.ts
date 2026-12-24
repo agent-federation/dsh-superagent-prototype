@@ -1,5 +1,5 @@
 /**
- * The read-only half of the federation trust lifecycle v1 (#171 decision; implementation slice #179).
+ * The document half of the federation trust lifecycle v1 (#171 decision; implementation slices #179 and #180).
  *
  * Three strict documents live here, and reading them never changes trust:
  *
@@ -11,8 +11,9 @@
  *   that closes the window.
  *
  * `verifyProposal` reviews such proposals against an accepted pin and returns one receipt per proposal plus the effect an acceptance would have; it
- * mutates neither the pin nor the documents. Accepting into a new pin version, the state store, `rebootstrap` and the CLI belong to later slices
- * (#180, #181); nothing here writes state, accepts a proposal or is wired into the plugin.
+ * mutates neither the pin nor the documents. `acceptPin` (#180) is the only function here that turns a reviewed proposal into a new pin version: it
+ * builds the successor pin and its state, and returns it without touching any file — persisting it, the rebootstrap witness and the CLI belong to
+ * the caller and to #181. Nothing here is wired into the plugin.
  *
  * The #162 construction is imported, never re-implemented: `parseAnnouncement` and `verifyAnnouncementSignature` keep the announcement schema, the
  * signed bytes and `contentDigest` byte-identical (018 section 9, design review P0-1). `trust-update` and `trust-transition` are sibling documents
@@ -28,7 +29,8 @@
  */
 import { createHash, createPublicKey, verify as verifySignature } from 'node:crypto'
 import { z } from 'zod'
-import { canonicalBytes } from '../packs/jcs.ts'
+import { canonicalBytes, canonicalJson } from '../packs/jcs.ts'
+import { announcementEpochKey } from './announcement.ts'
 import { duplicateMembers } from './dupjson.ts'
 
 /** The schema version of the `federation-pin` document this module reads. */
@@ -54,6 +56,11 @@ export type TrustFailure =
   // proposals
   | 'key_set_conflict' | 'revocation_conflict' | 'overlap_unbounded' | 'transition_order' | 'transition_mismatch'
   | 'transition_accepted' | 'not_current_key' | 'not_epoch_owner' | 'state_missing' | 'already_accepted' | 'stale_proposal'
+  // acceptance: the reviewed proposal against the accepted pin and its state
+  | 'pin_changed' | 'nothing_to_accept' | 'state_unreadable'
+  // the rebootstrap witness (018 section 12.3)
+  | 'witness_mismatch' | 'witness_duplicate' | 'witness_expired' | 'witness_in_future' | 'witness_invalid' | 'witness_revoked'
+  | 'rebootstrap_refused'
 
 /** A refusal: a stable code and one sentence naming what was refused. */
 export interface TrustRefusal {
@@ -219,12 +226,15 @@ export const isRevoked = (pin: Pin, keyId: string, instant: number): boolean =>
 const started = (key: PinKey, instant: number): boolean => Date.parse(key.from) <= instant
 /** `true` from a key's `until` instant, inclusive: the boundary instant belongs to the end of validity. */
 const ended = (key: PinKey, instant: number): boolean => key.until !== null && instant >= Date.parse(key.until)
-/** The key may sign at `now`: started, not ended and not effectively revoked. */
-export const isUsable = (pin: Pin, key: PinKey, instant: number): boolean =>
+/** The key is accepted at `now`: started, not ended and not effectively revoked (018 section 12.3's witness condition, and 5.1's `accepted`). */
+export const isAccepted = (pin: Pin, key: PinKey, instant: number): boolean =>
   started(key, instant) && !ended(key, instant) && !isRevoked(pin, key.keyId, instant)
 
+/** The key may sign at `now`: accepted at `now` and within its own validity, which `isAccepted` already states. */
+export const isUsable = isAccepted
+
 /** The keys usable at `instant`, in accepted order. */
-export const usableKeys = (pin: Pin, instant: number): PinKey[] => pin.keys.filter(key => isUsable(pin, key, instant))
+export const usableKeys = (pin: Pin, instant: number): PinKey[] => pin.keys.filter(key => isAccepted(pin, key, instant))
 
 /**
  * The current key of the pin: the usable key with the latest boundary start (the later `keyId` breaking an exact tie). The pin refuses two keys
@@ -549,6 +559,19 @@ export interface ProposalReview {
   readonly acceptedRevocations: Readonly<Record<string, Revocation>>
   /** The transition acceptance would record in `source.transition`. */
   readonly acceptedTransition?: TrustTransition
+  /**
+   * The documents whose effect stands, in delivery order, each with its receipt and the instant it is bound by (`publishedAt` of a
+   * `trust-update`, `issuedAt` of a `trust-transition`). This is what `acceptPin` reads back, so it receives the review itself rather than a
+   * caller's reconstruction of it.
+   */
+  readonly documents: readonly ReviewedDocument[]
+}
+
+/** One reviewed document whose effect stands, as `acceptPin` reads it back. */
+export interface ReviewedDocument {
+  readonly receipt: ProposalReceipt
+  readonly document: TrustDocument
+  readonly instant: number
 }
 
 /** The accepted key whose public key verifies the document, if any. */
@@ -591,7 +614,7 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
   const acceptedRevocations: Record<string, Revocation> = {}
   let acceptedTransition: TrustTransition | undefined
   /** The receipts that carried an effect and the documents behind them, so the final pass can review and rebuild them. */
-  const carried: { index: number; signer: string; document: TrustDocument }[] = []
+  const carried: { index: number; signer: string; document: TrustDocument; instant: number }[] = []
 
   const refuse: Refuse = (kind, digest, signer, failure, detail) => {
     receipts.push({ kind, acceptable: false, effect: 'none', checkedAgainst, signer, digest, failure, detail })
@@ -652,7 +675,7 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
       acceptedTransition = transition
       // the receipt states the epoch the acceptance would install, so a later acceptance can record it without re-deriving it
       accept(kind, digest, signerId, 'accept_transition', `epoch ${accepted.epoch} closes and ${accepted.epoch + 1} is installed by ${binding.next.keyId}`)
-      carried.push({ index: receipts.length - 1, signer: signerId, document: transition })
+      carried.push({ index: receipts.length - 1, signer: signerId, document: transition, instant: Date.parse(transition.issuedAt) })
       continue
     }
 
@@ -679,7 +702,7 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
     for (const key of added) acceptedKeys[key.keyId] = { keyId: key.keyId, publicKey: key.publicKey, from: key.from, until: key.until }
     for (const entry of appended) acceptedRevocations[entry.keyId] = { ...entry }
     accept(kind, digest, signerId, added.length > 0 ? 'add_keys' : 'revoke_key')
-    carried.push({ index: receipts.length - 1, signer: signerId, document })
+    carried.push({ index: receipts.length - 1, signer: signerId, document, instant: Date.parse(update.publishedAt) })
   }
 
   // Final consistency pass. Delivery order is the publisher's choice, so no batch rule may depend on it: once the whole review is read, a
@@ -736,6 +759,8 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
     acceptedKeys,
     acceptedRevocations,
     ...(acceptedTransition === undefined ? {} : { acceptedTransition }),
+    documents: carried.filter(applied => !withdrawn.has(applied.index))
+      .map(applied => ({ receipt: receipts[applied.index]!, document: applied.document, instant: applied.instant })),
   }
 }
 
@@ -836,4 +861,179 @@ function reviewUpdate(pin: Pin, update: TrustUpdate, now: number, earlierKeys: R
     }
   }
   return problems
+}
+
+// -------------------------------------------------------------------------------------------------------------------------------
+// Acceptance: a reviewed proposal becomes the next accepted pin (#180).
+// -------------------------------------------------------------------------------------------------------------------------------
+
+/** The accept record an acceptance reads, as the state store keeps it (018 section 16, `state.ts`): the pin version it targets and the revoked content. */
+export interface AcceptRecordState {
+  /** The pin version the state store was written against. */
+  readonly pinVersion: number
+  /** The only content a transition's `from` may name; `epoch` is the epoch whose key holds revision authority. */
+  readonly lastAccepted: Pick<AcceptedContent, 'keyId' | 'generation' | 'contentDigest' | 'epoch'>
+}
+
+/** An operator acceptance: the accepted pin and its state, the review produced against them, and the acceptance instant. */
+export interface AcceptPinInput {
+  readonly pin: Pin
+  readonly state: AcceptRecordState
+  readonly review: ProposalReview
+  readonly now: number
+}
+
+/**
+ * The state an acceptance leaves: the pin version it produced, and the accept record advanced by an accepted transition — its successor, the
+ * transition's digest and the binding the successor's revision must name. The record's generation and `keyId` stay those of the accepted content.
+ */
+export interface AcceptedPinState {
+  readonly pinVersion: number
+  readonly lastAccepted: Pick<AcceptedContent, 'keyId' | 'generation' | 'contentDigest' | 'epoch'>
+    & Partial<Pick<AcceptedContent, 'epochKey' | 'nextKeyId' | 'transition'>>
+}
+
+/** What an acceptance installs: the successor pin and the state that records it. Both are plain values; the caller persists them. */
+export interface AcceptedPin {
+  readonly pin: Pin
+  readonly state: AcceptedPinState
+  /** The `trustUpdateDigest` the pin records as `source.trustUpdate`. */
+  readonly trustUpdate: string
+  /** The `transitionDigest` the pin records as `source.transition`, when a transition was accepted. */
+  readonly transition?: string
+}
+
+/**
+ * The order a pin records in its stored lists: `from` first, then `keyId` for keys; `keyId` first for revocations, the `effectiveAt` breaking a
+ * repeated key, as 018 section 10 requires and `readPin` checks. RFC 8785 canonicalizes an array in the order it is given, so an accepted pin is
+ * written in exactly the order it is read back in.
+ */
+const byKey = (left: { from: string; keyId: string }, right: { from: string; keyId: string }): number =>
+  Date.parse(left.from) - Date.parse(right.from) || (left.keyId < right.keyId ? -1 : left.keyId > right.keyId ? 1 : 0)
+const byRevocation = (left: { keyId: string; effectiveAt: string }, right: { keyId: string; effectiveAt: string }): number =>
+  left.keyId < right.keyId ? -1 : left.keyId > right.keyId ? 1 : Date.parse(left.effectiveAt) - Date.parse(right.effectiveAt)
+
+/**
+ * The document of a pin as it is written: the whole pin, canonicalized by [`pinText`], with `keys` ordered by `from` and `revoked` by
+ * `effectiveAt`. The member order is RFC 8785's, so two writers of the same pin produce the same bytes and the same digest, whichever order a reader
+ * accepted it in. `history` is never re-sorted: it is ordered by `version`, and the canonicalizer keeps array order.
+ */
+export function pinDocument(pin: Pin): { kind: 'federation-pin'; schemaVersion: typeof PIN_SCHEMA_VERSION } & Omit<Pin, 'kind' | 'schemaVersion'> {
+  return { ...pin, keys: [...pin.keys].sort(byKey), revoked: [...pin.revoked].sort(byRevocation) }
+}
+
+/** The exact text written for a pin: [`pinDocument`] as canonical JSON. */
+export const pinText = (pin: Pin): string => canonicalJson(pinDocument(pin))
+
+/**
+ * The state an acceptance writes. A `trust-update` acceptance, or any review without a transition, leaves the accept record exactly as it was: a key
+ * set and its revocations are not content, so acceptance never invents, replaces or advances what A last accepted.
+ *
+ * Accepting a transition opens the window rather than closing it. The record keeps the accepted content, its key and its epoch, because revision
+ * authority moves only when the promoted successor signs the revision that closes the window; it adds the transition digest, the successor and its
+ * target generation, and `epochKey` — the binding of the accepted content at the next epoch. The record keeps digests, not documents, so the binding
+ * is computed over the accept record's own content fields (`instanceId` excepted: it belongs to the pin, which names the instance).
+ */
+function buildState(state: AcceptRecordState, pin: Pin, now: number, transition: TrustTransition | undefined): AcceptedPinState {
+  const previous = state.lastAccepted
+  const unchanged: AcceptedPinState['lastAccepted'] = { keyId: previous.keyId, generation: previous.generation, contentDigest: previous.contentDigest,
+    epoch: previous.epoch }
+  if (transition === undefined) return { pinVersion: pin.version, lastAccepted: unchanged }
+  return {
+    pinVersion: pin.version,
+    lastAccepted: {
+      ...unchanged,
+      nextKeyId: transition.transition.next.keyId,
+      transition: transitionDigest(transition),
+      epochKey: announcementEpochKey({ instanceId: pin.instanceId, keyId: previous.keyId, generation: previous.generation, schemaVersion: 1 },
+        previous.epoch + 1),
+    },
+  }
+}
+
+/**
+ * Builds the pin an acceptance installs: version `n + 1`, `previous` naming the accepted pin and its digest, the chain extended by that pin and
+ * `source` naming the accepted proposal. A key the acceptance adds is accepted now. A key keeps the instant it was accepted, with one exception: the
+ * successor a transition promotes is accepted at the transition's own `issuedAt`, the evidence shown by the review that accepted it. That instant is
+ * at or before this acceptance (018 section 5.3 refuses a future one), so the key it promotes is accepted as of the epoch the acceptance records, and
+ * the verifier can accept the revision that closes the window from the moment it starts rather than a moment later.
+ */
+function buildPin(pin: Pin, now: number, review: ProposalReview, transition: TrustTransition | undefined,
+  documents: readonly ReviewedDocument[]): Pin {
+  const at = new Date(now).toISOString()
+  // the instant the review evidenced, which the acceptance records; `at` is only the date this document is written at
+  const evidenceAt = transition === undefined ? undefined : new Date(Date.parse(transition.issuedAt)).toISOString()
+  const keys = [
+    ...pin.keys.map(key => review.acceptedKeys[key.keyId] === undefined ? key
+      : { ...key, acceptedAt: transition?.transition.next.keyId === key.keyId ? evidenceAt! : key.acceptedAt }),
+    ...Object.values(review.acceptedKeys).map(key => ({ ...key, acceptedAt: pin.keys.find(known => known.keyId === key.keyId)?.acceptedAt ?? at })),
+  ]
+  const updates = documents.filter(applied => applied.document.kind === 'trust-update')
+  return {
+    kind: 'federation-pin',
+    schemaVersion: PIN_SCHEMA_VERSION,
+    instanceId: pin.instanceId,
+    scope: pin.scope,
+    version: pin.version + 1,
+    updatedAt: at,
+    keys: keys.sort(byKey),
+    revoked: [...pin.revoked, ...Object.values(review.acceptedRevocations)].sort(byRevocation),
+    previous: { version: pin.version, digest: pinDigest(pin) },
+    // `source.trustUpdate` names the update this acceptance recorded. A transition-only acceptance records none, so the pin keeps the one it
+    // already carried: a rotation proposes an epoch, never a key set (018 section 7.1)
+    source: {
+      // a review may carry several updates; the pin names the last of them, and the review applied all of them in delivery order
+      trustUpdate: updates.length === 0 ? pin.source!.trustUpdate : trustUpdateDigest(updates.at(-1)!.document as TrustUpdate),
+      ...(transition === undefined ? {} : { transition: transitionDigest(transition) }),
+    },
+    history: [...pin.history, { version: pin.version, digest: pinDigest(pin), updatedAt: pin.updatedAt, previousDigest: pin.previous?.digest ?? null }],
+  }
+}
+
+/**
+ * Accepts a reviewed proposal into the next pin version (018 sections 7.2 and 8.1; #180). Pure: it returns the successor pin and its state and
+ * writes nothing; the accepted pin and state it is given are unchanged, so a refusal leaves the accepted pin exactly as it was.
+ *
+ * The review is the evidence, and it is read back rather than trusted:
+ *
+ * - the review was produced against this exact pin version and digest (`pin_changed`), as 018 section 7.2's prior-pin binding requires;
+ * - the state store was written against this pin version (`pin_rollback`), and every document still digests to the receipt that reviewed it
+ *   (`pin_changed`);
+ * - the review carries an effect to record (`nothing_to_accept`); a review of proposals that are already accepted or stale has none;
+ * - the acceptance instant is not earlier than a document it accepts (`issued_in_future`);
+ * - the pin an acceptance would produce reads back through `readPin` with its chain intact (`pin_invalid`, `pin_history_unavailable`, `pin_stale`), so
+ *   the store never receives a pin its own reader refuses.
+ */
+export function acceptPin(input: AcceptPinInput): TrustRead<{ accepted: AcceptedPin }> {
+  const { pin, state, review, now } = input
+  if (state.pinVersion !== pin.version)
+    return refuse('pin_rollback', `the state store was written against pin version ${state.pinVersion}, the pin is version ${pin.version}`)
+  if (review.pinVersion !== pin.version || review.pinDigest !== pinDigest(pin))
+    return refuse('pin_changed', `the review was produced against pin version ${review.pinVersion}; the accepted pin is version ${pin.version}`)
+  for (const applied of review.documents) {
+    const digest = applied.document.kind === 'trust-update' ? trustUpdateDigest(applied.document) : transitionDigest(applied.document)
+    if (digest !== applied.receipt.digest) return refuse('pin_changed', `a reviewed ${applied.document.kind} has changed since its receipt`)
+    if (!applied.receipt.acceptable || !['add_keys', 'revoke_key', 'accept_transition'].includes(applied.receipt.effect))
+      return refuse('nothing_to_accept', `the review carries a ${applied.document.kind} with no effect to accept`)
+    // the review's time gates ran at its own instant; an acceptance at an earlier instant would record a document it could not have read
+    if (applied.instant > now + ISSUED_SKEW_MS)
+      return refuse('issued_in_future', `a reviewed ${applied.document.kind} is dated ${new Date(applied.instant).toISOString()}, after the acceptance`)
+  }
+  const transition = review.acceptedTransition
+  if (review.documents.length === 0 || (transition === undefined && Object.keys(review.acceptedKeys).length === 0
+    && Object.keys(review.acceptedRevocations).length === 0))
+    return refuse('nothing_to_accept', 'the review carries no effect this acceptance would record')
+  // a review is built by reading documents; a receipt stands only with the document it reviewed, and the pin records what was accepted
+  const next = buildPin(pin, now, review, transition, review.documents)
+  const checked = readPin(JSON.parse(pinText(next)) as unknown, { previous: pin })
+  if (!checked.ok) return refuse(checked.failure, `the accepted pin would not read back: ${checked.detail}`)
+  return ok({
+    accepted: {
+      pin: checked.pin,
+      state: buildState(state, checked.pin, now, transition),
+      // the pin's own source is what an acceptance that recorded no update leaves in place
+      trustUpdate: checked.pin.source!.trustUpdate,
+      ...(transition === undefined ? {} : { transition: transitionDigest(transition) }),
+    },
+  })
 }

@@ -23,6 +23,8 @@ export const ANNOUNCEMENT_SCHEMA_VERSION = 1 as const
 export const ANNOUNCEMENT_CONTENT_DOMAIN = 'dsh-federation-announcement:v1'
 /** The field carrying the Ed25519 signature; it is outside both byte constructions. */
 export const SIGNATURE_FIELD = 'signature' as const
+/** The domain tag of a rotation binding: the replaced content digested with the epoch a transition introduces (#171 section 9). */
+export const ANNOUNCEMENT_EPOCH_DOMAIN = 'dsh-federation-announcement-epoch:v1'
 /** The domain tag of the receipt's observed-bytes digest; it includes the received representation, signature and all. */
 export const ANNOUNCEMENT_OBSERVED_DOMAIN = 'dsh-federation-announcement-observed:v1'
 
@@ -92,6 +94,33 @@ export function contentBody(announcement: Announcement): Record<string, unknown>
 export function announcementContentDigest(announcement: Announcement): string {
   return createHash('sha256').update(ANNOUNCEMENT_CONTENT_DOMAIN, 'utf8').update(SEPARATOR)
     .update(canonicalBytes(contentBody(announcement))).digest('hex')
+}
+
+/**
+ * The content a stored record keeps: the announcement without its signature and freshness metadata, exactly what
+ * `contentBody` names. A record rebuilt from it is signed again by its publisher, never by the verifier.
+ */
+export const announcementContent = (announcement: Announcement): Record<string, unknown> => contentBody(announcement)
+
+/**
+ * The content a rotation binds: the accepted content without the service declaration it describes. Section 9 of the decision defines
+ * `epochKey` over the content minus `service`, so the revision that closes a window may carry the successor's own service version, which is
+ * exactly what a rotation usually changes. The #162 `contentDigest` above is untouched and still covers the whole content.
+ */
+export const boundContent = (content: Record<string, unknown>): Record<string, unknown> => {
+  // a copy, as the canonicalizers sort what they are given: a verifier must never reorder a value it was handed
+  const { service: _service, ...bound } = JSON.parse(JSON.stringify(content)) as Record<string, unknown>
+  return bound
+}
+
+/**
+ * `SHA-256(epochKey domain || 0x00 || JCS(content with epoch := epoch))` (#171 section 9): what a `trust-transition` names in
+ * `epochKey` to bind the content it replaces to the epoch its successor's revision introduces. It is a separate domain, so the
+ * #162 `contentDigest` above is unchanged and the announcement schema gains no member.
+ */
+export function announcementEpochKey(content: Record<string, unknown>, epoch: number): string {
+  return createHash('sha256').update(ANNOUNCEMENT_EPOCH_DOMAIN, 'utf8').update(SEPARATOR)
+    .update(canonicalBytes({ ...content, epoch })).digest('hex')
 }
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
