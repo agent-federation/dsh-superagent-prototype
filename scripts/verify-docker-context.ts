@@ -13,12 +13,18 @@
  * file. A Dockerfile with no `COPY` at all is refused too: the guard reads nothing rather than passing silence.
  */
 import { existsSync, readFileSync } from 'node:fs'
-import { relative, resolve, sep } from 'node:path'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { checkDockerContext, readCopyRules } from '../src/ci/docker-context.ts'
 
 const USAGE = 'usage: verify-docker-context.ts [--lockfile <path>] [--dockerfile <path>] [--json]'
+
+/** True when `path` is the root or lies under it: the guard only reads files inside the checkout it runs in. */
+function insideRoot(root: string, path: string): boolean {
+  const relativePath = relative(root, path)
+  return relativePath === '' || (!relativePath.startsWith(`..${sep}`) && relativePath !== '..' && !isAbsolute(relativePath))
+}
 
 export function main(argv: readonly string[]): number {
   let values: Record<string, unknown>
@@ -34,8 +40,13 @@ export function main(argv: readonly string[]): number {
     return 2
   }
   if (values.help === true) { process.stdout.write(`${USAGE}\n`); return 0 }
-  const lockfile = resolve(String(values.lockfile))
-  const dockerfile = resolve(String(values.dockerfile))
+  const root = process.cwd()
+  const lockfile = resolve(root, String(values.lockfile))
+  const dockerfile = resolve(root, String(values.dockerfile))
+  if (![lockfile, dockerfile].every(path => insideRoot(root, path))) {
+    process.stderr.write('verify-docker-context: --lockfile and --dockerfile must stay inside the checkout\n')
+    return 2
+  }
   for (const path of [lockfile, dockerfile]) {
     if (!existsSync(path)) { process.stderr.write(`verify-docker-context: ${relative(process.cwd(), path) || path} does not exist\n`); return 2 }
   }

@@ -10,7 +10,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { checkDockerContext, readCopyRules, readFileDependencies } from '../src/ci/docker-context.ts'
+import { checkDockerContext, normalizeDependencyPath, readCopyRules, readFileDependencies } from '../src/ci/docker-context.ts'
 import { main as verifyMain } from '../scripts/verify-docker-context.ts'
 
 const LOCKFILE = readFileSync('pnpm-lock.yaml', 'utf8')
@@ -101,6 +101,12 @@ describe('the COPY set is read from the Dockerfile, not assumed', () => {
     for (const check of checks) expect(check.problem).toContain('.p0-package/tool-1.0.0.tgz')
   })
 
+  it('reads a ./ prefix and a trailing slash off a file: path, and keeps .. as written', () => {
+    expect(normalizeDependencyPath('./.p0-package/tool-1.0.0.tgz')).toBe('.p0-package/tool-1.0.0.tgz')
+    expect(normalizeDependencyPath('.p0-package/')).toBe('.p0-package')
+    expect(normalizeDependencyPath('../outside/tool-1.0.0.tgz')).toBe('../outside/tool-1.0.0.tgz')
+  })
+
   it('treats a sibling directory that only shares a prefix as not covered', () => {
     const text = 'FROM node:26.15.1-bookworm-slim\nCOPY .p0-package /opt/pnpm-warm/.p0-package/\n'
     expect(checkDockerContext(lockfileWith('.p0-package-extra/tool-1.0.0.tgz'), text).every(check => check.problem !== null)).toBe(true)
@@ -120,5 +126,11 @@ describe('the command names what it refuses', () => {
 
   it('exits 2 on a file that does not exist', () => {
     expect(verifyMain(['--lockfile', 'no-such-lockfile.yaml'])).toBe(2)
+  })
+
+  it('refuses a path outside the checkout rather than reading it', () => {
+    // The guard reads files of the repository it runs in: a caller cannot point it at a lockfile or Dockerfile elsewhere.
+    expect(verifyMain(['--lockfile', '../outside/pnpm-lock.yaml'])).toBe(2)
+    expect(verifyMain(['--dockerfile', '/etc/passwd'])).toBe(2)
   })
 })

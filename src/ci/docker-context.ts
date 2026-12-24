@@ -62,7 +62,10 @@ export function readFileDependencies(lockfile: string): FileDependency[] {
  * the repository never matches a COPY source and is refused rather than normalised into one that matches.
  */
 export function normalizeDependencyPath(path: string): string {
-  return path.trim().replace(/^(\.\/)+/, '').replace(/\/+$/, '')
+  let normalized = path.trim()
+  while (normalized.startsWith('./')) normalized = normalized.slice(2)
+  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1)
+  return normalized
 }
 
 /**
