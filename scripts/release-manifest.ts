@@ -34,8 +34,8 @@ import {
 const USAGE = 'usage: release-manifest.ts --version <X.Y.Z> --channel fixture|production --sequence <n> --sha <commit> --tag <tag> --ref <ref> --source-ref refs/heads/<branch> --image <name@sha256:...> --digest <sha256:...> --base-image <name@sha256:...> --identity <SAN> --repository owner/name --run-id <id> --run-attempt <n> --workflow-revision <commit> [--lockfile <path>] [--published-at <ISO>] --out <path|-> --signed <path>'
 
 /** The channels a manifest may be written for. A fixture is evidence only; only production is a consumable release. */
-/** The media type of both attestation assets: verified in-toto statements. */
-const ATTESTATION_MEDIA_TYPE = 'application/vnd.in-toto+json' as const
+/** The media type of both attestation assets: a DSSE envelope. */
+const ATTESTATION_MEDIA_TYPE = 'application/vnd.dsse.envelope.v1+json' as const
 
 export const CHANNELS = ['fixture', 'production'] as const
 export type Channel = typeof CHANNELS[number]

@@ -337,8 +337,8 @@ jobs:
           IMAGE: ${{ steps.build.outputs.image }}
           IDENTITY: ${{ needs.plan.outputs.identity }}
         # GHCR/cosign did not return the attached DSSE set through `download attestation` on the tag runs, while
-        # `verify-attestation` verified it. Collect the verified in-toto statements instead; the member still performs
-        # its own verification and the admission policy uses the member's evidence fields, not these asset bytes.
+        # `verify-attestation` verified it and emits the DSSE envelopes. Collect those envelopes; the member still
+        # performs its own verification and the admission policy uses the member's evidence fields, not these bytes.
         run: |
           set -euo pipefail
           for spec in "https://slsa.dev/provenance/v1 provenance.attestation.json" "https://spdx.dev/Document sbom.attestation.json"; do
