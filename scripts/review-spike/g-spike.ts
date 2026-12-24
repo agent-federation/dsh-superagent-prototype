@@ -49,6 +49,8 @@ const prNumber = 42
 const baseFile = 'export const add = (a, b) => a + b\n'
 const headFile = 'export const add = (a, b) => a / b\n'
 const FAKE_MODEL_KEY = 'spike-fake-key-not-a-secret'
+/** The child gets fixed, unwriteable system directories; the node binary is passed as an absolute command instead. */
+export const CHILD_PATH = '/usr/local/bin:/usr/bin:/bin'
 const PROTOTYPE: ReviewDelegationPayload['prototype'] = {
   name: 'review-micro-agent-g-spike',
   contract: 'review.delegation/0',
@@ -147,13 +149,14 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
 
   const engineConfig: ReviewEngineConfig = { name: 'pr-agent', version: '0.51.0', finderModel: 'fake-model' }
   const engine = budgetedEngine(createPrAgentReviewEngine({
-    command: fakeBin,
+    command: process.execPath,
+    commandArgs: [fakeBin],
     model: 'fake-model',
     engineVersion: '0.51.0',
     timeoutMs: 60_000,
     tempRoot: adapterTemp,
     env: {
-      PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+      PATH: CHILD_PATH,
       OPENAI__KEY: FAKE_MODEL_KEY,
       OPENAI__API_BASE: 'http://127.0.0.1:9/v1',
       CONFIG__MODEL: 'fake-model',
@@ -186,7 +189,7 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
     now: () => now,
   }
 
-  const paths = [...new Set(changedPaths(diff))].sort()
+  const paths = [...new Set(changedPaths(diff))].sort((left, right) => left.localeCompare(right))
   const source = sourceOf()
   const payload: ReviewDelegationPayload = {
     schemaVersion: 1,
@@ -277,7 +280,7 @@ export async function runGSpike(options: GSpikeOptions = {}): Promise<GSpikeResu
     '- The model is a fake executable and a captured v0.51.0 response; no live provider was called.',
     '- The verifier shares the contract imports with the producer; this proves the chain and the checks, not verifier independence.',
     '- The delegation signature uses an ephemeral key generated for this run; a deployment would pin the issuer key.',
-    '- The child receives the host PATH in this spike; production wiring must build a fixed, minimal PATH.',
+    '- The child gets a fixed PATH (/usr/local/bin:/usr/bin:/bin); the node binary is passed as an absolute command.',
     '- The adapter strips a known token list. A caller-supplied variable outside that list (for example GH_CONFIG_DIR) is the caller\'s responsibility; build the child env from scratch (#198 / #222).',
     '',
   ].join('\n')

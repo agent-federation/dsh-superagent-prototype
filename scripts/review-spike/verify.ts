@@ -37,7 +37,7 @@ export interface BundleCheck { id: string; ok: boolean; detail: string }
 export interface BundleVerdict { ok: boolean; checks: BundleCheck[] }
 
 const sha256 = (text: string): string => `sha256:${createHash('sha256').update(text).digest('hex')}`
-const sorted = (values: readonly string[]): string[] => [...values].sort()
+const sorted = (values: readonly string[]): string[] => [...values].sort((left, right) => left.localeCompare(right))
 
 /**
  * Verify one bundle offline. Every check is reported; `ok` is true only when all pass. The verifier deliberately does

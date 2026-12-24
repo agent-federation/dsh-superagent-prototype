@@ -14,7 +14,7 @@ import { ReviewService, reviewJobOf } from '../src/review/service.ts'
 import { budgetedEngine } from '../scripts/review-spike/budget.ts'
 import { createDelegationKeys, signDelegation } from '../scripts/review-spike/delegation.ts'
 import { denialOf } from '../scripts/review-spike/denial.ts'
-import { cleanGSpike, runGSpike, type GSpikeResult } from '../scripts/review-spike/g-spike.ts'
+import { CHILD_PATH, cleanGSpike, runGSpike, type GSpikeResult } from '../scripts/review-spike/g-spike.ts'
 import { verifyReviewBundle, type ReviewEvidenceBundle } from '../scripts/review-spike/verify.ts'
 
 const fakeBin = fileURLToPath(new URL('../scripts/review-spike/fake-pr-agent.mjs', import.meta.url))
@@ -60,6 +60,7 @@ describe('review micro-agent G-spike', () => {
 
   it('keeps the Git credentials and the operator home out of the child', () => {
     const env = result.envCapture
+    expect(env.PATH).toBe(CHILD_PATH)
     expect(env.OPENAI__KEY).toBe('<set>')
     expect(env.OPENAI__API_BASE).toBe('http://127.0.0.1:9/v1')
     expect(env.CONFIG__MODEL).toBe('fake-model')
@@ -178,11 +179,12 @@ describe('review micro-agent G-spike', () => {
       const job = reviewJobOf({ repository: 'acme/widgets', prNumber: 42, headSha: result.headSha, baseSha: result.baseSha,
         baseSequence: 1, diff: result.diff, engine: { name: 'pr-agent', version: '0.51.0', finderModel: 'fake-model' } })
       const engine = createPrAgentReviewEngine({
-        command: fakeBin,
+        command: process.execPath,
+        commandArgs: [fakeBin],
         model: 'fake-model',
         engineVersion: '0.51.0',
         env: {
-          PATH: process.env.PATH,
+          PATH: CHILD_PATH,
           OPENAI__KEY: 'spike-fake-key-not-a-secret',
           CONFIG__MODEL: 'fake-model',
           SPIKE_FIXTURE_PATH: fixture,
@@ -206,11 +208,12 @@ describe('review micro-agent G-spike', () => {
       const job = reviewJobOf({ repository: 'acme/widgets', prNumber: 42, headSha: result.headSha, baseSha: result.baseSha,
         baseSequence: 1, diff: result.diff, engine: { name: 'pr-agent', version: '0.51.0', finderModel: 'fake-model' } })
       const engine = createPrAgentReviewEngine({
-        command: fakeBin,
+        command: process.execPath,
+        commandArgs: [fakeBin],
         model: 'fake-model',
         engineVersion: '0.51.0',
         env: {
-          PATH: process.env.PATH,
+          PATH: CHILD_PATH,
           OPENAI__KEY: 'spike-fake-key-not-a-secret',
           CONFIG__MODEL: 'fake-model',
           SPIKE_FIXTURE_PATH: fixture,
@@ -236,11 +239,12 @@ describe('review micro-agent G-spike', () => {
       const job = reviewJobOf({ repository: 'acme/widgets', prNumber: 42, headSha: result.headSha, baseSha: result.baseSha,
         baseSequence: 1, diff: result.diff, engine: { name: 'pr-agent', version: '0.51.0', finderModel: 'fake-model' } })
       const engine = budgetedEngine(createPrAgentReviewEngine({
-        command: fakeBin,
+        command: process.execPath,
+        commandArgs: [fakeBin],
         model: 'fake-model',
         engineVersion: '0.51.0',
         env: {
-          PATH: process.env.PATH,
+          PATH: CHILD_PATH,
           OPENAI__KEY: 'spike-fake-key-not-a-secret',
           CONFIG__MODEL: 'fake-model',
           SPIKE_FIXTURE_PATH: fixture,

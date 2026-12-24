@@ -58,7 +58,7 @@ bundles the entry with esbuild first. The run writes:
 - The adapter strips a known list of Git token variables. An unlisted variable such as `GH_CONFIG_DIR` is the
   caller's responsibility; #198 must build the child environment from scratch. The spike records this gap rather than
   claiming a credential boundary.
-- The child receives the host `PATH` in this spike; production needs a fixed, minimal PATH.
+- The child gets a fixed `PATH` (`/usr/local/bin:/usr/bin:/bin`); the node binary is passed as an absolute command.
 - The delegation is signed with an ephemeral key; production must pin the issuer key.
 - The verifier shares the review contract imports with the producer. This proves the chain and the checks, not
   independent verification; #216 is the PAP verifier path, and an independent reviewer is still required.

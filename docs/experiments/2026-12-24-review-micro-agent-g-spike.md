@@ -181,10 +181,10 @@ The fake executable recorded what actually reached it:
 | `GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_PAT`, `GIT_ASKPASS`, `SSH_AUTH_SOCK` | null | stripped by the adapter's list |
 | `GH_CONFIG_DIR` in the main run | null | the caller did not pass it |
 | `GH_CONFIG_DIR` when passed by the caller | **reaches the child** | the adapter strips a fixed list, not everything; #198 must build the env from scratch (#222) |
-| `PATH` | host PATH | this spike passes it; production wiring needs a fixed, minimal PATH |
+| `PATH` | `/usr/local/bin:/usr/bin:/bin` | fixed, minimal; the node binary is passed as an absolute command |
 | `cwd` | disposable `.../workspace` | not the reviewed head, not the repository |
 
-The last two rows are findings, not claims of safety. The G-spike demonstrates the chain; it does not make the
+The `GH_CONFIG_DIR` row is a finding, not a claim of safety. The G-spike demonstrates the chain; it does not make the
 adapter a credential boundary.
 
 ## What the verifier checks
@@ -256,8 +256,8 @@ verifier path; keep the same P0/P1 checks. If that does not fit the hackathon wi
 - The 12 adapter tests and 15 spike tests are green; the full repository suite is the CI gate.
 - The token-budget guard is post-run: the adapter cannot stop a provider-side spend, it only refuses an over-budget
   result.
-- The child `PATH` and the `GH_CONFIG_DIR` gap show why #198's credential wiring must build the environment from
-  scratch rather than delegate that to the adapter.
+- The `GH_CONFIG_DIR` gap shows why #198's credential wiring must build the environment from scratch rather than
+  delegate that to the adapter.
 - The signature is an ephemeral key; production needs a pinned issuer key and a revocation story.
 
 ## Next steps
