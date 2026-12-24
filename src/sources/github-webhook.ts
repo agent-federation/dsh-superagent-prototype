@@ -30,7 +30,8 @@ export const DELIVERY_MAX_RECORDS = 4096
 /** How long a round waits between its sweep of the delivery family and the one it keeps, so a full family is pruned promptly. */
 export const KEEPER_INTERVAL_MS = 60_000
 /** How many claims the tracked listing holds: the cap plus the slack of one burst, so it is never the family's own limit. */
-const TRACKED_RECORDS = DELIVERY_MAX_RECORDS + 64
+/** The cap of the in-process listing and ledger: the stored cap plus the slack a keeper pass may carry. */
+export const TRACKED_RECORDS = DELIVERY_MAX_RECORDS + 64
 /** The tracked-claim listing, as this process remembers it: bounded ids for the keeper's expiry pass. */
 export interface TrackedClaims { digests: string[]; lastSweep: string }
 /** Deliveries one process admits per minute; later ones are refused with `429` and write no record. */
@@ -84,7 +85,7 @@ export interface DeliveryRecord {
   wake?: WakeHint
 }
 /** What a claim attempt observed. */
-export type ClaimOutcome = 'claimed' | 'duplicate' | 'in_flight'
+export type ClaimOutcome = 'claimed' | 'duplicate' | 'in_flight' | 'full'
 /** Counters the ingress publishes, so retention and refusals are visible rather than silent. */
 export interface WebhookStatus {
   received: number
@@ -234,13 +235,9 @@ export class WebhookIngress {
     const owner = content.repository?.owner?.login ?? content.organization?.login ?? ''
     if (!settings.scope) return this.reject('wrongScope', now)
     if (settings.organization) {
-      if (!owner || !sameName(owner, settings.scope) || (full !== '' && !settings.admitted(full))) return this.reject('wrongScope', now)
+      // A delivery without its repository, for another owner, or from a repository the Source does not read is refused.
+      if (!full || !owner || !sameName(owner, settings.scope) || !settings.admitted(full)) return this.reject('wrongScope', now)
     } else if (!full || !sameName(full, settings.scope)) return this.reject('wrongScope', now)
-    // At the cap the ingress fails closed: an unexpired record is never evicted to make room for a new delivery.
-    if (this.atCapacity(now)) {
-      this.throttled(now)
-      return this.reject('atCapacity', now)
-    }
     const event = request.event
     const action = typeof content.action === 'string' ? content.action : undefined
     const id = request.delivery
@@ -249,6 +246,8 @@ export class WebhookIngress {
       state: 'in_flight', event, ...action ? { action } : {}, appId: settings.appId, installationId: settings.installationId,
       repository: full || owner, claimedAt: new Date(now).toISOString(), expiresAt: new Date(now + CLAIM_LEASE_MS).toISOString(),
       retentionUntil: new Date(now + DELIVERY_RETENTION_MS).toISOString() }
+    // Expiry, capacity and the claim commit as one transaction: two concurrent deliveries can never both see the last
+    // free slot, and an unexpired record is never evicted to make room for a new delivery.
     const outcome = this.ctx.atomic((): ClaimOutcome => {
       const key = KV.webhook.delivery(digest)
       const current = this.ctx.state.get(key)
@@ -257,11 +256,16 @@ export class WebhookIngress {
         // A live claim belongs to a request still working; an expired one died with its attempt and is re-claimed.
         if ((parseInstant(current.expiresAt) ?? 0) > now) return 'in_flight'
       }
+      if (this.atCapacityNow(now)) return 'full'
       // The id is tracked before its record exists, so the keeper never sees a record it cannot expire.
       this.track(digest)
       this.ctx.state.set(key, record)
       return 'claimed'
     })
+    if (outcome === 'full') {
+      this.throttled(now)
+      return this.reject('atCapacity', now)
+    }
     if (outcome !== 'claimed') {
       const status = this.status()
       this.save({ ...status, received: status.received + 1, duplicates: status.duplicates + 1 })
@@ -272,7 +276,11 @@ export class WebhookIngress {
     const wake: WakeHint = { repository: record.repository, families: wakeFamilies(event, action), at: record.claimedAt }
     const woke = WAKE_EVENTS.has(event) && !ignorable(event, action)
     this.ctx.atomic(() => {
-      if (woke) this.ctx.state.set(KV.webhook.wake, wake)
+      if (woke) {
+        this.ctx.state.set(KV.webhook.wake, wake)
+        // After the hint commits, ring the sleeping poller; the hint itself remains the durable signal.
+        this.ctx.ringWake?.()
+      }
       this.ctx.state.set(KV.webhook.delivery(digest), { ...record, state: 'done', completedAt: new Date(now).toISOString(), wake })
       const status = this.status()
       this.save({ ...status, received: status.received + 1, woken: status.woken + (woke ? 1 : 0), ignored: status.ignored + (woke ? 0 : 1) })
@@ -288,13 +296,13 @@ export class WebhookIngress {
   /** True when the family holds its cap in unexpired records, after the expiry cleanup had its chance. */
   atCapacity(now = Date.now(), cap = DELIVERY_MAX_RECORDS): boolean {
     // The check and the expiry it may trigger commit together with the listing they read.
-    return this.ctx.atomic(() => {
-      // A family below its cap is the common case and reads no record.
-      if (this.pruneTracked().length < cap) return false
-      // Only expired records are dropped to make room, so an accepted delivery is never evicted by a new one.
-      this.keepNow(now, cap, false)
-      return new Set(this.tracked()).size >= cap
-    })
+    return this.ctx.atomic(() => this.atCapacityNow(now, cap))
+  }
+  /** The capacity check itself; its caller owns the transaction, so a claim can share it with this check. */
+  private atCapacityNow(now: number, cap = DELIVERY_MAX_RECORDS): boolean {
+    // Only expired records are dropped to make room, so an accepted delivery is never evicted by a new one.
+    this.keepNow(now, cap, false)
+    return new Set(this.tracked()).size >= cap
   }
   /** Reports a refusal at the cap as a visible health error, with the instant after which a retry can succeed. */
   private throttled(now: number): void {
@@ -320,6 +328,7 @@ export class WebhookIngress {
     const tracked = this.tracked()
     let deleted = 0
     const kept: DeliveryRecord[] = []
+    const removed: string[] = []
     for (const digest of tracked) {
       const key = KV.webhook.delivery(digest)
       const record = this.ctx.state.get(key)
@@ -327,8 +336,10 @@ export class WebhookIngress {
       const inFlight = record.state === 'in_flight' && (parseInstant(record.expiresAt) ?? 0) > now
       if (inFlight || (parseInstant(record.retentionUntil) ?? 0) > now) { kept.push(record); continue }
       this.ctx.state.set(key, undefined)
+      removed.push(digest)
       deleted += 1
     }
+    if (removed.length) this.forget(removed)
     this.setClaims({ ...this.claims(), digests: [...new Set(tracked.filter(digest => kept.some(record => record.digest === digest)))] })
     if (!reportRetention) return deleted
     observers.cleaned?.(kept.length)
@@ -344,10 +355,27 @@ export class WebhookIngress {
   private tracked(): string[] { return this.claims().digests }
   private setClaims(claims: TrackedClaims): void { this.ctx.state.set(KV.webhook.tracked, claims) }
   /** The claim ledger of this source's store, shared by every admission and every sweep over it. */
-  ledger(): Set<string> { return ledger(this.ctx.state) }
+  ledger(): Map<string, true> { return ledger(this.ctx.state) }
+  /** Records one claim in the ledger, dropping the oldest ids once it reaches the stored listing's own bound. */
+  private remember(digest: string): void {
+    const known = this.ledger()
+    known.delete(digest)
+    known.set(digest, true)
+    for (const oldest of known.keys()) {
+      if (known.size <= TRACKED_RECORDS) break
+      known.delete(oldest)
+    }
+  }
+  /** Drops the digests a cleanup removed from the store, so the ledger never outlives its records. */
+  private forget(digests: readonly string[]): void {
+    if (!digests.length) return
+    const known = this.ledger()
+    for (const digest of digests) known.delete(digest)
+    observers.ledger?.(known.size)
+  }
   /** Appends one claim key to the tracked listing. */
   private track(digest: string): void {
-    this.ledger().add(digest)
+    this.remember(digest)
     this.trackedAdd(digest)
   }
   /** Appends one claim key to the tracked listing, dropping the oldest ids when it is full. */
@@ -363,7 +391,11 @@ export class WebhookIngress {
     return this.ctx.atomic(() => {
       const tracked = this.tracked().filter(digest => this.ctx.state.get(KV.webhook.delivery(digest)) !== undefined)
       const kept = tracked.length > TRACKED_RECORDS ? tracked.slice(-TRACKED_RECORDS) : tracked
-      if (kept.length !== this.tracked().length) this.setClaims({ ...this.claims(), digests: kept })
+      if (kept.length !== this.tracked().length) {
+        const gone = this.tracked().filter(digest => !kept.includes(digest))
+        this.forget(gone)
+        this.setClaims({ ...this.claims(), digests: kept })
+      }
       return kept
     })
   }
@@ -389,6 +421,7 @@ export class WebhookIngress {
       if (record.state === 'in_flight' && (parseInstant(record.expiresAt) ?? 0) > now) continue
       if ((parseInstant(record.retentionUntil) ?? 0) > now) continue
       this.ctx.state.set(key, undefined)
+      this.forget([digest])
       untracked += 1
     }
     this.setClaims({ ...this.claims(), lastSweep: new Date(now).toISOString() })
@@ -423,10 +456,12 @@ export function keepDeliveries(ctx: SourceContext, now = Date.now()): number {
 /** The keeper needs no admission settings: it only expires expired records, and never a live claim. */
 const contextless: WebhookAdmission = { secrets: [], appId: 0, installationId: 0, scope: '', organization: false, admitted: () => false }
 /**
- * Claimed digests, per store, shared by the sweepers: a claim that succeeded is recorded here once, so a full sweep
- * over the family only parses the records it has to expire, and deleting one needs no read of it at all.
+ * Claimed digests, per store, shared by the admission and its sweeps: a claim that succeeded is recorded here once, so a
+ * full sweep over the family only parses the records it has to expire, and deleting one needs no read of it at all.
+ * It is bounded exactly like the stored listing — at most `TRACKED_RECORDS` ids, the oldest dropped first — so a
+ * long-running instance accumulates no memory per delivery.
  */
-const claimLedgers = new WeakMap<object, Set<string>>()
-/** Test hook: when set, reports the family's size after every cleanup. */
-export const observers: { cleaned?: (size: number) => void } = {}
-const ledger = (key: object): Set<string> => { const found = claimLedgers.get(key); if (found) return found; const created = new Set<string>(); claimLedgers.set(key, created); return created }
+const claimLedgers = new WeakMap<object, Map<string, true>>()
+/** Test hooks: the family's size, and the in-process claim ledger's size, after every cleanup. */
+export const observers: { cleaned?: (size: number) => void; ledger?: (size: number) => void } = {}
+const ledger = (key: object): Map<string, true> => { const found = claimLedgers.get(key); if (found) return found; const created = new Map<string, true>(); claimLedgers.set(key, created); return created }

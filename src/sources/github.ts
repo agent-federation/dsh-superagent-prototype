@@ -88,8 +88,9 @@ export function webhookAdmission(sources: Pick<SourceRegistry, 'instance'>,
     installationId: positive(webhooks.installationId),
     scope: repository || organization,
     organization: !!organization && !repository,
-    admitted: full => !organization || !repository ? true
-      : repositoryAdmitted(full, { repositories: rows(stored.repositories), excludedRepositories: rows(stored.excludedRepositories) }),
+    // In organization mode every delivery's repository must pass the same allow/deny lists the poller applies; the
+    // organization's own name proves only the owner, never that this repository is one the Source reads.
+    admitted: full => repositoryAdmitted(full, { repositories: rows(stored.repositories), excludedRepositories: rows(stored.excludedRepositories) }),
   }
 }
 
@@ -115,6 +116,11 @@ const GithubConfigSchema = GithubAccountsSchema.extend({
   // The webhook ingress's block: credential references and the App identity, never a secret value (docs/018). The
   // ingress module reads it with `webhookSettings`; this schema is the only place its shape is validated on save.
   webhooks: z.lazy(() => WebhookBlockSchema).default(() => WEBHOOK_BLOCK_DEFAULTS),
+  /**
+   * The webhook secret's reference at the top level of the Source settings, which GitHub's own webhook setup asks for.
+   * A save that changes it is a rotation: the previous reference moves into the block's previous slot with its grace.
+   */
+  secretRef: z.string().regex(/^$|^[A-Za-z_][A-Za-z0-9_]*$/).default(''),
   pollSeconds: z.number().int().min(60).max(3600).default(60),
   failuresBeforeError: z.number().int().min(1).max(20).default(3),
   observeIssues: z.boolean().default(false), observePulls: z.boolean().default(false), observeComments: z.boolean().default(false),
@@ -270,11 +276,17 @@ export function pollFailure(failures: number, threshold: number, error: unknown)
  * only brings the next round forward, so it must not start a second one beside this one.
  */
 export const WAKE_SETTLE_MS = 1000
-async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
+/** How often the sleeper checks the wake flag: the flag is one KV read, so the poller wakes within this window. */
+export const WAKE_POLL_MS = 250
+/** The GitHub poll loop: one round, then a sleep a webhook wake can cut short. */
+export async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   let interval = 60
   let failures = 0
   /** Families the next round reads first, from a webhook wake; empty means a round in its normal order. */
   let woken: WakeFamily[] = []
+  /** Set by the Webhook plugin when it writes a wake hint, so the sleep ends early instead of at the interval. */
+  let awakened = false
+  const unsubscribe = onWake(ctx, () => { awakened = true })
   await ctx.ready
   // Setup restarts dsh-superagent once it resolves the accounts; until then nothing is polled.
   if (!ctx.configured()) { ctx.report('github', health('paused', 'setupPending')); return }
@@ -293,15 +305,48 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
       if (rateLimited(error)) {
         ctx.report('github', health('error', 'rateLimit', { error: String(error) }))
         failures = 0
-        await pause(Math.max(interval, config?.pollSeconds ?? 60) * 1000, signal)
+        await sleepUntilWake(ctx, Math.max(interval, config?.pollSeconds ?? 60) * 1000, signal, () => awakened, () => { awakened = false })
         continue
       }
       const failed = pollFailure(failures, config?.failuresBeforeError ?? 1, error)
       if (!signal.aborted && failed) ctx.report('github', failed)
     }
     woken = takeWake(ctx)?.families ?? []
-    await pause(woken.length ? WAKE_SETTLE_MS : Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60) * 1000, signal)
+    await sleepUntilWake(ctx, woken.length ? WAKE_SETTLE_MS : Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60) * 1000,
+      signal, () => awakened, () => { awakened = false })
   }
+  unsubscribe?.()
+}
+/**
+ * Sleeps for `ms` or until a webhook wake arrives, whichever is first. A hint written while this process was not looking
+ * is still found by `takeWake` after a full interval, so the poll is a way to notice early, never the only way.
+ */
+async function sleepUntilWake(ctx: SourceContext, ms: number, signal: AbortSignal, awakened: () => boolean, clear: () => void): Promise<void> {
+  const deadline = Date.now() + ms
+  while (!signal.aborted && Date.now() < deadline) {
+    // A ringing or a hint that committed before this iteration ends the sleep: the hint is read by the next round.
+    if (awakened() || ctx.state.get(KV.webhook.wake) !== undefined) break
+    await pause(Math.min(WAKE_POLL_MS, Math.max(1, deadline - Date.now())), signal)
+  }
+  clear()
+}
+/** The listeners the Webhook plugin's wake rings, by the Source context of the poller they wake. */
+const wakeHooks = new WeakMap<SourceContext, Set<() => void>>()
+/**
+ * Rings the GitHub poller that shares `ctx`'s state, so a delivery starts the next round before the interval ends. The
+ * hint itself stays the durable signal: a process that missed the ring still finds it, at the latest at the next interval.
+ */
+export function ringWake(ctx: SourceContext): void {
+  for (const listener of wakeHooks.get(ctx) ?? []) listener()
+}
+/** The wake ring of a Source context is keyed by that context; a caller holding the same state rings through it. */
+export const wakeRing = { ring: ringWake, on: onWake }
+/** Registers a wake listener for a Source context, as the host's `onWake` does for the poller. */
+export function onWake(ctx: SourceContext, listener: () => void): () => void {
+  const found = wakeHooks.get(ctx) ?? new Set<() => void>()
+  wakeHooks.set(ctx, found)
+  found.add(listener)
+  return () => { found.delete(listener) }
 }
 interface Round {
   started: string; signal?: AbortSignal | undefined

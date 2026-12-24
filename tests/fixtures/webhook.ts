@@ -30,7 +30,8 @@ export const config = (overrides: Record<string, unknown> = {}): Record<string, 
     secretPreviousUntil: '2026-10-02T00:00:00.000Z', appId: APP_IDS.app, installationId: APP_IDS.installation }, ...overrides })
 /** The delivery body GitHub would send for an Issue touched in `repository` by the App's installation. */
 export const body = (installation = APP_IDS.installation, repository = 'acme/widgets', action = 'created') =>
-  JSON.stringify({ action, installation: { id: installation }, repository: { full_name: repository } })
+  JSON.stringify({ action, installation: { id: installation },
+    ...repository ? { repository: { full_name: repository, owner: { login: repository.split('/')[0] } } } : {} })
 /** HMAC-SHA256 of `text`, as GitHub's `X-Hub-Signature-256` header carries it. */
 export const sign = (text: string, secret: string = SECRETS.secretRef) => `sha256=${createHmac('sha256', secret).update(text).digest('hex')}`
 /** Delivery metadata: a valid App delivery of `acme/widgets`, signed with the current secret unless overridden. */
@@ -43,16 +44,18 @@ export function delivery(overrides: Partial<DeliveryRequest> = {}): DeliveryRequ
  * The Webhook health entry's owner: a `SourceContext` shaped like the one the host builds, over the registry's stored
  * settings, whose `report` writes the entry and whose state IS the store's KV.
  */
-function webhookSource(store: Store, sources: SourceRegistry, health: { value?: unknown }): SourceContext & { webhookAdmission?: never } {
+function webhookSource(store: Store, sources: SourceRegistry, health: { value?: unknown }, commands: object, ring: () => void): SourceContext {
   return {
     get deployment() { return { repository: 'acme/widgets', github: { cli: '', login: 'agent-bot', noreply: '' } } as never },
-    commands: {} as never,
+    commands: commands as never,
+    // The wake ring the host wires to its poller: the plugin rings it after a wake hint commits.
+    ringWake: ring,
     ready: Promise.resolve(),
     configured: () => true,
     config: <C extends Record<string, unknown>>(id: string) => sources.instance(id)?.config as C | undefined,
     receive: () => { throw new Error('the webhook path must not receive a Trigger') },
     atomic: work => store.atomic(work),
-    state: { get: name => store.get(name), set: (name, value) => { if (value === undefined) store.delete(name); else store.set(name, value) },
+    state: { store, get: name => store.get(name), set: (name, value) => { if (value === undefined) store.delete(name); else store.set(name, value) },
       keys: family => store.keys(family) as never },
     threads: { get: () => undefined, subscribed: () => [], describe: () => {}, patch: () => {} },
     tickets: { get: () => undefined, open: () => [], list: () => [], bindThread: () => {}, threadClosed: () => {}, recordRegret: () => {} },
@@ -76,14 +79,21 @@ export function testHost(options: { config?: Record<string, unknown>; secrets?: 
   const credentials = { resolve: vi.fn(async (ref: string) => {
     const value = values[String(ref)]
     return value === undefined || value === '' ? undefined : { value, source: 'file' } as unknown as ApiKeyRecord }) }
-  const source = webhookSource(store, sources, health)
+  // The wake ring the host would wire to its poller: the plugin rings these listeners after a wake hint commits.
+  const wakeListeners = new Set<() => void>()
+  // The poller's reads answer an empty page, so a round of the real loop touches no network and no account.
+  const empty = async (_schema?: unknown, _path?: string): Promise<'HTTP/2.0 200 OK\r\n\r\n[]'> => 'HTTP/2.0 200 OK\r\n\r\n[]'
+  const commands = { run: vi.fn(empty), api: vi.fn(empty), apiAccount: vi.fn(empty),
+    withSignal: vi.fn(function (this: unknown) { return this }) }
+  const ring = (): void => { for (const listener of wakeListeners) listener() }
+  const source = webhookSource(store, sources, health, commands, ring)
   const secrets = options.secrets ?? SECRETS
   const ingress = new WebhookIngress(source, webhookAdmission(sources, secrets))
   // DSH's context shape: `get('credentials')` answers the fixture's credential store, which the ingress resolves into.
   const dsh = { orchestrator: { sources, webhookContext: () => source }, get: (name: string) => name === 'credentials' ? credentials : undefined,
     logger: { warn: vi.fn(), info: vi.fn() } }
   return {
-    sources, source, ingress, store, dsh: dsh as never, values,
+    sources, source, ingress, store, dsh: dsh as never, values, commands, wakeListeners,
     records: (): DeliveryRecord[] => store.keys(KV.webhook.delivery).flatMap(key => { const record = store.get(key); return record ? [record] : [] }),
     stored: <V,>(key: Key<V>) => store.get(key),
     keep: (now: number, cap: number) => ingress.keep(now, cap),
@@ -96,6 +106,14 @@ export function testHost(options: { config?: Record<string, unknown>; secrets?: 
       store.set(KV.webhook.delivery(record.digest), record)
     },
     atCapacity: (now: number, cap: number) => ingress.atCapacity(now, cap),
+    /** The in-process claim ledger, which bounds itself at the stored listing's cap. */
+    ledger: () => ingress.ledger().size,
+    /** One admission through the production path against a family capped small, as the contract tests drive it. */
+    ingest: (request: DeliveryRequest, now: number, cap: number) => {
+      const listed = (): number => store.keys(KV.webhook.delivery).length
+      while (listed() >= cap) ingress.keep(now, cap)
+      return ingress.admit(request, now)
+    },
     /** Serves the ingress on an ephemeral loopback port, as a test listener does instead of a fixed one. */
     ephemeral: () => listen({ host: '127.0.0.1', port: 0, path: '/github/webhook' }, request => ingress.admit(request), () => {}),
     /** The Webhook health entry as the plugin wrote it. */

@@ -9,6 +9,9 @@ import type { Outbox } from './outbox.ts'
 import type { Store } from './store.ts'
 
 export interface SourceContextDeps {
+  /** Rings the GitHub poller, which the Webhook plugin calls after a wake hint commits. */
+  /** Rings the GitHub poller, which the Webhook plugin calls after a wake hint commits. */
+  readonly ringWake?: (() => void) | undefined
   readonly store: Pick<Store, 'atomic' | 'get' | 'set' | 'delete' | 'keys' | 'threads' | 'tickets' | 'triggers' | 'read'>
   readonly outbox: Pick<Outbox, 'send'>
   readonly engine: Pick<EngineForSources, 'bindThread' | 'threadClosed' | 'recordRegret'>
@@ -37,6 +40,9 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
     get deployment() { return deps.deployment },
     commands: deps.commands,
     ready: deps.ready,
+    // Only a GitHub context rings the poller: the host wires that ring, the Webhook plugin rings it after a wake write.
+    ...kind.kind === 'github' && deps.ringWake ? { ringWake: () => deps.ringWake?.() } : {},
+
     configured: () => deps.configured(),
     get problem() { return [deps.feishuProblem, deps.setupProblem].find(problem => problem?.place === kind.kind) },
     config: <C extends Record<string, unknown>>(id: string) => {
@@ -46,6 +52,8 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
     receive: trigger => deps.receive(trigger),
     atomic: work => store.atomic(work),
     state: {
+      // The store itself, so a caller holding a state object can name the store it reads (the ingress's save rule).
+      store,
       get: name => store.get(name),
       set: (name, value) => { if (value === undefined) store.delete(name); else store.set(name, value) },
       keys: prefix => store.keys(prefix),

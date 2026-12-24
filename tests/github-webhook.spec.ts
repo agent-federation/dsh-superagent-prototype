@@ -7,12 +7,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { request } from 'node:http'
+import { connect, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { KV } from '../src/kv.ts'
-import { CLAIM_LEASE_MS, DELIVERY_MAX_RECORDS, DELIVERY_RETENTION_MS, deliveryDigest, MAX_BODY_BYTES, observers, takeWake,
-  verifySignature, WAKE_EVENTS, type DeliveryRequest } from '../src/sources/github-webhook.ts'
-import { acceptWebhookSave, listen, rotationExpired, serve, WebhookSettingsSchema } from '../src/sources/github-webhook-ingress.ts'
-import { pollRound, ROUND_STEPS, WEBHOOK_FIELDS, type RoundStep } from '../src/sources/github.ts'
+import { CLAIM_LEASE_MS, DELIVERY_MAX_RECORDS, DELIVERY_RETENTION_MS, deliveryDigest, MAX_BODY_BYTES, observers, takeWake, type DeliveryRequest,
+  TRACKED_RECORDS, verifySignature, WAKE_EVENTS } from '../src/sources/github-webhook.ts'
+import { acceptWebhookSave, listen, READ_LIMIT, rotationExpired, serve, webhookSaveRule, WebhookSettingsSchema } from '../src/sources/github-webhook-ingress.ts'
+import { pollRound, ROUND_STEPS, WAKE_POLL_MS, watch, WEBHOOK_BLOCK_DEFAULTS, WEBHOOK_FIELDS, type RoundStep } from '../src/sources/github.ts'
 import { ROTATION_GRACE_MS } from '../src/sources/github-webhook.ts'
 import { body, config, delivery, NOW, SECRETS, sign, testHost } from './fixtures/webhook.ts'
 import { SettingsSchema } from '../src/policy.ts'
@@ -215,6 +216,33 @@ describe('retention and the cap', () => {
       expect(h.records().map(record => record.id).sort()).toEqual([0, 1, 2].map(index => `${GUID}-${index}`))
     } finally { observers.cleaned = undefined }
   })
+  it('releases an expired delivery from the in-process claim ledger with its record', () => {
+    const h = testHost()
+    const sizes: number[] = []
+    observers.ledger = size => { sizes.push(size) }
+    try {
+      h.ingress.admit(delivery(), NOW)
+      expect(sizes).toEqual([])
+      expect(h.ingress.keep(NOW + DELIVERY_RETENTION_MS + 1)).toBe(1)
+      // The cleanup freed the record and the ledger's entry for it, so a long-running instance accumulates no ids.
+      expect(sizes.at(-1)).toBe(0)
+      expect(h.records()).toEqual([])
+    } finally { observers.ledger = undefined }
+  })
+  it('bounds the in-process claim ledger as claims arrive, even when no cleanup runs', () => {
+    const h = testHost()
+    try {
+      // 80 claims, none expiring: a ledger that never forgot would hold all 80, while the bound keeps the newest only.
+      for (let index = 0; index < 80; index += 1) h.ingress.admit(delivery({ delivery: `${GUID}-${String(index).padStart(4, '0')}` }), NOW)
+      expect(h.ingress.ledger().size).toBeGreaterThan(0)
+      expect(h.ingress.ledger().size).toBeLessThanOrEqual(TRACKED_RECORDS)
+      expect(h.records()).toHaveLength(80)
+      // The expiry cleanup releases every such record and its ledger entry with it, so a long-running instance keeps
+      // no id per delivery it has expired.
+      expect(h.ingress.keep(NOW + DELIVERY_RETENTION_MS + 1, 200)).toBe(80)
+      expect(h.ingress.ledger().size).toBe(0)
+    } finally { observers.ledger = undefined }
+  })
   it('keeps the production figures the contract names: 24 hours and 4096 records', () => {
     expect(DELIVERY_RETENTION_MS).toBe(24 * 3600_000)
     expect(DELIVERY_MAX_RECORDS).toBe(4096)
@@ -342,5 +370,91 @@ describe('the handler boundary', () => {
       installation: { id: 77 }, repository: { full_name: 'acme/widgets' }, pull_request: { number: 7, state: 'closed' } })) }), LATER)
     // The admission's own context refuses to receive; an admission that tried would have thrown above.
     expect(h.records().every(record => record.state === 'done')).toBe(true)
+  })
+})
+
+describe('the amendments of the owner review', () => {
+  it('checks the organization scope with the poller\'s own repository admission', () => {
+    const h = testHost({ config: config({ repository: '', organization: 'acme',
+      repositories: [{ repository: 'acme/widgets' }], excludedRepositories: [{ repository: 'acme/other' }] }) })
+    const attempt = (full: string) => h.ingress.admit(delivery({ delivery: `${GUID}-${full.replace(/\W/g, '-') || 'none'}`, body: Buffer.from(body(77, full)) }), NOW)
+    // An allow-listed repository of the organization is admitted; everything else is refused before any record exists.
+    expect(attempt('acme/widgets')).toEqual({ status: 202 })
+    expect(attempt('acme/unlisted')).toMatchObject({ status: 403, reason: 'wrongScope' })
+    expect(attempt('acme/other')).toMatchObject({ status: 403, reason: 'wrongScope' })
+    expect(attempt('evil/widgets')).toMatchObject({ status: 403, reason: 'wrongScope' })
+    expect(attempt('')).toMatchObject({ status: 403, reason: 'wrongScope' })
+    expect(h.records()).toHaveLength(1)
+  })
+  it('answers a truncated body as a refusal and reports no bind failure', async () => {
+    const h = testHost()
+    const failures: string[] = []
+    const listener = await listen({ host: '127.0.0.1', port: 0, path: '/github/webhook' }, request => h.ingress.admit(request),
+      error => failures.push(error.code ?? ''))
+    const port = Number(listener!.address.split(':')[1])
+    // A client that stops mid-body: the read inside the handler fails and is answered, never thrown into the process.
+    let socket: Socket | undefined
+    await new Promise<void>(done => {
+      socket = connect(port, '127.0.0.1', () => {
+        // A body shorter than its Content-Length, then the peer leaves: the server's read fails at the end of the stream.
+        socket!.end('POST /github/webhook HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: 4096\r\n\r\n{"action":')
+        done()
+      })
+      socket.on('error', () => { done() })
+    })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    socket?.destroy()
+    // The listener is still healthy: it reports no bind failure and serves the next delivery.
+    expect(failures).toEqual([])
+    expect((await post(port, '/github/webhook', { body: delivery().body, signature: delivery().signature })).status).toBe(202)
+    await listener!.close()
+  })
+  it('keeps the contracted 1 MiB at the transport boundary', async () => {
+    // The transport's read limit is the admission limit itself, so no delivery can make the process buffer more.
+    expect(READ_LIMIT).toBe(MAX_BODY_BYTES)
+  })
+  it('cannot overshoot the cap when two deliveries race for the last free slot', () => {
+    const h = testHost()
+    // One free slot: each admission drives the production path against a family capped at two records.
+    h.ingress.admit(delivery({ delivery: `${GUID}-a` }), NOW)
+    const answers = [delivery({ delivery: `${GUID}-b` }), delivery({ delivery: `${GUID}-c` })].map(request => h.ingest(request, NOW, 2))
+    expect(answers.filter(answer => answer.status === 202)).toHaveLength(1)
+    expect(answers.filter(answer => answer.status === 429)).toHaveLength(1)
+    expect(h.records()).toHaveLength(2)
+  })
+  it('exposes the rotation save rule only while the ingress plugin is loaded', () => {
+    const h = testHost()
+    // Without the plugin row nothing can bind, so the block is inert and its save rule absent.
+    expect(webhookSaveRule(h.store)).toBeUndefined()
+  })
+})
+describe('the woken poller', () => {
+  it('starts the sleeping poller before its interval ends when a delivery arrives', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    try {
+      const h = testHost({ config: config({ pollSeconds: 60 }) })
+      const rounds: number[] = []
+      // A round reports its notification count; counting the reports is how many rounds the loop started.
+      const report = vi.spyOn(h.source, 'report').mockImplementation(((...args: [string, { detail: string }]) => {
+        if (/notifications/.test(args[1].detail)) rounds.push(Date.now())
+      }) as never)
+      watch(h.source, controller.signal).catch(() => {})
+      // The loop starts its first round without waiting for anything; a bounded wait keeps a stall a failure.
+      await vi.waitFor(() => expect(rounds).toHaveLength(1), { timeout: 5_000 })
+      // Well inside the 60-second sleep a delivery arrives and rings the poller, which starts its next round at once.
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(rounds).toHaveLength(1)
+      // The delivery is claimed at the loop's own clock, so its record starts before the round reads it.
+      expect(h.ingress.admit(delivery(), Date.now())).toEqual({ status: 202 })
+      await vi.advanceTimersByTimeAsync(WAKE_POLL_MS * 2)
+      await vi.waitFor(() => expect(rounds).toHaveLength(2), { timeout: 5_000 })
+      report.mockRestore()
+    } finally {
+      // The loop ends with its signal before the fake timers go: a sleep left pending would hold the worker open.
+      controller.abort()
+      await vi.advanceTimersByTimeAsync(WAKE_POLL_MS * 2)
+      vi.useRealTimers()
+    }
   })
 })

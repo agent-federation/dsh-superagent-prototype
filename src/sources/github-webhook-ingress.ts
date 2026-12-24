@@ -27,12 +27,16 @@ export function webhookSettings(sources: Pick<SourceRegistry, 'instance'>): Gith
  * fresh 24-hour grace; clearing that slot inside its grace needs the explicit `dropOverlap` acknowledgement.
  * @throws Error naming the grace end when the previous slot is cleared early without the acknowledgement.
  */
-export function acceptWebhookSave(before: GithubWebhookSettings, value: unknown, now = Date.now()): GithubWebhookSettings {
+export function acceptWebhookSave(before: GithubWebhookSettings, value: unknown, now = Date.now(), topLevel?: string): GithubWebhookSettings {
   const next = webhookBlock(value)
+  // A top-level reference names the current secret for this save: the block and the slot stay consistent.
+  if (topLevel) next.secretRef = topLevel
   const until = Date.parse(before.secretPreviousUntil || '')
   if (before.secretPreviousRef && !next.secretPreviousRef && Number.isFinite(until) && now < until && next.dropOverlap !== true)
     throw new Error(`The previous webhook secret stays until ${before.secretPreviousUntil}; set dropOverlap to clear it early`)
-  const rotated = next.secretRef !== before.secretRef && before.secretRef !== ''
+  // A rotation can arrive as a top-level `secretRef` change of the Source settings: the save that moves it is the rotation,
+  // so the old reference goes into the previous slot with its grace; a block-only change rotates the block's own slot.
+  const rotated = (topLevel ?? next.secretRef) !== before.secretRef && before.secretRef !== ''
   const previous = next.secretPreviousRef || (rotated ? before.secretRef : '')
   return { ...next, secretPreviousRef: previous,
     secretPreviousUntil: previous ? (rotated ? new Date(now + ROTATION_GRACE_MS).toISOString() : next.secretPreviousUntil) : '' }
@@ -43,7 +47,8 @@ export function rotationExpired(settings: GithubWebhookSettings, now = Date.now(
   return !!settings.secretPreviousRef && Number.isFinite(until) && now >= until
 }
 /** The largest body the transport reads before refusing a delivery, above the admission limit and far below GitHub's cap. */
-const READ_LIMIT = 64 * 1024 * 1024
+/** The transport stops reading a body at the admission limit itself: no delivery makes the process buffer more. */
+export const READ_LIMIT = MAX_BODY_BYTES
 /** What the ingress reports under its own health entry. */
 export type IngressState = 'off' | 'awaiting' | 'secretUnset' | 'bound' | 'bindFailed'
 /** Host options one binding serves: where to bind, and the settings it admits deliveries with. */
@@ -82,9 +87,10 @@ export function listen(options: BindOptions, admit: (request: DeliveryRequest) =
         chunks.push(buffer)
       }
     } catch (error) {
+      // A short body is the client's failure, not the listener's: it is answered and dropped, and reported on neither the
+      // bind health nor as an internal error, because the listener is still serving and the next delivery is unaffected.
       request.destroy()
-      answer(response, 400, { reason: 'truncated' })
-      onError(Object.assign(new Error(String(error)), { code: 'ETRUNCATED' }) as NodeJS.ErrnoException)
+      if (!response.headersSent) answer(response, 400, { reason: 'malformed' })
       return
     }
     const header = (name: string): string => { const value = request.headers[name]; return typeof value === 'string' ? value : '' }
@@ -118,6 +124,17 @@ export function ingressHealth(state: IngressState, detail: string, values: Recor
   if (state === 'secretUnset') return health('error', 'webhookSecretUnset', values)
   return { state: state === 'bound' ? 'ready' : state === 'awaiting' ? 'starting' : 'paused', detail }
 }
+/** The plugin's context by the store it reads, so the settings save path finds the save rule of the loaded row. */
+const webhookSaveRules = new WeakMap<object, SourceContext>()
+/** The store behind a context, as its state reads through to it; a context's `state` object is its only handle on it. */
+const storeOf = (source: SourceContext): object => (source.state as unknown as { store?: object }).store ?? source.state
+/**
+ * The webhook save rule of a Source context, when the ingress plugin is loaded: a save of the GitHub Source's
+ * `webhooks` block goes through it, so a rotation starts its grace and an early clear needs the acknowledgement.
+ * @returns the rule, or nothing while the plugin row is not loaded (nothing can bind, so the block is inert).
+ */
+export const webhookSaveRule = (state: object): ((before: GithubWebhookSettings, value: unknown, now?: number, topLevel?: string) => GithubWebhookSettings) | undefined =>
+  webhookSaveRules.has(state) ? acceptWebhookSave : undefined
 /** The plugin entry: the row's activation alone is not enough, `webhooks.enabled` must be set as well. */
 export const name = 'dsh-superagent-github-webhook'
 /** The row's only dependency is the host; a bind failure is reported on health, never thrown. */
@@ -133,7 +150,16 @@ export function apply(ctx: Context): void {
 export function serve(ctx: Context): () => Promise<void> {
   const controller = new AbortController()
   let serving: Listener | undefined
-  const run = async (): Promise<void> => {
+  let mounted: { port: number; path: string } | undefined
+  let stopped = false
+  const stopListener = async (): Promise<void> => {
+    const current = serving
+    serving = undefined
+    mounted = undefined
+    await current?.close()
+  }
+  /** Binds, or reports why it cannot: the plugin reports into the Webhook entry of the host's context. */
+  const start = async (): Promise<void> => {
     // Without a host context there is no Webhook entry to report into: the row binds only through such a host.
     const source = ctx.orchestrator.webhookContext?.()
     if (!source) return
@@ -156,12 +182,42 @@ export function serve(ctx: Context): () => Promise<void> {
     if (settings.secretPreviousRef && secrets.secretPreviousRef === undefined) delete secrets.secretPreviousRef
     if (controller.signal.aborted) return
     // The admission settings are the GitHub Source's own: its scope, the App's ids and the secrets just resolved.
+    // The save rule travels with the plugin's context, because the settings service builds fresh contexts per view.
+    webhookSaveRules.set(storeOf(source), source)
     const ingress = new Delivery(source, webhookAdmission(ctx.orchestrator.sources, secrets))
     serving = await listen({ host: '127.0.0.1', port: settings.port, path: settings.path }, request => ingress.admit(request),
       error => report('bindFailed', `${error.code ?? ''} ${error.message}`.trim(), { port: String(settings.port), error: error.code ?? error.message }))
+    mounted = serving ? { port: settings.port, path: settings.path } : undefined
     if (serving) report('bound', `listening on ${serving.address}`)
   }
-  const running = run().catch((error: unknown) => ctx.logger.warn('dsh-superagent webhook ingress: %s', String(error)))
-  return async () => { controller.abort(); await running; await serving?.close() }
+  /** Reports \`Off\` without a host context, which would mean the plugin has no Webhook entry to write. */
+  const reportOff = (): void => {
+    const source = ctx.orchestrator.webhookContext?.()
+    source?.report(WEBHOOK_HEALTH, ingressHealth('off', 'Off'))
+  }
+  /**
+   * Re-reads the settings after a save and moves the listener to match: it binds when the ingress was switched on,
+   * stops when it was switched off, and rebinds when its port or path changed. The poller is never interrupted.
+   */
+  const reconfigure = async (): Promise<void> => {
+    if (stopped) return
+    const settings = webhookSettings(ctx.orchestrator.sources)
+    if (!settings.enabled) {
+      if (serving) await stopListener()
+      reportOff()
+      return
+    }
+    if (!serving) { await start(); return }
+    if (mounted && (mounted.port !== settings.port || mounted.path !== settings.path)) {
+      await stopListener()
+      await start()
+    }
+  }
+  const running = start().catch((error: unknown) => ctx.logger.warn('dsh-superagent webhook ingress: %s', String(error)))
+  // A save of the GitHub Source's settings reaches the listener through the host's settings notification.
+  const unwatch = ctx.orchestrator.onWebhookSettings?.(() => {
+    void reconfigure().catch((error: unknown) => { ctx.logger.warn('dsh-superagent webhook ingress reconfigure: %s', String(error)) })
+  })
+  return async () => { stopped = true; unwatch?.(); controller.abort(); await running; await stopListener() }
 }
 export { DEFAULT_WEBHOOK_PORT, DELIVERY_MAX_RECORDS, DELIVERY_RETENTION_MS, MAX_BODY_BYTES, ROTATION_GRACE_MS, WebhookBlockSchema as WebhookSettingsSchema }
