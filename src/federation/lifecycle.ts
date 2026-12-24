@@ -22,8 +22,8 @@ import { isAccepted, isRevoked, type Pin } from './trust.ts'
 const ISSUED_SKEW_MS = 5 * 60 * 1000
 /** The longest announcement lifetime A accepts, as #162 states it. */
 const MAX_ANNOUNCEMENT_LIFETIME_MS = 24 * 60 * 60 * 1000
-/** From four hours before expiry, a continuing announcement is reported as lagging, as #162 states it. */
-const LAGGING_WINDOW_MS = 4 * 60 * 60 * 1000
+/** From four hours before expiry, a continuing announcement is reported as lagging, as #162 states it; the watcher reuses it. */
+export const LAGGING_WINDOW_MS = 4 * 60 * 60 * 1000
 /** How fresh an announcement is: `stale` means expired and never produces a suggestion. */
 type Freshness = 'current' | 'lagging' | 'stale' | 'unknown'
 
