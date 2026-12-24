@@ -103,6 +103,12 @@ export const MvpRequestSchema = z.strictObject({
 })
 export type MvpRequest = z.infer<typeof MvpRequestSchema>
 
+/** A run id safe to use as one path segment: no separators, no `..`, bounded length. */
+export const StageARunIdSchema = z.string().regex(
+  /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/,
+  'A run id may contain only letters, digits, dot, underscore and hyphen, and must start with a letter or digit',
+)
+
 /** The host-owned Stage A Ticket. It is not a production DSH Ticket and grants nothing. */
 export const PocTicketSchema = z.strictObject({
   schemaVersion: z.literal(1),

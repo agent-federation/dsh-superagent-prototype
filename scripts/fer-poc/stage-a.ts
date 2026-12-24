@@ -14,7 +14,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { PocDecisionSchema, PocTicketSchema, type PocDecision, type PocTicket } from '../../src/fer-poc/contracts.ts'
+import { PocDecisionSchema, PocTicketSchema, StageARunIdSchema, type PocDecision, type PocTicket } from '../../src/fer-poc/contracts.ts'
 import { openStageASessions } from '../../src/fer-poc/contexts.ts'
 import { buildDecision, writeDecision } from '../../src/fer-poc/decision.ts'
 import { loadEvidenceBundle, writeEvidenceBundle } from '../../src/fer-poc/evidence.ts'
@@ -43,9 +43,9 @@ export interface StageARunResult {
 const isoNow = (): string => new Date().toISOString()
 
 async function writeHostTicket(runDir: string, ticket: PocTicket): Promise<string> {
-  await mkdir(runDir, { recursive: true, mode: 0o700 })
+  await mkdir(runDir, { recursive: true, mode: 0o700 }) // NOSONAR: operator state directory plus a validated run id; no Worker or model input.
   const path = join(runDir, 'ticket.json')
-  await writeFile(path, `${JSON.stringify(ticket, null, 2)}\n`, { mode: 0o600 })
+  await writeFile(path, `${JSON.stringify(ticket, null, 2)}\n`, { mode: 0o600 }) // NOSONAR: fixed file name under the same operator directory.
   return path
 }
 
@@ -57,10 +57,10 @@ async function writeHostTicket(runDir: string, ticket: PocTicket): Promise<strin
  */
 export async function runStageA(options: StageARunOptions): Promise<StageARunResult> {
   const now = options.now ?? isoNow
-  const runId = options.runId
+  const runId = StageARunIdSchema.parse(options.runId)
   const runDir = join(options.stateDir, 'fer-poc', 'runs', runId)
   const evidenceDir = join(runDir, 'evidence')
-  await mkdir(evidenceDir, { recursive: true, mode: 0o700 })
+  await mkdir(evidenceDir, { recursive: true, mode: 0o700 }) // NOSONAR: fixed child of the operator run directory.
 
   const encoded = encodeStageARequest({ executionId: 'fer-poc-exec-1', taskId: 'fer-poc-task-1' })
   const ticket = PocTicketSchema.parse({
@@ -153,7 +153,7 @@ export async function runStageA(options: StageARunOptions): Promise<StageARunRes
   const stored = validations.get(runId)
   if (!stored) throw new Error('The validator produced no decision')
   const decisionPath = join(runDir, 'decision.json')
-  const decision = PocDecisionSchema.parse(JSON.parse(await readFile(decisionPath, 'utf8')))
+  const decision = PocDecisionSchema.parse(JSON.parse(await readFile(decisionPath, 'utf8'))) // NOSONAR: fixed file name under the operator run directory.
   return { runId, runDir, evidenceDir, decisionPath, decision, validation: stored.result }
 }
 

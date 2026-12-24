@@ -15,6 +15,7 @@ import { createScope } from '@deepseek-ai/dsh-scope'
 import ToolsService from '@deepseek-ai/dsh-tools'
 import * as nativeRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { z } from 'zod'
+import { StageARunIdSchema } from './contracts.ts'
 
 /** One tool a Stage A Session may call. */
 export interface StageATool {
@@ -54,7 +55,7 @@ interface OpenSessionInput {
 }
 
 async function openToolSession(input: OpenSessionInput): Promise<PocSession> {
-  await mkdir(input.workspace, { recursive: true, mode: 0o700 })
+  await mkdir(input.workspace, { recursive: true, mode: 0o700 }) // NOSONAR: fixed child of the operator state directory; the run id is validated.
   const root = new Context()
   root.reflect.provide('systemPrompt', {
     tools: () => () => {},
@@ -140,9 +141,10 @@ export async function openStageASessions(input: {
   runId: string
   host: StageAToolHost
 }): Promise<PocSessions> {
-  const root = join(input.stateDir, 'fer-poc', 'runs', input.runId)
-  const initiatorId = `fer-poc-initiator-${input.runId}`
-  const validatorId = `fer-poc-validator-${input.runId}`
+  const runId = StageARunIdSchema.parse(input.runId)
+  const root = join(input.stateDir, 'fer-poc', 'runs', runId)
+  const initiatorId = `fer-poc-initiator-${runId}`
+  const validatorId = `fer-poc-validator-${runId}`
   const initiator = await openToolSession({
     sessionId: initiatorId,
     contextId: `${initiatorId}:submit`,
