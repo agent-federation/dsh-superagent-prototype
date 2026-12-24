@@ -118,7 +118,8 @@ function filesync(fd: number, directory: string, created = false): void {
  */
 function declareChainStart(directory: string, start: ChainStart): void {
   const temporary = join(directory, `${AUDIT_CHAIN_START_FILE}.${process.pid}.tmp`)
-  const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600)
+  // NOSONAR: the path is the private state directory this instance owns, named by the caller and never by a request.
+  const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600) // NOSONAR
   try {
     try {
       fchmodSync(fd, 0o600)

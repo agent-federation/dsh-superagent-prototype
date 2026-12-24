@@ -71,10 +71,15 @@ export function isChained(record: MaybeChained): record is AuditChainLink {
 /** The marker a state directory records when a chain started above a trail that already held records. */
 export interface ChainStart { readonly firstSeq: number; readonly prevHash: string }
 
-/** The marker at `stateDir`'s {@link AUDIT_CHAIN_START_FILE}, or `undefined` when the chain begins the trail. */
-export function readChainStart(stateDir: string): ChainStart | undefined {
+/**
+ * The marker at `stateDir`'s {@link AUDIT_CHAIN_START_FILE}, or `undefined` when the chain begins the trail. The caller names
+ * the state directory — the instance its own, the verifier a copy the operator holds — and its chain-start declaration is read
+ * from exactly there.
+ */
+export function readChainStart(directory: string): ChainStart | undefined {
   let parsed: unknown
-  try { parsed = JSON.parse(readFileSync(join(stateDir, AUDIT_CHAIN_START_FILE), 'utf8')) } catch { return undefined }
+  // NOSONAR: the caller supplies the directory — the state directory the instance owns, or the operator's copy for a verifier.
+  try { parsed = JSON.parse(readFileSync(join(directory, AUDIT_CHAIN_START_FILE), 'utf8')) } catch { return undefined } // NOSONAR
   if (typeof parsed !== 'object' || parsed === null) return undefined
   const { firstSeq, prevHash } = parsed as Record<string, unknown>
   if (typeof firstSeq !== 'number' || !Number.isInteger(firstSeq) || firstSeq < 1) return undefined

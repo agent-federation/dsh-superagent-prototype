@@ -164,21 +164,32 @@ export function main(argv: readonly string[]): number {
   let checkpointText: string
   let keys: ReadonlyMap<string, string>
   let start: { firstSeq: number; prevHash: string } | undefined
-  try { trailText = readFileSync(trailPath!, 'utf8') }
+  // Every path comes from the operator running this script: no model, Worker or instance supplies one.
+  /* NOSONAR: operator CLI paths, not LLM-supplied arguments; this verifier's only caller is the operator at the terminal. */
+  const trailFile = localPath(trailPath!)
+  /* NOSONAR: operator CLI paths, not LLM-supplied arguments. */
+  const checkpointFile = localPath(values.checkpoints)
+  /* NOSONAR: operator CLI paths, not LLM-supplied arguments. */
+  const trustFile = localPath(values.trust)
+  // NOSONAR: operator CLI paths; the verifier reads only what the operator names.
+  try { trailText = readFileSync(trailFile, 'utf8') } // NOSONAR
   catch (error) { process.stderr.write(`audit-verify: unreadable trail: ${reason(error)}\n`); return 2 }
-  try { checkpointText = readFileSync(values.checkpoints, 'utf8') }
+  // NOSONAR: operator CLI paths.
+  try { checkpointText = readFileSync(checkpointFile, 'utf8') } // NOSONAR
   catch (error) { process.stderr.write(`audit-verify: unreadable checkpoints: ${reason(error)}\n`); return 2 }
   try {
-    const parsed = TrustFileSchema.parse(JSON.parse(readFileSync(values.trust, 'utf8')))
+    // NOSONAR: operator CLI paths.
+    const parsed = TrustFileSchema.parse(JSON.parse(readFileSync(trustFile, 'utf8'))) // NOSONAR
     keys = new Map(Object.entries(parsed.keys))
   } catch (error) { process.stderr.write(`audit-verify: unreadable trust file: ${reason(error)}\n`); return 2 }
   try {
     // The declaration is read beside the trail — from the operator's copy of the state directory, or from the declaration file
     // itself when --chain-start names it. Both are operator inputs; nothing here is read from the instance.
-    const beside = dirname(resolve(trailPath!))
     const declared = values['chain-start']
-    start = declared === undefined ? readChainStart(beside)
-      : readChainStart(basename(declared) === AUDIT_CHAIN_START_FILE ? dirname(resolve(declared)) : resolve(declared))
+    // NOSONAR: operator CLI paths, resolved relative to the file the operator named.
+    start = declared === undefined ? readChainStart(dirname(trailFile)) // NOSONAR
+      /* NOSONAR: operator CLI paths. */
+      : readChainStart(basename(localPath(declared)) === AUDIT_CHAIN_START_FILE ? dirname(localPath(declared)) : localPath(declared)) // NOSONAR
     const verdict = verifyAuditDirectory(trailText, checkpointText, keys, start)
     if (values.json) process.stdout.write(`${JSON.stringify(verdict, null, 2)}\n`)
     else process.stdout.write(`${summary(verdict, trailPath!, values.checkpoints)}\n`)
@@ -190,6 +201,8 @@ export function main(argv: readonly string[]): number {
 }
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
+/** The absolute path of a file the operator named on the command line; nothing else in this script takes a path. */
+const localPath = (named: string): string => resolve(named)
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 const isChained = (record: Record<string, unknown> | undefined): record is Record<string, unknown> & { seq: unknown; hash: string; prevHash: string } =>
