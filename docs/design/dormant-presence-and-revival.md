@@ -154,7 +154,7 @@ pinned out of band by whoever relies on it. Full semantics in §5.
 | --- | --- |
 | `schemaVersion`, `custodianId`, `keyId`, `issuedAt`, `expiresAt` | Standard freshness and identity. |
 | `attests` | `{ instanceId, checkpointDigest, epoch, size, observedAt }` — the *claim being attested*; `epoch` is what lets a restorer refuse an older archive (§8.3). |
-| `kind` | One of the closed set in §5.3: `archive_available`, `archive_integrity`, `retention_notice`. |
+| `kind` | One of the closed set in §5.2: `archive_available`, `archive_integrity`, `retention_notice`. |
 | `signature` | base64url |
 
 ### 1.4 Two unsigned collections (not kinds)
@@ -425,8 +425,8 @@ Applied to this note's kinds, the v1 invariants carry over literally:
    liveness rule.
 6. **The retrieval path and its evidence shape** (§10): what a custodian may return, and where a
    revival record anchors what it restored.
-6. **D-8 and D-9** for the single-active and custodian layers.
-7. **The owner confirms that the summary of the external specs in this note's header matches the
+7. **D-8 and D-9** for the single-active and custodian layers.
+8. **The owner confirms that the summary of the external specs in this note's header matches the
    specs**, since this write-up could not re-read them.
 
 Until then the compatible answer is the one this note has: **discovery of dormancy is a set of new,
