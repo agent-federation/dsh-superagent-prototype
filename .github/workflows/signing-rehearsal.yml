@@ -1,0 +1,35 @@
+name: signing-rehearsal
+
+# Design evidence for #152/#166: one keyless Sigstore signature over a harmless blob,
+# tagged so the certificate identity form matches a tag-triggered release. This workflow
+# publishes no image, no manifest and no release; it only captures the observed identity.
+on:
+  push:
+    tags:
+      - 'rehearsal-v*'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: sigstore/cosign-installer@v3.8.1
+      - name: Sign and verify one blob
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'federation release signing rehearsal\n' > blob
+          cosign sign-blob --bundle rehearsal.sigstore.json --yes blob
+          cosign verify-blob --bundle rehearsal.sigstore.json \
+            --certificate-identity-regexp '^https://github\.com/agent-federation/dsh-superagent-prototype/\.github/workflows/signing-rehearsal\.yml@refs/tags/rehearsal-v[0-9.]+$' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com blob
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: signing-rehearsal
+          path: |
+            blob
+            rehearsal.sigstore.json
