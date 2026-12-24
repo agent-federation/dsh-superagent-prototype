@@ -31,6 +31,24 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
           cache: pnpm
+      # Every `uses:` pin has to name a commit of the repository it says it does (issue #199): release.yml once shipped a
+      # docker/login-action SHA that resolves nowhere, and the release failed during job setup, before any step ran. The
+      # answers are cached between runs, so a run asks about a commit or a tag only when the cache has none.
+      - name: Restore the workflow pin answers
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .cache/action-pins
+          key: workflow-pins-${{ github.repository }}-${{ github.run_id }}
+          restore-keys: |
+            workflow-pins-${{ github.repository }}-
+      - name: Verify the workflow action pins
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pnpm verify:workflow-pins
+      # The same check again with no network: whatever the cache holds is enough to verify every pin, and the resolver
+      # refuses, rather than skips, a pin it cannot read. This is also what proves the cached answers are complete.
+      - name: Verify the workflow action pins offline
+        run: pnpm verify:workflow-pins --offline
       - name: Install
         run: pnpm install --frozen-lockfile
       - name: Check (typecheck, tests, build)
