@@ -135,6 +135,104 @@ With the sandbox enabled, host-visible guarantees are the Worker-plane C-2/G3 bo
 
 The **Settings → Deployment** page also shows a read-only version block: the running DSH, the prototype's git commit, the database schema version and the Node version. If the running DSH version cannot be read, the block shows `unknown` with a note that the `engines.dsh` startup check was skipped, and startup logs a warning. The same facts are in `GET state` under `versions`.
 
+## Release manifest and remote admission (Slice 1)
+
+The Worker image is released by `.github/workflows/release.yml`: a `v*` tag pushed from protected `main`, behind the `release`
+environment's approval, builds the image once from that commit, pushes it to public-read
+`ghcr.io/agent-federation/dsh-superagent-worker` **by digest**, signs the digest keylessly with Cosign (GitHub OIDC, no
+long-lived key), attests build provenance and the SPDX SBOM, and publishes the signed `dsh-runtime-release.json` manifest —
+with its `dsh-runtime-release.signed.json` (the bytes the bundle covers), its `dsh-runtime-release.sigstore.json` bundle and the
+`provenance.attestation.json` / `sbom.attestation.json` DSSE envelopes — as GitHub Release assets. Slice 1
+publishes and verifies only: it does not pull the image, restart a runtime or write `cordis.patch.yml`. The host updater is
+Slice 2.
+
+The text claims **traceable provenance** — source commit, approving run, workflow revision, base-image digest and artifact
+references are recorded — not bit-for-bit reproducible builds.
+
+### The manifest
+
+`dsh-runtime-release/v1`, canonical (RFC 8785) JSON, every object strict, so an unknown security-relevant field fails closed:
+
+| Field | Meaning |
+| --- | --- |
+| `manifest_version` | `dsh-runtime-release/v1`; a newer version is refused, never partially read |
+| `component`, `runtime_kind` | `dsh-superagent-worker`, `worker` |
+| `release_version` | Strict SemVer 2.0.0 without build metadata; a prerelease is refused by the v1 admission policy |
+| `release_sequence` | Positive integer, strictly increasing per release; a duplicate or lower value is a downgrade |
+| `platform`, `node`, `dsh`, `broker_protocol` | `linux/amd64`; Node `>=26.15.1 <27.0.0`; DSH `>=0.3.0-rc.4 <0.4.0`; broker protocol `2` |
+| Compatibility ranges | Space-separated SemVer comparators that are ANDed (`>=0.3.0-rc.4 <0.4.0`), `^` and `~` with the SemVer caret/tilde rules, and the `26` / `26.15` line shorthands; an unparsable range admits nothing |
+| `source` | Repository, commit, branch ref, the workflow file and the ref its certificate carried (`refs/tags/vX.Y.Z` for a release, `refs/heads/<branch>` for a fixture), and the workflow run id and attempt |
+| `build` | The workflow file's own revision, the base image pinned by digest, the lockfile digest and the builder |
+| `image` | The `ghcr.io/...@sha256:<digest>` reference, the digest, discovery tags and the OCI/agent-federation labels |
+| `artifacts` | The manifest bundle, the image signature's reference and identity, and the provenance and SBOM attestation assets — the published DSSE envelopes (`application/vnd.dsse.envelope.v1+json`) — each with its subject digest; a fixture names none of them (`null`), because it has none |
+| `publisher` | The publisher id, its OIDC issuer, and the certificate identity (null until it is pinned) |
+
+The signed bytes are the canonical JSON of the manifest without `publisher.identity`: the identity is the verifier's pinned
+expectation, so signing it would let a manifest choose the identity it is admitted under. They are published as their own asset,
+`dsh-runtime-release.signed.json`, and that is the file the Sigstore bundle covers: the readable `dsh-runtime-release.json` is
+pretty-printed for people and is not itself signed. A member never compares text by hand; the verifier decodes the signed asset
+and requires it to be exactly the bytes it derives from the parsed manifest. A tag is a discovery label only; the
+digest is the source of truth and `latest` is never referenced.
+
+### Verifying before anything is pulled
+
+```sh
+node scripts/verify-release.ts --manifest dsh-runtime-release.json --evidence evidence.json \
+  --identity trust.json [--member member.json] [--json]
+```
+
+Remote admission is read-only and fail-closed: it pulls no image, writes no state and mutates no host. Exit status 0 admits,
+1 refuses, 2 is a bad invocation or unreadable input. Three files and one optional one:
+
+- `--identity trust.json` is the pinned trust anchor: `{ "schema": "dsh-runtime-release-trust/v1", "publisher", "repository",
+  "workflow": ".github/workflows/release.yml", "identity", "pinned_version", "issuer" }`. `identity` is the **exact** certificate
+  SAN, and `pinned_version` the one release version that SAN belongs to: a manifest of any other version is refused
+  (`identity_refused`), so a pin for `0.3.0` does not admit a later `0.4.0` signed by the same workflow. Both are `null` while
+  the identity gate is open, and nothing is admitted then. The issuer is `https://token.actions.githubusercontent.com`.
+- `--evidence evidence.json` carries the `dsh-runtime-release.signed.json` asset as base64 and what the member observed with its
+  own tools: the certificate identity and issuer that `cosign verify-blob` over that asset and `cosign verify` reported, the
+  image reference those checks were run against, and the digest, predicate and workflow read from the image attestation and the
+  SBOM. The verifier decodes the signed asset and requires it to be the bytes it derives from the parsed manifest, so a bundle
+  over another document proves nothing here.
+- `--member member.json` is the member's own facts: platform, Node, DSH, broker protocol, the highest `release_sequence` it
+  accepted and, only as explicit operator input, a rollback target. Without it the accepted v1 defaults are assumed and no
+  release is known to be accepted; the receipt names that assumption.
+- `--manifest` is the release asset as published, byte for byte.
+
+Every refusal is a closed code: `identity_unpinned`, `identity_mismatch`, `issuer_mismatch`, `workflow_mismatch`,
+`ref_mismatch`, `repository_mismatch`, `bundle_missing`, `signature_invalid`, `signature_mismatch`,
+`image_signature_invalid`, `attestation_mismatch`, `attestation_workflow_mismatch`, `attestation_source_mismatch`,
+`sbom_mismatch`, `digest_mismatch`, `label_mismatch`, `prerelease_refused`, `platform_incompatible`, `node_incompatible`,
+`dsh_incompatible`, `broker_incompatible`, `sequence_duplicate`, `sequence_lower`, `rollback_target_mismatch`, `identity_refused`, `evidence_missing`, and the
+manifest's own `invalid_manifest` and `unsupported_schema`. The receipt lists every refusal that applied, not only the first.
+
+### Rollback and downgrades
+
+A downgrade is denied by default: a manifest whose `release_sequence` is at or below the accepted one is refused. An operator
+rolls back only to a previously accepted digest by passing it explicitly in `--member` (`rollback.digest`,
+`rollback.release_sequence`, `rollback.release_version`), and only when all three name that manifest. The verifier writes no
+record: a host that keeps an accepted-release record writes it itself, after a successful update (Slice 2). Tag deletion is not
+revocation.
+
+### The identity gate
+
+The certificate identity of a release is the tag ref the run was started from:
+`https://github.com/agent-federation/dsh-superagent-prototype/.github/workflows/release.yml@refs/tags/vX.Y.Z`. It has not been
+observed yet, so the trust anchor ships with `identity: null` and admits nothing, and release output is evidence only.
+
+A `workflow_dispatch` run at `main` is a **fixture**: it builds and signs its image locally, writes the manifest and signs the
+manifest blob, and publishes only those files as run artifacts. It opens no registry request (no login, no push, no image
+signature, no attestation), creates no tag, GitHub Release, package tag or image tag, and its manifest names no image
+evidence (`artifacts` members are `null`), so no member can admit it whatever identity it carries. Its signature carries the
+branch identity `...@refs/heads/main`, and no dispatch can produce a tag-ref SAN.
+
+The gate therefore closes only with a real tag push: the owner approves a tag-triggered `release.yml` run, its run summary
+prints the observed certificate identity, and that exact SAN is pinned here and in the verifier fixtures. The rehearsal of
+`signing-rehearsal.yml@refs/tags/rehearsal-v0.0.2` (run 51528207659) confirms only the tag-ref certificate form.
+
+The release sequence of a tag push is the number of stable `vX.Y.Z` tags reachable from the tagged commit, this one
+included; re-running a tag keeps its sequence. A downgrade is still refused by the member record of the sequence it
+accepted.
 ## Start and stop
 
 ```sh

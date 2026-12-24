@@ -1,0 +1,13 @@
+{
+  "schema": "dsh-runtime-release-member/v1",
+  "platform": "linux/amd64",
+  "node_version": "26.15.1",
+  "dsh_version": "0.3.0-rc.4",
+  "broker_protocol": "2",
+  "last_release_sequence": 6,
+  "rollback": {
+    "digest": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "release_sequence": 5,
+    "release_version": "0.3.0"
+  }
+}
