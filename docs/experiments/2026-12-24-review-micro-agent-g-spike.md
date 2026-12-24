@@ -293,3 +293,6 @@ verifier path; keep the same P0/P1 checks. If that does not fit the hackathon wi
 3. #222 — model-backed one-shot execution boundary and the raw producer claim / isolation fields.
 4. #220 — reviewer identity and dossier above the engine, with behavioural conformance.
 5. #216 — PAP adapter / independent verifier path.
+6. #228 — the stable invocation contract and the GitHub Actions adapter built on this spike:
+   [019 Review invocation contract](../../ops/019-review-invocation-contract.md). Design-only; the spike’s bundle becomes
+   `review.run/1` and its verifier becomes `review.receipt/1`.
