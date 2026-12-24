@@ -56,7 +56,9 @@ class StateLock {
 
 class FileState implements FederationState {
   private readonly values = new Map<string, SeenGeneration>()
-  constructor(private readonly path: string, values: StateFile = {}) {
+  private readonly path: string
+  constructor(path: string, values: StateFile = {}) {
+    this.path = path
     for (const [key, value] of Object.entries(values)) this.values.set(key, value)
   }
   get(instanceId: string): SeenGeneration | undefined { return this.values.get(instanceId) }

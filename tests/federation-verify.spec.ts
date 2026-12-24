@@ -2,10 +2,12 @@
  * A-side federation discovery (#162): canonical bytes, Ed25519 signatures, freshness, scope and the local rollback ladder.
  * These tests use generated keys and a local announcement; they never contact B.
  */
+import { spawnSync } from 'node:child_process'
 import { generateKeyPairSync, sign as signBytes, type KeyObject } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 import { canonicalJson } from '../src/packs/jcs.ts'
 import { ANNOUNCEMENT_CONTENT_DOMAIN, AnnouncementSchema, announcementContentDigest, observedAnnouncementDigest, parseAnnouncement,
@@ -209,5 +211,16 @@ describe('operator CLI', () => {
     } finally {
       out.mockRestore(); err.mockRestore(); rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+
+describe('native TypeScript execution', () => {
+  it('starts the operator CLI under the current Node type-stripping loader', () => {
+    const script = fileURLToPath(new URL('../scripts/federation-verify.ts', import.meta.url))
+    const result = spawnSync(process.execPath, [script], { encoding: 'utf8', timeout: 10_000 })
+    expect(result.stderr).not.toContain('ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX')
+    expect(result.stderr).toContain('usage: federation-verify.ts')
+    expect(result.status).toBe(2)
   })
 })
