@@ -315,6 +315,27 @@ export interface CheckpointResult {
   readonly firstBreak: CheckpointBreak | undefined
 }
 
+/**
+ * Why a trail does not match a checkpoint that attests a point of it: the record at the checkpoint's `seq` is missing, or it is
+ * there under a different digest. `undefined` when the trail still holds exactly what the checkpoint named.
+ */
+export function checkpointMismatch(trail: readonly TrailLine[], checkpoint: Checkpoint): 'missing' | 'changed' | undefined {
+  const at = trail.find(entry => entry.record !== undefined && isChained(entry.record) && entry.record.seq === checkpoint.seq)
+  if (at === undefined || at.record === undefined) return 'missing'
+  return at.record.hash === checkpoint.headHash ? undefined : 'changed'
+}
+
+/** The first checkpoint of an operator's set that the trail no longer matches, with what is wrong with it. */
+export function supersededCheckpoint(trail: readonly TrailLine[], checkpoints: readonly Checkpoint[]):
+  { readonly checkpoint: Checkpoint; readonly problem: 'missing' | 'changed' } | undefined {
+  // Every attestation stands on its own: a later checkpoint does not replace the earlier records the operator already signed.
+  for (const checkpoint of checkpoints) {
+    const problem = checkpointMismatch(trail, checkpoint)
+    if (problem !== undefined) return { checkpoint, problem }
+  }
+  return undefined
+}
+
 /** The operator keys the verifier trusts: `keyId` to a PEM or base64url Ed25519 public key, as the operator delivered them. */
 export type TrustedKeys = ReadonlyMap<string, string> | Readonly<Record<string, string>>
 
@@ -411,6 +432,13 @@ export function signNextCheckpoint(request: SignRequest): SignResult {
   // as though it were the one the previous checkpoint named.
   if (previous !== undefined && chain.head.seq <= previous.seq) {
     return { refusal: 'not_advanced', detail: `the trail's head is at seq ${chain.head.seq}, not past checkpoint revision ${previous.revision} at seq ${previous.seq}` }
+  }
+  // Every earlier checkpoint still has to name what this copy of the trail holds: an attestation is not superseded by a newer one,
+  // so a trail whose earlier records were changed and re-sealed cannot be signed into agreement with itself.
+  const superseded = supersededCheckpoint(request.trail, request.checkpoints)
+  if (superseded !== undefined) {
+    return { refusal: 'broken_checkpoints',
+      detail: `the trail no longer holds what checkpoint revision ${superseded.checkpoint.revision} named: its record at seq ${superseded.checkpoint.seq} is ${superseded.problem}` }
   }
   const body: Omit<Checkpoint, 'signature'> = { schemaVersion: CHECKPOINT_SCHEMA_VERSION, revision: (previous?.revision ?? 0) + 1,
     seq: chain.head.seq, headHash: chain.head.hash, at: request.at,

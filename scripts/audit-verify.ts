@@ -27,7 +27,7 @@ import { basename, dirname, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
-import { AUDIT_CHAIN_START_FILE, parseCheckpoint, readChainStart, verifyChain, verifyCheckpoints,
+import { AUDIT_CHAIN_START_FILE, parseCheckpoint, readChainStart, supersededCheckpoint, verifyChain, verifyCheckpoints,
   type ChainResult, type CheckpointBreak, type CheckpointLine, type TrailLine } from '../src/app/audit-chain.ts'
 
 const USAGE = 'usage: audit-verify.ts <trail.jsonl> --checkpoints <checkpoints.jsonl> --trust <trust.json> [--json]'
@@ -118,6 +118,10 @@ function verdictOf(trailText: string, checkpointText: string, keys: ReadonlyMap<
   // 3. The latest checkpoint against the trail: the head it names must be a record this copy still holds, at that sequence,
   //    and the trail must not have grown past it — a record written after the checkpoint is unaudited by it, and a trail that
   //    stops short of the checkpoint was truncated.
+  // Every checkpoint that verified is checked against the trail, not only the newest: a later attestation does not replace what
+  // an earlier one already signed, so a trail whose earlier records were changed and re-sealed is caught by the earlier checkpoint.
+  const superseded = supersededCheckpoint(trail, checkpoints.verified)
+  if (superseded !== undefined) failures.push(`trail:${superseded.problem === 'missing' ? 'checkpointed_record_missing' : 'checkpointed_record_changed'}`)
   const latest = checkpoints.latest
   if (latest !== undefined) {
     const atSeq = records.find(entry => isChained(entry.record) && entry.record.seq === latest.seq)
@@ -134,7 +138,9 @@ function verdictOf(trailText: string, checkpointText: string, keys: ReadonlyMap<
   }
   return {
     verdict: failures.length === 0 ? 'verified' : 'failed',
-    failures,
+    // The same break can be found by more than one check — the earlier checkpoints and the latest one agree — so each code is
+    // reported once, in the order the checks ran.
+    failures: [...new Set(failures)],
     chain: {
       records: records.length,
       chained: chain.chained,

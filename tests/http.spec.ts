@@ -793,6 +793,15 @@ it('issues, rotates and revokes an operator credential over the API without a re
   const narrow = principals.issueOperator({ operatorId: 'narrow', scopes: ['inspection:read'] })
   expect(await send('POST', 'operator/credentials', { operator_id: 'zaebee', credential_id: 'c', scopes: ['inspection:read'] },
     { authorization: `Bearer ${narrow}`, ...OPERATOR })).toEqual({ status: 403, body: OPERATOR_REQUIRED })
+  // A name the trail cannot canonicalize is refused for the request alone — by the request shape or by the audit, whichever sees
+  // it first — and nothing is numbered or written, so the trail the instance keeps has no gap where a refused credential would
+  // have been.
+  const loneSurrogate = `surrogate-${String.fromCharCode(0xd800)}`
+  expect(await send('POST', 'operator/credentials',
+    { operator_id: 'zaebee', credential_id: loneSurrogate, scopes: ['inspection:read'] }, asOperator)).toMatchObject({ status: 400 })
+  // A name past the identifier bound is refused by the request shape, before the lifecycle is reached.
+  expect(await send('POST', 'operator/credentials',
+    { operator_id: 'zaebee', credential_id: 'c'.repeat(257), scopes: ['inspection:read'] }, asOperator)).toMatchObject({ status: 400 })
   // The issued credential works on the next request, carrying exactly the scopes it was issued with.
   const issued = await send('POST', 'operator/credentials', { operator_id: 'zaebee', credential_id: 'c1', scopes: ['inspection:read'], ttl_ms: 60_000 },
     asOperator)

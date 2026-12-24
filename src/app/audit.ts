@@ -15,6 +15,7 @@ import { closeSync, constants, existsSync, fchmodSync, fdatasyncSync, fsyncSync,
   renameSync, unlinkSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { AUDIT_CHAIN_START_FILE, GENESIS_HASH, chainLink, isChained, recordHash, type AuditChainLink, type ChainStart } from './audit-chain.ts'
+import { canonicalJson } from '../packs/jcs.ts'
 import { CredentialError, DEFAULT_OPERATOR_TTL_MS, MAX_OPERATOR_TTL_MS, type CredentialDigests, type CredentialRotation, type CredentialStatus,
   type ManagementPrincipals, type ManagementScope } from './token.ts'
 import type { MutationTarget } from './attribution.ts'
@@ -89,6 +90,7 @@ function chainOf(parsed: readonly (Record<string, unknown> | undefined)[]): { he
   const startsAt = parsed.findIndex(record => record !== undefined && carriesChain(record))
   let problem: string | undefined
   let previous: string | undefined
+  let lastSeq: number | undefined
   let head: string | undefined
   let headIndex = -1
   // Everything before the first chained record is the unchained prefix: an earlier slice's records, declared or not.
@@ -99,7 +101,15 @@ function chainOf(parsed: readonly (Record<string, unknown> | undefined)[]): { he
     if (!isChained(record)) { problem ??= 'a record that carries chain fields does not verify'; continue }
     if (record.prevHash !== (previous ?? GENESIS_HASH)) { problem ??= 'a record does not name the one before it, so the chain is broken'; continue }
     if (recordHash(record) !== record.hash) { problem ??= 'a record that carries chain fields does not verify'; continue }
+    // The same sequence rule the verifier applies: each number once, in order, starting wherever the chain starts. A trail that
+    // repeats or skips one cannot be continued either, and a re-opened instance must not append past the gap.
+    const seq = typeof record.seq === 'number' ? record.seq : undefined
+    if (seq === undefined || !Number.isInteger(seq) || (lastSeq !== undefined && seq !== lastSeq + 1)) {
+      problem ??= 'a record does not carry the sequence that follows the one before it, so the chain is broken'
+      continue
+    }
     previous = record.hash
+    lastSeq = seq
     head = record.hash
     headIndex = index
   }
@@ -160,6 +170,11 @@ export class UndurableAuditError extends Error {}
  * longer than the trail can hold, and a record that had to be rewritten to fit would no longer match its own chain digest.
  */
 export class AuditRecordTooLargeError extends Error {}
+/**
+ * An action whose audit record RFC 8785 cannot canonicalize (a lone surrogate in a string, a non-finite number), refused before it
+ * is numbered: the chain digest is taken over canonical bytes, so a record without them could be neither chained nor written.
+ */
+export class AuditUnencodableError extends Error {}
 /** The `newDigest` of a credential that was revoked: it no longer names a credential any request could date. */
 const REVOKED = 'revoked'
 
@@ -294,14 +309,20 @@ export class ManagementAudit {
   private numbered(actor: AuditActor, entry: AuditEntry): AuditRecord {
     // Only a person gets its name digest: the instance and a deployment acting in code are not people to trace.
     const actorDigest = entry.actor === 'deployment' || entry.actor === 'service' ? {} : { actorDigest: this.credentialDigest(entry.actor) }
-    const body = { at: new Date(this.now()).toISOString(), ...entry, ...actorDigest,
+    const body = { seq: this.sequence + 1, at: new Date(this.now()).toISOString(), ...entry, ...actorDigest,
       via: { credentialId: actor.credentialId, credential: this.credentialDigest(actor.credentialId) } }
-    // The line the trail will hold is this record and no other bytes, so a record that would not fit is refused here, before it
-    // has a number or a place in the chain: shortening it to fit would write a line its own digest does not describe.
-    if (Buffer.byteLength(JSON.stringify({ seq: this.sequence + 1, ...body, prevHash: GENESIS_HASH, hash: GENESIS_HASH })) > LINE_LIMIT) {
+    // Everything that can make a record unwritable is decided here, before the sequence is taken: the line has to be one the
+    // trail can hold (`AuditRecordTooLargeError`) and one RFC 8785 can canonicalize, or the chain digest cannot be taken at all.
+    // Burning a number on a record that is then refused would leave the trail numbering past a gap for good.
+    if (Buffer.byteLength(JSON.stringify({ ...body, prevHash: GENESIS_HASH, hash: GENESIS_HASH })) > LINE_LIMIT) {
       throw new AuditRecordTooLargeError(`The audit record does not fit one trail line of ${LINE_LIMIT} bytes`)
     }
-    const unchained = { seq: ++this.sequence, ...body } as const
+    try { canonicalJson(body) } catch (error) {
+      throw new AuditUnencodableError(`The audit record cannot be canonicalized: ${reason(error)}`)
+    }
+    // The sequence is consumed only now, and the link is taken over exactly the bytes `append` writes.
+    const unchained = body as typeof body & { seq: number }
+    this.sequence = unchained.seq
     // Every record this instance makes is chained: the link is computed at numbering time, so the record in memory and the line
     // on disk hash the same, and the head moves only once the record exists. An instance that cannot continue the chain keeps the
     // record without a link rather than naming a predecessor it does not have.

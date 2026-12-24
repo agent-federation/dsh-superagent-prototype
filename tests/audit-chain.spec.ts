@@ -13,8 +13,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { AUDIT_CHAIN_START_FILE, GENESIS_HASH, checkpointBodyDigest, checkpointDigest, checkpointSignatureBytes, chainLink, isChained,
   parseCheckpoint, readChainStart, recordHash, signNextCheckpoint, verifyChain, verifyCheckpointSignature, verifyCheckpoints,
   type Checkpoint, type CheckpointLine, type TrailLine } from '../src/app/audit-chain.ts'
-import { AUDIT_MEMORY_LIMIT, AuditRecordTooLargeError, MANAGEMENT_AUDIT_FILE, ManagementAudit, UndurableAuditError,
-  recoverTrail } from '../src/app/audit.ts'
+import { AUDIT_MEMORY_LIMIT, AuditRecordTooLargeError, AuditUnencodableError, MANAGEMENT_AUDIT_FILE, ManagementAudit,
+  UndurableAuditError, recoverTrail } from '../src/app/audit.ts'
 import { main, verifyAudit } from '../scripts/audit-verify.ts'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -69,6 +69,18 @@ const trail = (records: readonly Record<string, unknown>[]): TrailLine[] =>
   records.map((record, index) => ({ line: index + 1, record }))
 const write = (directory: string, records: readonly Record<string, unknown>[], name = MANAGEMENT_AUDIT_FILE): void => {
   writeFileSync(join(directory, name), records.map(record => `${JSON.stringify(record)}\n`).join(''))
+}
+
+/** Re-seal record bodies into one chain: each names the one before it (from genesis) and is hashed over its own bytes. */
+function reseal(bodies: readonly Record<string, unknown>[]): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = []
+  let previous = GENESIS_HASH
+  for (const { prevHash: _prev, hash: _hash, ...body } of bodies) {
+    const record = { ...body, ...chainLink(body, previous) }
+    out.push(record)
+    previous = record.hash as string
+  }
+  return out
 }
 
 /** One trail, its checkpoint file and a trust file on disk: the evidence an operator verifies. */
@@ -351,6 +363,72 @@ describe('integrity gaps found in review', () => {
     const verdict = verifyAudit(raw, readFileSync(checkpointPath, 'utf8'), keys_)
     expect(verdict.verdict).toBe('failed')
     expect(verdict.failures).toContain('chain:unparsable')
+  })
+})
+
+describe('integrity gaps found in the second review', () => {
+  /** A name with a lone surrogate in it: it survives JSON.parse and a length check, but has no canonical bytes. */
+  const unencodable = `credential-${String.fromCharCode(0xd800)}`
+
+  it('refuses a record it cannot canonicalize without consuming a sequence number', () => {
+    const directory = temporary()
+    const audit = new ManagementAudit(directory, digest, () => 1_000_000)
+    audit.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write', target: { kind: 'settings', id: 'a' },
+      result: 'applied' })
+    // The record the chain cannot hash is refused before it is numbered, so the trail has no gap to explain later.
+    expect(() => audit.recordDurably(ACTOR, { action: 'credential.issue', actor: 'zaebee', scope: 'credentials:write',
+      target: { kind: 'credential', id: unencodable }, result: 'intent' })).toThrow(AuditUnencodableError)
+    expect(() => audit.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write',
+      target: { kind: 'settings', id: unencodable }, result: 'applied' })).toThrow(AuditUnencodableError)
+    // The next honest record takes the number the refused one would have had.
+    const next = audit.record(ACTOR, { action: 'mutation', actor: 'zaebee', scope: 'settings:write',
+      target: { kind: 'settings', id: 'b' }, result: 'applied' })
+    expect(next.seq).toBe(2)
+    audit.dispose()
+    const written_ = lines(directory)
+    expect(written_.map(item => item.seq)).toEqual([1, 2])
+    expect(verifyChain(trail(written_), undefined).firstBreak).toBeUndefined()
+    // A reopened instance finds nothing to object to, because nothing was ever written with a gap.
+    const reopened = new ManagementAudit(directory, digest, () => 2_000_000)
+    expect(reopened.problem).toBeUndefined()
+    reopened.dispose()
+  })
+
+  it('refuses recovery of a trail whose sequence repeats or skips, exactly as the verifier does', () => {
+    const directory = temporary()
+    const records = written(directory, 3)
+    // Record 2 renumbered to 3, with the links and digests re-sealed so only the numbering is wrong.
+    write(directory, reseal([records[0]!, { ...records[1]!, seq: 3 }, records[2]!]))
+    expect(recoverTrail(join(directory, MANAGEMENT_AUDIT_FILE)).problem).toMatch(/sequence that follows/)
+    const skipped = new ManagementAudit(directory, digest).problem
+    expect(skipped).toMatch(/Cannot continue the management audit chain/)
+    // A record removed from the middle with the gap closed over reads the same way.
+    const gap = temporary()
+    const three = written(gap, 3)
+    write(gap, reseal([three[0]!, { ...three[2]!, seq: 3 }]))
+    expect(new ManagementAudit(gap, digest).problem).toMatch(/sequence that follows/)
+  })
+
+  it('does not sign over, nor verify, a trail whose earlier checkpoint no longer matches', () => {
+    const keys = operator()
+    const records = written(temporary(), 3)
+    const first = checkpointFor(keys, records, 2)
+    // The trail grows, and an earlier record is changed and the later ones re-sealed so the chain itself is consistent: only the
+    // checkpoint the operator already signed still remembers the original bytes.
+    const tampered = reseal([{ ...records[0]!, result: 'refused' }, records[1]!, records[2]!, record(4)])
+    expect(verifyChain(trail(tampered), undefined).firstBreak).toBeUndefined()
+    // The signer refuses, so the operator never attests a trail that disagrees with what they signed before.
+    const sign = signNextCheckpoint({ keys: trust([keys]), keyId: keys.keyId, privateKey: keys.privatePem, trail: trail(tampered),
+      checkpoints: [first], at: '2026-12-24T02:00:00.000Z' })
+    expect(sign).toMatchObject({ refusal: 'broken_checkpoints' })
+    expect(sign.detail).toMatch(/checkpoint revision 1/)
+    // And a verifier sees it against the earlier checkpoint it was given, not only the latest.
+    const checkpointPath = join(temporary(), 'checkpoints.jsonl')
+    writeFileSync(checkpointPath, checkpointText([first]))
+    const verdict = verifyAudit(tampered.map(item => `${JSON.stringify(item)}\n`).join(''), readFileSync(checkpointPath, 'utf8'),
+      trust([keys]))
+    expect(verdict.verdict).toBe('failed')
+    expect(verdict.failures).toContain('trail:checkpointed_record_changed')
   })
 })
 
