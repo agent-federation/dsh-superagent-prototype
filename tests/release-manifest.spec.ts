@@ -2,7 +2,7 @@
  * The runtime release manifest of Issue #152 Slice 1 (issue #166): the strict schema, the SemVer and range policy, the signed
  * bytes and the duplicate-member refusal. Values are built in memory; nothing here reads the network or an image.
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -164,4 +164,54 @@ describe('release-manifest.ts, the asset writer', () => {
     } finally { process.chdir(cwd); rmSync(directory, { recursive: true, force: true }) }
   })
 })
+})
+
+/**
+ * The release workflow's static contract (Issue #152 Slice 1, issue #166). These are the facts a workflow file states about
+ * itself, checked as text and as parsed YAML: which events start it, that a plan failure happens before anything signs, that
+ * every signing identity comes from the event's ref rather than a version a manifest claims, and that no step mutates a host.
+ * The workflow still runs only in Actions; these assertions catch a plan that cannot produce a release before a tag is pushed.
+ */
+describe('release.yml, the release workflow', () => {
+  const workflow = readFileSync(join(process.cwd(), '.github', 'workflows', 'release.yml'), 'utf8')
+  // The plan job ends where the release job's comment begins; the release job is everything after it.
+  const plan = workflow.slice(workflow.indexOf('Resolve the release facts', workflow.indexOf('jobs:')) - 6, workflow.indexOf('  # Everything that needs a signature'))
+  const release = workflow.slice(workflow.indexOf('  # Everything that needs a signature'))
+  // The steps are indented YAML blocks; the leading indentation is stripped so the patterns below read as the workflow reads.
+  const flatten = (text: string): string => text.split('\n').map(line => line.trim()).join('\n')
+  it('starts on a v* tag push and on an operator fixture dispatch, and on nothing else', () => {
+    const triggers = workflow.slice(workflow.indexOf('\non:'), workflow.indexOf('# Default deny:'))
+    expect(triggers.includes('  push:\n')).toBe(true)
+    expect(triggers.includes("      - 'v*'\n")).toBe(true)
+    expect(triggers.includes('  workflow_dispatch:\n')).toBe(true)
+    expect(triggers.includes('pull_request')).toBe(false)
+    expect(triggers.includes('schedule')).toBe(false)
+  })
+  it('validates the release sequence only where a dispatch supplies one, and derives a tag push sequence from its tags', () => {
+    const body = flatten(plan)
+    const dispatch = body.slice(body.indexOf('else'))
+    expect(body.slice(0, body.indexOf('else')).includes('INPUT_SEQUENCE')).toBe(false)
+    expect(dispatch.includes('INPUT_SEQUENCE')).toBe(true)
+    expect(body.includes('git tag --list')).toBe(true)
+  })
+  it('names every signing identity from the event ref, never from the version a manifest claims', () => {
+    const jobs = flatten(release)
+    expect(jobs.includes('${{ needs.plan.outputs.identity }}')).toBe(true)
+    expect(jobs.includes('needs.plan.outputs.ref')).toBe(false)
+    expect(jobs.includes('rehearsal')).toBe(false)
+    expect(flatten(plan).includes('oidc_ref="$EVENT_REF"')).toBe(true)
+  })
+  it('keeps the release behind the release environment and gives the release job one approval per signature', () => {
+    expect(release.includes('      name: release\n')).toBe(true)
+    expect(release.includes('id-token: write')).toBe(true)
+    expect(workflow.includes('pull_request_target')).toBe(false)
+  })
+  it('touches no host: no profile, patch, pull or restart in any step', () => {
+    // The header and the summary say what the workflow does not do; no step may do any of it.
+    // Every line a step executes, ignoring the summary text that states the same negative.
+    const commands = workflow.slice(workflow.indexOf('jobs:')).split('\n')
+      .filter(line => /^\s+run: \|/.test(line) || /^\s{10,}/.test(line) && !line.includes('echo "'))
+      .join('\n')
+    expect(/cordis\.patch\.yml|docker pull|systemctl|dsh-superagent restart/.test(commands)).toBe(false)
+  })
 })

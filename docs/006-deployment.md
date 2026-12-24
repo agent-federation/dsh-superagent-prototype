@@ -210,13 +210,22 @@ revocation.
 
 ### The identity gate
 
-The final certificate identity of `release.yml@refs/tags/vX.Y.Z` has not been observed yet. Until the exact SAN of a real
-`release.yml` run is captured and pinned, `identity` stays `null`, release output is evidence only, and no host may consume
-it. The rehearsal of `signing-rehearsal.yml@refs/tags/rehearsal-v0.0.2` (run 51528207659) confirms the tag-ref certificate form
-only; it is not a release identity. While the gate is open, `workflow_dispatch` of `release.yml` runs the whole pipeline as a
-`fixture` — signed assets, run artifacts, no tag, release or package tag — or, with `channel=rehearsal`, also creates a
-**draft** GitHub Release at `rehearsal-v<version>` to observe this workflow's tag-triggered identity.
+The certificate identity of a release is the tag ref the run was started from:
+`https://github.com/agent-federation/dsh-superagent-prototype/.github/workflows/release.yml@refs/tags/vX.Y.Z`. It has not been
+observed yet, so the trust anchor ships with `identity: null` and admits nothing, and release output is evidence only.
 
+A `workflow_dispatch` run at `main` is a **fixture**: it runs the same build, signing, attestation and manifest steps and
+publishes their results as run artifacts, but creates no tag, GitHub Release, package tag or image tag, and its signature
+carries the branch identity `...@refs/heads/main`, which the pinned tag identity never matches. No dispatch can produce a
+tag-ref SAN.
+
+The gate therefore closes only with a real tag push: the owner approves a tag-triggered `release.yml` run, its run summary
+prints the observed certificate identity, and that exact SAN is pinned here and in the verifier fixtures. The rehearsal of
+`signing-rehearsal.yml@refs/tags/rehearsal-v0.0.2` (run 51528207659) confirms only the tag-ref certificate form.
+
+The release sequence of a tag push is the number of stable `vX.Y.Z` tags reachable from the tagged commit, this one
+included; re-running a tag keeps its sequence. A downgrade is still refused by the member record of the sequence it
+accepted.
 ## Start and stop
 
 ```sh
