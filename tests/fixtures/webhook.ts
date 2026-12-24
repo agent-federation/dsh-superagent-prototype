@@ -19,7 +19,7 @@ import { listen } from '../../src/sources/github-webhook-ingress.ts'
 import type { SourceContext } from '../../src/sources/host.ts'
 
 /** The App and installation ids the fixture's settings expect. */
-export const APP_IDS = { app: 1234, other: 4321, installation: 77, target: 9001 }
+export const APP_IDS = { app: 1234, other: 4321, installation: 77 }
 /** The secret values the fixture resolves for its two slots. */
 export const SECRETS = { secretRef: 'first-secret', secretPreviousRef: 'second-secret' } as const
 const openStores = new Set<Store>()
@@ -43,8 +43,8 @@ export const sign = (text: string, secret: string = SECRETS.secretRef) => `sha25
 /** Delivery metadata: a valid App delivery of `acme/widgets`, signed with the current secret unless overridden. */
 export function delivery(overrides: Partial<DeliveryRequest> = {}): DeliveryRequest {
   const text = overrides.body?.toString('utf8') ?? body()
-  return { contentType: 'application/json', delivery: '0f8fad5b-d9cb-469f-a165-70867728950e', event: 'issues', targetType: 'app',
-    targetId: String(APP_IDS.target), body: Buffer.from(text), signature: sign(text), ...overrides }
+  return { contentType: 'application/json', delivery: '0f8fad5b-d9cb-469f-a165-70867728950e', event: 'issues', targetType: 'integration',
+    targetId: String(APP_IDS.app), body: Buffer.from(text), signature: sign(text), ...overrides }
 }
 /**
  * The Webhook health entry's owner: a `SourceContext` shaped like the one the host builds, over the registry's stored
