@@ -30,3 +30,6 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'
 export * from './core/index.ts'
+// The optional PR-Agent review backend is exported for a deployment's composition; it is not wired by default.
+export { createPrAgentReviewEngine, mapPrAgentOutput, PR_AGENT_ENGINE_VERSION, type PrAgentEngineOptions,
+  type PrAgentMappingOptions, type PrAgentRunner } from './review/engines/pr-agent.ts'
