@@ -50,49 +50,29 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      # The harness bundles the panel with esbuild. The capture's worktrees link this job's node_modules, so esbuild is
-      # added here — apart from the workspace's lockfile and package.json, which keep the check job's image and every
-      # Worker checkout free of a tool only a capture uses. A root workspace gains no dependency from it.
+      # esbuild is a pinned devDependency in the workspace; the capture's worktrees link this job's node_modules.
       - name: Install
         env:
           # Read by the capture, which points every checkout it makes at these installed dependencies.
           DSH_VISUAL_DEPENDENCIES: ${{ github.workspace }}/node_modules
-        run: |
-          pnpm install --frozen-lockfile
-          # Its build script links the platform binary; a separate install keeps the workspace's lockfile untouched.
-          pnpm add --ignore-workspace-root-check --lockfile=false --allow-build=esbuild --save-dev esbuild@0.25.12
-          git checkout -- pnpm-workspace.yaml 2>/dev/null || true
-      # The browser is installed here, on the CI runner, and nowhere else: Worker sandboxes get no browser from this job.
-      #
-      # A browser dependency in package.json would land in the lockfile the check job installs and in every Worker
-      # checkout, so Playwright is fetched for this job alone. The pinned Playwright predates this runner image and skips a
-      # browser there, so it is pointed at the image's Ubuntu release it knows; the binary is then checked for libraries.
-      - name: Install Chromium
-        env:
-          # The Playwright used only for this workflow's browser.
-          PLAYWRIGHT_VERSION: 1.58.0
+        run: pnpm install --frozen-lockfile
+      # The browser is the runner's own. It is not a workspace dependency and never reaches a Worker image.
+      - name: Locate Chromium
         run: |
           set -euo pipefail
-          # The nearest distribution the pinned Playwright's download platform has fixes the archive it fetches; the
-          # binary itself is what runs here.
-          PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 \
-            npx --yes playwright@"$PLAYWRIGHT_VERSION" install --no-shell chromium-headless-shell ||
-            PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 \
-              npx --yes playwright@"$PLAYWRIGHT_VERSION" install --no-shell --with-deps chromium-headless-shell
-          browser=$(find "$HOME/.cache/ms-playwright" \( -path '*chrome-headless-shell-linux64/chrome-headless-shell' -o -path '*chrome-linux/chrome' \) -type f | head -n 1)
+          browser=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)
           if [ -z "$browser" ]; then
-            echo "::error::Playwright downloaded no browser for this runner."
+            echo "::error::No Chrome/Chromium on the runner."
             exit 1
           fi
-          chmod +x "$browser"
           missing=$(ldd "$browser" | grep -c 'not found' || true)
           if [ "$missing" != "0" ]; then
-            echo "::error::The browser is missing $missing shared libraries; the runner image needs them."
+            echo "::error::The browser is missing shared libraries."
             ldd "$browser" | grep 'not found' || true
             exit 1
           fi
           echo "DSH_VISUAL_BROWSER=$browser" >> "$GITHUB_ENV"
-          echo "Capturing with $browser (Playwright $PLAYWRIGHT_VERSION)"
+          echo "Capturing with the runner browser: $browser"
       - name: Resolve the two sides
         id: sides
         env:

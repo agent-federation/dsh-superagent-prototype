@@ -25,6 +25,13 @@ const translator = (dictionary: Record<string, string>): T => ((key: string, par
     : template
 })
 
+/** The panel root: `usePageForm` is a hook, so it must run inside a React render, not in `ready()` below. */
+function CaptureApp({ dictionary }: { dictionary: Record<string, string> }) {
+  // A Deployment form needs a host's configuration service, which a capture does not have: the page renders read-only.
+  const form = usePageForm(undefined as ConfigForm<Record<string, unknown>> | undefined)
+  return createElement(App, { t: translator(dictionary), openSession: async () => {}, deploymentForm: form })
+}
+
 /** The Source settings page, mounted; resolves once the Source card is on screen, or rejects with the page's errors. */
 export function ready(): Promise<void> {
   // An unhandled rejection is a page error of this fixture like any other: it is reported, never lost.
@@ -42,10 +49,8 @@ export function ready(): Promise<void> {
   sessionStorage.setItem('dsh-superagent/route', JSON.stringify({ route: settingsRoute('source'), stack: [], group: 'source' }))
   const failures: string[] = []
   window.addEventListener('error', (event: ErrorEvent) => { failures.push(String(event.message)) })
-  // A Deployment form needs a host's configuration service, which a capture does not have: the page renders read-only.
-  const form = usePageForm(undefined as ConfigForm<Record<string, unknown>> | undefined)
   const root = createRoot(document.getElementById('root') as HTMLElement)
-  root.render(createElement(App, { t: translator(dictionary), openSession: async () => {}, deploymentForm: form }))
+  root.render(createElement(CaptureApp, { dictionary }))
   window.__visualCapture = { probe: server, ready: false, dispose: () => root.unmount() }
   return new Promise((resolve, reject) => {
     const deadline = Date.now() + 20_000

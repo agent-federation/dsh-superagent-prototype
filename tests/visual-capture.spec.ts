@@ -112,10 +112,12 @@ it('runs a workflow job that captures both sides, keeps both as artifacts and ap
   // No pixel gate: the job says so, and no image comparison runs in it.
   expect(workflow).toContain('no pixel or SSIM threshold')
   for (const banned of ['pixelmatch', 'odiff', 'diffImageToSnapshot', 'toMatchSnapshot']) expect(workflow).not.toContain(banned)
-  // The browser is installed on the CI runner, not added to any Worker.
-  expect(workflow).toContain('PLAYWRIGHT_VERSION')
-  expect(workflow).toContain('chromium')
-  // A browser stays off every Worker: this workflow installs one on its runner and touches no sandbox image or broker.
+  // The browser is the CI runner's own, not a workspace dependency and not a Worker package.
+  expect(workflow).toContain('Locate Chromium')
+  expect(workflow).toContain('google-chrome')
+  expect(workflow).not.toContain('npx --yes')
+  expect(workflow).not.toContain('--allow-build')
+  // A browser stays off every Worker: this workflow locates one on its runner and touches no sandbox image or broker.
   expect(workflow).not.toMatch(/BROKER_FS|sandbox-image|docker (run|build)/)
 })
 

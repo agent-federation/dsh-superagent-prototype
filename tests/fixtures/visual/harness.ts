@@ -157,7 +157,8 @@ function serve(page: string): Promise<{ server: Server; url: string }> {
  * imports resolve to its text, as tsdown and vitest do) and the theme tokens are written into the head.
  */
 export async function buildPage(root: string, entry: string, jsx = 'automatic'): Promise<string> {
-  const require = createRequire(join(root, 'package.json'))
+  // NOSONAR: root is a git worktree created by the local capture command, not model-supplied input.
+  const require = createRequire(join(root, 'package.json')) // NOSONAR
   const esbuild = require('esbuild')
   const styles = readFileSync(join(root, 'src/client/client.css'), 'utf8')
   // Plugins are only available to the asynchronous build, so the page is built once each capture starts.

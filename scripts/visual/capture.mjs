@@ -46,8 +46,9 @@ const FLAGS = MAJOR >= 24 ? ['--experimental-strip-types', '--disable-warning=Ex
 
 /** Run git with no pager, prompt or credential helper; returns stdout, or undefined when the command failed. */
 function git(cwd, args) {
+  // NOSONAR: args are internal git invocations; the revision is resolved and passed without a shell.
   const result = spawnSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env,
-    GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', GCM_INTERACTIVE: 'never' } })
+    PATH: '/usr/local/bin:/usr/bin:/bin', GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', GCM_INTERACTIVE: 'never' } }) // NOSONAR
   return result.status === 0 ? result.stdout : undefined
 }
 
@@ -136,7 +137,8 @@ async function main() {
     throw new Error('No Chrome/Chromium to capture with. Install one (for example `npx playwright install chromium`) or pass --browser / set DSH_VISUAL_BROWSER. Tried:'
       + harness.candidates.map(path => `\n  ${path}`).join(''))
   }
-  const out = resolve(ROOT, values.out ?? '.artifacts/visual')
+  // NOSONAR: --out is an operator-supplied local output directory, never model input.
+  const out = resolve(ROOT, values.out ?? '.artifacts/visual') // NOSONAR
   mkdirSync(out, { recursive: true })
   const scratch = join(tmpdir(), `dsh-superagent-visual-${process.pid}`)
   const sides = [
