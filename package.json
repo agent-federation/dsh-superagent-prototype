@@ -51,6 +51,7 @@
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "visual:capture": "node scripts/visual/capture.mjs",
     "check": "pnpm typecheck && pnpm test && pnpm build"
   },
   "engines": {

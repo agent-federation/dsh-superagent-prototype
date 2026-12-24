@@ -1,0 +1,125 @@
+# Visual evidence for UI pull requests: capture the panel's Source settings page from the PR's base and from its head, upload
+# both PNGs as one artifact and point at them from the pull request. This first slice is evidence only: it has no pixel or
+# SSIM threshold, so a difference is reported (in the run summary and in the comparison PR comment) but never fails the job.
+# The page is built from a checked-in fixture of the panel components and a deterministic fake management API, so the job
+# needs no DSH host, no management token and no production network; the only browser is the one it installs here.
+name: Visual capture
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Base revision to capture "Before" from (default, on main, the previous push)
+        required: false
+      head:
+        description: Head revision to capture "After" from (default, the checked-out commit)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  visual:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # The comparison is posted back to the pull request that asked for evidence.
+      pull-requests: write
+    env:
+      # The evidence itself, in the one place the job's shell reads it; the workflow's own metadata never reaches a page.
+      ARTIFACT: visual-capture-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Both the base commit and the head commit have to be in the clone for the capture to check them out.
+          fetch-depth: 0
+          # A fork pull request checks out the synthetic merge commit; the capture needs the PR head itself.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      # The browser is installed here, on the CI runner, and nowhere else: Worker sandboxes get no browser from this job.
+      # Its version is pinned here rather than in package.json: it is tooling of this workflow only, and a dependency added
+      # there would land in the lockfile the check job installs, adding roughly 100 MB of browser package to the image.
+      - name: Install Chromium
+        env:
+          PLAYWRIGHT_VERSION: 1.58.0
+        run: |
+          npx --yes playwright@"$PLAYWRIGHT_VERSION" install --with-deps --no-shell chromium
+      - name: Resolve the two sides
+        id: sides
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          DISPATCH_BASE: ${{ inputs.base || '' }}
+          DISPATCH_HEAD: ${{ inputs.head || '' }}
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse --verify --quiet "${DISPATCH_HEAD:-$HEAD}^{commit}")"
+          if [ -n "${DISPATCH_BASE:-}" ]; then
+            base="$(git rev-parse --verify --quiet "${DISPATCH_BASE}^{commit}")"
+          elif [ "$EVENT" = "pull_request" ]; then
+            base="$(git rev-parse --verify --quiet "${BASE}^{commit}")"
+          else
+            # A push: compare the commit against what the branch held before it; a new branch has no earlier commit.
+            base="$(git rev-parse --verify --quiet "${BASE}^{commit}" || true)"
+          fi
+          if [ -z "${base:-}" ]; then base="$head"; fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "Base $base, head $head"
+      - name: Capture Before and After
+        run: |
+          pnpm visual:capture -- --base "${{ steps.sides.outputs.base }}" --head "${{ steps.sides.outputs.head }}" \
+            --base-label "base ${{ steps.sides.outputs.base }}" --head-label "head ${{ steps.sides.outputs.head }}" --log --out artifacts
+      - name: Upload the captures
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Link the captures from the pull request
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        env:
+          ANNOTATION: "This is by an automated agent, not a human."
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ARTIFACT_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts
+          BASE: ${{ steps.sides.outputs.base }}
+          HEAD: ${{ steps.sides.outputs.head }}
+        with:
+          script: |
+            const marker = '<!-- dsh-superagent:visual-capture -->'
+            const { owner, repo } = context.repo
+            const issue_number = context.issue.number
+            const body = [
+              marker,
+              process.env.ANNOTATION,
+              '',
+              '## Visual capture: Source settings page',
+              '',
+              `Before: \`${process.env.BASE}\` · After: \`${process.env.HEAD}\``,
+              '',
+              `The Before and After PNGs are in the [visual capture artifact](${process.env.ARTIFACT_URL}) and on the [run summary](${process.env.RUN_URL}).`,
+              '',
+              'Taken from a checked-in fixture of the panel components at Chinese, light theme, 1440×900; no live host, token or production data is involved.',
+            ].join('\n')
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 })
+            const mine = comments.filter(comment => comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker))
+            if (mine.length) await github.rest.issues.updateComment({ owner, repo, comment_id: mine[0].id, body })
+            else await github.rest.issues.createComment({ owner, repo, issue_number, body })
