@@ -29,6 +29,9 @@ RUN apt-get update \
 # its package.json/pnpm-lock.yaml/pnpm-workspace.yaml to /opt/pnpm-warm as well and rerun the
 # same install step during the image build. A lockfile that was not warmed still fails closed.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml /opt/pnpm-warm/
+# The lockfile has a tracked `file:.p0-package/...tgz` dependency; the Docker build context only
+# sees what is COPYed, so the tarball must be beside the package files before the warm install.
+COPY .p0-package /opt/pnpm-warm/.p0-package
 RUN pnpm_config_store_dir="${PNPM_STORE_DIR}" pnpm_config_cache_dir="${PNPM_CACHE_DIR}" \
     pnpm --dir /opt/pnpm-warm install --frozen-lockfile --ignore-scripts \
  && rm -rf /opt/pnpm-warm
