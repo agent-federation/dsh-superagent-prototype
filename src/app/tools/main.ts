@@ -19,6 +19,7 @@ import type { Store } from '../store.ts'
 import type { ReviewOutcome } from '../../review/evidence.ts'
 import type { ReviewService } from '../../review/service.ts'
 import type { ReviewView } from '../../review/view.ts'
+import { REVIEW_ENGINES } from '../../review/contracts.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 /** The explicit request a configuration save cites: a Trigger of a person's own message the gate admitted as explicit. */
@@ -405,22 +406,26 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_review',
-      description: 'Review an agent pull request read-only, or give head_sha to read its stored reviews: a new head yields only its delta. Refuses the author\'s Worker. Advisory only.',
+      description: 'Review an agent PR read-only; with head_sha read stored reviews. Refuses the author\'s Worker. Advisory only.',
       schema: z.object({
         pr_number: z.number().int(),
         head_sha: z.string().describe('Read this head\'s stored reviews.').optional(),
+        engine: z.enum(REVIEW_ENGINES).optional().describe('Backend.'),
       }).strict(),
       execute: async args => {
         const repository = host.repository()
         if (!repository) throw new Error('Name the repository: this deployment has no single repository')
         if (args.head_sha) {
           if (!/^[0-9a-f]{40}$/.test(args.head_sha)) throw new Error('head_sha must be a 40-character lowercase hex commit')
-          const engine = host.reviews.configuredEngine()
-          if (!engine) throw new Error('No review is stored: reviews are not configured on this deployment')
+          const configured = host.reviews.configuredEngine()
+          if (!configured) throw new Error('No review is stored: reviews are not configured on this deployment')
+          const engine = args.engine === undefined || args.engine === configured.name ? configured : { name: args.engine }
           const answers = host.reviews.storedOf(repository, args.pr_number, args.head_sha, engine)
-          if (!answers.length) throw new Error('No review is stored for that head')
+          if (!answers.length) throw new Error(args.engine === undefined ? 'No review is stored for that head'
+            : `No review is stored for that head under ${args.engine}`)
           return { reviews: answers.map(answer => ({ review: answer.view, current: answer.current })) }
         }
+        if (args.engine) throw new Error('engine selects a stored review line and requires head_sha')
         return reviewAnswer(await host.reviews.requesting({ repository, prNumber: args.pr_number, requester: { sessionId: agent.id },
           authorTicketId: host.pullAuthors.get(args.pr_number) }))
       },

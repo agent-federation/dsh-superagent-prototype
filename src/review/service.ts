@@ -14,7 +14,8 @@ import {
   ReviewRefusal, authorsOwnRequest, bounded, independentReviewer, readPullEvidence, type Requester, type ReviewCommands, type ReviewOutcome,
 } from './evidence.ts'
 import { ReviewGitError, checkoutHead, commitDiff, releaseHead, type CheckoutSource } from './head.ts'
-import { normalized, readReviewRecord, recordIntact, reviewDigest, reviewKeyText, reviewsOf, writeReview, type ReviewKeyFamily, type ReviewRecord, type ReviewRecordStore } from './records.ts'
+import { normalized, readReviewRecord, recordIntact, reviewDigest, reviewKeyText, reviewsOf, reviewsOfEngine, writeReview, type ReviewKeyFamily,
+  type ReviewRecord, type ReviewRecordStore } from './records.ts'
 import { headGeneration } from './heads.ts'
 import { currentReview, reviewView, type ReviewView } from './view.ts'
 
@@ -76,6 +77,7 @@ export function changedPaths(diff: string): string[] {
 /** The engine of a job, as the job reads it back, so a fingerprint taken before a job exists matches the job's own. */
 function engineOf(engine: ReviewEngineConfig): ReviewJob['engine'] {
   return { name: engine.name,
+    ...engine.version === undefined ? {} : { version: engine.version },
     ...engine.finderModel === undefined ? {} : { finderModel: engine.finderModel },
     ...engine.skepticModel === undefined ? {} : { skepticModel: engine.skepticModel },
     ...engine.reasoningEffort === undefined ? {} : { reasoningEffort: engine.reasoningEffort } }
@@ -126,8 +128,19 @@ export class ReviewService {
    * reviewed against another base, and that is a second review rather than a replacement of the first.
    */
   storedOf(repository: string, prNumber: number, headSha: string, engine: ReviewEngineConfig): ReviewAnswer[] {
-    const fingerprint = reviewEngineFingerprint(engineOf(engine))
-    return reviewsOf(this.host.store, this.host.records, repository, prNumber, fingerprint)
+    // A read with no version stays on the configured engine's own line. A name-only read of another engine is a
+    // family read across its versions, so a caller can reach the other line after a deployment switches engines.
+    const configured = this.host.engine()
+    const sameEngine = configured?.name === engine.name
+    const selected = engine.version === undefined && sameEngine ? configured : engine
+    // A read of the configured engine stays on its exact line even when neither side has a version. Only a name-only
+    // read of another engine is a family read across versions.
+    const exact = engine.version !== undefined || selected.version !== undefined || sameEngine
+    const fingerprint = exact ? reviewEngineFingerprint(engineOf(selected)) : undefined
+    const records = fingerprint === undefined
+      ? reviewsOfEngine(this.host.store, this.host.records, repository, prNumber, selected.name)
+      : reviewsOf(this.host.store, this.host.records, repository, prNumber, fingerprint)
+    return records
       .filter(record => record.headSha === headSha)
       .map(record => this.presented(record, { baseSha: record.baseRef, headSha }))
   }
@@ -136,7 +149,9 @@ export class ReviewService {
    * newer review of the same pull request is stored, and its record still matches its digest.
    */
   stored(repository: string, prNumber: number, baseSha: string, headSha: string, engine: ReviewEngineConfig): ReviewAnswer | undefined {
-    const identity = { repository, prNumber, baseSha, headSha, engineFingerprint: reviewEngineFingerprint(engineOf(engine)) }
+    const configured = this.host.engine()
+    const selected = engine.version === undefined && configured?.name === engine.name ? configured : engine
+    const identity = { repository, prNumber, baseSha, headSha, engineFingerprint: reviewEngineFingerprint(engineOf(selected)) }
     const record = readReviewRecord(this.host.store, this.host.records, reviewKeyText(identity))
     return record ? this.presented(record, { baseSha, headSha }) : undefined
   }
@@ -201,7 +216,8 @@ export class ReviewService {
     const delta = previous ? reviewDelta(previous.headSha, previous.findings, job.headSha, review.findings) : undefined
     const record: ReviewRecord = {
       jobId: job.jobId!, key: reviewKeyText({ repository: job.repository, prNumber: job.prNumber, baseSha: job.baseRef, headSha: job.headSha, engineFingerprint: fingerprint }), repository: job.repository, prNumber: job.prNumber,
-      baseRef: job.baseRef, baseSequence: generation, headSha: job.headSha, engineFingerprint: fingerprint, engine: 'guardian',
+      baseRef: job.baseRef, baseSequence: generation, headSha: job.headSha, engineFingerprint: fingerprint, engine: job.engine.name,
+      ...job.engine.version === undefined ? {} : { engineVersion: job.engine.version },
       model: { finder: review.model.finder ?? null, skeptic: review.model.skeptic ?? null },
       status: review.status, parseFailed: review.parseFailed,
       // The flag is kept whichever way it reads: it is part of the result's canonical text and of its digest.
@@ -257,8 +273,8 @@ export class ReviewService {
     }
   }
   /**
-   * The review as it is read now, with whether it is still current: its record intact, its commit pair still the one the
-   * pull request holds, and no newer review of the same pull request under the same engine stored since.
+   * The review as it is read now, with whether it is still current on its own engine fingerprint line: its record
+   * intact, its commit pair still the one the pull request holds, and no newer review of that line stored since.
    */
   presented(record: ReviewRecord, current: { baseSha: string; headSha: string }): ReviewAnswer {
     const newest = reviewsOf(this.host.store, this.host.records, record.repository, record.prNumber, record.engineFingerprint).at(0)

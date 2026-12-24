@@ -26,8 +26,8 @@ export const REVIEW_LIMITS = {
 
 /** Layout of a graph artifact: a prebuilt database (`artifact`) or one the runtime builds from a source root (`build`). */
 export const REVIEW_GRAPH_MODES = ['artifact', 'build'] as const
-/** Review engines the job contract admits; the first slice wires only `guardian`. */
-export const REVIEW_ENGINES = ['guardian'] as const
+/** Review engines the job contract admits; a deployment wires one of them, and a record names the one that ran. */
+export const REVIEW_ENGINES = ['guardian', 'pr-agent'] as const
 /** Models of the finder and skeptic passes, or the reasoning effort, that the engine configuration admits. */
 export const REVIEW_REASONING_EFFORTS = ['low', 'medium', 'high'] as const
 
@@ -123,7 +123,7 @@ export interface ReviewJob {
   issue?: string
   checks?: string
   graph: { mode: GraphMode; path?: string; sourceRoot?: string }
-  engine: { name: ReviewEngineName; finderModel?: string; skepticModel?: string; reasoningEffort?: ReasoningEffort }
+  engine: { name: ReviewEngineName; version?: string; finderModel?: string; skepticModel?: string; reasoningEffort?: ReasoningEffort }
   budget: { timeoutMs: number; maxTokens: number }
 }
 /** Idempotency key of a review job: the repository and pull request at one head, under one engine configuration. */
@@ -174,6 +174,8 @@ export const ReviewGraphSchema = z.strictObject({
 /** Engine and model selection; the finder and skeptic passes share one reasoning effort. */
 export const ReviewEngineSchema = z.strictObject({
   name: z.enum(REVIEW_ENGINES).describe('Review engine that runs the job'),
+  version: z.string().trim().min(1, 'version must not be empty').max(REVIEW_LIMITS.model)
+    .regex(MODEL, 'version must be an engine version identifier').optional().describe('Engine release or configuration version'),
   finderModel: z.string().trim().min(1, 'finderModel must name a model').max(REVIEW_LIMITS.model).regex(MODEL, 'finderModel must be a model identifier').optional(),
   skepticModel: z.string().trim().min(1, 'skepticModel must name a model').max(REVIEW_LIMITS.model).regex(MODEL, 'skepticModel must be a model identifier').optional(),
   reasoningEffort: z.enum(REVIEW_REASONING_EFFORTS).optional().describe('Reasoning effort both passes run with'),
@@ -427,7 +429,8 @@ export class ReviewContractError extends Error {
 export function reviewJobCanonical(job: ReviewJob): ReviewJob {
   const graph = job.graph.mode === 'artifact' ? { mode: job.graph.mode, ...job.graph.path === undefined ? {} : { path: job.graph.path } }
     : { mode: job.graph.mode, ...job.graph.sourceRoot === undefined ? {} : { sourceRoot: job.graph.sourceRoot } }
-  const engine = { name: job.engine.name, ...job.engine.finderModel === undefined ? {} : { finderModel: job.engine.finderModel },
+  const engine = { name: job.engine.name, ...job.engine.version === undefined ? {} : { version: job.engine.version },
+    ...job.engine.finderModel === undefined ? {} : { finderModel: job.engine.finderModel },
     ...job.engine.skepticModel === undefined ? {} : { skepticModel: job.engine.skepticModel },
     ...job.engine.reasoningEffort === undefined ? {} : { reasoningEffort: job.engine.reasoningEffort } }
   return {
@@ -540,8 +543,10 @@ function normalizeReviewResult(input: z.infer<typeof ReviewResultInputSchema>): 
  * fields that do not change what the review produces.
  */
 export function reviewEngineFingerprint(engine: ReviewJob['engine']): string {
+  // The version is spread in only when it is set: an unversioned job must keep the fingerprint it had before versions
+  // existed, or every stored job would move to a new key on upgrade.
   const normalized = JSON.stringify({ name: engine.name, finderModel: engine.finderModel ?? null, skepticModel: engine.skepticModel ?? null,
-    reasoningEffort: engine.reasoningEffort ?? null })
+    reasoningEffort: engine.reasoningEffort ?? null, ...engine.version === undefined ? {} : { version: engine.version } })
   return createHash('sha256').update(normalized).digest('hex').slice(0, 16)
 }
 

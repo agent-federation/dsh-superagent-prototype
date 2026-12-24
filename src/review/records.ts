@@ -6,8 +6,8 @@
  */
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
-import { EVIDENCE_KINDS, REVIEW_OUTCOMES, REVIEW_REASONING_EFFORTS, SEVERITIES, SKEPTIC_STATUSES, VERDICTS, parseReviewResult,
-  reviewEngineFingerprint, reviewResultText, type ReviewJob, type ReviewResult } from './contracts.ts'
+import { EVIDENCE_KINDS, REVIEW_ENGINES, REVIEW_LIMITS, REVIEW_OUTCOMES, REVIEW_REASONING_EFFORTS, SEVERITIES, SKEPTIC_STATUSES, VERDICTS, parseReviewResult,
+  reviewEngineFingerprint, reviewResultText, type ReviewEngineName, type ReviewJob, type ReviewResult } from './contracts.ts'
 
 /**
  * The identity of one review: the pull request, the exact commit pair it compared, and the engine that compared them.
@@ -43,7 +43,9 @@ export const ReviewRecordSchema = z.strictObject({
   baseSequence: z.number().int().min(0),
   headSha: z.string(),
   engineFingerprint: z.string(),
-  engine: z.literal('guardian'),
+  engine: z.enum(REVIEW_ENGINES),
+  /** The configured engine version, when the deployment set one. It is configuration, not part of the review digest. */
+  engineVersion: z.string().trim().min(1).max(REVIEW_LIMITS.model).optional(),
   model: z.strictObject({ finder: z.string().nullish(), skeptic: z.string().nullish() }),
   status: z.enum(REVIEW_OUTCOMES),
   parseFailed: z.boolean(),
@@ -163,7 +165,8 @@ export function resultOf(record: ReviewRecord): ReviewResult {
   }
   // A null effort and an unset one serialize differently, so the record repeats whichever the review carried.
   if (record.reasoningEffort !== undefined) result.reasoningEffort = record.reasoningEffort
-  // The record's own engine name is the result's `engine` only when the engine did not report one.
+  // The record's own engine name is the result's `engine` only when the engine did not report one. `engineVersion` is a
+  // separate, configured value and never participates in this rule or in the canonical result text.
   if (record.engineName !== record.engine) result.engine = record.engineName
   if (record.summary !== undefined) result.summary = record.summary
   if (record.salvaged !== undefined) result.salvaged = record.salvaged
@@ -183,6 +186,21 @@ export function reviewsOf(store: ReviewRecordStore, family: ReviewKeyFamily, rep
     if (!key.endsWith(`:${engineFingerprint}`)) return []
     const record = readReviewRecord(store, family, key)
     return record ? [record] : []
+  }).sort((a, b) => b.baseSequence - a.baseSequence || a.headSha.localeCompare(b.headSha))
+}
+
+/**
+ * The stored reviews of one pull request under one engine family, across its versions, newest head generation first.
+ * A name-only read is how a caller reaches the other engine's line after a deployment switches engines; a versioned read
+ * stays on the fingerprint line.
+ */
+export function reviewsOfEngine(store: ReviewRecordStore, family: ReviewKeyFamily, repository: string, prNumber: number,
+  engine: ReviewEngineName): ReviewRecord[] {
+  const prefix = `${repository.toLowerCase()}#${prNumber}@`
+  return store.keys(`${family.prefix}${prefix}`).flatMap(name => {
+    const key = name.slice(family.prefix.length)
+    const record = readReviewRecord(store, family, key)
+    return record && record.engine === engine ? [record] : []
   }).sort((a, b) => b.baseSequence - a.baseSequence || a.headSha.localeCompare(b.headSha))
 }
 
