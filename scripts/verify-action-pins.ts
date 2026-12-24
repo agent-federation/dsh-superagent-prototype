@@ -174,6 +174,8 @@ export class FactsReader {
 
   /** The tags of a repository, `name` → what each points at, or `null` when they could not be read. */
   private repositoryTags(action: string): Map<string, string> | null {
+    // A repair run reads nothing: its point is the pin file's claims, not a repository's answer.
+    if (repairMode()) return null
     const known = this.tagLists.get(action)
     if (known !== undefined) return known
     // A repository's tag list changes rarely and answers for every pin of that repository, so one entry serves the run.
