@@ -4,10 +4,18 @@
  * in memory in a fixed-size ring and mirrors them as JSON Lines under `<stateDir>` so the trail survives it. This is a
  * code-level record written by the same process it describes, and it does not make the action it names atomic with it: it is
  * not the host-owned append-only store of K-13.
+ *
+ * Every record the trail gains from this instance on also carries `prevHash` and `hash`, a SHA-256 chain over the record's
+ * canonical bytes (`audit-chain.ts`): the trail is tamper-evident between operator-signed checkpoints, and an offline verifier
+ * (`scripts/audit-verify.ts`) recomputes it without the instance. The chain is an addition, not a replacement: the record
+ * fields, the append order and the JSON Lines file stay as they were, and a trail a previous instance wrote without hashes is
+ * reported as a legacy prefix rather than being rewritten.
  */
 import { closeSync, constants, existsSync, fchmodSync, fdatasyncSync, fsyncSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync,
-  writeSync } from 'node:fs'
+  renameSync, unlinkSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
+import { AUDIT_CHAIN_START_FILE, GENESIS_HASH, chainLink, isChained, recordHash, type AuditChainLink, type ChainStart } from './audit-chain.ts'
+import { canonicalJson } from '../packs/jcs.ts'
 import { CredentialError, DEFAULT_OPERATOR_TTL_MS, MAX_OPERATOR_TTL_MS, type CredentialDigests, type CredentialRotation, type CredentialStatus,
   type ManagementPrincipals, type ManagementScope } from './token.ts'
 import type { MutationTarget } from './attribution.ts'
@@ -28,8 +36,22 @@ export const MANAGEMENT_AUDIT_FILE = 'management-audit.jsonl'
 export const AUDIT_MEMORY_LIMIT = 1000
 const LINE_LIMIT = 64 * 1024
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
-/** What a trail already on storage holds: the last sequence a complete record used, and how many bytes of complete lines. */
-export interface TrailRecovery { readonly last: number; readonly complete: number }
+/**
+ * What a trail already on storage holds: the last sequence a complete record used, how many bytes of complete lines, the hash of
+ * the last chained record (or `undefined` when not one line is chained), and why the chain cannot be continued when it cannot.
+ */
+export interface TrailRecovery {
+  readonly last: number
+  readonly complete: number
+  /** The `hash` the next record's `prevHash` must name, or `undefined` when no chained record is on the trail yet. */
+  readonly head: string | undefined
+  /**
+   * Why this instance must not continue the chain: a complete chained line that is not the last complete line, a line that is not
+   * chained after a chained one, or chain fields that do not verify. An instance that refuses to continue still records — in
+   * memory only — rather than silently appending a record the chain would not hold.
+   */
+  readonly problem: string | undefined
+}
 /**
  * Recover a trail a previous instance left, so this one continues it instead of corrupting it. Only a line the append wrote
  * in full — one that ends in a newline — is a record: a trailing fragment of a crash is the torn tail. The byte length up to
@@ -38,18 +60,63 @@ export interface TrailRecovery { readonly last: number; readonly complete: numbe
  */
 export function recoverTrail(path: string): TrailRecovery {
   let text: string
-  try { text = readFileSync(path, 'utf8') } catch { return { last: 0, complete: 0 } }
+  try { text = readFileSync(path, 'utf8') } catch { return { last: 0, complete: 0, head: undefined, problem: undefined } }
   const cut = text.lastIndexOf('\n')
-  if (cut < 0) return { last: 0, complete: 0 }
+  if (cut < 0) return { last: 0, complete: 0, head: undefined, problem: undefined }
   const complete = Buffer.byteLength(text.slice(0, cut + 1), 'utf8')
+  const lines = text.slice(0, cut).split('\n')
   let last = 0
-  for (const line of text.slice(0, cut).split('\n')) {
-    try {
-      const seq = (JSON.parse(line) as { seq?: unknown }).seq
-      if (typeof seq === 'number' && Number.isInteger(seq) && seq >= last) last = seq
-    } catch { /* An unparsable line names no record, and numbering continues above what the file does show. */ }
+  const parsed: (Record<string, unknown> | undefined)[] = []
+  for (const line of lines) {
+    let record: Record<string, unknown> | undefined
+    try { record = JSON.parse(line) as Record<string, unknown> } catch { /* An unparsable line names no record, and numbering continues above what the file does show. */ }
+    parsed.push(record)
+    if (record === undefined || typeof record !== 'object' || record === null) continue
+    const seq = record.seq
+    if (typeof seq === 'number' && Number.isInteger(seq) && seq >= last) last = seq
   }
-  return { last, complete }
+  return { last, complete, ...chainOf(parsed) }
+}
+
+/**
+ * The head of the chain a trail already holds, and why it cannot be continued when it cannot. Every chained record after the
+ * first must name the digest of the record before it and recompute to its own: a record whose own digest holds but whose
+ * `prevHash` does not is an edited record re-sealed to look whole, and continuing above it would append to a chain that is
+ * already broken. Records before this slice carry no chain fields; a chain above them is declared by the state directory, so
+ * the first chained record starts at `0…0` and the unchained records before it are the declared legacy prefix.
+ */
+function chainOf(parsed: readonly (Record<string, unknown> | undefined)[]): { head: string | undefined; problem: string | undefined } {
+  const carriesChain = (record: Record<string, unknown>): boolean => 'hash' in record || 'prevHash' in record
+  const startsAt = parsed.findIndex(record => record !== undefined && carriesChain(record))
+  let problem: string | undefined
+  let previous: string | undefined
+  let lastSeq: number | undefined
+  let head: string | undefined
+  let headIndex = -1
+  // Everything before the first chained record is the unchained prefix: an earlier slice's records, declared or not.
+  for (const [index, record] of parsed.entries()) {
+    if (startsAt < 0 || index < startsAt) continue
+    if (record === undefined) { problem ??= 'a record that is not JSON follows the records the chain holds'; continue }
+    if (!carriesChain(record)) { problem ??= 'a record without chain fields follows the records the chain holds'; continue }
+    if (!isChained(record)) { problem ??= 'a record that carries chain fields does not verify'; continue }
+    if (record.prevHash !== (previous ?? GENESIS_HASH)) { problem ??= 'a record does not name the one before it, so the chain is broken'; continue }
+    if (recordHash(record) !== record.hash) { problem ??= 'a record that carries chain fields does not verify'; continue }
+    // The same sequence rule the verifier applies: each number once, in order, starting wherever the chain starts. A trail that
+    // repeats or skips one cannot be continued either, and a re-opened instance must not append past the gap.
+    const seq = typeof record.seq === 'number' ? record.seq : undefined
+    if (seq === undefined || !Number.isInteger(seq) || (lastSeq !== undefined && seq !== lastSeq + 1)) {
+      problem ??= 'a record does not carry the sequence that follows the one before it, so the chain is broken'
+      continue
+    }
+    previous = record.hash
+    lastSeq = seq
+    head = record.hash
+    headIndex = index
+  }
+  if (previous !== undefined && headIndex !== parsed.length - 1) {
+    problem ??= 'a record without chain fields follows the records the chain holds'
+  }
+  return { head, problem }
 }
 
 /** The sequence number the last complete record in a trail used, for a reader that only needs the numbering. */
@@ -68,12 +135,46 @@ function filesync(fd: number, directory: string, created = false): void {
   try { fsyncSync(dir) } finally { closeSync(dir) }
 }
 
+/**
+ * Write the declaration that this state directory's chain began above records already on its trail: the first sequence the chain
+ * covers and the digest its first chained record names. The file is written whole into a temporary name, synchronized and
+ * renamed over the declaration, so a reader sees the previous declaration or the new one and never a half-written file.
+ */
+function declareChainStart(directory: string, start: ChainStart): void {
+  const temporary = join(directory, `${AUDIT_CHAIN_START_FILE}.${process.pid}.tmp`)
+  // NOSONAR: the path is the private state directory this instance owns, named by the caller and never by a request.
+  const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600) // NOSONAR
+  try {
+    try {
+      fchmodSync(fd, 0o600)
+      writeSync(fd, `${JSON.stringify({ firstSeq: start.firstSeq, prevHash: start.prevHash })}\n`)
+      fdatasyncSync(fd)
+    } finally { closeSync(fd) }
+    renameSync(temporary, join(directory, AUDIT_CHAIN_START_FILE))
+  } catch (error) {
+    try { unlinkSync(temporary) } catch { /* A temporary name that is already gone needs nothing more. */ }
+    throw error
+  }
+  const dir = openSync(directory, constants.O_RDONLY)
+  try { fsyncSync(dir) } finally { closeSync(dir) }
+}
+
 /** The plain-words reason a lifecycle change is refused when its audit record could not be durably appended. */
 export const AUDIT_UNAVAILABLE = 'The management audit cannot record this change, so it was refused'
 /** The marker `AuditRecord.error` carries when an action could not be recorded durably, so a caller can tell it apart. */
 export const UNDURABLE = 'not-durably-recorded'
 /** An action whose audit record could not be durably appended: the record is in memory only, and the caller must not act. */
 export class UndurableAuditError extends Error {}
+/**
+ * An action whose audit record would not fit one trail line, refused before it is numbered or written: the record names a field
+ * longer than the trail can hold, and a record that had to be rewritten to fit would no longer match its own chain digest.
+ */
+export class AuditRecordTooLargeError extends Error {}
+/**
+ * An action whose audit record RFC 8785 cannot canonicalize (a lone surrogate in a string, a non-finite number), refused before it
+ * is numbered: the chain digest is taken over canonical bytes, so a record without them could be neither chained nor written.
+ */
+export class AuditUnencodableError extends Error {}
 /** The `newDigest` of a credential that was revoked: it no longer names a credential any request could date. */
 const REVOKED = 'revoked'
 
@@ -84,8 +185,11 @@ export type AuditAction =
   | 'credential.revoke' | 'credential.revoke.refused'
   | 'mutation'
 
-/** One record: the actor, its scope, the target and the digests before and after, and whether the action took effect. */
-export interface AuditRecord {
+/**
+ * One chained record: the actor, its scope, the target and the digests before and after, whether the action took effect, and the
+ * two fields the SHA-256 chain adds around them (`prevHash` and `hash`, from {@link AuditChainLink}).
+ */
+export interface AuditRecord extends AuditChainLink {
   /** Sequence number within this instance's trail, starting at 1; the JSON Lines file continues it per write. */
   readonly seq: number
   readonly at: string
@@ -127,7 +231,7 @@ export interface IssueRequest {
  * principal, the Trigger it cited and the digest of its approval reason (`mutation-guard.ts`) — so a reader of the trail
  * tells a panel save from a tool save, and an approved widening change from a routine one.
  */
-export type AuditEntry = Omit<AuditRecord, 'seq' | 'at' | 'via'>
+export type AuditEntry = Omit<AuditRecord, 'seq' | 'at' | 'via' | 'prevHash' | 'hash'>
 /** How a mutation was authorized, as the trail keeps it: the principal, what it acted on, and the approval's digest. */
 export interface MutationAuthorization { readonly principal: 'main-session' | 'operator' | 'deployment'; readonly scope: string
   readonly trigger?: string; readonly thread?: string; readonly sender?: string; readonly approval?: string
@@ -153,6 +257,19 @@ export class ManagementAudit {
   /** The byte length of the complete records found when the trail was opened; anything past it is a torn tail to cut off. */
   private torn: number | undefined
   private unwritable?: string
+  /**
+   * The `hash` the next record names as `prevHash`. It is the head of the chain recovered from storage, or the declared start
+   * above a legacy trail; `undefined` only when there is nothing yet to anchor the chain.
+   */
+  private head: string | undefined
+  /** A state directory whose trail already held records when this chain began, so the chain start is written on the first append. */
+  private declare: { readonly firstSeq: number; readonly prevHash: string } | undefined
+  /**
+   * Why this instance cannot continue the chain on storage. The records are still made and kept in memory — a management panel
+   * that reads `GET audit` keeps working — but none is appended: an append above a trail the chain does not hold would be the very
+   * mixing the chain exists to expose, and `problem` says so to every reader.
+   */
+  private unchained?: string
 
   /**
    * @param stateDir the instance state directory the JSON Lines trail is appended to, or `undefined` for memory only
@@ -161,19 +278,30 @@ export class ManagementAudit {
   constructor(private readonly stateDir: string | undefined, private readonly credentialDigest: (credentialId: string) => string,
     private readonly now: () => number = () => Date.now(), private readonly synchronize: (fd: number, directory: string, created: boolean) => void = filesync) {
     // The first record a reopened instance numbers must follow the trail already on storage, so the trail is recovered now,
-    // not when the file is first appended to: the sequence continues it, and a torn tail left by a crash is remembered so the
-    // first append repairs the file before writing.
+    // not when the file is first appended to: the sequence continues it, a torn tail left by a crash is remembered so the first
+    // append repairs the file before writing, and the head of the chain is where the next record's `prevHash` continues from.
     if (stateDir !== undefined) {
       const recovered = recoverTrail(join(stateDir, MANAGEMENT_AUDIT_FILE))
       this.sequence = recovered.last
       this.torn = recovered.complete
+      this.head = recovered.head ?? GENESIS_HASH
+      if (recovered.problem !== undefined) this.unchained = `Cannot continue the management audit chain: ${recovered.problem}`
+      // A trail that already holds records and no chain yet starts one at the next record, from the genesis: the start is declared
+      // on disk, so a verifier reads the records before it as an unchained legacy prefix instead of a chain missing its genesis.
+      else if (recovered.head === undefined && recovered.last > 0) this.declare = { firstSeq: recovered.last + 1, prevHash: GENESIS_HASH }
     }
   }
 
-  /** Record one action by `actor`, through the credential it presented, numbering it and appending it to the trail. */
+  /**
+   * Record one action by `actor`, through the credential it presented, numbering it and appending it to the trail.
+   * @throws AuditRecordTooLargeError when the record would not fit one trail line; nothing is numbered or written.
+   */
   record(actor: AuditActor, entry: AuditEntry): AuditRecord {
     const record = this.numbered(actor, entry)
     this.append(record, false)
+    // A line that could not be written is not on the trail, so the chain must not name it as the next record's predecessor: the
+    // trail stays as storage has it and this instance records nothing more there (`problem` says why).
+    if (this.unwritable !== undefined) this.unchained = this.unwritable
     return record
   }
 
@@ -181,8 +309,27 @@ export class ManagementAudit {
   private numbered(actor: AuditActor, entry: AuditEntry): AuditRecord {
     // Only a person gets its name digest: the instance and a deployment acting in code are not people to trace.
     const actorDigest = entry.actor === 'deployment' || entry.actor === 'service' ? {} : { actorDigest: this.credentialDigest(entry.actor) }
-    const record: AuditRecord = { seq: ++this.sequence, at: new Date(this.now()).toISOString(), ...entry, ...actorDigest,
+    const body = { seq: this.sequence + 1, at: new Date(this.now()).toISOString(), ...entry, ...actorDigest,
       via: { credentialId: actor.credentialId, credential: this.credentialDigest(actor.credentialId) } }
+    // Everything that can make a record unwritable is decided here, before the sequence is taken: the line has to be one the
+    // trail can hold (`AuditRecordTooLargeError`) and one RFC 8785 can canonicalize, or the chain digest cannot be taken at all.
+    // Burning a number on a record that is then refused would leave the trail numbering past a gap for good.
+    if (Buffer.byteLength(JSON.stringify({ ...body, prevHash: GENESIS_HASH, hash: GENESIS_HASH })) > LINE_LIMIT) {
+      throw new AuditRecordTooLargeError(`The audit record does not fit one trail line of ${LINE_LIMIT} bytes`)
+    }
+    try { canonicalJson(body) } catch (error) {
+      throw new AuditUnencodableError(`The audit record cannot be canonicalized: ${reason(error)}`)
+    }
+    // The sequence is consumed only now, and the link is taken over exactly the bytes `append` writes.
+    const unchained = body as typeof body & { seq: number }
+    this.sequence = unchained.seq
+    // Every record this instance makes is chained: the link is computed at numbering time, so the record in memory and the line
+    // on disk hash the same, and the head moves only once the record exists. An instance that cannot continue the chain keeps the
+    // record without a link rather than naming a predecessor it does not have.
+    const record = (this.unchained === undefined
+      ? { ...unchained, ...chainLink(unchained, this.head ?? GENESIS_HASH) }
+      : unchained) as AuditRecord
+    if (this.unchained === undefined) this.head = record.hash
     this.records.push(record)
     if (this.records.length > AUDIT_MEMORY_LIMIT) this.records.shift()
     return record
@@ -193,6 +340,7 @@ export class ManagementAudit {
    * returns only once all three succeeded. A change that could not be recorded durably is refused before it happens, so a
    * credential never comes into existence, or stops existing, without a record that outlives a crash.
    * @throws UndurableAuditError when the trail could not be written or synchronized; the caller must not act on it.
+   * @throws AuditRecordTooLargeError when the record would not fit one trail line; nothing is numbered or written.
    */
   recordDurably(actor: AuditActor, entry: AuditEntry): AuditRecord {
     return this.durable(actor, entry)
@@ -206,11 +354,31 @@ export class ManagementAudit {
   durable(actor: AuditActor, entry: AuditEntry): AuditRecord {
     // Unlike `record`, the append here synchronizes the trail: the record returns only from stable storage, and a failed
     // write or sync throws instead of leaving the caller to act on a record that is only in the page cache.
+    if (this.unchained !== undefined) {
+      // Nothing durable can be recorded while the chain cannot be continued: the change is refused, exactly as it is when the
+      // trail itself cannot be written, and the in-memory record says plainly that it is not on storage.
+      return this.undurable(actor, entry, this.unchained)
+    }
     const record = this.numbered(actor, entry)
     this.append(record, true)
     if (this.stateDir === undefined || this.unwritable === undefined) return record
+    // The record is in memory only, so it is not part of the chain on storage either: the next record must not name a head that
+    // was never written, and nothing more is appended to this trail.
+    this.unchained = this.unwritable
     // The in-memory record says so plainly, so a reader of `GET audit` never mistakes it for a durable one.
     this.records.splice(this.records.findIndex(item => item.seq === record.seq), 1, { ...record, error: UNDURABLE })
+    throw new UndurableAuditError(AUDIT_UNAVAILABLE)
+  }
+
+  /**
+   * Keep one record in memory, mark it `not-durably-recorded` and refuse the caller: what an append that could not reach
+   * stable storage, or a chain this instance must not extend, leaves behind.
+   * @throws UndurableAuditError always; the caller must not act on it.
+   */
+  private undurable(actor: AuditActor, entry: AuditEntry, why: string): never {
+    const record = this.numbered(actor, entry)
+    this.records.splice(this.records.findIndex(item => item.seq === record.seq), 1, { ...record, error: UNDURABLE })
+    this.unwritable = why
     throw new UndurableAuditError(AUDIT_UNAVAILABLE)
   }
 
@@ -221,9 +389,12 @@ export class ManagementAudit {
       .slice(-limit).reverse()
   }
 
-  /** Why the trail file cannot be appended to, when that happened; the in-memory records are unaffected. */
+  /**
+   * Why nothing more is written to the trail: it cannot be appended to, or its chain cannot be continued from what storage holds.
+   * Either way the in-memory records are unaffected, and a reader is told rather than left with a trail that quietly stopped.
+   */
   get problem(): string | undefined {
-    return this.unwritable
+    return this.unchained ?? this.unwritable
   }
 
   /** Close the trail file; a stopped instance appends nothing more. */
@@ -239,12 +410,13 @@ export class ManagementAudit {
    */
   private append(record: AuditRecord, durable: boolean): void {
     if (this.stateDir === undefined) return
+    if (this.unchained !== undefined) return
+    // The bytes written are the record's own: the chain digest was taken over exactly this record, so the line is never
+    // rewritten here. A record that would not fit the line limit is refused before it is numbered (see `numbered`).
     const line = `${JSON.stringify(record)}\n`
-    // A record over the line limit drops its reason rather than its identity, actor, target and result.
-    const written = Buffer.byteLength(line) > LINE_LIMIT ? `${JSON.stringify({ ...record, error: 'truncated' })}\n` : line
     try {
       const fd = this.fd ?? this.open(this.stateDir)
-      writeSync(fd, written)
+      writeSync(fd, line)
       // Every byte of the line is in the file, but possibly only in the page cache: a durable append waits for the device.
       if (durable) this.sync(fd)
       this.unwritable = undefined
@@ -283,6 +455,12 @@ export class ManagementAudit {
         fdatasyncSync(fd)
       }
       this.torn = undefined
+      // A chain that starts above a trail already on storage is declared before the first record it covers: the declaration is
+      // written whole, renamed into place and the directory synchronized, so a verifier either sees it or sees no chain at all.
+      if (this.declare !== undefined) {
+        declareChainStart(directory, this.declare)
+        this.declare = undefined
+      }
     } catch (error) {
       closeSync(fd)
       throw error

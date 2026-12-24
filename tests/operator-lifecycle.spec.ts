@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { AUDIT_UNAVAILABLE, MANAGEMENT_AUDIT_FILE, UNDURABLE, UndurableAuditError, ManagementAudit, OperatorLifecycle, lastSequence,
   recoverTrail } from '../src/app/audit.ts'
+import { GENESIS_HASH, readChainStart, verifyChain } from '../src/app/audit-chain.ts'
 import { DEFAULT_OPERATOR_TTL_MS, MANAGEMENT_SCOPES, MAX_OPERATOR_TTL_MS, CredentialError, ManagementPrincipals, READ_SCOPES,
   MUTATION_SCOPES, type ManagementScope } from '../src/app/token.ts'
 
@@ -29,6 +30,9 @@ function setup(stateDir?: string) {
   const lifecycle = new OperatorLifecycle(principals, audit, principals.digests, () => clock.now)
   return { clock, principals, audit, lifecycle }
 }
+/** The trail's lines as the chain verifier reads them, parsed from the state directory's JSON Lines file. */
+const readChainLines = (directory: string): Record<string, unknown>[] => readFileSync(join(directory, MANAGEMENT_AUDIT_FILE), 'utf8')
+  .split('\n').filter(line => line.trim() !== '').map(line => JSON.parse(line) as Record<string, unknown>)
 /** Issue for the issuer's own operator id: ordinary delegation is bound to the issuer's identity. */
 const issue = (lifecycle: OperatorLifecycle, credentialId: string, scopes: ManagementScope[] = [...MUTATION_SCOPES], ttl_ms?: number, target = 'zaebee') =>
   lifecycle.issue(ISSUER, { target, credentialId, scopes, ...ttl_ms === undefined ? {} : { expiresAt: 1_000_000 + ttl_ms } })
@@ -203,6 +207,39 @@ it('appends to the trail of a restarted instance and reports an unwritable direc
   expect(recorded.seq).toBe(1)
   expect(blocked.problem).toMatch(/Cannot append the management audit trail/)
   expect(blocked.list()).toEqual([recorded])
+})
+
+/**
+ * The hash chain the trail carries from this slice on (C-3d.1): every record a reopened instance appends continues the chain
+ * the original instance wrote, so the trail is one chain across restarts rather than one chain per process.
+ */
+it('continues one hash chain across a restart, and declares a chain started above a legacy trail', () => {
+  const directory = temporary()
+  const first = setup(directory)
+  first.lifecycle.issue(ISSUER, { target: 'zaebee', credentialId: 'c1', scopes: [...READ_SCOPES] })
+  const before = readChainLines(directory)
+  const reopened = setup(directory)
+  reopened.lifecycle.issue(ISSUER, { target: 'zaebee', credentialId: 'c2', scopes: [...READ_SCOPES] })
+  const after = readChainLines(directory)
+  expect(after).toHaveLength(before.length + 2)
+  // The reopened instance's first record names the first instance's last record: the chain did not restart at genesis.
+  expect(after[before.length]!.prevHash).toBe(before[before.length - 1]!.hash)
+  expect(verifyChain(after.map((record, index) => ({ line: index + 1, record })), undefined).firstBreak).toBeUndefined()
+  // A chain over an existing trail without chain fields is declared, and the records before it stay a legacy prefix.
+  const legacyDirectory = temporary()
+  const legacyRecord = { seq: 1, action: 'mutation', actor: 'service', result: 'applied' }
+  writeFileSync(join(legacyDirectory, MANAGEMENT_AUDIT_FILE), `${JSON.stringify(legacyRecord)}\n`)
+  const chained = setup(legacyDirectory)
+  chained.lifecycle.issue(ISSUER, { target: 'zaebee', credentialId: 'c9', scopes: [...READ_SCOPES] })
+  expect(readChainStart(legacyDirectory)).toEqual({ firstSeq: 2, prevHash: GENESIS_HASH })
+  const chain = verifyChain(readChainLines(legacyDirectory).map((record, index) => ({ line: index + 1, record })),
+    readChainStart(legacyDirectory))
+  expect(chain.legacy).toBe(1)
+  expect(chain.chained).toBe(2)
+  expect(chain.firstBreak).toBeUndefined()
+  // Without the declaration the same file is a trail whose chain begins above a gap, never a chain.
+  expect(verifyChain(readChainLines(legacyDirectory).map((record, index) => ({ line: index + 1, record })), undefined).firstBreak)
+    .toMatchObject({ reason: 'unexpected_chain_start', seq: 1 })
 })
 
 /**
