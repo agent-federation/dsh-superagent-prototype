@@ -19,7 +19,7 @@ import { listen } from '../../src/sources/github-webhook-ingress.ts'
 import type { SourceContext } from '../../src/sources/host.ts'
 
 /** The App and installation ids the fixture's settings expect. */
-export const APP_IDS = { app: 1234, other: 4321, installation: 77 }
+export const APP_IDS = { app: 1234, other: 4321, installation: 77, target: 9001 }
 /** The secret values the fixture resolves for its two slots. */
 export const SECRETS = { secretRef: 'first-secret', secretPreviousRef: 'second-secret' } as const
 const openStores = new Set<Store>()
@@ -35,8 +35,8 @@ export const config = (overrides: Record<string, unknown> = {}): Record<string, 
   webhooks: { ...WEBHOOK_BLOCK_DEFAULTS, enabled: true, secretRef: 'WEBHOOK_CURRENT', secretPreviousRef: 'WEBHOOK_PREVIOUS',
     secretPreviousUntil: '2026-10-02T00:00:00.000Z', appId: APP_IDS.app, installationId: APP_IDS.installation }, ...overrides })
 /** The delivery body GitHub would send for an Issue touched in `repository` by the App's installation. */
-export const body = (installation = APP_IDS.installation, repository = 'acme/widgets', action = 'created') =>
-  JSON.stringify({ action, installation: { id: installation },
+export const body = (installation = APP_IDS.installation, repository = 'acme/widgets', action = 'created', app = APP_IDS.app) =>
+  JSON.stringify({ action, installation: { id: installation, app_id: app },
     ...repository ? { repository: { full_name: repository, owner: { login: repository.split('/')[0] } } } : {} })
 /** HMAC-SHA256 of `text`, as GitHub's `X-Hub-Signature-256` header carries it. */
 export const sign = (text: string, secret: string = SECRETS.secretRef) => `sha256=${createHmac('sha256', secret).update(text).digest('hex')}`
@@ -44,7 +44,7 @@ export const sign = (text: string, secret: string = SECRETS.secretRef) => `sha25
 export function delivery(overrides: Partial<DeliveryRequest> = {}): DeliveryRequest {
   const text = overrides.body?.toString('utf8') ?? body()
   return { contentType: 'application/json', delivery: '0f8fad5b-d9cb-469f-a165-70867728950e', event: 'issues', targetType: 'app',
-    targetId: String(APP_IDS.app), body: Buffer.from(text), signature: sign(text), ...overrides }
+    targetId: String(APP_IDS.target), body: Buffer.from(text), signature: sign(text), ...overrides }
 }
 /**
  * The Webhook health entry's owner: a `SourceContext` shaped like the one the host builds, over the registry's stored

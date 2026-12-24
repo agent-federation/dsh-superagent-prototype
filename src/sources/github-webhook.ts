@@ -146,7 +146,7 @@ export function ignorable(event: string, action?: string): boolean {
   return false
 }
 const PayloadSchema = z.looseObject({
-  installation: z.looseObject({ id: z.number() }).nullish(),
+  installation: z.looseObject({ id: z.number(), app_id: z.number().optional() }).nullish(),
   repository: z.looseObject({ full_name: z.string().nullish(), owner: z.looseObject({ login: z.string().nullish() }).nullish() }).nullish(),
   action: z.string().nullish(),
   organization: z.looseObject({ login: z.string().nullish() }).nullish(),
@@ -226,10 +226,15 @@ export class WebhookIngress {
     const payload = PayloadSchema.safeParse(parsed)
     if (!payload.success) return this.reject('malformed', now)
     const content = payload.data
-    // Installation context: our own App, its App-type hook and its installation, before any record exists.
-    const targetId = /^\d+$/.test(request.targetId.trim()) ? Number(request.targetId.trim()) : undefined
-    if (!settings.appId || !settings.installationId || request.targetType.toLowerCase() !== 'app' || targetId !== settings.appId
-      || content.installation?.id !== settings.installationId) return this.reject('wrongInstallation', now)
+    // Installation context: our own App and its installation, before any record exists. The installation-target header
+    // carries the organization/user id, not the App id, so the App identity is read from the signed payload instead.
+    // GitHub does not put the App id in the installation-target header: that header names the organization/user the
+    // App is installed on. Our delivery is identified by the HMAC secret, this installation id, and the App id when
+    // the payload carries one.
+    if (!settings.appId || !settings.installationId || request.targetType.toLowerCase() !== 'app'
+      || content.installation?.id !== settings.installationId
+      || (content.installation?.app_id !== undefined && content.installation.app_id !== settings.appId))
+      return this.reject('wrongInstallation', now)
     // Scope: the repository or owner the poller watches, evaluated with the poller's own admission rule.
     const full = content.repository?.full_name ?? ''
     const owner = content.repository?.owner?.login ?? content.organization?.login ?? ''
