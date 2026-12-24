@@ -10,6 +10,8 @@ dsh-superagent is the federation's **operations agent**: it takes shaped issues,
 - Reviewer workflow: the agent can request an independent review of its own pull request, with the head pinned and the result advisory ([Reviewer workflow](review.md)).
 - Participant Profile v0: the schema, canonical hash and reference validator live in [`agent-federation/.github`](https://github.com/agent-federation/.github/blob/main/specs/participant-profile.md). A profile is a declaration; it carries no identity, keys, credentials or authority.
 - Local audit: Decisions, dispositions, reports, outbox receipts and the decision export. These are useful local records; they are not signed or tamper-evident ([Decision export](decision-export.md)).
+- Discovery verifier (#162): the out-of-band operator CLI verifies one signed announcement against one trust anchor and one last-seen record (`src/federation/verify.ts`, `scripts/federation-verify.ts`). A receipt is `suggested, not authorized`.
+- Trust documents, read-only (#179, slice 1 of the #171 decision): `src/federation/trust.ts` reads the strict `federation-pin` with its versioned digest chain and retained history, and the strict `trust-update` and `trust-transition` proposals, and `verifyProposal` returns a receipt per proposal plus the effect an acceptance would have. Raw documents are checked for repeated member names on decoded names before any parser sees them (`src/federation/dupjson.ts`). Nothing there writes a pin, accepts a proposal, runs a CLI or is wired into the plugin; those are later slices (#180, #181), and no part of it makes the agent a trust anchor.
 
 ## What is missing
 
