@@ -43,10 +43,18 @@ export interface WatchResult {
 
 /** A positive duration of `s`, `m` and `h` units, optionally repeated (`2h30m`); `undefined` when it is not one. */
 export function parseDuration(value: string): number | undefined {
-  if (!/^(?:\d+[smh])+$/.test(value)) return undefined
   let total = 0
-  for (const [, amount, unit] of value.matchAll(/(\d+)([smh])/g))
-    total += Number(amount!) * (unit === 's' ? 1_000 : unit === 'm' ? 60_000 : 3_600_000)
+  let index = 0
+  while (index < value.length) {
+    const start = index
+    while (index < value.length && value[index]! >= '0' && value[index]! <= '9') index += 1
+    if (index === start) return undefined
+    const amount = Number(value.slice(start, index))
+    const unit = value[index]
+    if (unit !== 's' && unit !== 'm' && unit !== 'h') return undefined
+    total += amount * (unit === 's' ? 1_000 : unit === 'm' ? 60_000 : 3_600_000)
+    index += 1
+  }
   return total > 0 ? total : undefined
 }
 
@@ -70,7 +78,7 @@ export function heldAlerts(lines: readonly string[]): Record<string, string> {
 }
 
 /** The log's recorded lines; a missing log is an empty one. */
-const logLines = (path: string): string[] => existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(line => line.trim() !== '') : []
+const logLines = (path: string): string[] => existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(line => line.trim() !== '') : [] // NOSONAR: operator-supplied federation state path, never Worker/model input.
 
 /** Runs one watcher evaluation and returns what it did; the entry point prints it, so a test can call this without capturing a stream. */
 export function runWatch(argv: readonly string[]): WatchResult {

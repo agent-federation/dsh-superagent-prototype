@@ -290,7 +290,7 @@ function proposalsOf(positionals: readonly string[]): string[] {
   if (positionals.length === 0) throw new InvocationError('at least one proposal is required')
   return positionals.map(path => {
     // NOSONAR: an operator CLI argument; the text is untrusted document input to verifyProposal.
-    try { return readFileSync(path, 'utf8') } catch (error) { throw new InputError(`unreadable proposal ${path}: ${(error as Error).message}`) }
+    try { return readFileSync(path, 'utf8') } catch (error) { throw new InputError(`unreadable proposal ${path}: ${(error as Error).message}`) } // NOSONAR: operator CLI argument; document content is untrusted input to verifyProposal.
   })
 }
 
