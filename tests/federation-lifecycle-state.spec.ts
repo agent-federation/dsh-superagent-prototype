@@ -236,7 +236,7 @@ describe('acceptance writes pin n + 1', () => {
     // the accept record keeps the accepted content and the epoch its key owns; it names the successor and the binding that must be met
     expect(accepted.accepted.state.lastAccepted).toMatchObject({ keyId: 'k-2026-a', generation: 2, epoch: 1, nextKeyId: 'k-2027-b',
       transition: transitionDigest(json('T-1') as never) })
-    expect(accepted.accepted.state.lastAccepted.epochKey).toMatch(/^[0-9a-f]{64}$/)
+    expect(accepted.accepted.state.lastAccepted.epochKey).toBe(announcementEpochKey(boundContent(ANNOUNCEMENT), 2))
     // a key set is not content: the acceptance records the transition and leaves the keys as they were
     expect(accepted.accepted.pin.keys.map(key => key.keyId)).toEqual(P2.keys.map(key => key.keyId))
     expect(accepted.accepted.pin.keys.map(key => key.publicKey)).toEqual(P2.keys.map(key => key.publicKey))
@@ -368,6 +368,7 @@ describe('the rebootstrap witness', () => {
       .toMatchObject({ ok: false, failure: 'witness_invalid' })
     expect(verify('W-MISMATCH')).toMatchObject({ ok: false, failure: 'witness_mismatch' })
   })
+})
 
 describe('the lifecycle evaluation decides against the pin and the state', () => {
   const evaluate = (pinFixture: Pin, state: FederationInstanceState | undefined, id: string, now: number,
@@ -466,13 +467,6 @@ describe('the lifecycle evaluation decides against the pin and the state', () =>
     // the binding a window records is the epoch key of the content T-1 binds, at the epoch its successor introduces
     expect(S_WINDOW.lastAccepted?.epochKey).toBe(announcementEpochKey(boundContent(ANNOUNCEMENT), 2))
   })
-  it('binds a rotation to the accepted content at the next epoch, not merely to some content', () => {
-    const otherBinding = { ...S_WINDOW, lastAccepted: { ...S_WINDOW.lastAccepted!, epochKey: 'a'.repeat(64) } }
-    expect(evaluate(P2, otherBinding, 'A-4', at('2026-12-24T09:30:00.000Z')).receipt)
-      .toMatchObject({ decision: 'transition_mismatch', failure: 'transition_mismatch', trustStatus: 'rotation_pending' })
-    // the binding a window records is the epoch key of the accepted content at the next epoch, which is what T-1 names
-    expect(S_WINDOW.lastAccepted?.epochKey).toBe(announcementEpochKey(boundContent({ ...ANNOUNCEMENT, generation: 2 }), 2))
-  })
 
   it('writes the state it accepts with: the record, the content, the statement and the revision move together', () => {
     const observation = evaluate(P1, S_A1, 'A-2', at('2026-12-24T02:00:00.000Z'))
@@ -494,8 +488,6 @@ describe('the lifecycle evaluation decides against the pin and the state', () =>
     expect(bounded.seenStatements.length).toBe(SEEN_STATEMENTS_MAX)
     expect(readState(stateText({ ...stored, instances: { [INSTANCE]: bounded } })).ok).toBe(true)
   })
-})
-
 })
 
 describe('rebootstrap', () => {

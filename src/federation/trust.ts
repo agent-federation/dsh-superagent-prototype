@@ -945,8 +945,8 @@ function buildState(state: AcceptRecordState, pin: Pin, now: number, transition:
       ...unchanged,
       nextKeyId: transition.transition.next.keyId,
       transition: transitionDigest(transition),
-      epochKey: announcementEpochKey({ instanceId: pin.instanceId, keyId: previous.keyId, generation: previous.generation, schemaVersion: 1 },
-        previous.epoch + 1),
+      epochKey: announcementEpochKey({ instanceId: pin.instanceId, keyId: previous.keyId, generation: previous.generation, schemaVersion: 1,
+        scope: { mode: 'repository', repositories: { include: pin.scope.include, exclude: pin.scope.exclude } } }, previous.epoch + 1),
     },
   }
 }
@@ -1025,7 +1025,7 @@ export function acceptPin(input: AcceptPinInput): TrustRead<{ accepted: Accepted
     return refuse('nothing_to_accept', 'the review carries no effect this acceptance would record')
   // a review is built by reading documents; a receipt stands only with the document it reviewed, and the pin records what was accepted
   const next = buildPin(pin, now, review, transition, review.documents)
-  const checked = readPin(JSON.parse(pinText(next)) as unknown, { previous: pin })
+  const checked = readPin(pinText(next), { previous: pin })
   if (!checked.ok) return refuse(checked.failure, `the accepted pin would not read back: ${checked.detail}`)
   return ok({
     accepted: {

@@ -226,7 +226,7 @@ export function verifyRebootstrapWitness(input: VerifyWitnessInput): WitnessVeri
       return refuse('witness_revoked', `the replacement revokes ${witness.keyId} effectively at now`)
 
   // step 8: the chain checks every pin goes through, bound to the pin being replaced
-  const bound = readPin(JSON.parse(replacementText) as unknown, { previous: accepted, lastAcceptedVersion: accepted.version })
+  const bound = readPin(replacement, { previous: accepted, lastAcceptedVersion: accepted.version })
   if (!bound.ok) return refuse(bound.failure, bound.detail)
 
   return {
