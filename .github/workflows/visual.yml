@@ -97,6 +97,7 @@ jobs:
           echo "head=$head" >> "$GITHUB_OUTPUT"
           echo "Base $base, head $head"
       - name: Capture Before and After
+        id: capture
         # The browser is the one located above, whatever the runner image carries.
         env:
           DSH_VISUAL_BROWSER: ${{ env.DSH_VISUAL_BROWSER }}
@@ -105,9 +106,10 @@ jobs:
           # The capture links each side into this checkout's dependencies; it must not re-resolve them.
           pnpm --config.verify-deps-before-run=false visual:capture -- --base "${{ steps.sides.outputs.base }}" \
             --head "${{ steps.sides.outputs.head }}" --base-label "base ${{ steps.sides.outputs.base }}" \
-            --head-label "head ${{ steps.sides.outputs.head }}" --log --out artifacts
+            --head-label "head ${{ steps.sides.outputs.head }}" --log --allow-difference --out artifacts
       - name: Upload the captures
         id: upload
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.ARTIFACT }}
@@ -115,7 +117,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Link the captures from the pull request
-        if: ${{ github.event_name == 'pull_request' }}
+        if: ${{ always() && github.event_name == 'pull_request' }}
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         env:
           ANNOTATION: "This is by an automated agent, not a human."
@@ -123,6 +125,7 @@ jobs:
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url || format('{0}/{1}/actions/runs/{2}/artifacts', github.server_url, github.repository, github.run_id) }}
           BASE: ${{ steps.sides.outputs.base }}
           HEAD: ${{ steps.sides.outputs.head }}
+          CAPTURE_OUTCOME: ${{ steps.capture.outcome }}
         with:
           script: |
             const marker = '<!-- dsh-superagent:visual-capture -->'
@@ -136,7 +139,9 @@ jobs:
               '',
               `Before: \`${process.env.BASE}\` · After: \`${process.env.HEAD}\``,
               '',
-              `The English Before/After PNGs are in the [visual capture artifact](${process.env.ARTIFACT_URL}) and on the [run summary](${process.env.RUN_URL}).`,
+              process.env.CAPTURE_OUTCOME === 'success'
+                ? `The English Before/After PNGs are in the [visual capture artifact](${process.env.ARTIFACT_URL}) and on the [run summary](${process.env.RUN_URL}).`
+                : `The capture step ended with **${process.env.CAPTURE_OUTCOME}**; inspect the [run summary](${process.env.RUN_URL}) and any remaining artifact files.`,
               '',
               'Taken from a checked-in fixture of the panel components at English, light theme, 1440×900; no live host, token or production data is involved.',
             ].join('\n')

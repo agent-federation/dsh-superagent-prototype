@@ -35,6 +35,7 @@ const USAGE = `Capture the panel's Source settings page for a Before/After compa
   --base-label <text>   label the Before side (default: its short SHA)
   --head-label <text>   label the After side (default: its short SHA)
   --log                 also write what each page requested, next to its PNG
+  --allow-difference    exit 0 when the two PNGs differ (CI reports the difference; local default exits 1)
   --keep-worktree       keep the checkouts the capture used, under $TMPDIR
   --verbose             keep Chrome's stderr and the harness output
   --describe            print the resolved scenario as JSON and exit
@@ -125,6 +126,7 @@ async function main() {
     base: { type: 'string' }, head: { type: 'string' }, out: { type: 'string' }, browser: { type: 'string' },
     locale: { type: 'string' },
     'base-label': { type: 'string' }, 'head-label': { type: 'string' }, log: { type: 'boolean', default: false },
+    'allow-difference': { type: 'boolean', default: false },
     'keep-worktree': { type: 'boolean', default: false }, verbose: { type: 'boolean', default: false },
     describe: { type: 'boolean', default: false }, help: { type: 'boolean', default: false },
   }, allowPositionals: true })
@@ -191,7 +193,7 @@ async function main() {
       : `the two captures differ (${before.bytes} vs ${after.bytes} bytes); compare them side by side\n`)
     summarize({ scenario, base: { revision: before.revision, file: before.file },
       head: { revision: after.revision, file: after.file }, identical })
-    return identical ? 0 : 1
+    return identical || values['allow-difference'] ? 0 : 1
   } catch (error) {
     process.stderr.write(`visual capture failed: ${error instanceof Error ? error.message : String(error)}\n`)
     return 1

@@ -135,7 +135,7 @@ export async function launch(executable: string, { verbose = false } = {}): Prom
     const child = spawn(executable, ['--headless=new', '--remote-debugging-port=0', '--remote-allow-origins=*', '--no-first-run',
       '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync',
       '--disable-default-apps', '--disable-extensions', '--disable-breakpad', '--hide-scrollbars', '--force-color-profile=srgb',
-      '--font-render-hinting=none', '--lang=zh-CN', '--window-size=1440,900', `--user-data-dir=${profile}`,
+      '--font-render-hinting=none', '--lang=en-US', '--window-size=1440,900', `--user-data-dir=${profile}`,
       ...sandbox ? [] : ['--no-sandbox'], 'about:blank'], { stdio: ['ignore', 'ignore', verbose ? 'inherit' : 'pipe'] })
     const socket = await new Promise<string>((resolve, reject) => {
       let seen = ''

@@ -197,7 +197,7 @@ export async function buildPage(root: string, entry: string, jsx = 'automatic'):
   const width = SCENARIO.viewport.width
   const height = SCENARIO.viewport.height
   return `<!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=${width}, initial-scale=1">

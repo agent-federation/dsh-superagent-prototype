@@ -39,6 +39,7 @@ a throwaway `git worktree` under `$TMPDIR` and removes it afterwards.
 | `--out <dir>` | Where the PNGs go (default `.artifacts/visual`, which git ignores) |
 | `--browser <path>` | The Chrome/Chromium to drive (default `$DSH_VISUAL_BROWSER`, then a Playwright cache — full or headless-only builds — then a system name) |
 | `--log` | Also write what the page requested from the fixture API, next to each PNG |
+| `--allow-difference` | Exit 0 when the PNGs differ; CI uses this because a difference is evidence, not a failing gate. The local default exits 1 |
 | `--keep-worktree` | Keep the checkouts the capture used |
 | `--describe` | Print the resolved scenario and browser candidates as JSON |
 
