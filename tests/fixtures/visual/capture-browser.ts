@@ -9,10 +9,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { webcrypto } from 'node:crypto'
 
+/** The Web Crypto object, or undefined where the running Node has none. */
+const webCrypto: Crypto | undefined = (globalThis as { crypto?: Crypto }).crypto
+
 // Node's WebSocket client reads a global `crypto` for its handshake mask; a jsdom test environment does not provide one.
 // Only a missing global is filled here, so importing this module never changes a real one.
-if (typeof (globalThis as { crypto?: unknown }).crypto === 'undefined') {
-  Object.defineProperty(globalThis, 'crypto', { value: webcrypto, configurable: true, writable: true })
+if (typeof webCrypto === 'undefined') {
+  Object.defineProperty(globalThis, 'crypto', { value: (webcrypto as unknown as Crypto), configurable: true, writable: true })
 }
 
 interface Message { id?: number; method?: string; params?: unknown; sessionId?: string; result?: unknown; error?: { message: string } }
