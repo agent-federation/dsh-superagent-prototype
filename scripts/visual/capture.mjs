@@ -30,6 +30,7 @@ const USAGE = `Capture the panel's Source settings page for a Before/After compa
   --base <revision>     capture "Before" from this revision (default: none)
   --head <revision>     capture "After" from this revision (default: HEAD unless --base is given)
   --out <dir>           write the PNGs here (default: .artifacts/visual)
+  --locale <zh|en>      render this locale (default: zh, the issue's pinned scenario)
   --browser <path>      Chrome/Chromium to drive (default: $DSH_VISUAL_BROWSER, a Playwright cache, then a system name)
   --base-label <text>   label the Before side (default: its short SHA)
   --head-label <text>   label the After side (default: its short SHA)
@@ -122,11 +123,15 @@ async function main() {
   if (argv[0] === '--') argv.shift()
   const { values } = parseArgs({ args: argv, options: {
     base: { type: 'string' }, head: { type: 'string' }, out: { type: 'string' }, browser: { type: 'string' },
+    locale: { type: 'string' },
     'base-label': { type: 'string' }, 'head-label': { type: 'string' }, log: { type: 'boolean', default: false },
     'keep-worktree': { type: 'boolean', default: false }, verbose: { type: 'boolean', default: false },
     describe: { type: 'boolean', default: false }, help: { type: 'boolean', default: false },
   }, allowPositionals: true })
   if (values.help) { process.stdout.write(USAGE); return 0 }
+  if (values.locale !== undefined && values.locale !== 'zh' && values.locale !== 'en') {
+    throw new Error(`--locale must be zh or en, got ${JSON.stringify(values.locale)}`)
+  }
   const harness = (() => {
     try {
       return harnessChild('describe.mjs', undefined, values.verbose)
@@ -134,7 +139,11 @@ async function main() {
       throw new Error(error.message.replace(/\n    at .*$/, ''))
     }
   })()
-  if (values.describe) { process.stdout.write(`${JSON.stringify(harness, null, 2)}\n`); return 0 }
+  if (values.describe) {
+    const scenario = { ...harness.scenario, ...(values.locale === undefined ? {} : { locale: values.locale }) }
+    process.stdout.write(`${JSON.stringify({ ...harness, scenario }, null, 2)}\n`)
+    return 0
+  }
   if (!existsSync(join(ROOT, '.git'))) throw new Error(`${ROOT} is not a git checkout`)
 
   const browser = values.browser ?? harness.browser
@@ -154,13 +163,14 @@ async function main() {
   const written = []
   const prepared = []
   try {
-    const { viewport, locale, theme } = harness.scenario
+    const scenario = { ...harness.scenario, ...(values.locale === undefined ? {} : { locale: values.locale }) }
+    const { viewport, locale, theme } = scenario
     process.stdout.write(`visual capture: ${locale}/${theme}/${viewport.width}x${viewport.height}; browser ${browser}\n`)
     for (const { side, revision, label } of sides) {
       const checkout = prepare(revision, join(scratch, side), values.verbose)
       prepared.push(checkout)
-      const file = join(out, `${side}.png`)
-      const result = harnessChild('capture-one.mjs', { root: checkout, browser, out: file, log: values.log, verbose: values.verbose },
+      const file = join(out, locale === harness.scenario.locale ? `${side}.png` : `${side}.${locale}.png`)
+      const result = harnessChild('capture-one.mjs', { root: checkout, browser, out: file, locale, log: values.log, verbose: values.verbose },
         values.verbose)
       process.stdout.write(`  ${side === 'base' ? 'Before' : 'After '}  ${label ?? revision.slice(0, 12)}  ${revision.slice(0, 12)}  →  ${file}`
         + `  (${result.bytes} bytes, entry ${result.entry})\n`)
@@ -173,13 +183,13 @@ async function main() {
     const [before, after] = written
     if (!before || !after) return 0
     const identical = before.bytes === after.bytes
-    writeFileSync(join(out, 'summary.json'), `${JSON.stringify({ scenario: harness.scenario,
+    writeFileSync(join(out, 'summary.json'), `${JSON.stringify({ scenario,
       base: { revision: before.revision, label: before.label, file: before.file },
       head: { revision: after.revision, label: after.label, file: after.file }, identical }, null, 2)}\n`)
     process.stdout.write(identical
       ? 'the two captures are byte-identical\n'
       : `the two captures differ (${before.bytes} vs ${after.bytes} bytes); compare them side by side\n`)
-    summarize({ scenario: harness.scenario, base: { revision: before.revision, file: before.file },
+    summarize({ scenario, base: { revision: before.revision, file: before.file },
       head: { revision: after.revision, file: after.file }, identical })
     return identical ? 0 : 1
   } catch (error) {

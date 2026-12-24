@@ -103,9 +103,13 @@ jobs:
           DSH_VISUAL_DEPENDENCIES: ${{ github.workspace }}/node_modules
         run: |
           # The capture links each side into this checkout's dependencies; it must not re-resolve them.
-          pnpm --config.verify-deps-before-run=false visual:capture -- --base "${{ steps.sides.outputs.base }}" \
-            --head "${{ steps.sides.outputs.head }}" --base-label "base ${{ steps.sides.outputs.base }}" \
-            --head-label "head ${{ steps.sides.outputs.head }}" --log --out artifacts
+          # Chinese is the issue's pinned scenario; English is captured alongside it for reviewability.
+          for locale in zh en; do
+            pnpm --config.verify-deps-before-run=false visual:capture -- --locale "$locale" \
+              --base "${{ steps.sides.outputs.base }}" --head "${{ steps.sides.outputs.head }}" \
+              --base-label "base ${{ steps.sides.outputs.base }}" \
+              --head-label "head ${{ steps.sides.outputs.head }}" --log --out "artifacts/$locale"
+          done
       - name: Upload the captures
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -136,7 +140,7 @@ jobs:
               '',
               `Before: \`${process.env.BASE}\` · After: \`${process.env.HEAD}\``,
               '',
-              `The Before and After PNGs are in the [visual capture artifact](${process.env.ARTIFACT_URL}) and on the [run summary](${process.env.RUN_URL}).`,
+              `The Chinese and English Before/After PNGs are in the [visual capture artifact](${process.env.ARTIFACT_URL}) under \`zh/\` and \`en/\`, and on the [run summary](${process.env.RUN_URL}).`,
               '',
               'Taken from a checked-in fixture of the panel components at Chinese, light theme, 1440×900; no live host, token or production data is involved.',
             ].join('\n')

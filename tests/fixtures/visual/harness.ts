@@ -32,6 +32,8 @@ export interface CaptureRequest {
   browser: string
   /** The PNG to write. */
   out: string
+  /** The locale to render; the default is the issue's pinned Chinese scenario. */
+  locale?: 'zh' | 'en'
   /** Whether to also write what the page requested to `<out>.json`, as evidence. */
   log?: boolean
   verbose?: boolean
@@ -97,7 +99,8 @@ export const helpers = {
 
 /** Capture the scenario from one checkout, writing the PNG (and, when asked, the request log). */
 export async function capture(request: CaptureRequest): Promise<CaptureResult> {
-  const { root, browser, out, log = false, verbose = false } = request
+  const { root, browser, out, log = false, verbose = false, locale = SCENARIO.locale } = request
+  const scenario = { ...SCENARIO, locale }
   assertCheckout(root)
   const entry = entryOf(root)
   const page = await buildPage(root, entry, jsxMode(root))
@@ -105,7 +108,7 @@ export async function capture(request: CaptureRequest): Promise<CaptureResult> {
   let point: CapturePoint | undefined
   try {
     point = await launch(browser, { verbose })
-    await point.page.goto(`${url}?locale=${SCENARIO.locale}&theme=${SCENARIO.theme}`)
+    await point.page.goto(`${url}?locale=${scenario.locale}&theme=${scenario.theme}`)
     await point.page.waitFor('the Source settings card', 'document.querySelector("#dt-source-github .dt-card-title") !== null')
     await point.page.settle()
     const state = await point.page.evaluate<PageState>(
@@ -116,13 +119,13 @@ export async function capture(request: CaptureRequest): Promise<CaptureResult> {
     const png = await point.page.screenshot()
     // The capture proves the scenario by its own bytes: the viewport's size and an opaque colour type.
     const header = pngHeader(png)
-    if (header.width !== SCENARIO.viewport.width || header.height !== SCENARIO.viewport.height || header.bitDepth !== 8) {
+    if (header.width !== scenario.viewport.width || header.height !== scenario.viewport.height || header.bitDepth !== 8) {
       throw new Error(`the screenshot is ${header.width}×${header.height} at ${header.bitDepth} bits, not the scenario's viewport`)
     }
     mkdirSync(dirname(out), { recursive: true })
     await writeFile(out, png)
     if (log) {
-      await writeFile(`${out}.json`, `${JSON.stringify({ ...SCENARIO, root, entry: relative(root, entry), requests: state.requests }, null, 2)}\n`)
+      await writeFile(`${out}.json`, `${JSON.stringify({ ...scenario, root, entry: relative(root, entry), requests: state.requests }, null, 2)}\n`)
     }
     return { out, bytes: png.byteLength, requests: log ? state.requests : undefined, entry: relative(root, entry) }
   } finally {
