@@ -482,6 +482,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/fer-poc/contracts.ts` | The DSH-owned Stage A contracts: `PocTicket` and the `fer.mvp/0` request, response, receipt and decision shapes, reimplemented from the wire without a FER import |
 | `src/fer-poc/request.ts` | The fixed Stage A request: exact UTF-8 bytes, one terminating LF, and the SHA-256 over the bytes excluding it; no JSON canonicalization |
 | `src/fer-poc/fer-backend.ts` | Starts the FER M2A CLI with a from-scratch environment, writes the exact request bytes and captures stdout, stderr and the exit code |
+| `src/fer-poc/live-backend.ts` | The live M2b variant: starts the FER M2b CLI with a from-scratch environment and trusted live configuration (slug, template or image, key file path, spend cap), writes the exact request bytes and captures the raw observation |
 | `src/fer-poc/evidence.ts` | The raw Stage A bundle: request, response, artifacts and lifecycle bytes with a digest manifest; loading rejects a path that escapes the bundle |
 | `src/fer-poc/strict-json.ts` | Duplicate-aware JSON parsing for untrusted evidence: rejects duplicate object member names at any depth, so no member is silently last-wins between a check and the bytes it reads |
 | `src/fer-poc/validator.ts` | The DSH-owned Stage A validator: request/ticket/response bindings, input and artifact digests, egress consistency, workload and teardown consistency, and the ACCEPT/REJECT/INCOMPLETE rule that never reads the FER report verdict |
@@ -558,6 +559,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/federation-verify.spec.ts` | A-side federation discovery: JCS announcement vectors, Ed25519 verification, freshness and scope, rollback/conflict/idempotent receipts and the operator CLI state |
 | `tests/fer-poc/stage-a.spec.ts` | The FER Stage A PoC: the captured control bundle, the tamper matrix, the initiator/validator context separation, and the opt-in end-to-end run against a FER checkout |
+| `scripts/fer-poc/stage-b-live.ts` | Stage B live orchestration: one real generic workload (TypeScript typecheck on uploaded sources) through the live backend, raw evidence preserved and validated by the same DSH validator |
+| `tests/fer-poc/live-backend.spec.ts` | The live backend's request-byte delivery, environment sanitization, trusted configuration and deadline behaviour, against a local subprocess instead of a provider |
 | `tests/routing.spec.ts` | The task class the host derives, the route a class and a Ticket resolve to, the routing defaults that keep old settings and Tickets working, and the guarantee that no model input sets a class |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to, regret facts and the per-rule aggregate |
 | `tests/visual-capture.spec.ts` | The #175 visual capture: the pinned scenario, the page started without a DSH host, management token or external request, no browser package in the workspace, the one local command, the workflow that captures both sides and keeps them as artifacts without a pixel gate, and its runbook |
