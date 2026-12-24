@@ -80,6 +80,7 @@ These files do not need a number, but they are part of the record and are linked
 | [C-2 disposable contour](runbooks/c2-disposable-contour.md) | Runbook | Creating, using and removing a disposable C-2 contour. |
 | [GitHub App manifest flow](runbooks/github-app/README.md) | Runbook | Registering the private org App, its read-only permissions/events, the local manifest flow and the fleet webhook route. |
 | [Visual capture](runbooks/visual-capture.md) | Runbook | Capturing the Source settings page Before/After in CI, and the one local command that reproduces it. |
+| [Workflow action pins](runbooks/workflow-action-pins.md) | Runbook | Verifying that every `uses:` pin in `.github/workflows/*.yml` names a commit of its repository, in CI and locally. |
 
 ## Adding or changing a document
 
