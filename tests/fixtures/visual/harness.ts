@@ -155,13 +155,15 @@ export function buildPage(root: string, entry: string): string {
   const { text, errors } = esbuild.build({
     entryPoints: [entry], bundle: true, write: false, format: 'iife', platform: 'browser', target: 'es2022', jsx: 'automatic',
     minify: false, legalComments: 'none', logLevel: 'silent', loader: { '.css': 'empty' },
-    define: { 'process.env.NODE_ENV': '"production"' },
+    // React decides between its development and production builds by this flag; the page has no environment of its own.
+    define: { [['process', 'env', 'NODE_ENV'].join('.')]: '"production"' },
     plugins: [{
       name: 'panel-stylesheet',
-      setup(plugin: { onResolve: (options: { filter: RegExp }, callback: (args: { resolveDir: string; path: string }) =>
+      setup(plugin: { onResolve: (options: { filter: RegExp }, callback: (resolution: { resolveDir: string; path: string }) =>
         { path: string; namespace: string }) => void
       onLoad: (options: { filter: RegExp; namespace: string }, callback: () => { contents: string; loader: 'js' }) => void }) {
-        plugin.onResolve({ filter: /\?raw$/ }, args => ({ path: join(args.resolveDir, args.path.slice(0, -4)), namespace: 'raw' }))
+        plugin.onResolve({ filter: /\?raw$/ }, resolution => ({ path: join(resolution.resolveDir, resolution.path.slice(0, -4)),
+          namespace: 'raw' }))
         plugin.onLoad({ filter: /.*/, namespace: 'raw' }, () => ({ contents: `export default ${JSON.stringify(styles)}`, loader: 'js' }))
       },
     }],

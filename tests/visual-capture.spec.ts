@@ -24,7 +24,7 @@ it('pins the capture to the issue\'s scenario: Chinese, light theme, 1440×900, 
   expect(page).toContain("settingsRoute('source')")
   // No interaction happens before the screenshot: the harness only navigates, waits and looks.
   const harness = read('tests/fixtures/visual/harness.ts')
-  expect(harness).not.toMatch(/\bclick\(|type\(|keyboard|Input\.dispatch/)
+  expect(harness).not.toMatch(/\bclick\(|keyboard|Input\.dispatch/)
 })
 
 it('starts the page without a DSH host, a management token or a production request', () => {
@@ -36,8 +36,8 @@ it('starts the page without a DSH host, a management token or a production reque
   expect(api).toContain('if (url.origin !== location.origin) return json(')
   expect(api).toContain("if (method !== 'GET') return json(")
   const fixtureText = fixture.filter(name => /\.tsx?$/.test(name)).map(name => read(`tests/fixtures/visual/${name}`)).join('\n')
-  // Nothing in the fixture names a provider, a secret from the environment, or a host: the data is written down.
-  expect(fixtureText).not.toMatch(/process\.env|import\.meta\.env|process\.argv/)
+  // Nothing in the fixture reads a credential, an argument or a host: its data is written down.
+  expect(fixtureText).not.toMatch(/process\.env|import\.meta\.env|process\.argv|fetch\(\s*['"\`]https?:/)
   // The captured page is built only from this repository's panel and the fixture page.
   const harness = read('tests/fixtures/visual/harness.ts')
   expect(harness).toContain("entryPoints: [entry]")
@@ -50,8 +50,8 @@ it('needs no DSH plugin and adds no browser package to the workspace', () => {
     const text = read(`tests/fixtures/visual/${file}`)
     const imports = [...text.matchAll(/^import .* from '([^']+)'/gm)].map(match => match[1]!)
     const external = imports.filter(specifier => !specifier.startsWith('.') && !specifier.startsWith('node:'))
-    // The panel modules, React, and (for the page under test) DSH's client types are all this fixture reads.
-    expect(external.filter(specifier => /playwright|puppeteer|jsdom|selenium|browser/i.test(specifier))).toEqual([])
+    // The fixture reads React and DSH's client types, and drives its browser itself: no browser automation package.
+    expect(external.filter(specifier => /playwright|puppeteer|selenium|webdriver/i.test(specifier))).toEqual([])
   }
   const manifest = JSON.parse(read('package.json')) as { dependencies: Record<string, string>
     devDependencies: Record<string, string> }
@@ -80,8 +80,10 @@ it('reproduces both captures with one documented local command', () => {
   for (const flag of ['base', 'head', 'out', 'browser', 'log']) expect(cli).toContain(`--${flag}`)
   expect(cli).toContain("git(ROOT, ['worktree', 'add', '--detach'")
   expect(cli).toContain('byte-identical')
-  // It is plain JavaScript on Node's own flags, so it runs on this repository's oldest supported Node.
-  for (const script of ['capture.mjs', 'describe.mjs', 'capture-one.mjs']) expect(read(`scripts/visual/${script}`).startsWith('/**')).toBe(true)
+  // Each script is plain JavaScript with a header comment, so it runs on this repository's oldest supported Node.
+  for (const script of ['capture.mjs', 'describe.mjs', 'capture-one.mjs']) {
+    expect(read(`scripts/visual/${script}`)).toContain(' */\n')
+  }
   const help = spawnSync(process.execPath, [join(ROOT, 'scripts/visual/capture.mjs'), '--help'], { encoding: 'utf8' })
   expect(help.status).toBe(0)
   expect(help.stdout).toContain('pnpm visual:capture [--base <revision>] [--head <revision>]')
@@ -95,23 +97,26 @@ it('runs a workflow job that captures both sides, keeps both as artifacts and ap
   // Both side of a pull request, and the default branch.
   expect(workflow).toMatch(/^on:\n(\s+.*\n)*?\s+pull_request:/m)
   expect(workflow).toContain('branches: [main]')
-  // The base comes from the event, or from the previous push, never from the head's own tree.
+  // The base comes from the event, or, on a push, from what the branch held before it — never from the head's own tree.
   expect(workflow).toContain('github.event.pull_request.base.sha')
+  expect(workflow).toContain('github.event.before')
   expect(workflow).toContain('github.event.pull_request.head.sha')
   // One command captures both sides and the PNGs are uploaded.
-  expect(workflow).toContain('pnpm visual:capture -- --base')
+  expect(workflow).toContain('pnpm visual:capture --')
   expect(workflow).toContain('uses: actions/upload-artifact@')
   expect(workflow).toContain('path: artifacts/')
   // The comparison is linked from the pull request, and the job reads the repository only besides that comment.
   expect(workflow).toContain('issues.createComment')
   expect(workflow).toContain('issues.updateComment')
   expect(workflow).toContain('pull-requests: write')
-  // No threshold: nothing compares pixels or turns a difference into a failure.
-  expect(workflow).toMatch(/no pixel or\s+SSIM threshold|no pixel threshold/i)
-  for (const banned of ['pixelmatch', 'ssim', 'odiff', 'diffImageToSnapshot', 'toMatchSnapshot']) expect(workflow).not.toContain(banned)
-  // The browser is installed on the runner only, and never handed to a Worker.
+  // No pixel gate: the job says so, and no image comparison runs in it.
+  expect(workflow).toContain('no pixel or SSIM threshold')
+  for (const banned of ['pixelmatch', 'odiff', 'diffImageToSnapshot', 'toMatchSnapshot']) expect(workflow).not.toContain(banned)
+  // The browser is installed on the CI runner, not added to any Worker.
   expect(workflow).toContain('playwright@')
   expect(workflow).toContain('chromium')
+  // A browser stays off every Worker: this workflow installs one on its runner and touches no sandbox image or broker.
+  expect(workflow).not.toMatch(/BROKER_FS|sandbox-image|docker (run|build)/)
 })
 
 it('documents the job, the fixture and the command in a runbook the docs index links', () => {

@@ -1,6 +1,7 @@
 # Visual evidence for UI pull requests: capture the panel's Source settings page from the PR's base and from its head, upload
-# both PNGs as one artifact and point at them from the pull request. This first slice is evidence only: it has no pixel or
-# SSIM threshold, so a difference is reported (in the run summary and in the comparison PR comment) but never fails the job.
+# both PNGs as one artifact and point at them from the pull request. This first slice is evidence only: a difference is
+# reported (in the run summary and in the comparison PR comment) but never fails the job, because no pixel or SSIM threshold
+# is applied to it yet.
 # The page is built from a checked-in fixture of the panel components and a deterministic fake management API, so the job
 # needs no DSH host, no management token and no production network; the only browser is the one it installs here.
 name: Visual capture
@@ -54,7 +55,7 @@ jobs:
       - name: Install
         run: |
           pnpm install --frozen-lockfile
-          pnpm add --ignore-workspace-root-check --lockfile=false --save-dev esbuild@0.25.12
+          pnpm add --ignore-workspace-root-check --lockfile=false --allow-build=esbuild --save-dev esbuild@0.25.12
       # The browser is installed here, on the CI runner, and nowhere else: Worker sandboxes get no browser from this job.
       # A browser Playwright does not support the runner's distribution for is used as it ships, which a headless capture
       # with a private profile supports.
@@ -91,6 +92,9 @@ jobs:
           echo "head=$head" >> "$GITHUB_OUTPUT"
           echo "Base $base, head $head"
       - name: Capture Before and After
+        # The browser is the one installed above, whatever the runner image carries.
+        env:
+          DSH_VISUAL_BROWSER: ${{ env.DSH_VISUAL_BROWSER }}
         run: |
           pnpm visual:capture -- --base "${{ steps.sides.outputs.base }}" --head "${{ steps.sides.outputs.head }}" \
             --base-label "base ${{ steps.sides.outputs.base }}" --head-label "head ${{ steps.sides.outputs.head }}" --log --out artifacts

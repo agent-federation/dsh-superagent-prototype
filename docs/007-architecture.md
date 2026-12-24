@@ -473,7 +473,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/marks.ts` | The marks of the states the views classify: a Ticket's or a Thread's stage, a Source's state and a Decision's outcome, each as a dot, an icon, a tone and a label |
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
-| `tests/fixtures/visual/` | The visual capture's fixture page (real `App`/`SourceSettings` over a checked-in fake management API, Chinese, light, 1440×900), its light-theme token stand-in, its minimal DevTools-protocol browser driver, and the harness `scripts/visual/capture.mjs` drives; no DSH host, token or browser package is involved ([visual capture](runbooks/visual-capture.md)) |
+| `tests/fixtures/visual/` | The visual capture's fixture page (real `App`/`SourceSettings` over a checked-in fake management API, Chinese, light, 1440×900), its light-theme token stand-in, its minimal DevTools-protocol browser driver, and the harness `scripts/visual/capture.mjs` drives; no DSH host, token or browser package is involved (see the [visual capture runbook](https://github.com/agent-federation/dsh-superagent-prototype/blob/main/docs/runbooks/visual-capture.md)) |
 | `src/federation/announcement.ts` | A federation discovery announcement: its strict schema, RFC 8785 signed bytes, freshness-independent content digest and Ed25519 signature check |
 | `src/federation/verify.ts` | A-side discovery verification: one out-of-band trust anchor, scope and freshness checks, last-seen generation/rollback/conflict state, and a `suggested, not authorized` receipt |
 
@@ -547,6 +547,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/federation-verify.spec.ts` | A-side federation discovery: JCS announcement vectors, Ed25519 verification, freshness and scope, rollback/conflict/idempotent receipts and the operator CLI state |
 | `tests/routing.spec.ts` | The task class the host derives, the route a class and a Ticket resolve to, the routing defaults that keep old settings and Tickets working, and the guarantee that no model input sets a class |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to, regret facts and the per-rule aggregate |
+| `tests/visual-capture.spec.ts` | The #175 visual capture: the pinned scenario, the page started without a DSH host, management token or external request, no browser package in the workspace, the one local command, the workflow that captures both sides and keeps them as artifacts without a pixel gate, and its runbook |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
 | `tests/migration.spec.ts` | The schema 11 migration: every stored record in its current shape, and the refusal of older schemas |
 | `tests/store.spec.ts` | Repositories and their working sets, in SQLite as in memory, the kv area, with every key of `KV` spelled only in `src/kv.ts` and the migration, settings history and queries |
