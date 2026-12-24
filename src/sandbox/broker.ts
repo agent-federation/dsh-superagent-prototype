@@ -14,6 +14,13 @@
  * operation allowlist still checks every gh/lark argv afterwards. Every request is
  * audited with its caller, binding and grant identity.
  *
+ * Freshness (ADR §6.2.2, K-11.4): an allowed decision mints a single-use dispatch ticket bound
+ * to the authorization revision and the operation digest, and the operation starts only when the
+ * dispatch authority accepts that ticket under the revocation barrier. That `started` commit is
+ * the linearization point, so a concurrent revocation either precedes the start (and refuses it)
+ * or observes it as already started; a crash between them leaves an unsettled start that is
+ * reported as outcome unknown and blocks new tickets for the grant until an operator reconciles it.
+ *
  * This is protocol-level authority in trusted code: not an OS or UID boundary (K-1/K-2
  * remain absent), and not a narrowed credential (K-11.3).
  *
@@ -32,6 +39,7 @@ import type { AssignmentLayout } from './layout.ts'
 import { BrokerAudit, ensurePrivateDirectory } from './records.ts'
 import type { SandboxGit } from './git.ts'
 import { HOST_PATH } from './environment.ts'
+import { operationDigestOf, type DispatchAuthority, type DispatchTicketRecord } from './dispatch.ts'
 
 export const HELPER_MAGIC = 'DSHBHELPER1'
 export const DEFAULT_CAPABILITY_TTL_SECONDS = 12 * 3600
@@ -144,6 +152,11 @@ export interface BrokerHost {
   /** The host-owned replay cache of request nonces. */
   replay: GrantReplayCache
   /**
+   * The dispatch authority (K-11.4). A broker without one refuses every operation: an allowed
+   * decision must be able to mint and start a dispatch ticket, and there is no "check then dispatch".
+   */
+  dispatch?(): DispatchAuthority | undefined
+  /**
    * How this broker derives the caller principal from the transport. The Worker mode verifies
    * the helper-reported peer against the attested container (SO_PEERCRED + cgroup); the host
    * (control-plane) mode verifies that the request came from the broker's own process and
@@ -226,6 +239,23 @@ async function* prefixedStream(rest: Buffer, socket: net.Socket): AsyncGenerator
 function constantTimeEquals(left: string, right: string): boolean {
   const a = Buffer.from(left, 'utf8'), b = Buffer.from(right, 'utf8')
   return a.length === b.length && a.length > 0 && timingSafeEqual(a, b)
+}
+
+/**
+ * The operation's payload as the dispatch ticket's digest sees it. A git push is described by its
+ * refspecs and its bundle size rather than by the bundle's bytes: the digest is computed from the header,
+ * before the payload streams in, and the broker reads one request per connection.
+ */
+export function payloadTextOf(header: BrokerRequestHeader): string {
+  const json = JSON.parse(JSON.stringify(header)) as Record<string, unknown>
+  const { v: _v, capability: _capability, peer: _peer, ticket: _ticket, assignment: _assignment, grant: _grant, nonce: _nonce, ...operation } = json
+  return JSON.stringify(operation)
+}
+
+/** The stable code an error carries, or `broker_error` for one that carries none. */
+const errorCodeOf = (error: unknown): string => {
+  const code = (error as { code?: unknown } | null)?.code
+  return typeof code === 'string' && code.length > 0 ? code : 'broker_error'
 }
 
 /** A broker refusal carrying a stable reason code. */
@@ -418,6 +448,28 @@ export class SandboxBroker {
     return { ok: true, assignment, claims, principal: { kind: 'worker', instanceId: this.options.instanceId, accountId: assignment.accountId } }
   }
 
+  /**
+   * Performs the external operation of one started request. Once the dispatch ticket is started the
+   * operation runs exactly once: a throwing operation is a failure of an already-started call, which its
+   * caller settles and never retries under the same ticket.
+   */
+  private async act(header: BrokerRequestHeader, assignment: AssignmentServices, opId: string | undefined, chunks: Buffer[],
+    onPushInvoked: () => void): Promise<HostCommandResult> {
+    switch (header.op) {
+      case 'git.push': {
+        // The bundle is complete and the ticket started: from here the push is an already-started call.
+        onPushInvoked()
+        return assignment.git.push(opId!, { refspecs: header.refspecs, ...header.lease ? { lease: header.lease } : {} })
+      }
+      case 'git.fetch': return assignment.git.fetch(header.refs)
+      case 'gh': {
+        return assignment.runGh(header.argv, Buffer.concat(chunks).toString('utf8'),
+          header.scope.head !== undefined ? { head: header.scope.head } : undefined)
+      }
+      case 'lark': return assignment.runLark(header.argv, Buffer.concat(chunks).toString('utf8'))
+    }
+  }
+
   private async handleConnection(socket: net.Socket): Promise<void> {
     let header: BrokerRequestHeader | undefined
     let assignment: AssignmentServices | undefined
@@ -426,22 +478,40 @@ export class SandboxBroker {
     let opId: string | undefined
     let pushPrepared = false
     let pushInvoked = false
+    /** The operation stopped without a trustworthy outcome: never settled, always reported as unknown. */
+    let outcomeUnknown = false
+    /** The dispatch authority and the ticket whose start was accepted: the linearization of this request. */
+    let dispatch: DispatchAuthority | undefined
+    let dispatchTicket: DispatchTicketRecord | undefined
+    let operationDigest: string | undefined
+    let authorizationRevision: number | undefined
+    let linearizedAt: number | undefined
+    let fencedBy: string | undefined
+    let settledAt: number | undefined
+    let started: { authority: DispatchAuthority; ticketId: string } | undefined
     let bundleStream: WriteStream | undefined
     let bundleError: Error | undefined
     let writtenBytes = 0
     let audited = false
     let authenticated = false
+
     const audit = async (result: 'allow' | 'deny', code: string | undefined, exitCode?: number | null): Promise<void> => {
       if (audited) return
       audited = true
       try {
         await this.options.host.audit.append({
-          at: new Date(this.now()).toISOString(), op: header?.op ?? 'unknown', result,
+          at: new Date(linearizedAt ?? this.now()).toISOString(), op: header?.op ?? 'unknown', result,
           ...assignment ? { assignmentId: assignment.assignmentId, ticketId: assignment.ticketId, generation: assignment.generation } : {},
           ...principal ? { principal: { kind: principal.kind, accountId: principal.accountId } } : {},
           ...header ? { ticketGeneration: header.ticket.ticketGeneration, assignmentGeneration: header.assignment.assignmentGeneration,
             grantId: header.grant.grantId, grantGeneration: header.grant.grantGeneration, role: header.grant.role } : {},
           ...acceptance ? { grantRevision: acceptance.grant.revision } : {},
+          ...authorizationRevision !== undefined ? { authorizationRevision } : {},
+          ...dispatchTicket ? { dispatchTicketId: dispatchTicket.ticketId } : {},
+          ...operationDigest !== undefined ? { operationDigest } : {},
+          ...linearizedAt !== undefined ? { linearizedAt: new Date(linearizedAt).toISOString() } : {},
+          ...settledAt !== undefined ? { settledAt: new Date(settledAt).toISOString() } : {},
+          ...fencedBy !== undefined ? { fencedBy } : {},
           ...code !== undefined ? { code } : {}, ...exitCode !== undefined ? { exitCode } : {}, bytes: writtenBytes,
         })
       } catch { /* audit failure never changes the decision */ }
@@ -495,6 +565,13 @@ export class SandboxBroker {
           // Steps 4–8: claimed principal, current generations, the grant, role/operation/scope and the
           // nonce recorded last, so a refused request never consumes a nonce it was not entitled to.
           const capabilityGrant = this.options.host.grants.capabilityGrant?.(claims.nonce)
+          dispatch = this.options.host.dispatch?.()
+          if (!dispatch)
+            throw new BrokerRefusal('authorization_stale', 'No dispatch authority is available; an operation starts only under an accepted dispatch ticket')
+          // The ticket covers exactly this operation: its kind, its Assignment generation and its payload.
+          operationDigest = operationDigestOf({ op: value.op, assignmentId: value.assignment.assignmentId,
+            assignmentGeneration: value.assignment.assignmentGeneration, payload: payloadTextOf(value) })
+          authorizationRevision = dispatch.options.current().revision
           const decision = bindGrant({
             instanceId: this.options.instanceId,
             principal: auth.principal,
@@ -506,9 +583,11 @@ export class SandboxBroker {
             scope: derived.scope,
           }, { instanceId: this.options.instanceId, authenticated: auth.principal, now,
             authority: this.options.host.grants, replay: this.options.host.replay, scope: derived.scope,
+            dispatch, operationDigest: operationDigest!,
             ...capabilityGrant !== undefined ? { capabilityGrant } : {} })
           if (!decision.ok) throw new BrokerRefusal(decision.code, decision.message)
           acceptance = decision
+          dispatchTicket = decision.ticket
           opId = `${value.op === 'git.push' ? 'push' : value.op === 'git.fetch' ? 'fetch' : value.op}-${randomToken(8)}`
           if (value.op === 'git.push') {
             const prepared = assignment.git.preparePush(opId)
@@ -551,34 +630,39 @@ export class SandboxBroker {
       await closeBundle()
       // The binding was accepted at the point of use above; nothing the caller sent since can
       // change which Assignment, Ticket or grant this dispatch runs under.
-      switch (header!.op) {
-        case 'git.push': {
-          pushInvoked = true
-          const result = await assignment!.git.push(opId!, { refspecs: header!.refspecs, ...header!.lease ? { lease: header!.lease } : {} })
-          response = { ok: true, exitCode: result.code, stdout: result.stdout, stderr: result.stderr }
-          await audit('allow', undefined, result.code)
-          break
-        }
-        case 'git.fetch': {
-          const result = await assignment!.git.fetch(header!.refs)
-          response = { ok: true, exitCode: result.code, stdout: result.stdout, stderr: result.stderr }
-          await audit('allow', undefined, result.code)
-          break
-        }
-        case 'gh': {
-          const result = await assignment!.runGh(header!.argv, Buffer.concat(chunks).toString('utf8'),
-            header!.scope.head !== undefined ? { head: header!.scope.head } : undefined)
-          response = { ok: true, exitCode: result.code, stdout: result.stdout, stderr: result.stderr }
-          await audit('allow', undefined, result.code)
-          break
-        }
-        case 'lark': {
-          const result = await assignment!.runLark(header!.argv, Buffer.concat(chunks).toString('utf8'))
-          response = { ok: true, exitCode: result.code, stdout: result.stdout, stderr: result.stderr }
-          await audit('allow', undefined, result.code)
-          break
-        }
+      // ADR §6.2.2 step 2: the operation starts only when the dispatch authority accepts the ticket
+      // minted for this decision. That commit is the linearization point: a revocation that committed
+      // first refuses here, and a revocation that commits later observes this operation as started.
+      const ticket = dispatchTicket
+      if (!dispatch || !ticket)
+        throw new BrokerRefusal('authorization_stale', 'The allowed decision minted no dispatch ticket, so the operation cannot start')
+      let start
+      try {
+        start = dispatch.start({ nonce: ticket.nonce, operationDigest: operationDigest! })
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code
+        throw new BrokerRefusal(typeof code === 'string' ? code : 'authorization_stale',
+          error instanceof Error ? error.message : String(error))
       }
+      started = { authority: dispatch, ticketId: start.ticket.ticketId }
+      linearizedAt = start.linearizedAt
+      fencedBy = start.ticket.fencedBy
+      const outcome = await this.act(header!, assignment!, opId, chunks, () => { pushInvoked = true })
+        .then(result => ({ ok: true as const, result }), (error: unknown) => ({ ok: false as const, error }))
+      settledAt = this.now()
+      const settled = started.authority.settle(started.ticketId, outcome.ok
+        ? { ok: true }
+        : { ok: false, failure: outcome.error instanceof Error ? outcome.error.message : String(outcome.error) })
+      if (settled?.fencedBy !== undefined) fencedBy = settled.fencedBy
+      if (!outcome.ok) {
+        // The ticket was already started, so the failure is settled as a failure of a started call. It is
+        // reported as an unknown outcome unless the payload was refused before the external command ran
+        // (the K-11.2 allowlist runs inside the gh mediator, so its refusal is that case).
+        outcomeUnknown = errorCodeOf(outcome.error) !== 'gh_operation_refused'
+        throw outcome.error
+      }
+      await audit('allow', undefined, outcome.result.code)
+      response = { ok: true, exitCode: outcome.result.code, stdout: outcome.result.stdout, stderr: outcome.result.stderr }
     } catch (error) {
       if (bundleStream) {
         try { bundleStream.destroy() } catch { /* closed */ }
@@ -587,12 +671,13 @@ export class SandboxBroker {
       if (pushPrepared && !pushInvoked && assignment && opId) {
         try { assignment.git.abortPush(opId) } catch { /* best effort */ }
       }
-      const code = (error as { code?: unknown } | null)?.code
-      const errorCode = typeof code === 'string' ? code : 'broker_error'
+      const errorCode = errorCodeOf(error)
       const message = error instanceof Error ? error.message : String(error)
-      response = { ok: false, error: { code: errorCode, message } }
+      response = { ok: false, error: { code: errorCode, message, ...outcomeUnknown ? { outcome: 'unknown' as const } : {} } }
       try { this.options.host.report?.(`broker refused ${header?.op ?? 'request'}: ${errorCode}: ${message}`) } catch { /* never mask */ }
-      await audit('deny', errorCode)
+      // A refused payload never ran, so it is a plain policy denial; a started call that threw is reported
+      // with its own code and flagged as an unknown outcome, and one that ran is settled as allow.
+      await audit(outcomeUnknown ? 'allow' : 'deny', errorCode)
     }
     if (bundleStream) {
       try { bundleStream.destroy() } catch { /* closed */ }

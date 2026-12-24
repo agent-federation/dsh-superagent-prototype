@@ -316,7 +316,7 @@ section 10, and can be accepted or rejected without the others.
 | **K-11.1** | **Per-Ticket GitHub authorization**: every broker-mediated operation is bound to an authenticated caller principal and to one Ticket/Assignment grant — grant id/generation, audience, scopes, repository and operation allowlists, expiry and revocation, checked at point of use ([section 6.2](#62-enforcement-points)). **Partially implemented (C-3e.1, #119)** for the C-2 Worker broker, code level: protocol v2 plus the host grant authority, per-request re-read of the grant and Ticket state, and the §6.2.1 refusal codes ([docs/007](../007-architecture.md#broker-request-binding-k-111)); **open**: K-11.3/K-11.4 and the credential broker of §6.1.1 | #101 |
 | **K-11.2** | **Broker operation allowlist**: the broker accepts only an enumerated subcommand and `gh api` shape and refuses repository-root and ref manipulation regardless of who asks | #101, #93 |
 | **K-11.3** | **Per-Ticket GitHub credential**: the GitHub credential itself is narrowed to the grant (for example a short-TTL installation token per Assignment) instead of the deployment account's org-wide session | #101 |
-| **K-11.4** | **Authorization freshness and dispatch linearization**: no credential-bearing operation is authorized by a stale decision; the external call starts only under a validated single-use dispatch ticket at a defined linearization point, so a concurrent revocation either precedes the start (and refuses it) or observes it as already started, and a crash between them is reported as outcome unknown rather than retried ([section 6.2.2](#622-authorization-freshness-and-the-dispatch-linearization-point-normative)) | #101, #99 |
+| **K-11.4** | **Authorization freshness and dispatch linearization**: no credential-bearing operation is authorized by a stale decision; the external call starts only under a validated single-use dispatch ticket at a defined linearization point, so a concurrent revocation either precedes the start (and refuses it) or observes it as already started, and a crash between them is reported as outcome unknown rather than retried ([section 6.2.2](#622-authorization-freshness-and-the-dispatch-linearization-point-normative)). **Implemented at the code level (C-3e.2, #120)** with the D9 signed watermark; **open**: the separate `dsh-creds` dispatch-authority service and watermark key custody | #101, #99 |
 | **K-12.1** | **Provenance/taint split and dispatch refusal**: provenance is recorded but never treated as trust; taint propagates through every derived chunk; a content-blind trust decision over {provenance, taint, authorization} refuses dispatch whenever it cannot establish permission, with no warning-and-proceed path ([section 7.1.1](#711-d0-refusal-rule-normative)) | #93 |
 | **K-12.2** | **Reduced mode**: a named reduced mode with an enumerated capability set proven not to cross the prohibited boundary ([section 7.4](#74-reduced-mode)) | #93 |
 | **K-12.3** | **Late-attachment gate**: a chunk attached to a live Assignment is evaluated in quarantine and delivered atomically with an `allowed` decision, or never delivered, with a defined and audited Ticket/Assignment state ([section 7.1.2](#712-late-attachment-gate-normative)) | #93 |
@@ -552,6 +552,18 @@ Section 6.2.1 binds a request to a caller and a grant. This subsection fixes **h
 binding must be and **when** an operation becomes irrevocably started, because a grant checked
 against a snapshot that has since been invalidated is an authorization that outlives its
 revocation, and "check, then dispatch a moment later" reopens the same window.
+
+**Status (C-3e.2, #120): implemented at the code level for the C-2 Worker broker, with the decision
+D9 ([#121](https://github.com/agent-federation/dsh-superagent-prototype/issues/121)) freshness source.**
+The dispatch ticket, the revocation barrier, the linearization point, the unknown-on-crash refusal and
+the `authorization_stale` / `outcome_unknown` codes exist in
+[`src/sandbox/dispatch.ts`](../../src/sandbox/dispatch.ts), the broker mints and starts a ticket for
+every operation, and the freshness source is the signed monotonic watermark file at
+`<stateDir>/credentials/freshness-watermark.json`. Still open: the dispatch authority is not a
+separate `dsh-creds` service over the watermark channel (D1/D9's account split), the watermark's key is
+not held by a separate account, and K-11.3 remains absent. What follows is the normative contract;
+[docs/007](../../docs/007-architecture.md#authorization-freshness-and-dispatch-linearization-k-114)
+describes the implementation.
 
 > **Invariant K11-FR (freshness).** Every authorization decision is made against the current
 > authorization state, and every credential-bearing external operation starts only under a validated
