@@ -283,14 +283,15 @@ export const ArtifactsSchema = z.object({
     subject_digest: Sha256,
     // The DSSE envelope the registry serves for the image's provenance, as the release publishes it.
     asset: AssetName,
-    media_type: z.literal('application/vnd.dsse.envelope.v1+json'),
+    // v0.0.4 was published with the in-toto label; keep reading it under the same schema version.
+    media_type: z.union([z.literal('application/vnd.dsse.envelope.v1+json'), z.literal('application/vnd.in-toto+json')]),
   }).strict().nullable(),
   sbom: z.object({
     // The SBOM travels as an attestation, not as a bare SPDX document, so a member reads the same envelope the release publishes.
-    format: z.literal(SBOM_FORMAT),
+    format: z.union([z.literal(SBOM_FORMAT), z.literal('in-toto-spdx')]),
     subject_digest: Sha256,
     asset: AssetName,
-    media_type: z.literal('application/vnd.dsse.envelope.v1+json'),
+    media_type: z.union([z.literal('application/vnd.dsse.envelope.v1+json'), z.literal('application/vnd.in-toto+json')]),
   }).strict().nullable(),
 }).strict()
 
