@@ -6,6 +6,11 @@
       name: dsh-superagent
     - id: dsh-superagent-github
       name: dsh-superagent/github-watch
+    # The optional GitHub webhook ingress: a separate, disposable row that owns a loopback HTTP port and only wakes the
+    # GitHub poll loop. It binds only when this row is active and the GitHub Source settings' webhooks.enabled is on.
+    - id: dsh-superagent-github-webhook
+      name: dsh-superagent/github-webhook
+      disabled: true
     # Optional Feishu Source; requires configuring a bot CLI after enabling.
     - id: dsh-superagent-feishu
       name: dsh-superagent/feishu-watch

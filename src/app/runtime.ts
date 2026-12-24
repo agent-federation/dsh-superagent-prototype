@@ -18,6 +18,9 @@ import { lockSync } from 'proper-lockfile'
 import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
+import { WEBHOOK_HEALTH } from '../sources/github-webhook.ts'
+import { githubKind } from '../sources/github.ts'
+import { webhookSaveRule } from '../sources/github-webhook-ingress.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
@@ -120,6 +123,9 @@ export class Runtime extends Service implements SourceHost {
   private releaseLock?: () => Promise<void>
   private closingFlag = false
   private stopping?: Promise<void>
+  /** Listeners waiting for a webhook wake, and listeners waiting for a settings save that may move the ingress. */
+  private readonly wakeListeners = new Set<() => void>()
+  private readonly webhookSettingsListeners = new Set<() => void>()
   private readonly sourceDeps: SourceContextDeps
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
   /**
@@ -194,7 +200,15 @@ export class Runtime extends Service implements SourceHost {
       // still running records and returns before any notice exists to deliver.
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime,
         sessions: { notify: (...notice) => this.sessions.notify(...notice), delivery: name => this.sessions.delivery(name) },
-        sourceHost: this, setup, requestPass: () => { this.passes.request() }, audit: this.audit })
+        sourceHost: this, setup, requestPass: () => { this.passes.request() }, audit: this.audit,
+        // The GitHub Source's `webhooks` block follows the ingress's rotation rule while its plugin is loaded, and a save
+        // of any block is a moment the plugin may need to re-read it.
+        webhookSaveRule: (current, value, topLevel) => {
+          const rule = webhookSaveRule(store)
+          return rule ? rule(current as never, value, Date.now(), topLevel) : value
+        },
+        saved: () => { for (const listener of this.webhookSettingsListeners) listener() } })
+
       this.sandboxes = new WorkerSandboxes(ctx, { machine, store, environment: ticket => this.ticketEnvironment(ticket),
         deployment: () => setup.deployment })
       // The guard reads the delivery and consumption ledgers it shares with the main Session's turns and with every save.
@@ -260,6 +274,7 @@ export class Runtime extends Service implements SourceHost {
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
+        ringWake: () => { for (const listener of runtime.wakeListeners) listener() },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
       this.ready = this.initialize()
@@ -273,6 +288,13 @@ export class Runtime extends Service implements SourceHost {
   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
   get lifetime(): AbortSignal { return this.stopped.signal }
   context(kind: { kind: string; health: readonly string[] }): SourceContext { return sourceContextOf(this.sourceDeps, kind) }
+  // The webhook ingress plugin claims its own health entry on each load, so it gets a fresh context over the same state
+  // whose reports go to the Webhook entry; the GitHub Source's own entries stay with the GitHub Source plugin.
+  onWake(listener: () => void): () => void { this.wakeListeners.add(listener); return () => { this.wakeListeners.delete(listener) } }
+  onWebhookSettings(listener: () => void): () => void { this.webhookSettingsListeners.add(listener); return () => { this.webhookSettingsListeners.delete(listener) } }
+  webhookContext(): SourceContext {
+    return sourceContextOf(this.sourceDeps, { kind: 'github', health: [WEBHOOK_HEALTH] })
+  }
   /** Resolved deployment; throws while waiting for setup (`!configured()`). */
   get deployment(): Deployment { return this.setup.deployment }
   configured(): boolean { return this.setup.configured() }

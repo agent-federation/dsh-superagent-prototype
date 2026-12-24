@@ -14,6 +14,9 @@ export const HEALTH_TEXT = {
   feishuCliUnset: 'The Source is on, and its bot lark-cli is not set',
   feishuBotMissing: 'Waiting for the Feishu bot',
   telegramCredentialUnset: 'The Telegram Source is on, and its bot credential {ref} is not set',
+  webhookSecretUnset: 'The Webhook ingress is on, and its secret {ref} is not set',
+  webhookBindFailed: 'The Webhook ingress could not bind 127.0.0.1:{port}: {error}',
+  webhookAtCapacity: 'The Webhook ingress holds its {cap} delivery records; a delivery is retried after {retryAt}',
   pollFailures: '{count} consecutive failed polls; last: {error}',
   rateLimit: 'GitHub rate limit exceeded: {error}',
   budgetGuard: 'GitHub rate-limit headroom is low ({remaining} remaining); polling every {interval}s',
@@ -25,6 +28,22 @@ export function health(state: Health['state'], code: HealthCode, values: Record<
 }
 export interface SourceHost {
   readonly sources: SourceRegistry
+  /**
+   * The GitHub Source's webhook context, built on request so the ingress plugin exists only while its row loads: it
+   * reports the Webhook health entry and reads the GitHub Source's configuration through the same seam. A host without
+   * the ingress plugin, such as a test fixture, need not provide it.
+   */
+  webhookContext?(): SourceContext
+  /**
+   * Registers a listener the Webhook plugin calls after it writes a wake hint, so the GitHub poller's sleep ends at once
+   * instead of at the next interval; returns the unsubscribe. A host without the poller loaded need not provide it.
+   */
+  onWake?(listener: () => void): () => void
+  /**
+   * Registers a listener the Settings service calls after any save that could change the GitHub Source's `webhooks`
+   * block; the Webhook plugin re-reads the block and moves its listener to match.
+   */
+  onWebhookSettings?(listener: () => void): () => void
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
 }
@@ -35,6 +54,11 @@ export interface SourceContext {
   readonly deployment: Deployment
   readonly commands: Commands
   readonly ready: Promise<void>
+  /**
+   * Rings the poller that waits on this context — the Webhook plugin calls it once a wake hint has committed, so the
+   * sleeping GitHub poller starts its next round at once. A context without a poller to ring omits it.
+   */
+  ringWake?(): void
   /** True once setup resolved the repository and accounts; Sources poll only then. */
   configured(): boolean
   /** Setup problem keeping this Source's account from running; only the Feishu bot check reports one. */
@@ -45,7 +69,9 @@ export interface SourceContext {
   receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
   atomic<T>(work: () => T): T
   /** Source-scoped KV records (such as read cursors); setting `undefined` removes an entry. */
-  state: { get<V>(key: Key<V>): V | undefined; set<V>(key: Key<V>, value: V | undefined): void; keys<V>(family: Family<V, never>): Key<V>[] }
+  /** Source-scoped KV records; a context also names the store behind them, which the ingress's save rule is keyed by. */
+  readonly state: { get<V>(key: Key<V>): V | undefined; set<V>(key: Key<V>, value: V | undefined): void
+    keys<V>(family: Family<V, never>): Key<V>[]; readonly store?: object }
   threads: {
     get(key: string): Thread | undefined
     subscribed(source: string): Thread[]

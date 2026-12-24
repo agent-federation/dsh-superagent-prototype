@@ -89,6 +89,13 @@ export interface SettingsHost {
   /** Triggers an immediate pass so work newly allowed by a settings save runs right away. */
   requestPass(): void
   /**
+   * The save rule of the GitHub Source's `webhooks` block, when the ingress plugin is loaded: it starts a rotation's
+   * 24-hour grace and refuses an early clear without the acknowledgement. Nothing while the row is not loaded.
+   */
+  webhookSaveRule?(current: Record<string, unknown>, value: unknown, topLevel?: string): unknown
+  /** Notified after a save commits, so a component listening to a block can re-read it (the webhook ingress's listener). */
+  saved?(block: SettingsBlock): void
+  /**
    * The attributable audit, recorded for every save that changes a block: a save through a guard carries how it was authorized
    * (the Trigger it cited and the approval's digest), and one that reaches this class directly records the origin it was made
    * under. A refused save is recorded by the caller that refused it.
@@ -204,7 +211,15 @@ export class Settings {
     if (!(kind in BLOCKS)) throw new UserError('unknownBlock', { block })
     const rules = BLOCKS[kind as keyof typeof BLOCKS]
     if (kind === 'source' && !sources.kind(id)) throw new UserError('sourceNotInstalled', { source: id })
-    const parsed = rules.parse(value, sources, id)
+    // The GitHub Source's `webhooks` block has its own save rule while the ingress plugin is loaded: a rotation keeps
+    // the old secret for 24 hours, and clearing it early needs the acknowledgement (docs/018 §4).
+    let submitted = value
+    if (id === 'github' && this.host.webhookSaveRule) {
+      const stored = (store.settings().sources.github?.config ?? {}) as Record<string, unknown>
+      const topLevel = typeof (value as { secretRef?: unknown })?.secretRef === 'string' ? String((value as { secretRef: string }).secretRef) : undefined
+      submitted = this.host.webhookSaveRule(stored, value, topLevel)
+    }
+    const parsed = rules.parse(submitted, sources, id)
     const current = store.settings()
     const candidate = rules.merge(current, parsed, id)
     const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
@@ -260,6 +275,8 @@ export class Settings {
     const delivery = restarting ? 'pending' : await sessions.delivery(`settings:${block}`)
     if (restarting) this.host.setup.restart()
     else this.host.requestPass()
+    // After the change is durable: a listener re-reads the block it watches, such as the webhook ingress's listener.
+    this.host.saved?.(block)
     return { saved: true, revision: store.blockRevision(block), policy_changed: before !== after, restarting, context_delivery: delivery }
   }
   /**

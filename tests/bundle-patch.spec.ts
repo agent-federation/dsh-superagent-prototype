@@ -35,9 +35,11 @@ const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.confi
 
 it('defines the worker preset Executor Sessions run under, with the container-backed shell that moves long commands to the background', async () => {
   const rows = await patched()
-  expect(rows.map(row => row.id)).toEqual(['permission', 'dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-telegram',
+  expect(rows.map(row => row.id)).toEqual(['permission', 'dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-github-webhook', 'dsh-superagent-feishu', 'dsh-superagent-telegram',
     'dsh-superagent-worker-preset', 'dsh-superagent-worker-subagent-preset', 'dsh-superagent-reviewer-preset', 'dsh-superagent-router-preset'])
   expect(rows.find(row => row.id === 'dsh-superagent-telegram')).toMatchObject({ disabled: true, name: 'dsh-superagent/telegram-watch' })
+  // The webhook ingress is its own disposable row, disabled by default; its settings' switch is the second, independent one.
+  expect(rows.find(row => row.id === 'dsh-superagent-github-webhook')).toMatchObject({ disabled: true, name: 'dsh-superagent/github-webhook' })
   const permission = rows.find(row => row.id === 'permission')!.config as { presets: Record<string, { sandbox: string; approval: string }> }
   expect(permission.presets[ROUTER_PERMISSION_PRESET]).toEqual({ sandbox: 'danger-full-access', approval: 'ask' })
   expect(permission.presets['danger-full-access']).toEqual({ sandbox: 'danger-full-access', approval: 'never' })

@@ -6,7 +6,7 @@ A Source is a stream of events. A Source kind is a reusable implementation; a So
 
 ## GitHub
 
-The GitHub Source polls `gh api`; it does not use webhooks or a GitHub App. It reads mentions and subscribed threads, and it can receive new Issues, pull requests, comments and the default branch's CI when the receive-all switches for those scopes are on. Replies go back as thread replies, pull-request comments and review-thread replies.
+The GitHub Source polls `gh api`; it does not use webhooks or a GitHub App by default. An optional, disabled-by-default webhook ingress can wake that poll loop early, and it never reads GitHub itself ([018 GitHub webhook ingress](../018-github-webhooks.md)). The Source reads mentions and subscribed threads, and it can receive new Issues, pull requests, comments and the default branch's CI when the receive-all switches for those scopes are on. Replies go back as thread replies, pull-request comments and review-thread replies.
 
 It runs in one of two modes:
 
@@ -31,7 +31,7 @@ Setup is agent-assisted: [SETUP.md](../../SETUP.md) collects the Source, scope a
 
 ## Limits
 
-- GitHub is polled; there are no webhooks and no GitHub App, so latency follows the polling interval.
+- GitHub is polled, so latency follows the polling interval. The optional wake-only webhook ingress ([018](../018-github-webhooks.md)) can start the next round early; it is `Partially implemented` (Slice 1: no public endpoint, no Funnel and no App installation authorized yet).
 - In organization mode, pull requests are notification-only; comments and default-branch CI stay repository-mode-only ([009 Organization scope](../009-organization-scope.md)).
 - Feishu is optional and needs a bot app; the `lark-cli` wrapper is part of the deployment.
 - Telegram is text-only and disabled by default; the credential gate is unverified, and media is not implemented.
@@ -42,5 +42,6 @@ Setup is agent-assisted: [SETUP.md](../../SETUP.md) collects the Source, scope a
 
 - `src/sources/kind.ts`, `src/sources/registry.ts` — the Source contract and registry.
 - `src/sources/github.ts`, `feishu.ts`, `telegram.ts` and their `*-trigger.ts`, `*-channel.ts`, `*-loops.ts` parts — the three implementations.
-- `tests/sources.spec.ts`, `tests/telegram.spec.ts`, `tests/feishu-read.spec.ts`, `tests/feishu-image.spec.ts` — behavior and scope tests.
-- [001 Domain model](../001-domain.md), [006 Deployment](../006-deployment.md), [008 Cookbook](../008-cookbook.md), [009 Organization scope](../009-organization-scope.md), [011 Telegram Source](../011-telegram-source.md).
+- `src/sources/github-webhook.ts`, `github-webhook-ingress.ts` and `tests/github-webhook.spec.ts` — the wake-only ingress.
+- `tests/sources.spec.ts`, `tests/telegram.spec.ts`, `tests/feishu-read.spec.ts`, `tests/feishu-image.spec.ts`, `tests/github-webhook.spec.ts` — behavior and scope tests.
+- [001 Domain model](../001-domain.md), [006 Deployment](../006-deployment.md), [008 Cookbook](../008-cookbook.md), [009 Organization scope](../009-organization-scope.md), [011 Telegram Source](../011-telegram-source.md), [018 GitHub webhook ingress](../018-github-webhooks.md).

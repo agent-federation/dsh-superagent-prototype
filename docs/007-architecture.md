@@ -437,6 +437,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/github-pull.ts` | The pull request rules: which pull requests a Ticket follows (`claimPull`, `observePull`), the closes it reports to the Engine, and `pullEndNotices`, the chat notice of a Ticket that ended merged or closed |
 | `src/sources/github-regret.ts` | Revert commit parsing: the pull request references a revert message makes (`revertReferences`) and the regret fact for one Ticket (`regretFact`) |
 | `src/sources/github-channel.ts` | The GitHub Channel: comments and review thread replies, `sent` or `gone` |
+| `src/sources/github-webhook.ts` | The wake-only webhook ingress core: HMAC admission, the atomic `in_flight → wake → done` delivery claim, the wake hint and its families, the 24-hour retention and the 4096-record cap (docs/018) |
+| `src/sources/github-webhook-ingress.ts` | The optional `github-webhook` plugin entry, exported as `./github-webhook`: the settings form and its rotation rule, the loopback `http.Server`, and the Webhook health entry |
 | `src/sources/github-read.ts` | CI snapshots, repository reads, the `github/` resources, and `githubThreadContext`: an Issue's or pull request's conversation by page |
 | `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
@@ -477,7 +479,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/federation/announcement.ts` | A federation discovery announcement: its strict schema, RFC 8785 signed bytes, freshness-independent content digest and Ed25519 signature check |
 | `src/federation/verify.ts` | A-side discovery verification: one out-of-band trust anchor, scope and freshness checks, last-seen generation/rollback/conflict state, and a `suggested, not authorized` receipt |
 
-`src/sources/github.ts`, `src/sources/feishu.ts` and `src/sources/telegram.ts` are also the entries of the three Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./feishu-watch` and `./telegram-watch`; `src/sandbox-shell.ts` is the entry of the container-backed Worker shell plugin exported as `./sandbox-shell`. The bundle's `cordis.patch.yml` inserts the four plugins, with Feishu and Telegram disabled, and defines the Worker, Worker-subagent and router presets.
+`src/sources/github.ts`, `src/sources/feishu.ts` and `src/sources/telegram.ts` are also the entries of the three Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./feishu-watch` and `./telegram-watch`; `src/sources/github-webhook-ingress.ts` is the entry of the optional webhook ingress plugin exported as `./github-webhook`; `src/sandbox-shell.ts` is the entry of the container-backed Worker shell plugin exported as `./sandbox-shell`. The bundle's `cordis.patch.yml` inserts the plugins, with the webhook ingress, Feishu and Telegram disabled, and defines the Worker, Worker-subagent and router presets.
 
 ## Tests
 
@@ -488,6 +490,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/configuration-guard.spec.ts` | The configuration and policy mutation guard: the inventory against the route table, the guarded tools and the attribution; the service principal and partial operators refused; the approval reason for widening saves and its absence for narrowing ones; the main-Session identity, the explicit-request Trigger and the applied record with its digests and authorization |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
+| `tests/github-webhook.spec.ts` | The wake-only GitHub webhook ingress (docs/018): admission refusals that write no record, the `in_flight → wake → done` order and every crash window, the wake hint, retention and the cap, secret rotation, the two switches, the loopback listener and its bind failure, and the boundary that no handler path builds a Trigger or reads GitHub
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, revert-commit regret facts, health |
 | `tests/telegram.spec.ts` | The Telegram Source: trigger/thread mapping, scope and Policy, credential seam, Channel sends/splitting, offset and malformed-update rules, thread-map retention, polling health and plugin registration |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |

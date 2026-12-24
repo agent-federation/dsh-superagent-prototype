@@ -25,6 +25,7 @@ This table is the current capability overview. `Implemented` means the behavior 
 | Capability | Status | What it does | Read |
 |---|---|---|---|
 | GitHub Source (repository mode) | Implemented | Polls `gh api` for mentions, comments, pull requests and default-branch CI in one repository; replies in the thread. | [Sources](docs/features/sources.md#github) |
+| GitHub webhook ingress | Partially implemented | An optional, disabled-by-default wake-only ingress verifies GitHub App deliveries and starts the next poll round early; Slice 1 has no public endpoint or App installation. | [Sources](docs/features/sources.md#github) |
 | Organization scope | Implemented | Watches an organization: account-wide notifications plus the organization issue stream, with label admission; pull requests stay notification-only. | [Organization scope](docs/features/organization-scope.md) |
 | Feishu Source | Implemented (optional) | Reads mentions in configured chats and replies in the same topic. | [Sources](docs/features/sources.md#feishu) |
 | Telegram Source | Partially implemented | Text-only Slice 1, disabled by default; the runtime credential gate is unverified. | [Sources](docs/features/sources.md#telegram) |

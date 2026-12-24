@@ -1364,7 +1364,7 @@ it('in organization mode reads account-wide notifications with pagination and sc
     h.store.close()
   })
   it('waits for setup, pauses while the Source is off, and counts only consecutive failed polls towards an error', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    vi.useFakeTimers()
     try {
       const start = async (overrides: Partial<SourceContextDeps>,
         github: { enabled: boolean; config: Record<string, unknown> } = { enabled: true, config: {} }) => {
@@ -1460,7 +1460,7 @@ it('in organization mode reads account-wide notifications with pagination and sc
     h.store.close()
   })
   it('waits twice as long between watcher rounds while guarded and resumes normal pacing once headroom returns', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    vi.useFakeTimers()
     try {
       const board = new HealthBoard()
       const settings = SettingsSchema.parse({ sources: { github: { enabled: true, config: {} } } })
@@ -2256,9 +2256,12 @@ it('reports GitHub as failing only after the configured number of consecutive fa
   expect(pollFailure(1, 3, eof)).toBeUndefined()
   expect(pollFailure(2, 3, eof)).toBeUndefined()
   expect(pollFailure(3, 3, eof)).toEqual({ state: 'error', detail: '3 consecutive failed polls; last: Error: Get "https://api.github.com/x": EOF', code: 'pollFailures', values: { count: '3', error: 'Error: Get "https://api.github.com/x": EOF' } })
-  expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', pollSeconds: 60, failuresBeforeError: 3, observeIssues: false,
+  expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', secretRef: '', pollSeconds: 60, failuresBeforeError: 3, observeIssues: false,
     observePulls: false, observeComments: false, observeCi: false, organization: '', labels: [{ label: 'ready-for-agent' }, { label: 'agent-ready' }],
-    repositories: [], excludedRepositories: [] })
+    repositories: [], excludedRepositories: [],
+    // The webhook ingress is off by default and names its secret as a reference, never as a value (docs/018).
+    webhooks: { enabled: false, port: 8137, path: '/github/webhook', secretRef: 'GITHUB_WEBHOOK_SECRET', secretPreviousRef: '',
+      secretPreviousUntil: '' } })
 })
 it('reports a rate-limit poll failure loudly on the first hit, not after the threshold', () => {
   const limited = commandError({ stderr: 'gh: API rate limit exceeded for user ID 199481349 (HTTP 403)', code: 1 })
@@ -2385,7 +2388,7 @@ describe('feishu event consumer', () => {
     expect(off.cursors.oc_dm).toBe(hour)
   }, 20_000)
   it('reports an error when the consumer is not ready within 45 seconds', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    vi.useFakeTimers()
     const { ctx, health, store } = consumerSource(cli('never'))
     running = runFeishu(ctx, controller.signal)
     await vi.waitFor(() => expect(runs()).toBe(1), until)

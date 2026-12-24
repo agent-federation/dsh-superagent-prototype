@@ -7,6 +7,7 @@ One page per capability in the [README capability table](../../README.md#what-it
 | Capability | Status | Page |
 |---|---|---|
 | GitHub Source (repository mode) | Implemented | [Sources](sources.md#github) |
+| GitHub webhook ingress | Partially implemented | [Sources](sources.md#github) |
 | Organization scope | Implemented | [Organization scope](organization-scope.md) |
 | Feishu Source | Implemented (optional) | [Sources](sources.md#feishu) |
 | Telegram Source | Partially implemented | [Sources](sources.md#telegram) |

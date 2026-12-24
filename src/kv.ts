@@ -13,6 +13,7 @@ import type { ReviewRecord } from './review/records.ts'
 import type { ReviewHeadLedger } from './review/heads.ts'
 import type { DeliveredRequest } from './app/requests.ts'
 import type { ConsumptionEntry } from './app/consumption.ts'
+import type { DeliveryRecord, TrackedClaims, WakeHint, WebhookStatus } from './sources/github-webhook.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
@@ -86,6 +87,16 @@ export const KV = {
     branchCi: record<{ repository?: string; branch?: string; failures?: string[]; revision: number } & CiCache>('github-branch-ci'),
     ci: family<{ fingerprint: string; revision: number } & CiCache, [ref: string]>('github-ci:'),
     budget: record<number>('github-rate-remaining') },
+  /**
+   * Webhook ingress: one delivery record per claimed delivery, the wake hint a delivery leaves for the poller, and the
+   * ingress's own counters for retention and rejections. `delivery` is keyed by the family plus the full SHA-256 of the
+   * delivery id, so listing the family lists the records; see docs/018-github-webhooks.md.
+   */
+  webhook: { delivery: family<DeliveryRecord, [digest: string]>('github-webhook-delivery:'),
+    wake: record<WakeHint>('github-webhook-wake'),
+    /** Delivery digests this process claimed, oldest first, bounded to the cap it reports; the keeper prunes it. */
+    tracked: record<TrackedClaims>('github-webhook-tracked'),
+    status: record<WebhookStatus>('github-webhook-status') },
   /**
    * Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.
