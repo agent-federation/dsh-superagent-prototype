@@ -740,6 +740,23 @@ describe('delivery order never decides a review (the publisher picks it)', () =>
     }
   })
 
+  it('withdraws a future-dated self-retirement when a refused honest receipt retires the owner at the review instant', () => {
+    // The owner's attack keeps the ordinary rotation shape: it self-retires later (12-27), so the accumulated entry alone would not end it.
+    // A separate honest receipt retires the owner at 17:30, before the review; that receipt is refused for removing the attacker key, but its
+    // proposed retirement must still be weighed by the final pass.
+    const base = unsigned(json('V-REV')) as Record<string, unknown> & { keys: Record<string, unknown>[] }
+    const honestKeys = (unsigned(json('V-REV')).keys as Record<string, unknown>[]).map(key => key)
+    const attack = JSON.stringify(signedBy<TrustUpdate>({ ...base, publishedAt: '2026-12-24T16:00:00.000Z',
+      keys: [...honestKeys, { keyId: 'k-attacker', publicKey: newPublicKey(), from: '2026-12-24T17:00:00.000Z', until: '2026-12-26T00:00:00.000Z' }],
+      revoked: [{ keyId: 'k-2026-a', effectiveAt: '2026-12-27T00:00:00.000Z', reason: 'rotation', supersededBy: 'k-2027-b' }] }, K1))
+    const honest = JSON.stringify(signedBy<TrustUpdate>({ ...base, publishedAt: '2026-12-24T16:30:00.000Z',
+      keys: honestKeys, revoked: [{ keyId: 'k-2026-a', effectiveAt: '2026-12-24T17:30:00.000Z', reason: 'retired' }] }, K2))
+    for (const documents of [[attack, honest], [honest, attack]]) {
+      const review = verifyProposal({ pin: P2, now: REVIEW_NOW, documents, accepted: acceptedE1 })
+      expect(review.newKeys).not.toContain('k-attacker')
+    }
+  })
+
   it('refuses an owner\'s attacker-key update that arrives before the honest revocation', () => {
     // the compromised owner imports an open-ended attacker key and retires its successor, backdated; the honest update retires the owner
     const attack = JSON.stringify(signedBy<TrustUpdate>({ ...(unsigned(json('V-REV')) as Record<string, unknown>),

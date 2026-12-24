@@ -696,9 +696,9 @@ export function verifyProposal(input: ProposalReviewInput): ProposalReview {
     const read = readDocument<TrustUpdate>(raw, TrustUpdateSchema)
     return read.ok && read.document.revoked.some(entry => entry.keyId === keyId && Date.parse(entry.effectiveAt) <= instant)
   })
-  const retiredByReview = (keyId: string): boolean => acceptedRevocations[keyId] !== undefined
-    ? Date.parse(acceptedRevocations[keyId]!.effectiveAt) <= instant
-    : proposedRetirement(keyId)
+  const retiredByReview = (keyId: string): boolean =>
+    (acceptedRevocations[keyId] !== undefined && Date.parse(acceptedRevocations[keyId]!.effectiveAt) <= instant)
+    || proposedRetirement(keyId)
   const withdrawn = new Set<number>()
   for (const applied of carried) {
     const receipt = receipts[applied.index]!
