@@ -39,6 +39,14 @@ export interface CaptureRequest {
 export interface CaptureResult { out: string; bytes: number; requests: string[] | undefined; entry: string }
 interface PageState { ready: boolean; requests: string[] }
 
+/** What a Node module reached only for its types becomes in the page: any named or default import resolves to a stub. */
+const NODE_STUB = [
+  'const stub = new Proxy(function () {}, { get: () => stub, apply: () => stub, construct: () => stub })',
+  'export default stub',
+  'export const createHash = stub, createHmac = stub, randomBytes = stub, createCipheriv = stub, createDecipheriv = stub',
+  'export const promisify = stub, readFile = stub, writeFile = stub, join = stub, resolve = stub, dirname = stub',
+].join('\n')
+
 /** The browser paths a capture tries, in order: an explicit setting, an installed Playwright build, then system names. */
 export function browserCandidates(environment: NodeJS.ProcessEnv): string[] {
   const listen = (value: string | undefined) => (value || '').split(':').filter(Boolean)
@@ -165,7 +173,7 @@ export async function buildPage(root: string, entry: string): Promise<string> {
         { path: string; namespace: string }) => void
       onLoad: (options: { filter: RegExp; namespace: string }, callback: () => { contents: string; loader: 'js' }) => void }) {
         plugin.onResolve({ filter: /^node:/ }, resolution => ({ path: resolution.path, namespace: 'stub' }))
-        plugin.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export default {}', loader: 'js' }))
+        plugin.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: NODE_STUB, loader: 'js' }))
       },
     }, {
       name: 'panel-stylesheet',
