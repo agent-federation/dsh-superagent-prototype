@@ -9,15 +9,22 @@
  */
 import { createHash, createPrivateKey, createPublicKey, sign as signBytes } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { canonicalJson } from '../src/packs/jcs.ts'
 import { announcementContent, announcementContentDigest, announcementEpochKey, boundContent, signatureBytes } from '../src/federation/announcement.ts'
 import { pinDigest, pinText, transitionDigest, trustUpdateDigest } from '../src/federation/trust.ts'
 import { rebootstrappedState } from '../src/federation/state.ts'
 import { witnessSignatureBytes } from '../src/federation/witness.ts'
 
-const DIR = process.argv[2]
-if (DIR === undefined) throw new Error('usage: federation-lifecycle-fixtures.mjs <output directory>')
+const REPO_ROOT = resolve(process.cwd())
+const DIR = resolve(REPO_ROOT, process.argv[2] ?? '')
+if (DIR !== REPO_ROOT && !DIR.startsWith(`${REPO_ROOT}/`)) throw new Error('output directory must stay inside the repository')
+const fixturePath = (name) => {
+  if (!/^[A-Za-z0-9._-]+$/.test(name)) throw new Error(`invalid fixture name: ${name}`)
+  const path = resolve(DIR, `${name}.json`)
+  if (dirname(path) !== DIR) throw new Error(`invalid fixture path: ${path}`)
+  return path
+}
 const sha = text => createHash('sha256').update(text).digest('hex')
 const keyOf = seedByte => {
   const seed = Buffer.alloc(32)
@@ -34,7 +41,7 @@ const documents = {}
 const write = (name, value) => {
   const text = typeof value === 'string' ? value : canonicalJson(value)
   documents[name] = sha(text)
-  writeFileSync(join(DIR, `${name}.json`), `${text}\n`)
+  writeFileSync(fixturePath(name), `${text}\n`)
   return text
 }
 // the digest and binding functions canonicalize by sorting their argument, so every one is given a detached copy
@@ -219,7 +226,7 @@ write('S-REBOOT', { kind: 'federation-state', schemaVersion: 1, updatedAt: '2026
   rebootstrappedState({ operator: 'operator@example', generation: 1, contentDigest: announcementContentDigest(written(A1)), keyId: 'k-2026-a', epoch: 1,
     at: Date.parse('2026-12-24T01:00:00.000Z'), pinVersion: 1, content: content1 }) } })
 
-writeFileSync(join(DIR, 'KEYS.json'), `${JSON.stringify({ instanceId: INSTANCE, scope: SCOPE,
+writeFileSync(fixturePath('KEYS'), `${JSON.stringify({ instanceId: INSTANCE, scope: SCOPE,
   keys: Object.fromEntries(Object.entries(KEYS).map(([keyId, key]) => [keyId, key.publicKey])) }, null, 2)}\n`)
-writeFileSync(join(DIR, 'FIXTURES.json'), `${JSON.stringify({ digestAlgorithm: 'SHA-256(JCS(document))', documents }, null, 2)}\n`)
+writeFileSync(fixturePath('FIXTURES'), `${JSON.stringify({ digestAlgorithm: 'SHA-256(JCS(document))', documents }, null, 2)}\n`)
 console.log(`fixtures: ${Object.keys(documents).length}`)

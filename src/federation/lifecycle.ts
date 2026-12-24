@@ -108,7 +108,7 @@ function remember(statements: readonly SeenStatement[], statement: SeenStatement
 
 /** Two scope lists as the same set of repositories, compared case-insensitively, as #162 compares a repository. */
 function sameScope(left: readonly string[], right: readonly string[]): boolean {
-  const sorted = (values: readonly string[]): string[] => values.map(repository => repository.toLowerCase()).sort()
+  const sorted = (values: readonly string[]): string[] => values.map(repository => repository.toLowerCase()).sort((a, b) => a.localeCompare(b))
   const [a, b] = [sorted(left), sorted(right)]
   return a.length === b.length && a.every((repository, index) => repository === b[index])
 }
