@@ -215,7 +215,11 @@ describe('operator CLI', () => {
 })
 
 
-describe('native TypeScript execution', () => {
+const nativeTypeScript = Number(process.versions.node.split('.')[0]) >= 24
+const nativeSuite = nativeTypeScript ? describe : describe.skip
+
+/** The package supports Node ^24.22.3 || >=26.13.1; older loaders are outside the supported range. */
+nativeSuite('native TypeScript execution', () => {
   it('starts the operator CLI under the current Node type-stripping loader', () => {
     const script = fileURLToPath(new URL('../scripts/federation-verify.ts', import.meta.url))
     const result = spawnSync(process.execPath, [script], { encoding: 'utf8', timeout: 10_000 })
