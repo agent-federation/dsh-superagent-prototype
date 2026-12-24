@@ -58,15 +58,17 @@ const PROTOTYPE: ReviewDelegationPayload['prototype'] = {
   note: 'Draft envelope around the review contract; not a federation authority format and not UIA-CORE-003.',
 }
 
-/** A process environment with git's location variables removed, as the repository's tests do. */
-function gitEnvironment(): Record<string, string | undefined> {
-  return { ...process.env, GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined, GIT_OBJECT_DIRECTORY: undefined, LC_ALL: 'C',
+/** The absolute git binary and a fixed environment; git is never resolved through an inherited PATH. */
+const GIT = '/usr/bin/git'
+function gitEnvironment(): Record<string, string> {
+  return { PATH: '/usr/local/bin:/usr/bin:/bin', LC_ALL: 'C',
+    ...process.env.HOME === undefined ? {} : { HOME: process.env.HOME },
     // Fixed timestamps make the spike's two commit SHAs reproducible across runs; the review's own clock is separate.
     GIT_AUTHOR_DATE: '2026-12-24T00:00:00Z', GIT_COMMITTER_DATE: '2026-12-24T00:00:00Z' }
 }
 
 function git(cwd: string, args: string[]): string {
-  return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: gitEnvironment() }).trim()
+  return execFileSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8', env: gitEnvironment() }).trim()
 }
 
 /** The branch, commit and clean/dirty state the evidence was produced from. */
