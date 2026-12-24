@@ -480,7 +480,11 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
    */
   private advanceAuthorization(grant: GrantRecord): void {
     const revision = this.grants.authorization().revision + 1
-    const tuple = this.tupleOf(grant, this.grants.authorization().s.revocationEpoch)
+    const previous = this.grants.authorization().s
+    // A newer Assignment of the same Ticket supersedes the previous grant. Advance the shared revocation epoch so
+    // an in-flight ticket of the replaced generation can never start under the new tuple; a different Ticket does not.
+    const supersedes = previous.grantId !== '' && previous.ticketGeneration === grant.ticketGeneration && previous.grantId !== grant.grantId
+    const tuple = this.tupleOf(grant, previous.revocationEpoch + (supersedes ? 1 : 0))
     try {
       this.watermark.publish({ revision, revocationEpoch: tuple.revocationEpoch }, Date.now())
       this.grants.advance(tuple)

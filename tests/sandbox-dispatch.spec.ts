@@ -193,6 +193,15 @@ describe('revocation and start ordering', () => {
     expect(w.authority.start({ nonce: a.nonce, operationDigest: a.operationDigest }).ok).toBe(true)
   })
 
+  it('refuses a ticket whose Assignment generation was superseded even when the coordinator grant changed', () => {
+    const w = world()
+    const ticket = w.decide()
+    // The new Assignment of the same Ticket has a new grant id and generation. Its advance bumps the shared
+    // revocation epoch, so the old ticket is stale rather than silently accepted under the replacement grant.
+    w.advance({ grantId: 'g-2', grantGeneration: 2, ticketGeneration: 1, assignmentGeneration: 2, revocationEpoch: 1 })
+    expect(refusalOf(() => w.authority.start({ nonce: ticket.nonce, operationDigest: ticket.operationDigest }))).toBe('authorization_stale')
+  })
+
   it('refuses a start whose authorization state changed under an unchanged revision', () => {
     const w = world()
     const ticket = w.decide()
