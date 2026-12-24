@@ -27,6 +27,12 @@ const translator = (dictionary: Record<string, string>): T => ((key: string, par
 
 /** The Source settings page, mounted; resolves once the Source card is on screen, or rejects with the page's errors. */
 export function ready(): Promise<void> {
+  // An unhandled rejection is a page error of this fixture like any other: it is reported, never lost.
+  const rejections: unknown[] = []
+  window.addEventListener('unhandledrejection', (event: PromiseRejectionEvent) => {
+    rejections.push(event.reason)
+    event.preventDefault()
+  })
   const server = probe()
   install(server)
   const dictionary = new URLSearchParams(location.search).get('locale') === 'en' ? en : zh
@@ -47,8 +53,11 @@ export function ready(): Promise<void> {
       if (document.querySelector('#dt-source-github .dt-card-title')) {
         window.__visualCapture!.ready = true
         resolve()
-      } else if (Date.now() > deadline) reject(new Error(`the Source card did not render: ${failures.join('; ') || 'no page error'}`))
-      else setTimeout(check, 50)
+      } else if (Date.now() > deadline) {
+        const shown = [...failures, ...rejections.map(String)].filter(Boolean).join('; ')
+        const children = document.getElementById('root')?.childElementCount ?? 0
+        reject(new Error(`the Source card did not render: ${shown || 'no page error'}; the root holds ${children} children`))
+      } else setTimeout(check, 50)
     }
     check()
   })

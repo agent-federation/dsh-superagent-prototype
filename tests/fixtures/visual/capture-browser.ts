@@ -18,6 +18,8 @@ export class Page {
 
   private readonly socket: WebSocket
   private readonly sessionId: string
+  /** Everything the page logged and threw, so a capture that fails to render says why. */
+  readonly console: string[] = []
 
   /** @param socket the browser-level DevTools socket, shared with the page's own session */
   constructor(socket: WebSocket, sessionId: string) {
@@ -36,6 +38,19 @@ export class Page {
       if (message.sessionId !== this.sessionId || !message.method) return
       for (const handler of this.handlers.get(message.method) ?? []) handler(message.params)
     })
+    this.handlers.set('Runtime.exceptionThrown', [params => {
+      const details = (params as { exceptionDetails?: { text?: string; exception?: { description?: string } } }).exceptionDetails
+      this.console.push(`exception: ${details?.exception?.description ?? details?.text ?? 'unknown'}`)
+    }])
+    this.handlers.set('Runtime.consoleAPICalled', [params => {
+      const { type, args } = params as { type?: string; args?: { value?: unknown; description?: string }[] }
+      const text = (args ?? []).map(arg => arg.value ?? arg.description ?? '').join(' ')
+      if (type === 'error' || type === 'warning') this.console.push(`console.${type}: ${text}`)
+    }])
+    this.handlers.set('Log.entryAdded', [params => {
+      const entry = (params as { entry?: { level?: string; text?: string } }).entry
+      this.console.push(`log.${entry?.level ?? 'info'}: ${entry?.text ?? ''}`)
+    }])
     this.handlers.set('Page.javascriptDialogOpening', [params => {
       // No capture may hang on a page dialog: dismiss it and let the caller fail on what it waits for.
       const { type } = params as { type: string }
@@ -81,7 +96,10 @@ export class Page {
     for (;;) {
       const value = await this.evaluate<T | null>(`(() => { try { return (${expression}) } catch (error) { return null } })()`)
       if (value !== null && value !== false) return value
-      if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs} ms waiting for ${description}`)
+      if (Date.now() > deadline) {
+        const logged = this.console.length ? `\n${this.console.join('\n')}` : ' (the page logged nothing)'
+        throw new Error(`timed out after ${timeoutMs} ms waiting for ${description}${logged}`)
+      }
       await new Promise(resolve => setTimeout(resolve, 100))
     }
   }
