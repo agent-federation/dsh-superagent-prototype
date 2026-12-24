@@ -9,7 +9,7 @@
  * package gains no dependency. Its own functions are plain JavaScript with type annotations only, so Node's type stripping
  * runs them without a build.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -102,9 +102,9 @@ export async function capture(request: CaptureRequest): Promise<CaptureResult> {
   const { root, browser, out, log = false, verbose = false, locale = SCENARIO.locale } = request
   const scenario = { ...SCENARIO, locale }
   assertCheckout(root)
-  const { entry, page } = entryOf(root)
-  const html = await buildPage(root, entry, jsxMode(root), page)
-  const { server, url } = await serve(html)
+  const entry = entryOf(root)
+  const page = await buildPage(root, entry, jsxMode(root))
+  const { server, url } = await serve(page)
   let point: CapturePoint | undefined
   try {
     point = await launch(browser, { verbose })
@@ -124,11 +124,10 @@ export async function capture(request: CaptureRequest): Promise<CaptureResult> {
     }
     mkdirSync(dirname(out), { recursive: true })
     await writeFile(out, png)
-    const described = { entry: join(page, 'entry.ts'), root }
     if (log) {
-      await writeFile(`${out}.json`, `${JSON.stringify({ ...scenario, ...described, requests: state.requests }, null, 2)}\n`)
+      await writeFile(`${out}.json`, `${JSON.stringify({ ...scenario, root, entry: relative(root, entry), requests: state.requests }, null, 2)}\n`)
     }
-    return { out, bytes: png.byteLength, requests: log ? state.requests : undefined, entry: described.entry }
+    return { out, bytes: png.byteLength, requests: log ? state.requests : undefined, entry: relative(root, entry) }
   } finally {
     if (point) await point.close()
     await new Promise<void>(done => server.close(() => done()))
@@ -160,7 +159,7 @@ function serve(page: string): Promise<{ server: Server; url: string }> {
  * Bundle the panel and the fixture page into one self-contained HTML document: the panel's stylesheet is inlined (`?raw`
  * imports resolve to its text, as tsdown and vitest do) and the theme tokens are written into the head.
  */
-export async function buildPage(root: string, entry: string, jsx = 'automatic', page = join(root, 'tests/fixtures/visual')): Promise<string> {
+export async function buildPage(root: string, entry: string, jsx = 'automatic'): Promise<string> {
   // NOSONAR: root is a git worktree created by the local capture command, not model-supplied input.
   const require = createRequire(join(root, 'package.json')) // NOSONAR
   const esbuild = require('esbuild')
@@ -227,14 +226,16 @@ function jsxMode(root: string): 'automatic' | 'transform' {
 }
 
 /**
- * The fixture's entry module and the page it belongs to. A checkout that carries the fixture builds its own page; a
- * checkout from before the fixture existed (a pull request's base) builds the page this command ships, against that
- * checkout's own panel components, so both sides are captured the same way.
+ * The fixture's entry module. A checkout from before the fixture existed (a pull request's base) gets the fixture this
+ * command ships copied into that checkout, so its relative imports resolve against that base's panel components.
  */
-function entryOf(root: string): { entry: string; page: string } {
-  const shipped = dirname(fileURLToPath(import.meta.url))
+function entryOf(root: string): string {
   const own = join(root, 'tests/fixtures/visual/entry.ts')
-  return existsSync(own) ? { entry: own, page: join(root, 'tests/fixtures/visual') } : { entry: join(shipped, 'entry.ts'), page: shipped }
+  if (existsSync(own)) return own
+  const shipped = dirname(fileURLToPath(import.meta.url))
+  const staged = join(root, 'tests/fixtures/visual')
+  cpSync(shipped, staged, { recursive: true })
+  return join(staged, 'entry.ts')
 }
 
 /** A checkout of this project: the panel sources and installed dependencies. */
