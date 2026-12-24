@@ -183,6 +183,9 @@ async function main(): Promise<number> {
       decisionPath: result.decisionPath,
       verdict: result.decision.verdict,
       checks: result.decision.checks.map(check => `${check.id}:${check.outcome}`),
+      isolation: result.decision.isolation.status,
+      collection: result.decision.collection.status,
+      signedBy: result.decision.signedBy,
       ferReportVerdict: result.decision.ferReportVerdict ?? null,
     }, null, 2)}\n`)
     return result.decision.verdict === 'ACCEPT' ? 0 : 1

@@ -11,7 +11,8 @@
  * The DSH side builds one `fer.mvp/0` request for a real generic workload (TypeScript typecheck of
  * uploaded sources on a toolchain-only template), sends the exact bytes through the live M2b
  * backend, preserves raw evidence, and validates it with the DSH-owned Stage A validator. It makes
- * no isolation or egress-enforcement claim: the probe records what the sandbox could reach.
+ * Isolation is a separate outcome: the broker-owned probe artifact is assessed by the validator, and a
+ * reachable destination is reported as a failed isolation check, never as execution success.
  *
  * Exit status: 0 ACCEPT, 1 REJECT/INCOMPLETE, 2 bad configuration or runtime failure.
  */
@@ -68,7 +69,7 @@ export const result = { total, ratio } satisfies Record<string, number>
   },
 } as const
 
-const EGRESS_PROBE = `python3 - <<'PY' > /sandbox/fer/egress.json 2>&1
+const EGRESS_PROBE = `python3 - <<'PY' > /sandbox/out/isolation.json 2>&1
 import json, os, platform, socket
 
 def tcp(host, port, timeout=2):
@@ -96,7 +97,6 @@ rc=$?
 mkdir -p /sandbox/out
 printf 'tsc_exit=%s\n' "$rc" > /sandbox/out/result.txt
 ${EGRESS_PROBE}
-cat /sandbox/fer/egress.json >> /sandbox/out/result.txt
 sleep 3
 exit $rc
 `
@@ -143,7 +143,7 @@ export async function runStageBLive(options: StageBLiveOptions) {
       limits: { ttlSeconds: 300, commandTimeoutSeconds: 120, maxOutputBytes: 65_536 },
       egress: { mode: 'deny_all' },
       placement: { slug: options.slug },
-      expectedOutput: { paths: ['/sandbox/out/result.txt'] },
+      expectedOutput: { paths: ['/sandbox/out/result.txt', '/sandbox/out/isolation.json'] },
     },
     experiment: { profile: 'synthetic-public-v1', provider: 'sandcovery' },
     inputData: files.map(([id, file]) => ({
@@ -267,6 +267,8 @@ async function main(): Promise<number> {
       decisionPath: result.decisionPath,
       verdict: result.decision.verdict,
       checks: result.decision.checks.map(check => `${check.id}:${check.outcome}`),
+      isolation: result.decision.isolation.status,
+      collection: result.decision.collection.status,
       ferReportVerdict: result.decision.ferReportVerdict ?? null,
     }, null, 2)}\n`)
     return result.decision.verdict === 'ACCEPT' ? 0 : 1

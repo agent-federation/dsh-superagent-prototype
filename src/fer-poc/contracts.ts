@@ -269,6 +269,13 @@ export const MvpErrorSchema = z.strictObject({
     receipt: MvpReceiptSchema.optional(),
     report: FerReportSchema.optional(),
     artifacts: z.array(WireArtifactSchema).max(64).optional(),
+    /** Additive FER hint for a completed-but-uncollected execution; never an ACCEPT input. */
+    reconcile: z.strictObject({
+      supported: z.boolean(),
+      reason: z.string().min(1).max(1000),
+      providerExecutionId: z.string().min(1).max(256).optional(),
+      retentionUntil: IsoTimestampSchema.optional(),
+    }).optional(),
   }).optional(),
   lifecycle: z.strictObject({
     phase: z.enum(['creating', 'created', 'running', 'completed', 'failed', 'cleanup_unknown', 'reconciled']),
@@ -292,6 +299,47 @@ export const VERDICTS = ['ACCEPT', 'REJECT', 'INCOMPLETE'] as const
 export type Verdict = (typeof VERDICTS)[number]
 
 /** The independent DSH decision record written after validation. */
+/** One probe assertion against one destination: expectation, observation and outcome. */
+export const IsolationCheckSchema = z.strictObject({
+  destination: z.string().trim().min(1).max(256),
+  expect: z.string().trim().min(1).max(64),
+  observed: z.string().trim().min(1).max(256),
+  outcome: z.enum(['PASS', 'FAIL', 'NOT_EVALUATED']),
+})
+export type IsolationCheck = z.infer<typeof IsolationCheckSchema>
+
+/**
+ * Network isolation is recorded separately from the execution verdict.
+ *
+ * `verified` needs an attested teardown, which no Stage C provider supplies, so Stage C reports
+ * `unverified` (not probed / all denied but teardown reported) or `failed` (a destination was
+ * reachable). The verdict rule never derives execution success from this block.
+ */
+export const IsolationSchema = z.strictObject({
+  status: z.enum(['verified', 'unverified', 'failed']),
+  basis: z.strictObject({
+    egress: z.enum(['denied', 'reachable', 'not_probed']),
+    teardown: z.enum(['attested', 'reported', 'unknown']),
+  }),
+  checks: z.array(IsolationCheckSchema).max(32),
+  reasons: z.array(z.string().max(1000)).max(16),
+})
+export type Isolation = z.infer<typeof IsolationSchema>
+
+/** Artifact collection is recorded separately from the workload outcome. */
+export const CollectionSchema = z.strictObject({
+  status: z.enum(['collected', 'none', 'failed', 'not_evaluated']),
+  artifactCount: z.number().int().nonnegative().optional(),
+  attempts: z.number().int().nonnegative().optional(),
+  expectedArtifacts: z.number().int().nonnegative().optional(),
+  lastError: z.string().max(1000).optional(),
+  reconcile: z.strictObject({
+    supported: z.boolean(),
+    reason: z.string().min(1).max(1000),
+  }).optional(),
+})
+export type Collection = z.infer<typeof CollectionSchema>
+
 export const PocDecisionSchema = z.strictObject({
   schemaVersion: z.literal(1),
   runId: z.string().trim().min(1).max(128),
@@ -311,6 +359,10 @@ export const PocDecisionSchema = z.strictObject({
   }),
   /** The FER report's verdict, recorded as evidence; it is never an input to `verdict`. */
   ferReportVerdict: z.enum(['PASS', 'FAIL', 'INCOMPLETE']).optional(),
+  /** Required: Stage C has no signer, so the only legitimate value is null. */
+  signedBy: z.string().trim().min(1).max(256).nullable(),
+  isolation: IsolationSchema,
+  collection: CollectionSchema,
   limitations: z.array(z.string().max(1000)).max(32),
   createdAt: IsoTimestampSchema,
 })

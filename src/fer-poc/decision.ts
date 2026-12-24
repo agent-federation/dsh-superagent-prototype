@@ -6,7 +6,7 @@
  */
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
-import type { Digest, PocDecision } from './contracts.ts'
+import type { Collection, Digest, Isolation, PocDecision } from './contracts.ts'
 import { PocDecisionSchema } from './contracts.ts'
 import type { ValidationResult } from './validator.ts'
 
@@ -18,10 +18,16 @@ export interface DecisionInput {
   readonly validator: { sessionId: string; contextId: string }
   readonly evidence: { manifestDigest: Digest; requestDigest: Digest; responseDigest: Digest }
   readonly result: ValidationResult
+  /** Stage C has no signer; the member is required so Stage D flips a value, not a shape. */
+  readonly signedBy?: string | null
   readonly now: string
 }
 
 export function buildDecision(input: DecisionInput): PocDecision {
+  const signedBy = input.signedBy ?? null
+  const unsignedLimitation = signedBy === null
+    ? 'decision: unsigned — anything with write access to the run directory can rewrite this decision after the fact; policyDigest/configDigest bind the content of policy and configuration, not the identity that produced the decision'
+    : undefined
   return PocDecisionSchema.parse({
     schemaVersion: 1,
     runId: input.runId,
@@ -33,7 +39,12 @@ export function buildDecision(input: DecisionInput): PocDecision {
     validator: input.validator,
     evidence: input.evidence,
     ...(input.result.ferReportVerdict ? { ferReportVerdict: input.result.ferReportVerdict } : {}),
-    limitations: input.result.limitations,
+    signedBy,
+    isolation: input.result.isolation,
+    collection: input.result.collection,
+    limitations: unsignedLimitation
+      ? [...input.result.limitations, unsignedLimitation]
+      : [...input.result.limitations],
     createdAt: input.now,
   })
 }
