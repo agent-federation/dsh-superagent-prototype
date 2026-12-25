@@ -169,9 +169,9 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
   const mode = parsedInvocation.data.verification.mode
   if (artifact.refusal) {
     check('refusal/engine', true, `${artifact.refusal.reason}: ${artifact.refusal.message}`)
-    const raw = artifact.producer.raw ?? ''
-    if (raw.length > 0 || artifact.producer.digest !== undefined) {
-      check('producer/digest', raw.length > 0 && artifact.producer.digest === digest(raw), 'the refused raw claim hashes to its digest')
+    const raw = artifact.producer?.raw ?? ''
+    if (raw.length > 0 || artifact.producer?.digest !== undefined) {
+      check('producer/digest', raw.length > 0 && artifact.producer?.digest === digest(raw), 'the refused raw claim hashes to its digest')
     }
     return { schemaVersion: 1, kind: 'review.receipt/1', mode, verdict: 'unverified', artifactDigest: artifactDigest(artifact), checks,
       authority: { mode: 'artifact', basis: 'none' }, createdAt: (options.now ?? new Date()).toISOString() }
@@ -239,8 +239,8 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
       'the invocation delegation ref equals the signed delegation digest')
   }
 
-  const raw = artifact.producer.raw ?? ''
-  check('producer/digest', raw.length > 0 && artifact.producer.digest === digest(raw), 'the raw claim hashes to its digest')
+  const raw = artifact.producer?.raw ?? ''
+  check('producer/digest', raw.length > 0 && artifact.producer?.digest === digest(raw), 'the raw claim hashes to its digest')
   let result: ReviewResult | undefined
   try {
     if (artifact.result === undefined) throw new Error('the artifact has no result')

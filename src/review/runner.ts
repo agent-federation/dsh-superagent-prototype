@@ -112,7 +112,7 @@ export async function runReviewInvocation(options: ReviewRunOptions): Promise<Re
     if (!outcome.ok || outcome.raw === undefined) {
       const refusal = outcome.ok
         ? { reason: 'evidence_unavailable' as const, message: 'the engine did not preserve its raw output; chain cannot bind it' }
-        : outcome.refusal
+        : outcome.refusal ?? { reason: 'evidence_unavailable' as const, message: 'unknown engine refusal' }
       const raw = outcome.ok ? outcome.raw : undefined
       const artifact: ReviewArtifact = {
         schemaVersion: 1, kind: 'review.run/1', invocation, job,

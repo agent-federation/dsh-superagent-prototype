@@ -195,4 +195,11 @@ describe('review.receipt/1', () => {
     expect(receipt.verdict).toBe('unverified')
     expect(receipt.checks.find(check => check.id === 'refusal/engine')).toMatchObject({ ok: true })
   })
+
+  it('returns a failed receipt rather than throwing for a missing producer', () => {
+    const malformed = artifact()
+    delete (malformed as { producer?: unknown }).producer
+    expect(() => verifyArtifact(malformed, { now: NOW, trustedIssuerKey: publicKey })).not.toThrow()
+    expect(verifyArtifact(malformed, { now: NOW, trustedIssuerKey: publicKey }).verdict).toBe('fail')
+  })
 })
