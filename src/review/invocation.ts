@@ -139,7 +139,7 @@ export interface ReviewReceipt {
   verdict: 'pass' | 'fail' | 'unverified'
   artifactDigest: string
   checks: VerificationCheck[]
-  authority: { mode: 'artifact'; basis: 'none' | 'chain' | 'self-attested' }
+  authority: { mode: 'artifact'; basis: 'none' | 'chain' }
   createdAt: string
 }
 
@@ -257,5 +257,5 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
   check('bundle/authority', invocation.publication.mode === 'artifact', 'this slice allows artifact publication only')
   const ok = checks.every(item => item.ok)
   return { schemaVersion: 1, kind: 'review.receipt/1', mode, verdict: ok ? 'pass' : 'fail', artifactDigest: artifactDigest(artifact),
-    checks, authority: { mode: 'artifact', basis: ok ? 'chain' : 'self-attested' }, createdAt: (options.now ?? new Date()).toISOString() }
+    checks, authority: { mode: 'artifact', basis: ok ? 'chain' : 'none' }, createdAt: (options.now ?? new Date()).toISOString() }
 }
