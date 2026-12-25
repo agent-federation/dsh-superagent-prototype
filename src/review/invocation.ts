@@ -127,6 +127,8 @@ export interface ReviewArtifact {
   findingsDigest: string
   usage?: ReviewArtifactUsage
   engine: { name: string; version?: string; engineName?: string; finderModel?: string; configDigest: string }
+  /** Facts the runner resolved from the checkout, checked against the envelope by the receipt. */
+  checkout?: { remote?: string; baseAncestor: boolean }
   limitations: string[]
   delegation?: SignedDelegation
 }
@@ -172,6 +174,9 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
       && invocation.target.headSha === options.expected.headSha,
     'the invocation target equals the caller expectation')
   }
+  check('checkout/remote', artifact.checkout?.remote === invocation.target.repository,
+    artifact.checkout?.remote === undefined ? 'the checkout has no GitHub remote to compare with the target' : `the checkout remote is ${artifact.checkout.remote}`)
+  check('checkout/ancestry', artifact.checkout?.baseAncestor === true, 'the delegated base is an ancestor of the head')
   let job: ReviewJob | undefined
   try { job = parseReviewJob(artifact.job) } catch (error) { check('job/schema', false, `the job does not parse: ${String(error)}`) }
   if (job) {

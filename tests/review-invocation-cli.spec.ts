@@ -24,6 +24,7 @@ describe('scripts/review/run.ts', () => {
     mkdirSync(join(repo, 'src'), { recursive: true })
     const git = (...args: string[]): string => execFileSync('git', ['-C', repo, ...args], { env: gitEnv() }).toString().trim()
     execFileSync('git', ['init', '-q', repo], { env: gitEnv() })
+    git('remote', 'add', 'origin', 'https://github.com/acme/widgets.git')
     writeFileSync(join(repo, FILE), 'export const add = (a, b) => a + b\n')
     writeFileSync(join(repo, 'src/old.ts'), 'export const old = true\n')
     git('add', '-A'); git('-c', 'user.email=t@example.com', '-c', 'user.name=T', 'commit', '-qm', 'base')

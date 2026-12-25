@@ -89,6 +89,7 @@ function artifact(overrides: Partial<ReviewArtifact> = {}): ReviewArtifact {
     producer: { raw: RAW, digest: digest(RAW) }, result, findingsDigest: reviewDigest(result),
     usage: { ...result.usage!, durationMs: 10 },
     engine: { name: 'pr-agent', version: '0.51.0', engineName: result.engine, finderModel: 'gpt-4.1', configDigest: invocation.review.configDigest },
+    checkout: { remote: REPOSITORY, baseAncestor: true },
     limitations: [], delegation: signed, ...overrides,
   }
 }
@@ -161,6 +162,17 @@ describe('review.receipt/1', () => {
       .toMatchObject({ ok: true })
     const wrong = { ...expected, headSha: 'c'.repeat(40) }
     expect(verifyArtifact(value, { now: NOW, trustedIssuerKey: publicKey, expected: wrong }).checks.find(check => check.id === 'receipt/target'))
+      .toMatchObject({ ok: false })
+  })
+
+  it('fails when the checkout remote or base ancestry does not match', () => {
+    const remote = artifact()
+    remote.checkout = { remote: 'other/repo', baseAncestor: true }
+    expect(verifyArtifact(remote, { now: NOW, trustedIssuerKey: publicKey }).checks.find(check => check.id === 'checkout/remote'))
+      .toMatchObject({ ok: false })
+    const ancestry = artifact()
+    ancestry.checkout = { remote: REPOSITORY, baseAncestor: false }
+    expect(verifyArtifact(ancestry, { now: NOW, trustedIssuerKey: publicKey }).checks.find(check => check.id === 'checkout/ancestry'))
       .toMatchObject({ ok: false })
   })
 })
