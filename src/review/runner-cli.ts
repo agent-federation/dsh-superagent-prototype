@@ -19,9 +19,9 @@ const args = process.argv.slice(2)
 // write no ref, object or worktree: `cat-file -e` checks the two pinned commits exist and prints nothing, `remote
 // get-url origin` reads the clone's own remote URL without reaching the network, `merge-base --is-ancestor` reads the
 // commit graph to confirm the base lies behind the head, and `diff` runs in this process over the two pinned commits
-// with `--no-ext-diff`/`--no-textconv`, so no configured helper runs. `cat-file`, `remote` and `merge-base` are
-// outside the host's list only because the host path never calls them. A caller who needs the allowlist enforced
-// rather than recorded runs the host path, not this CLI; docs/016 states the same rule.
+// with `--no-ext-diff`/`--no-textconv`, so no configured helper runs. This CLI calls no other Git; `cat-file` and
+// `remote` are outside the host's list only because the host path never calls them. A caller who needs the allowlist
+// enforced rather than recorded runs the host path, not this CLI; docs/016 states the same rule.
 const GIT = flag('--git') ?? '/usr/bin/git'
 function flag(name: string): string | undefined {
   const at = args.indexOf(name)
