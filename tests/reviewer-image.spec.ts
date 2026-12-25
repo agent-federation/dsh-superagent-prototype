@@ -426,7 +426,7 @@ describe('the release workflow', () => {
     }
   })
 
-  it('never writes the allowlist: an operator adds the digest in a reviewed pull request', () => {
+  it('never writes the allowlist: a release run offers the entry and a reviewed pull request adds it', () => {
     expect(text).not.toMatch(/reviewer-image\.digests\.json[^\n]*>>/)
     expect(text).not.toMatch(/gh pr create|git commit|git push origin main/)
     expect(text).toMatch(/reviewerImageAllowlistEntry/)
