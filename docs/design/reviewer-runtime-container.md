@@ -415,7 +415,7 @@ The image of #255 is published, signed and admitted by policy, and by nothing el
 | --- | --- | --- |
 | 0 | this record | review by AI lead and `@it-start`; no code |
 | 1 | local container with fake engine, no GHCR | non-root, read-only, bundle→worktree, `/out` owned by the runner, artifact/receipt, no credentials; no push |
-| 2 | signed GHCR image, digest policy | cosign verify, no `latest`, launcher refuses an unverified digest; still fake engine |
+| 2 | signed GHCR image, digest policy (**built in #257**: workflow, allowlist, verifier) | cosign verify, no `latest`, launcher refuses an unverified digest; still fake engine. Open until a `main` run has published a signed digest that a reviewed pull request has admitted |
 | 3 | FER credential-free POC | same image, `egress: deny_all`, repo bundle, FER receipt + review receipt; no provider key |
 | 4a | trusted host/CI real PR-Agent | provider key only in the trusted runner; review receipt; no FER |
 | 4b | FER + model gateway | mandatory gateway/broker before the first model call; no provider key in the worker; #222 |
@@ -435,8 +435,8 @@ is blocked until a gateway/broker exists.
 4. Direct Docker/podman for phases 1–2; **FER is the default from phase 3**. Direct launch is not the long-term
    default; process/cleanup policy is what FER already owns.
 5. GHCR package is owned by this repository. The signing identity is the release workflow on `refs/heads/main` (or the
-   release tag); the digest allowlist is checked in (for example `ops/reviewer-image.digests.json`) and updated by a
-   reviewable pull request, never by a bot pushing a digest directly.
+   release tag); the digest allowlist is checked in (#257: `ops/reviewer-image.digests.json`, whose reader refuses any
+   other ref than `refs/heads/main`) and updated by a reviewable pull request, never by a bot pushing a digest directly.
 6. A provider key in the trusted runner comes first (phase 4a). A gateway/broker is **mandatory** before any model call
    inside FER (phase 4b).
 7. No second input for the deletion path; missing paths are already `limitations`. A previous reviewed head for an
