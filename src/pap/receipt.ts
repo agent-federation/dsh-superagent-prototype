@@ -14,9 +14,9 @@ import { signReceipt } from './receipt-key.ts'
 import type { BuiltPackage, CheckVerdict, PackageInput, Receipt, Refusal, VerifierIdentity } from './types.ts'
 
 /** The one sentence every receipt repeats, so a verdict lifted from it cannot be read as trust. */
-export const PASS_LIMITS = 'A PASS is a verification result, not a trust or authorization verdict: it states that the pinned verifier'
-  + ' evaluated the package\'s required checks and dimensions and found their mechanical assertions hold, and says nothing about'
-  + ' whether the decisions were right, who may rely on them, or whether the local records were truthful when read.'
+export const PASS_LIMITS = 'A verification result is not a trust or authorization verdict: it states what the pinned verifier'
+  + ' evaluated and whether the package\'s mechanical assertions hold, and says nothing about whether the decisions were right,'
+  + ' who may rely on them, or whether the local records were truthful when read.'
 
 /** What the receipt takes from one verifier run. */
 export interface ReportInput {

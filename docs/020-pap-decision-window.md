@@ -109,8 +109,10 @@ One receipt per verified window, written as canonical JSON beside the packages a
 There is no boolean-only verdict: a caller reading the receipt sees the verdict, every check and every dimension status.
 When a receipt is written, the adapter creates a host-local Ed25519 key beside the receipts
 (`.pap-receipt-key.json`, mode 0600) and signs the canonical receipt body. The receipt carries the public key and key id; a
-consumer that pins that public key can tell a receipt produced by this host from a hand-written JSON document. The signature is
-tamper evidence, not remote attestation: a compromised host can replace both the key and the receipt.
+consumer that pins that public key can tell a receipt produced by this host from a hand-written JSON document. A consumer must
+reject an unsigned receipt; the signature is tamper evidence, not remote attestation: a compromised host can replace both the key
+and the receipt. The independent check installs the verifier from npm, whose registry is a trust root this deployment does not own;
+the artifact SHA-256 pin, not npm alone, is what the adapter checks.
 
 ## 5. What a PASS proves, and what it does not
 

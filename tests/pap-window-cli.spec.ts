@@ -202,7 +202,7 @@ describe('the reports', () => {
     expect(text).toMatch(/Package identity: sha256:[0-9a-f]{64}/)
     expect(text).toMatch(/Decision window digest: sha256:[0-9a-f]{64}/)
     expect(text).toMatch(/pap\.check\.digest-integrity\/1: PASS/)
-    expect(text).toMatch(/Limits: A PASS is a verification result, not a trust or authorization verdict/)
+    expect(text).toMatch(/Limits: A verification result is not a trust or authorization verdict/)
     expect(formatRefusal({ code: 'verifier_not_configured', message: 'none' })).toMatch(/No receipt: nothing was verified\./)
   })
 })
