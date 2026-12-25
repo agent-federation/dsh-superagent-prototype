@@ -77,6 +77,7 @@ These files do not need a number, but they are part of the record and are linked
 | [C-2 acceptance harness](acceptance/issue-35-c2-acceptance-harness.md) | Acceptance | The isolated acceptance rows, their evidence format and the manifest. |
 | [C-3 host/plugin trust boundary ADR](design/c3-host-plugin-trust-boundary-adr.md) | ADR | The trust boundary between the host and the plugin, and the decisions that follow from it. |
 | [Worker runtime ADR](design/worker-runtime-adr.md) | ADR | Why the worker runtime is shaped as it is, and what it does not isolate. |
+| [Review-engine runner container](design/reviewer-runtime-container.md) | Design | The proposed one-shot review-engine container: role/runtime split, image and supply-chain contract, credentials and egress, and the FER boundary. Design-only. |
 | [Agent configuration approval RFC](design/agent-config-mutation-approval.md) | RFC | A draft, unimplemented design for host-mediated approval of agent configuration mutations (#28). |
 | [Dormant presence and revival note](design/dormant-presence-and-revival.md) | Design note | New signed kinds separate from the #162 v1 announcement, the revival-authorization options while UIA is NOT_READY, the portability boundary, single-active leases and custodian evidence, with the open owner decisions listed (#223). Non-implementation. |
 | [FER Stage A PoC](experiments/2026-12-24-fer-stage-a-poc.md) | Experiment | The DSH ↔ FER protocol PoC: what ran, what the DSH validator checked, and what it does not prove. |
