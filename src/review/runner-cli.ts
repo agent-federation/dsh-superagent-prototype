@@ -76,9 +76,10 @@ const json = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'))
 const list = (value: string | undefined): string[] => (value ?? '').split(',').map(item => item.trim()).filter(Boolean)
 
 /** The engine profile one run uses: its setting and the provider values it supplied. */
+/** The engine profile one run uses: its setting and the provider values it supplied to the receipt. */
 interface Profile { setting: PrAgentSetting; suppliedSecrets: string[] }
 
-function hostProfile(timeoutMs: number): Profile {
+function hostProfile(timeoutMs: number, envNames: string[]): Profile {
   return {
     setting: {
       command: required('--engine-command'),
@@ -86,8 +87,11 @@ function hostProfile(timeoutMs: number): Profile {
       model: flag('--engine-model') ?? '',
       engineVersion: flag('--engine-version') ?? '0.51.0',
       timeoutMs, tempRoot: '',
-      envNames: list(flag('--engine-env-names')),
-      env: {},
+      envNames,
+      // The host profile reads each allowlisted name from this process's environment, which is the option the CLI has
+      // always offered (`prAgentChildEnvironment`: the literal `env` map first, the operator's file after it), and the
+      // container profile does the same through `resolveContainerProfile`. Nothing read here is written to a file.
+      env: Object.fromEntries(envNames.filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]!])),
       providerEnvFiles: flag('--engine-env-file') === undefined ? [] : [flag('--engine-env-file')!],
     },
     suppliedSecrets: [],
@@ -135,9 +139,9 @@ function writeOutputs(out: string, artifact: ReviewArtifact, receiptText: string
   return { receipt }
 }
 
-/** A new private directory for one container-profile run: created `0700`, and removed by the run that made it. */
-function mkdtempPrivate(): string {
-  const root = join(tmpdir(), `dsh-review-run-${process.pid}-${Date.now().toString(36)}`)
+/** A new private directory for one run: created `0700` under this process's temporary directory, removed with the run. */
+function mkdtempPrivate(prefix: string): string {
+  const root = join(tmpdir(), `${prefix}-${process.pid}-${Date.now().toString(36)}`)
   mkdirSync(root, { recursive: false, mode: 0o700 })
   chmodSync(root, 0o700)
   return root
@@ -173,7 +177,7 @@ async function main(): Promise<void> {
   // and starts no engine, so it needs no engine: a missing `--engine-command` is reported by a real run, not by this one.
   const dryRun = flags.get('--dry-run') === true
   const profile = container ? containerProfile(invocation.budget.timeoutMs)
-    : dryRun && flag('--engine-command') === undefined ? undefined : hostProfile(invocation.budget.timeoutMs)
+    : dryRun && flag('--engine-command') === undefined ? undefined : hostProfile(invocation.budget.timeoutMs, list(flag('--engine-env-names')))
   const composed = profile === undefined ? undefined : prAgentEngine(profile.setting)
   if (composed?.problem) throw new Error(composed.problem)
   if (dryRun) {
@@ -187,12 +191,12 @@ async function main(): Promise<void> {
   const out = required('--out')
   if (!isAbsolute(out)) throw new Error('--out must be an absolute path')
   const secrets = profile?.suppliedSecrets ?? []
-  // A container-profile run keeps its private HOME and every temporary directory in one `0700` directory of its own,
-  // removed with the run; the host profile leaves both to the operator's environment.
-  const home = container ? mkdtempPrivate() : undefined
+  // Every run keeps its worktree in a `0700` directory of its own, removed with it, so a snapshot of the reviewed change
+  // outlives neither the process nor the run. The container profile's HOME is the same directory.
+  const root = mkdtempPrivate('dsh-review-run')
   try {
     const run = await runReviewInvocation({ invocation, ...input, engine: composed!.engine, git: GIT, remote: flag('--remote'),
-      delegation, trustedIssuerKey, suppliedSecrets: secrets, ...home === undefined ? {} : { tempRoot: home } })
+      delegation, trustedIssuerKey, suppliedSecrets: secrets, tempRoot: root })
     const written = writeOutputs(out, run.artifact, JSON.stringify(run.receipt, null, 2) + '\n', { trustedIssuerKey, suppliedSecrets: secrets })
     const receipt = JSON.parse(written.receipt) as { verdict: string; mode: string; checks: { id: string; ok: boolean }[] }
     console.log(JSON.stringify({ verdict: receipt.verdict, mode: receipt.mode, profile: profileName, artifact: join(out, 'review.run.json'),
@@ -213,7 +217,7 @@ async function main(): Promise<void> {
     }
     process.exitCode = 2
   } finally {
-    if (home !== undefined) rmSync(home, { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true })
   }
 }
 

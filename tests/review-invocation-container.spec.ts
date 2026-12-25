@@ -18,6 +18,7 @@ import { strictDiffPaths } from '../src/review/diff.ts'
 import { runReviewInvocation } from '../src/review/runner.ts'
 import { CONTAINER_ENGINE_COMMAND, CONTAINER_ENGINE_VERSION, resolveContainerProfile } from '../src/review/engines/container-profile.ts'
 import type { ReviewArtifact } from '../src/review/invocation.ts'
+import { bundlesV3, unprivileged } from './fixtures/container-identity.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 const FILE = 'src/math.ts'
@@ -168,7 +169,7 @@ describe('a repository bundle as the runner input', () => {
     expect(leftovers()).toEqual([])
   })
 
-  it('refuses a partial (blobless) bundle before the engine runs', () => {
+  it.skipIf(!bundlesV3())('refuses a partial (blobless) bundle before the engine runs', () => {
     const target = repository('partial')
     const partial = join(dir, 'partial.bundle')
     execFileSync('git', ['-C', target.repo, 'bundle', 'create', partial, '--filter=blob:none', 'HEAD'], { env: gitEnv() })
@@ -178,7 +179,8 @@ describe('a repository bundle as the runner input', () => {
       '--out', join(dir, 'partial-out'), '--delegation', join(dir, 'delegation.json'), '--issuer-key', join(dir, 'issuer.pem'),
       '--engine-command', engineScript('partial-engine')], { cwd: process.cwd(), encoding: 'utf8' })
     expect(run.status).toBe(2)
-    expect(run.stderr).toMatch(/partial|pinned commit|not a git bundle/)
+    expect(run.stderr).toContain('is partial')
+    expect(run.stderr).not.toContain('is shallow')
     expect(leftovers()).toEqual([])
   })
 
@@ -254,6 +256,21 @@ describe('the provider value seam', () => {
       expect(`${run.stderr}${run.stdout}`).toMatch(/does not take/)
     }
     expect(existsSync(join(dir, 'container-out'))).toBe(false)
+  })
+
+  it.skipIf(!unprivileged())('reports the provider allowlist the image engine is missing when the launcher supplies no key, as an unprivileged user', () => {
+    const target = repository('container-run')
+    const { invocation } = envelopeOf(target)
+    writeFileSync(join(dir, 'container-run-invocation.json'), JSON.stringify(invocation))
+    // The image's own engine path does not exist on this host, and the launcher may not name another one: a real run with
+    // the profile's default allowlist is refused before anything executes, and no provider file or key is involved.
+    const run = spawnSync('node', ['scripts/review/run.ts', '--profile', 'container', '--invocation', join(dir, 'container-run-invocation.json'),
+      '--repo-bundle', target.bundle, '--remote', 'acme/widgets', '--out', join(dir, 'container-run-out'), '--engine-env-names', ''],
+    { cwd: process.cwd(), encoding: 'utf8' })
+    expect(run.status).toBe(2)
+    expect(`${run.stderr}${run.stdout}`).toMatch(/OPENAI__KEY|allowlists/)
+    expect(existsSync(join(dir, 'container-run-out'))).toBe(false)
+    expect(leftovers()).toEqual([])
   })
 })
 

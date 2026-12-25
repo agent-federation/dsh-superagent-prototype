@@ -141,6 +141,9 @@ function verifyBundleShape(bundle: string): void {
   const header = readFileSync(bundle, 'latin1').slice(0, 64 * 1024)
   if (!header.startsWith('# v2 git bundle') && !header.startsWith('# v3 git bundle'))
     throw new ReviewBundleError(`the repository bundle ${bundle} is not a git bundle: it has no bundle header; create it with \`git bundle create\` from a clone holding both pinned commits`)
+  // A v3 bundle records the partial-clone filter it was cut with before its first object, so this needs no clone at all.
+  if (/^@filter=/m.test(header.split(/\n\n/, 1)[0]!))
+    throw new ReviewBundleError(`the repository bundle ${bundle} is partial: it was created with a partial-clone filter, so it leaves blob or tree objects out, and the review reads whole file contents and diffs; bundle without a filter`)
 }
 
 /**
@@ -211,19 +214,30 @@ function openRepository(git: GitRunner, source: { checkout: string } | { bundle:
   try {
     git.run(root, ['init', '--bare', '--quiet', '--object-format=sha1', clone])
     // `clone.local=false` keeps the clone a real copy: Git's default for a local path hardlinks every object of the
-    // bundle's source repository into the clone, so objects the bundle never carried would look present here. A shallow
-    // bundle makes this fetch fail with Git's "Failed to traverse parents of commit", which the catch below turns into
-    // the contract's sentence: that history is what a review cannot use.
+    // bundle's source repository into the clone, so objects the bundle never carried would look present here. A blobless
+    // or treeless bundle fails this fetch with "missing blob object"; a shallow one with "Failed to traverse parents of
+    // commit". The catch below decides which of the two the operator is told.
     git.run(clone, ['-c', 'clone.local=false', 'fetch', '--quiet', '--', bundle, 'HEAD:refs/bundle/head'])
     verifyBundleClone(git, bundle, clone, invocation)
   } catch (error) {
     rmSync(root, { recursive: true, force: true })
     if (error instanceof ReviewBundleError) throw error
-    if (/shallow|did not send all necessary objects|Failed to traverse parents/i.test(String(error)))
+    const failure = String(error)
+    // Git's own words tell the two apart: a shallow bundle cannot be traversed past its shallow commit, and a blobless or
+    // treeless one names the object it did not send. Both are refused before the engine, each with its own sentence.
+    if (/missing (?:blob |tree )?object/i.test(failure) || lineStarting(failure, 'error: ')?.includes('filter'))
+      throw new ReviewBundleError(`the repository bundle ${bundle} is partial: it leaves blob or tree objects out (a blobless or treeless bundle), and the review reads whole file contents and diffs; bundle without a filter`)
+    if (/shallow|Failed to traverse parents/i.test(failure))
       throw new ReviewBundleError(`the repository bundle ${bundle} is shallow: its history is cut at a shallow commit, and the review needs the full history of both pinned commits (bundle from a full clone, without a depth limit)`)
     throw new ReviewBundleError(`the repository bundle ${bundle} could not be read as a repository: ${(error instanceof Error ? error.message : String(error)).slice(0, 500)}`)
   }
   return { repository: clone, root, bundle: { path: bundle, digest, clone: root } }
+}
+
+
+/** The first line of `text` that starts with `prefix`, or undefined. */
+function lineStarting(text: string, prefix: string): string | undefined {
+  return text.split('\n').map(line => line.trim()).find(line => line.startsWith(prefix))
 }
 
 /** Removes the private bundle clone, when the run made one. The caller's own checkout is never touched. */
