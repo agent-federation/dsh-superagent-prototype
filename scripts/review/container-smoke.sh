@@ -146,7 +146,8 @@ launcher_container() { # <name> <run dir> <work dir> <out dir> [--env NAME=value
   command=("$@")
   # The second argument names the run's own directory. It is bookkeeping for the harness launcher, never an argument to
   # the engine: the image's ENTRYPOINT takes no command, and one would be refused before any document was written.
-  "$ENGINE" run --rm --name "$run_name" --network none --user "$RUNNER_UID:$RUNNER_GID" --read-only \
+  # The container is not removed with `--rm`: harvest() copies its output out and then removes it.
+  "$ENGINE" run --name "$run_name" --network none --user "$RUNNER_UID:$RUNNER_GID" --read-only \
     --tmpfs /tmp:rw,exec,mode=1777 --cap-drop=ALL --security-opt no-new-privileges \
     --mount "type=bind,source=$IMAGE_ROOT/opt/pr-agent,destination=/opt/pr-agent,readonly" \
     --mount "type=bind,source=$IMAGE_ROOT/entrypoint,destination=/usr/local/bin/review-runner-entrypoint,readonly" \
@@ -154,6 +155,17 @@ launcher_container() { # <name> <run dir> <work dir> <out dir> [--env NAME=value
     --mount "type=bind,source=$run_out,destination=/out" \
     ${flags[@]+"${flags[@]}"} --entrypoint "$entrypoint" "$IMAGE" \
     ${command[@]+"${command[@]}"}
+}
+
+# A container writes as the runner, so the smoke's own `node` and `grep` cannot read what it leaves in the bind-mounted
+# /out. `docker cp` reads it the way the engine does, and the copy belongs to whoever runs the smoke: what a run proved
+# about its artifacts is then checked on that copy. The container is kept until it has been copied, then removed.
+harvest() { # <container name> <destination directory>
+  mkdir -p "$2"
+  "$ENGINE" cp "$1:/out/." "$2" >/dev/null 2>&1
+  local status=$?
+  "$ENGINE" rm -f "$1" >/dev/null 2>&1 || true
+  return "$status"
 }
 
 
@@ -299,6 +311,12 @@ launcher review-smoke-pass "$R1" "$W1" "$O1" \
   --env REVIEW_MODEL="$MODEL" --env REVIEW_SMOKE_ENGINE=review --env REVIEW_SMOKE_MARK=run-1 >"$R1/stdout.log" 2>"$R1/stderr.log"
 S1=$?
 set -e
+# What the run's artifacts say is checked on a copy the caller owns; a container's own /out belongs to the runner.
+if [[ "$ENGINE" != none ]]; then
+  A1="$WORK/run-1/artifacts"
+  harvest review-smoke-pass "$A1" || A1="$O1"
+  [[ -f "$A1/review.run.json" ]] || A1="$O1"
+else A1="$O1"; fi
 if [[ "$ENGINE" = none ]]; then
   # The profile's engine path is absolute and this host cannot create it, so this run cannot prove the review.
   ok "the passing review is NOT proved on the harness path: /opt/pr-agent/bin/pr-agent cannot exist here"
@@ -306,7 +324,7 @@ if [[ "$ENGINE" = none ]]; then
   echo "          exercise the entrypoint and the runner."
 else
 check "the review exits 0" test "$S1" -eq 0
-if [[ -f "$O1/review.run.json" ]] && [[ -f "$O1/review.receipt.json" ]]; then
+if [[ -f "$A1/review.run.json" ]] && [[ -f "$A1/review.receipt.json" ]]; then
   check "review.run.json and review.receipt.json are in /out" true
 else
   # Missing documents say why: the run's stderr, then its stdout, both kept after the container is removed.
@@ -314,13 +332,13 @@ else
   sed 's/^/          stderr: /' "$R1/stderr.log" >&2
   sed 's/^/          stdout: /' "$R1/stdout.log" >&2
 fi
-check "the artifact is review.run/1 with a result and no refusal" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!(a.kind === "review.run/1" && a.result && !a.refusal)) process.exit(1)' "$O1/review.run.json"
-check "the result names the fixture's changed file" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!a.result.findings.some(f => f.file === "src/math.ts")) process.exit(1)' "$O1/review.run.json"
-check "the receipt verdict is pass or unverified" node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!["pass", "unverified"].includes(r.verdict)) process.exit(1)' "$O1/review.receipt.json"
-check "the receipt's bundle/no-secrets check passed" node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (r.checks.find(c => c.id === "bundle/no-secrets")?.ok !== true) process.exit(1)' "$O1/review.receipt.json"
-check "the caller's key reached no output and no diagnostic" bash -c '! grep -qr "sk-smoke" "$1"' _ "$O1"
-check "the receipt's no-secrets check passed with no key supplied" node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (r.checks.find(c => c.id === "bundle/no-secrets")?.ok !== true) process.exit(1)' "$O1/review.receipt.json"
-LOG="$(find "$O1" -name "fake-pr-agent.engine.log" | head -1)"
+check "the artifact is review.run/1 with a result and no refusal" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!(a.kind === "review.run/1" && a.result && !a.refusal)) process.exit(1)' "$A1/review.run.json"
+check "the result names the fixture's changed file" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!a.result.findings.some(f => f.file === "src/math.ts")) process.exit(1)' "$A1/review.run.json"
+check "the receipt verdict is pass or unverified" node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!["pass", "unverified"].includes(r.verdict)) process.exit(1)' "$A1/review.receipt.json"
+check "the receipt's bundle/no-secrets check passed" node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (r.checks.find(c => c.id === "bundle/no-secrets")?.ok !== true) process.exit(1)' "$A1/review.receipt.json"
+check "the caller's key reached no output and no diagnostic" bash -c '! grep -qr "sk-smoke" "$1"' _ "$A1"
+check "the receipt's no-secrets check passed with no key supplied" node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (r.checks.find(c => c.id === "bundle/no-secrets")?.ok !== true) process.exit(1)' "$A1/review.receipt.json"
+LOG="$(find "$A1" -name "fake-pr-agent.engine.log" | head -1)"
 check "the fake engine ran and left its log" test -n "$LOG"
 cat > "$WORK/engine-log.mjs" <<'ENGINE'
 // One fact about the last answer the fake engine gave, read from the log it wrote beside its output. Node strips this
@@ -348,8 +366,9 @@ else
   # The container wrote, so the artifacts above could be checked; their owner is not the runner, and this says so
   # instead of passing silently. The real contract — a /out created for uid $RUNNER_UID — needs a host that can chown.
   ok "/out OWNERSHIP IS UNPROVEN: this host cannot chown, so /out is caller-owned mode 0777 for the run"
-  echo "                (the artifacts were written and checked; a rootful Docker host or podman --userns=keep-id proves the uid)"
-  ok "the outputs are owned by the runner UID is NOT checked: their owner is $(stat -c %u "$O1/review.run.json" 2>/dev/null || echo 'not written')"
+  echo "                (the artifacts were copied out and checked; a rootful Docker host or podman --userns=keep-id proves"
+  echo "                the uid, and these two checks then read the runner-owned files in place)"
+  ok "the outputs are owned by the runner UID is NOT checked: their owner is $(stat -c %u "$A1/review.run.json" 2>/dev/null || echo 'not written')"
 fi
 fi
 
@@ -367,25 +386,30 @@ launcher review-smoke-refusal "$R2" "$W2" "$O2" \
   >"$R2/stdout.log" 2>"$R2/stderr.log"
 S2=$?
 set -e
+if [[ "$ENGINE" != none ]]; then
+  A2="$WORK/run-2/artifacts"
+  harvest review-smoke-refusal "$A2" || A2="$O2"
+  [[ -f "$A2/review.run.json" ]] || A2="$O2"
+else A2="$O2"; fi
 check "the refusal exits 2" test "$S2" -eq 2
-if [[ -f "$O2/review.run.json" ]]; then
+if [[ -f "$A2/review.run.json" ]]; then
   check "the refusal artifact exists" true
 else
   check "the refusal artifact exists" false
   sed 's/^/          stderr: /' "$R2/stderr.log" >&2
   sed 's/^/          stdout: /' "$R2/stdout.log" >&2
 fi
-check "the refusal artifact carries refusal and no result" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!(a.refusal && !a.result)) process.exit(1)' "$O2/review.run.json"
-check "the refusal's receipt exists and is unverified" node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (r.verdict !== "unverified") process.exit(1)' "$O2/review.receipt.json"
+check "the refusal artifact carries refusal and no result" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!(a.refusal && !a.result)) process.exit(1)' "$A2/review.run.json"
+check "the refusal's receipt exists and is unverified" node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (r.verdict !== "unverified") process.exit(1)' "$A2/review.receipt.json"
 if [[ "$ENGINE" = none ]]; then
   # Without a container engine the profile's engine path cannot exist on this host, so the refusal is the start failure
   # rather than the engine's exit; the document's shape and the receipt above are what this host can prove.
-  check "the refusal message names the engine it could not start" bash -c 'grep -q "PR-Agent could not be started" "$1"' _ "$O2/review.run.json"
+  check "the refusal message names the engine it could not start" bash -c 'grep -q "PR-Agent could not be started" "$1"' _ "$A2/review.run.json"
   ok "the engine's own exit code is NOT asserted here: the engine cannot start outside a container"
 else
-  check "the refusal message names the engine's exit" bash -c 'grep -q "exited with code 7" "$1"' _ "$O2/review.run.json"
+  check "the refusal message names the engine's exit" bash -c 'grep -q "exited with code 7" "$1"' _ "$A2/review.run.json"
 fi
-check "/out holds both documents, not an empty directory" bash -c 'test "$(ls -A "$1" | wc -l)" -ge 2' _ "$O2"
+check "/out holds both documents, not an empty directory" bash -c 'test "$(ls -A "$1" | wc -l)" -ge 2' _ "$A2"
 
 say "run 3: an input the runner refuses before any engine starts"
 R3="$WORK/run-3"; W3="$R3/work"; O3="$R3/out"
@@ -407,14 +431,19 @@ launcher review-smoke-refused-input "$R3" "$W3" "$O3" \
   >"$R3/stdout.log" 2>"$R3/stderr.log"
 S3=$?
 set -e
+if [[ "$ENGINE" != none ]]; then
+  A3="$WORK/run-3/artifacts"
+  harvest review-smoke-refused-input "$A3" || A3="$O3"
+  [[ -f "$A3/review.run.json" ]] || A3="$O3"
+else A3="$O3"; fi
 check "the refused input exits 2" test "$S3" -eq 2
-if [[ ! -f "$O3/review.run.json" ]] || [[ ! -f "$O3/review.receipt.json" ]]; then
+if [[ ! -f "$A3/review.run.json" ]] || [[ ! -f "$A3/review.receipt.json" ]]; then
   sed 's/^/          stderr: /' "$R3/stderr.log" >&2
 fi
-check "the refused input leaves a refusal artifact" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!(a.refusal && !a.result)) process.exit(1)' "$O3/review.run.json"
-check "the refusal names the bundle's head, not the pinned head" bash -c 'grep -q "not the pinned head" "$1"' _ "$O3/review.run.json"
-check "the refused input's receipt exists" test -f "$O3/review.receipt.json"
-check "the fake engine never started" bash -c 'test -z "$(find "$1" -name "fake-pr-agent.started")"' _ "$O3"
+check "the refused input leaves a refusal artifact" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!(a.refusal && !a.result)) process.exit(1)' "$A3/review.run.json"
+check "the refusal names the bundle's head, not the pinned head" bash -c 'grep -q "not the pinned head" "$1"' _ "$A3/review.run.json"
+check "the refused input's receipt exists" test -f "$A3/review.receipt.json"
+check "the fake engine never started" bash -c 'test -z "$(find "$1" -name "fake-pr-agent.started")"' _ "$A3"
 
 say "filesystem probes"
 if [[ "$ENGINE" = none ]]; then
