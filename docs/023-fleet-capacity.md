@@ -17,7 +17,7 @@ The split matters. The route is code and tests in the repository; the host loop 
 
 ```json
 {
-  "schema": "dsh-fleet-capacity/v1",
+  "schema": "dsh-fleet-instance-capacity/v1",
   "instance": {
     "id": "superagent-c3-dev",
     "mode": "repo",
@@ -107,13 +107,14 @@ every N seconds:
     if lease.claim(candidate) fails: continue
     if not capacity_for(candidate.instance): release; continue
     dispatch(candidate)
+    decrement(candidate.instance)  # never reuse one snapshot for several dispatches
   release expired leases
 ```
 
 Properties:
 
 - **dry-run** computes the same decision and prints it, but writes no lease and posts no comment;
-- one dispatcher process per fleet; a second exits on the same lock;
+- one dispatcher process per host; a second exits on the same lock. A second host needs a shared lease service, not a shared local SQLite file;
 - the loop is a host service, not an agent Session: it has no merge authority and no free-form model call;
 - every decision emits one `ops-eventd` event with opaque ids, repo/issue, instance, reason codes and timing; no tokens, prompts or message bodies;
 - a stop control writes a host-local stop file; the loop stops before the next dispatch, not mid-comment.
@@ -134,7 +135,7 @@ The dispatcher must never use "we have tokens" as an invitation to over-dispatch
 | Comment posted, no ack/ticket | Lease stays `dispatched`; after the ack timeout, release and record `no_ack`; do not re-comment until the issue/board is checked. |
 | Ticket created but dispatcher misses it | The next loop reconciles the issue's comments/ticket and marks `working`; no duplicate comment. |
 | Instance goes down | New dispatches stop for that instance; an existing lease is not stolen while the ticket is live. |
-| Two dispatchers race | SQLite lease primary key decides; the loser skips. |
+| Two dispatchers race | SQLite lease primary key decides for dispatchers sharing one host/DB; the loser skips. A multi-host fleet needs a shared lease service. |
 | GitHub rate limit | Stop before claiming; record `rate_limited`. |
 | Host pressure | Stop before claiming; record `host_pressure` with the measured gate, not only a message. |
 | Lease DB lost | Fail closed: no dispatch until an operator confirms that open issues have no live ticket/PR. |
@@ -158,7 +159,7 @@ The dispatcher must never use "we have tokens" as an invitation to over-dispatch
 
 1. Which load factor and RAM/disk reserves are correct for the 4-core host?
 2. Is `unknown` budget dispatchable by default? The conservative answer is no once a provider budget exists; today it is host-configurable.
-3. Should the lease DB be SQLite on the host, or a small service so two hosts can share one fleet?
+3. Should the lease DB be SQLite on one host, or a small service so two hosts can share one fleet? The current design is explicitly single-host.
 4. Does `agent-working` remain only a human-visible mirror, or should GitHub become the source of truth for leases?
 5. How long is the ack timeout for a repo instance and for an org instance?
 
