@@ -66,6 +66,7 @@ The numbers are stable IDs, not a sequence. A later number can describe an older
 | 020 | [PAP decision-window receipt](020-pap-decision-window.md) | Design record | The PAP v0.1 producer for one decision window, the pinned external verifier, the per-check receipt and the explicit limits of a PASS. |
 | 021 | [C3 as a UIA service participant](021-c3-uia-service-participant.md) | Design record | The C3 control plane as a SERVICE participant: participant/identity-version/runtime-instance separation, operator key custody, release binding, local acceptance, and no authority. Design/pilot only while UIA is NOT_READY. |
 | 022 | [Deterministic Markdown policy compiler](022-policy-compiler.md) | Design record | Slice 1 of the policy compiler: the closed document format, clause coverage, the canonical proposal and its diff, every refusal, the CLI with no network and no settings write, and what stays out of the slice. |
+| 023 | [Fleet capacity and ready-work dispatch](023-fleet-capacity.md) | Design record | The capacity contract, host aggregate, ready-work queue, lease and host-local dispatch loop; no credentials or thresholds in the repository. Design only. |
 
 ## Design records, evidence and runbooks
 
