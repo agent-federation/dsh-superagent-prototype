@@ -300,6 +300,65 @@ prints the observed certificate identity, and that exact SAN is pinned here and 
 The release sequence of a tag push is the number of stable `vX.Y.Z` tags reachable from the tagged commit, this one
 included; re-running a tag keeps its sequence. A downgrade is still refused by the member record of the sequence it
 accepted.
+## Runtime-evolution announcements (receiver side)
+
+A publisher announces a release as a signed `dsh-runtime-announcement.json` asset: the design record is
+`docs/design/runtime-evolution-announcements.md` (024), and the announcement schema is issue #269. It says what changed, what the
+release requires and what a rollback candidate is.
+It grants nothing and adopts nothing. This slice (issue #271) is the receiver's half: it verifies a discovered announcement against
+the release artifacts, writes a split receipt into a local store, and keeps the verified-announcement record the next decision reads.
+It writes no adopted-release record, changes no pin, pulls no image, restarts no runtime and adopts nothing, and revocation and
+equivocation storage belong to #272.
+
+```sh
+node scripts/verify-announcement.ts --announcement dsh-runtime-announcement.json \
+  --evidence announcement-evidence.json --anchor announcement-anchor.json [--store DIR] [--now INSTANT] [--json]
+```
+
+- `--announcement` is the signed asset as published; the verifier reads it through the schema, the signer bindings, the recomputed
+  `announcement_id` and the instants of #269.
+- `--evidence` is what the receiver's own tools observed, and the verifier trusts the file for those results rather than the
+  announcement: `{ "schema": "dsh-runtime-announcement-evidence/v1", "manifest": { "asset", "text" }, "signed_manifest": {
+  "asset", "base64" }, "manifest_bundle": { "asset", "verified" }, "announcement_bundle": { "asset", "verified" },
+  "image_signature": { "verified", "identity", "issuer" }, "tools": ["cosign/<version>"] }`. `text` is the readable
+  `dsh-runtime-release.json`; `signed_manifest` is `dsh-runtime-release.signed.json`, the bytes the manifest bundle covers. A
+  participant-key announcement records its detached Ed25519 signature in `participant_signature` (base64url) instead of an image
+  signature result.
+- `--anchor` pins the accepted anchors and the receiver's own facts: `{ "schema": "dsh-runtime-announcement-anchor/v1",
+  "release_workflow": { "repository", "workflow" } | null, "participant_pins": [{ "participant_id", "pin" }], "receiver": {
+  "platform", "node_version", "dsh_version", "broker_protocol" } }`. Each `pin` is a `federation-pin` document read by the trust
+  surface's own reader, so one artifact pins both surfaces; `release_workflow: null` admits no release-workflow signer.
+- `--store` is the directory the receipt and the accepted records live in (default `.announcements`): `receipts/` holds one receipt
+  per `(announcement_id, publisher, signer, key_id)`, written once; `records/` holds one retained verified-announcement record per
+  announcement; `adopted-release.json`, when an operator keeps one, is read and never written here.
+- `--now` is the instant the check runs against (default: the machine clock), so a decision can be reproduced.
+
+Exit status 0 is verified, 1 refused, 2 a bad invocation or an unreadable input. The verified path is: the announcement's bundle
+verified over its signed bytes and the release-workflow certificate is exactly the pinned repository and workflow file at this
+release's tag (or the participant key is pinned, usable at that instant, and its signature holds); the signed manifest's bytes are
+the announcement's `manifest_digest` and the readable manifest is that document; `image_repository@image_digest` is the manifest's
+image, signed by the same identity; the announcement's `requires` and `source_commit` are the manifest's own; the **manifest's**
+`dsh`, `node`, `broker_protocol` and `platform` admit this receiver; the sequence does not replay a retained record, fall below the
+floor of its own scope, or conflict with another document for the same version and sequence.
+
+The receipt keeps two blocks apart. `verified` is what this receiver checked — signer, manifest and image digests, the manifest's
+compatibility, the sequence, its scope, the floor it was checked against, the tools and the instant — and is the only block a host
+updater may consume. `claims` is the signed changelog, migration advice, rollback candidate and protocol declarations: prose a person
+reads, never an instruction. Refusals are a closed vocabulary (`signer_unpinned`, `signer_mismatch`, `issuer_mismatch`,
+`signature_invalid`, `bundle_missing`, `bundle_unverified`, `manifest_asset_mismatch`, `manifest_invalid`,
+`manifest_digest_mismatch`, `image_repository_mismatch`, `image_digest_mismatch`, `image_signature_invalid`,
+`projection_mismatch`, `source_commit_mismatch`, `require_unknown_capability`, `dsh_incompatible`, `node_incompatible`,
+`broker_incompatible`, `platform_incompatible`, `announcement_expired`, `sequence_duplicate`, `sequence_lower`,
+`sequence_scope_conflict`, `adopted_floor_lower`, and `announcement_invalid` with the schema reader's own code), and a refusal is
+recorded with the same care as an acceptance.
+
+Expiry is context, never adoption grounds: an expired announcement is refused with `announcement_expired` and kept for a person to
+read. A lower sequence in another scope (a backport line) is a recorded conflict for a person, distinguishable from a same-scope
+downgrade, and a replay of a verified announcement is de-duplicated rather than adopted again.
+
+Every receipt carries its own limitation: it is tamper-evident only relative to this receiver's local anchor, a same-UID process
+that can write the store can replace it, and the store is not remote attestation.
+
 ## Start and stop
 
 ```sh
