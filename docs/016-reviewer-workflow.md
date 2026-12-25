@@ -166,6 +166,13 @@ writes them; `--dry-run` resolves the checkout without an engine, and a refusal 
 than an empty directory. It needs a pinned issuer key for `chain`; it never posts, merges, approves or clones. The
 GitHub Actions wrapper and the split-file layout are still design-only.
 
+The host path's closed allowlist, `REVIEW_GIT_COMMANDS` in `src/review/head.ts`, is enforcement there: `git()` executes
+nothing outside it. This CLI deliberately does not route through that guard; it runs its own `--git` binary and makes only
+read-only calls that write no ref, object or worktree — `cat-file -e` (the two pinned commits exist), `remote get-url
+origin` (the clone's remote URL, no fetch), `merge-base --is-ancestor` (the base lies behind the head, read from the commit
+graph) and a `diff` run in this process over the two pinned commits with `--no-ext-diff`/`--no-textconv`. For the CLI the
+allowlist is a record of that intent, not a guard; a caller who needs it enforced runs the host path instead.
+
 ## Advisory, never authoritative
 
 A review result is a report. Nothing in this path approves, merges, pushes, comments, labels or changes
