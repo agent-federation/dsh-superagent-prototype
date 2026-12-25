@@ -136,8 +136,8 @@ launcher_harness() { # <name> <run dir> <work dir> <out dir> [--env NAME=value .
 # container is given no command: the image's ENTRYPOINT takes none, and a failed run is read back from its own stderr.
 launcher_container() { # <name> <run dir> <work dir> <out dir> [--env NAME=value ...] [--entrypoint <path>] [<command...>]
   local run_name="$1" run_work="$3" run_out="$4"; shift 4
-  local envs=() command=() entrypoint=/usr/local/bin/review-runner-entrypoint
-  while [ "$#" -gt 0 ] && [ "$1" = --env ]; do envs+=("$2"); shift 2; done
+  local flags=() command=() entrypoint=/usr/local/bin/review-runner-entrypoint
+  while [ "$#" -gt 0 ] && [ "$1" = --env ]; do flags+=(--env "$2"); shift 2; done
   if [ "$#" -gt 0 ] && [ "$1" = --entrypoint ]; then entrypoint="$2"; shift 2; fi
   command=("$@")
   # The second argument names the run's own directory. It is bookkeeping for the harness launcher, never an argument to
@@ -148,7 +148,7 @@ launcher_container() { # <name> <run dir> <work dir> <out dir> [--env NAME=value
     --mount "type=bind,source=$IMAGE_ROOT/entrypoint,destination=/usr/local/bin/review-runner-entrypoint,readonly" \
     --mount "type=bind,source=$run_work,destination=/work,readonly" \
     --mount "type=bind,source=$run_out,destination=/out" \
-    ${envs[@]+"${envs[@]/#/--env }"} --entrypoint "$entrypoint" "$IMAGE" \
+    ${flags[@]+"${flags[@]}"} --entrypoint "$entrypoint" "$IMAGE" \
     ${command[@]+"${command[@]}"}
 }
 
@@ -420,7 +420,7 @@ else
   # whose command answers with one word and whose exit status is 0 — or a failing check that prints what it said.
   probe() {
     local name="$1" expected="$2" command="$3" status
-    ( launcher "review-smoke-$name" "$R1" "$W1" "$O1" --entrypoint /bin/sh /bin/sh -c "$command" ) \
+    ( launcher "review-smoke-$name" "$R1" "$W1" "$O1" --entrypoint /bin/sh -c "$command" ) \
       >"$R1/probe-$name.out" 2>"$R1/probe-$name.err" && status=0 || status=$?
     if [ "$status" = 0 ] && [ "$(cat "$R1/probe-$name.out")" = "$expected" ]; then
       ok "the container says $name: $expected"
