@@ -459,7 +459,7 @@ and a verifier, and reuses the engine, the contract parsers and the artifact sch
 
 | Adapter | How it produces the envelope | Publication authority |
 | --- | --- | --- |
-| CLI (`dsh review run --invocation envelope.json --out ./review.run/1`) | The operator writes or generates the envelope; the CLI resolves the SHAs from the local checkout | The operator |
+| CLI (`dsh review run --invocation envelope.json --out /tmp/review.run/1`) | The operator writes or generates the envelope; the CLI resolves the SHAs from the local checkout | The operator |
 | dsh-superagent host | The host already holds the job, the record and the delegation; the envelope is a serialization of them | The host's in-process refusal rules (016) |
 | GitLab CI | `CI_MERGE_REQUEST_DIFF_BASE_SHA` and `CI_COMMIT_SHA`, with `rules: if: $CI_PIPELINE_SOURCE` on merge request events | Out of scope; the shape is the same |
 | Jenkins | A multibranch `changeRequest()` job carrying `GIT_COMMIT` and the target branch | Out of scope; the shape is the same |
@@ -476,7 +476,7 @@ PR-Agent engine, and writes `review.run.json` plus `review.receipt.json`. It nev
 node scripts/review/run.ts \
   --invocation envelope.json \
   --checkout /srv/widgets \
-  --out ./review.run \
+  --out /tmp/review.run \
   --delegation delegation.json \
   --issuer-key issuer.pem \
   --engine-command /opt/pr-agent/bin/pr-agent \
@@ -485,7 +485,7 @@ node scripts/review/run.ts \
   --engine-env-names OPENAI__KEY,CONFIG__MODEL
 ```
 
-`--delegation` and `--issuer-key` are required for `verification.mode: chain`; without them the artifact is
+`--checkout` and `--out` must be absolute paths. `--delegation` and `--issuer-key` are required for `verification.mode: chain`; without them the artifact is
 `unverified`. `attested` is refused. The artifact is one canonical JSON document in this slice; the split-file layout
 and the GitHub Actions wrapper remain future work. Exit status is `0` for `pass` or `unverified`, `1` for `fail`, and
 `2` for a refusal before an artifact exists.

@@ -153,4 +153,14 @@ describe('review.receipt/1', () => {
     const receipt = verifyArtifact(value, { now: NOW })
     expect(receipt.verdict).toBe('unverified')
   })
+
+  it('binds the artifact to a caller-supplied target expectation', () => {
+    const value = artifact()
+    const expected = { repository: REPOSITORY, prNumber: 42, baseSha: BASE, headSha: HEAD }
+    expect(verifyArtifact(value, { now: NOW, trustedIssuerKey: publicKey, expected }).checks.find(check => check.id === 'receipt/target'))
+      .toMatchObject({ ok: true })
+    const wrong = { ...expected, headSha: 'c'.repeat(40) }
+    expect(verifyArtifact(value, { now: NOW, trustedIssuerKey: publicKey, expected: wrong }).checks.find(check => check.id === 'receipt/target'))
+      .toMatchObject({ ok: false })
+  })
 })

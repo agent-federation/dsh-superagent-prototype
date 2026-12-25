@@ -46,6 +46,7 @@ try {
   const checkout = required('--checkout')
   if (!isAbsolute(checkout)) throw new Error('--checkout must be an absolute path')
   const out = required('--out')
+  if (!isAbsolute(out)) throw new Error('--out must be an absolute path')
   const needsChain = invocation.verification.mode === 'chain'
   if (invocation.verification.mode === 'attested') throw new Error('attested verification has no implementation in this slice')
   const delegationPath = flag('--delegation')
@@ -79,11 +80,13 @@ try {
   if (composed.problem) throw new Error(composed.problem)
 
   const worktreeRoot = mkdtempSync(join(tmpdir(), 'dsh-review-'))
-  const head = await checkoutHead(join(worktreeRoot, 'head'), invocation.target.headSha, { path: checkout, headSha: invocation.target.headSha })
-  const snapshot = join(worktreeRoot, 'files')
   try {
+    const head = await checkoutHead(join(worktreeRoot, 'head'), invocation.target.headSha, { path: checkout, headSha: invocation.target.headSha })
+    const snapshot = join(worktreeRoot, 'files')
     const copied = await head.copy(paths, snapshot)
-    if (copied.length !== paths.length) throw new Error('the checkout did not copy every changed path')
+    // A deletion has no file at the head to copy; the diff still declares it, and the engine reviews the diff. Only
+    // non-deletion paths that vanished are surprising, and they are recorded as a limitation rather than a refusal.
+    const missing = paths.filter(path => !copied.includes(path))
     const outcome = await composed.engine.run(job, { root: snapshot, paths: copied })
     if (!outcome.ok) throw new Error(outcome.refusal.message)
     if (outcome.raw === undefined) throw new Error('the engine did not preserve its raw output; chain cannot bind it')
@@ -102,7 +105,7 @@ try {
         ...result.engine === undefined ? {} : { engineName: result.engine },
         ...job.engine.finderModel === undefined ? {} : { finderModel: job.engine.finderModel },
         configDigest: invocation.review.configDigest },
-      limitations: [],
+      limitations: missing.length === 0 ? [] : [`paths absent from the reviewed head (deletions or non-regular files): ${missing.join(', ')}`],
       ...delegation === undefined ? {} : { delegation },
     }
     mkdirSync(out, { recursive: true })

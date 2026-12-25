@@ -19,14 +19,16 @@ beforeEach(() => { dir = mkdtempSync(join(process.cwd(), '.review-cli-')) })
 afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
 describe('scripts/review/run.ts', () => {
-  it('runs the composed adapter, writes review.run/1 and a passing chain receipt', () => {
+  it('runs the composed adapter with a deleted path, writes review.run/1 and a passing chain receipt', () => {
     const repo = join(dir, 'repo')
     mkdirSync(join(repo, 'src'), { recursive: true })
     const git = (...args: string[]): string => execFileSync('git', ['-C', repo, ...args], { env: gitEnv() }).toString().trim()
     execFileSync('git', ['init', '-q', repo], { env: gitEnv() })
     writeFileSync(join(repo, FILE), 'export const add = (a, b) => a + b\n')
+    writeFileSync(join(repo, 'src/old.ts'), 'export const old = true\n')
     git('add', '-A'); git('-c', 'user.email=t@example.com', '-c', 'user.name=T', 'commit', '-qm', 'base')
     const base = git('rev-parse', 'HEAD')
+    git('rm', '-q', 'src/old.ts')
     writeFileSync(join(repo, FILE), 'export const add = (a, b) => a / b\n')
     git('add', '-A'); git('-c', 'user.email=t@example.com', '-c', 'user.name=T', 'commit', '-qm', 'head')
     const head = git('rev-parse', 'HEAD')

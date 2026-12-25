@@ -52,7 +52,7 @@ checkout; it writes `review.run.json` and `review.receipt.json` and never clones
 node scripts/review/run.ts \
   --invocation envelope.json \
   --checkout /home/me/src/widgets \
-  --out ./review.run \
+  --out /tmp/review.run \
   --delegation delegation.json \
   --issuer-key issuer.pem \
   --engine-command /home/me/.local/venv/pr-agent/bin/pr-agent \

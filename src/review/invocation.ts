@@ -151,7 +151,7 @@ const same = (left: unknown, right: unknown): boolean => canonicalJson(left) ===
 
 /** Verify one artifact offline. Nothing is repaired into a pass. */
 export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; trustedIssuerKey?: string;
-  suppliedSecrets?: readonly string[] } = {}): ReviewReceipt {
+  suppliedSecrets?: readonly string[]; expected?: { repository: string; prNumber: number; baseSha: string; headSha: string } } = {}): ReviewReceipt {
   const checks: VerificationCheck[] = []
   const check = (id: string, ok: boolean, detail: string): void => { checks.push({ id, ok, detail }) }
   const mode = artifact.invocation.verification.mode
@@ -165,6 +165,13 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
   }
   if (mode === 'attested') check('verification/attested', false, 'attested mode has no implementation in this slice')
   const invocation = parsedInvocation.success ? parsedInvocation.data : artifact.invocation
+  if (options.expected) {
+    check('receipt/target', invocation.target.repository === options.expected.repository
+      && invocation.target.prNumber === options.expected.prNumber
+      && invocation.target.baseSha === options.expected.baseSha
+      && invocation.target.headSha === options.expected.headSha,
+    'the invocation target equals the caller expectation')
+  }
   let job: ReviewJob | undefined
   try { job = parseReviewJob(artifact.job) } catch (error) { check('job/schema', false, `the job does not parse: ${String(error)}`) }
   if (job) {
