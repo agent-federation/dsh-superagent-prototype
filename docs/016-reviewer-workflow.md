@@ -162,10 +162,12 @@ A runner that is not this host — a command line, a CI job or a later federatio
 `ops/019-review-invocation-contract.md` instead of `ReviewService`. `runReviewInvocation()` reads a
 `review.invocation/0` envelope, checks out the two pinned commits from an existing clone, runs the supplied engine and
 returns a one-document `review.run/1` plus `review.receipt/1`. The CLI (`scripts/review/run.ts`, built bin `dsh-review`)
-writes them; `--dry-run` resolves the checkout without an engine, and a refusal produces an `unverified` artifact rather
-than an empty directory. It needs a pinned issuer key for `chain`; it never posts, merges, approves or clones. The
-GitHub Actions wrapper and the split-file layout are still design-only. The proposed one-shot reviewer container for
-this boundary is recorded in `docs/design/reviewer-runtime-container.md`.
+writes them; `--dry-run` resolves the repository without an engine, and a refusal produces an `unverified` artifact rather
+than an empty directory. It needs a pinned issuer key for `chain`; it never posts, merges, approves or fetches a branch.
+A repository arrives either as an existing clone (`--checkout`) or as a full, non-shallow `git bundle` (`--repo-bundle`)
+that the runner clones into a private temporary directory it removes after the run. The `--profile container` engine
+profile belongs to the one-shot review-engine container recorded in `docs/design/reviewer-runtime-container.md`, whose
+image is still design-only. The GitHub Actions wrapper and the split-file layout are still design-only.
 
 The host path's closed allowlist, `REVIEW_GIT_COMMANDS` in `src/review/head.ts`, is enforcement there: `git()` executes
 nothing outside it. This CLI deliberately does not route through that guard; it runs its own `--git` binary and makes only

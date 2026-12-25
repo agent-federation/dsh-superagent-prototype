@@ -45,8 +45,9 @@ coverage or an out-of-scope finding is a closed refusal, not a partial review. T
 
 ## 4. Run one CLI review
 
-The L1 CLI is for a runner outside the host. It needs a signed delegation, a pinned issuer public key and an existing
-checkout; it writes `review.run.json` and `review.receipt.json` and never clones, fetches, posts or merges.
+The L1 CLI is for a runner outside the host. It needs a signed delegation, a pinned issuer public key and either an
+existing clone or a full, non-shallow `git bundle`; it writes `review.run.json` and `review.receipt.json` and never
+fetches a branch, posts or merges.
 
 ```sh
 # or the built bin: dsh-review
@@ -63,13 +64,25 @@ node scripts/review/run.ts \
   --remote acme/widgets
 ```
 
+A `--repo-bundle repo.bundle` takes the place of `--checkout`: bundle from a clone that holds both pinned commits
+(`git -C /home/me/src/widgets bundle create /tmp/repo.bundle <headSha>`, with no depth limit). The runner clones it into
+a private temporary directory it removes afterwards, refuses a shallow or partial bundle before the engine runs, and —
+because a bundle carries no remote configuration — needs `--remote acme/widgets` for the checkout facts.
+
+`--profile container` is the review-engine runner profile of [the container design](../design/reviewer-runtime-container.md):
+the image owns the engine command and version, so `--engine-command`, `--engine-version` and `--engine-env-file` are
+refused, the provider key arrives only as the container environment named by `--engine-env-names` (default
+`OPENAI__KEY,CONFIG__MODEL`), and the profile refuses to run as root. It is testable locally with a fake engine and a
+dummy value; no image exists in this repository yet.
+
 `chain` requires the pinned key, a PR-Agent raw claim, a checkout whose `remote.origin.url` or explicit `--remote`
-names the envelope's repository, and a base that is an ancestor of the head. `attested` is refused until #222. Exit status is `0` for
-`pass`/`unverified`, `1` for `fail`, and `2` for a refusal before an artifact exists.
+names the envelope's repository, and a base that is an ancestor of the head. `attested` is refused until #222. Exit status
+is `0` for a `pass` or `unverified` review, `1` for `fail`, and `2` for a refused command line or for an envelope that
+produced no review (an engine refusal, an unreadable bundle, an unwritable `--out`).
 
 `--dry-run` prints the resolved remote, ancestry, path set, engine and budget and starts no engine. An engine refusal
 still writes `review.run.json` (with `refusal` and no `result`) and `review.receipt.json` with `verdict: unverified`;
-the exit status is `0` because the job ran and recorded its refusal, not `2` for a usage error.
+and exits `2`: the review is on disk, but a refused review is not a completed run.
 
 ## 5. What is not proven
 

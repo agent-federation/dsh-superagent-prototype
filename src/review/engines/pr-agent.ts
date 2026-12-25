@@ -293,7 +293,9 @@ export function createPrAgentReviewEngine(options: PrAgentEngineOptions = {}): R
           return refuse(`PR-Agent could not be started: ${String(error)}`)
         }
         if (processResult.timedOut) return refuse(`PR-Agent timed out after ${Math.min(timeoutMs, job.budget.timeoutMs)}ms`)
-        if (processResult.code === null) return refuse(`PR-Agent could not be started or exited without a code${processResult.stderr ? `: ${processResult.stderr}` : ''}`)
+        // A process that could not be started resolves with no exit code; it is a refusal like any other failed start, and
+        // the sentence names the command and Node's reason rather than leaving an unexplained null.
+        if (processResult.code === null) return refuse(`PR-Agent could not be started: ${command}${processResult.stderr ? `: ${processResult.stderr}` : ''}`)
         if (processResult.code !== 0) return refuse(`PR-Agent exited with code ${String(processResult.code)}${processResult.stderr ? `: ${processResult.stderr}` : ''}`)
         let raw: string
         try {

@@ -1,5 +1,5 @@
 /** The L1 CLI end to end: a fake executable behind the real PR-Agent adapter, the real receipt verifier and native TS. */
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -112,8 +112,10 @@ describe('scripts/review/run.ts', () => {
     writeFileSync(failing, '#!/bin/sh\nexit 7\n')
     execFileSync('chmod', ['0755', failing])
     const out = join(dir, 'refusal-out')
-    execFileSync('node', ['scripts/review/run.ts', '--invocation', join(dir, 'dry-invocation.json'), '--checkout', repo, '--out', out,
+    // An engine refusal is written as an artifact and also exits non-zero: the review is on disk, but no review came out.
+    const refusal = spawnSync('node', ['scripts/review/run.ts', '--invocation', join(dir, 'dry-invocation.json'), '--checkout', repo, '--out', out,
       '--engine-command', failing], { cwd: process.cwd(), encoding: 'utf8' })
+    expect(refusal.status).toBe(2)
     const artifact = JSON.parse(readFileSync(join(out, 'review.run.json'), 'utf8')) as { refusal?: { reason: string }; result?: unknown }
     const receipt = JSON.parse(readFileSync(join(out, 'review.receipt.json'), 'utf8')) as { verdict: string }
     expect(artifact.refusal).toBeDefined()
