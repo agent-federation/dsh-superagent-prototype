@@ -7,7 +7,10 @@ management API boundary in [010 Management API](010-management-api.md), the endp
 in [006 Deployment](006-deployment.md), and the architecture in [007 Architecture](007-architecture.md).
 
 The export is a local audit trail of stored Decisions and Trigger dispositions. It is not a
-tamper-evident log, a trust score, or a measure of whether a decision was correct. A companion
+tamper-evident log, a trust score, or a measure of whether a decision was correct. One window of it
+can be packed into a PAP v0.1 package and put to the pinned external `pap` verifier, which produces a
+per-check receipt (docs/019, the PAP adapter); that fixes what was read and says
+whether the package is intact, and still says nothing about whether the local records were truthful. A companion
 endpoint, `GET /orchestrator/api/decisions/aggregate`, exports the descriptive per-admission-rule
 aggregation of Tickets and regret facts plus disposition-independent Worker capability-denial
 counters; it is a separate aggregate with its own `schemaVersion: 2`, not an additional record type
@@ -291,9 +294,23 @@ schema in the consumer; consumers that do not support a version must fail clearl
 guessing. The companion per-rule aggregate has its own `schemaVersion: 2`
 (`src/app/views/regret.ts`); changing its shape increments that schemaVersion independently.
 
+## Independent verification of a window
+
+The export is the input of the PAP adapter of docs/019. The adapter does not
+re-shape a record and does not validate the stream itself: it reads the endpoint through the same
+management credential, media-type check and record validation as the consumer above, keeps each
+record as its exact source line, and packs those lines as the package's PAP input with an LF
+normalization, so PAP's input digest is taken over exactly these bytes. The window's own digest is
+`H("io.dsh-superagent.decision-window:v1", JCS({since, until, records}))` over the same lines, and the
+package refuses a window whose records are not JSON Lines of this contract, mix `policyVersion`
+values, or leave the ordering rule of [Transport and ordering](#transport-and-ordering). A receipt's
+`decisionWindow.digest` is that digest; it ties the PAP package identity back to one window of this
+export. The adapter adds no field to this contract and changes no record shape.
+
 ## Out of scope
 
 This contract and consumer do not add dashboards, trust scoring, reputation ranking, policy
 approval, a federation gateway adapter, or any change to decision-making or admission behavior.
 Local records are not tamper-evident evidence, and an exported Decision is a system-reported
-decision, not independently verified truth.
+decision, not independently verified truth; a PAP `PASS` over a window of them says the package is
+intact, not that the decisions are right (docs/019).

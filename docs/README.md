@@ -32,6 +32,7 @@ The [capability pages](features/README.md) are task-oriented: what a feature doe
 | Panel | [features/panel.md](features/panel.md) |
 | Management API | [features/management-api.md](features/management-api.md) |
 | Decision export | [features/decision-export.md](features/decision-export.md) |
+| PAP decision-window receipt | [features/decision-export.md](features/decision-export.md) |
 | Diagnostics | [features/diagnostics.md](features/diagnostics.md) |
 | Prompt packs | [features/prompt-packs.md](features/prompt-packs.md) |
 | Federation participant | [features/federation.md](features/federation.md) |

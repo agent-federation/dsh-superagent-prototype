@@ -9,3 +9,6 @@ docs/acceptance/evidence/
 .tmp-exec/
 # The workflow pin resolver's answer cache (scripts/verify-action-pins.ts).
 .cache/
+
+# The PAP v0.1.0 reference a #216 worker reads locally; never committed or packaged.
+.pap-v0.1-reference/

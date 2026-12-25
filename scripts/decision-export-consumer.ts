@@ -478,7 +478,8 @@ export function exportUrl(baseUrl: string, range: { since?: string; until?: stri
   return url
 }
 
-async function* responseChunks(body: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
+/** The response body as chunks, cancelling the stream when the consumer stops early: the PAP adapter reads the same export. */
+export async function* responseChunks(body: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
   const reader = body.getReader()
   let done = false
   try {
