@@ -18,14 +18,16 @@ export { exportUrl }
 export const DATABASE_FILE = 'orchestrator.sqlite' as const
 const SERVICE_CREDENTIAL_PREFIX = 'management-token-' as const
 const ERROR_BODY_LIMIT = 64 * 1024
+/** The interpreter this host ships; the launcher script is fixed and the profile is validated below. */
+const PYTHON = '/usr/bin/python3' as const
 
 /** The webserver port of a profile, through the same resolver `scripts/decision-export-consumer.ts` uses. */
 export function profilePort(profile: string): string {
   if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(profile)) throw new Error(`invalid profile name: ${profile}`)
   try {
-    // NOSONAR(S4036,S8705): fixed repository script and action, with an argv-array profile validated above; PATH finds the launcher's interpreter.
-    return execFileSync('python3', [join(import.meta.dirname, 'dsh-superagent'), 'profile-port', '--profile', profile],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim() // NOSONAR(S4036,S8705)
+    // NOSONAR(S8705): fixed repository script and action, with an argv-array profile validated above.
+    return execFileSync(PYTHON, [join(import.meta.dirname, 'dsh-superagent'), 'profile-port', '--profile', profile],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim() // NOSONAR(S8705)
   } catch (error) {
     const stderr = error && typeof error === 'object' && 'stderr' in error ? String((error as { stderr?: unknown }).stderr).trim() : ''
     throw new Error(`cannot resolve the webserver port for profile ${profile}: ${stderr || (error instanceof Error ? error.message : String(error))}`)
