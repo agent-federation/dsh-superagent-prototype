@@ -41,7 +41,7 @@ A review result is a report. The host calls no mutating GitHub endpoint from thi
 
 ## How to use it
 
-The Main Session calls `orchestrator_review` for a pull request it did not author, or with `head_sha` to read back the stored review of that head. The review engine is wired behind `src/app/review-engine.ts`; the unconfigured default refuses every job rather than inventing a review, so a deployment must configure an engine adapter. The reviewed checkout root is `review.checkoutRoot` (default `<stateDir>/review-worktrees`).
+The Main Session calls `orchestrator_review` for a pull request the agent authored, or with `head_sha` to read back the stored review of that head. The review engine is wired behind `src/app/review-engine.ts`; the unconfigured default refuses every job rather than inventing a review, so a deployment must configure an engine adapter. The reviewed checkout root is `review.checkoutRoot` (default `<stateDir>/review-worktrees`).
 
 ## Limits
 
@@ -51,8 +51,9 @@ The Main Session calls `orchestrator_review` for a pull request it did not autho
 - The engine adapter is a deployment choice; with no adapter, every review is refused.
 - A review run inside another runner (a command line, a GitHub Actions job, a later CI adapter) follows the
   [019 Review invocation contract](../../ops/019-review-invocation-contract.md#8-what-is-implemented-what-is-design-only-what-is-blocked).
-  That contract is design-only: no workflow ships today, and a published review comment still needs a separate,
-  opt-in publication stage with its own write credential.
+  The first CLI slice (`scripts/review/run.ts`, one-document artifact and `chain` receipt) is implemented; the GitHub
+  Actions wrapper and the split-file layout are not, and a published review comment still needs a separate, opt-in
+  publication stage with its own write credential.
 
 ## Evidence
 

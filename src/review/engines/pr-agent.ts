@@ -20,7 +20,7 @@ import { z } from 'zod'
 import type { ReviewEngine, ReviewedHead } from '../../app/review-engine.ts'
 import { isRepositoryPath, ReviewResultContract, type ReviewJob, type ReviewResult } from '../contracts.ts'
 import type { ReviewOutcome } from '../evidence.ts'
-import { changedPaths } from '../service.ts'
+import { changedPaths } from '../diff-paths.ts'
 
 /** PR-Agent release this adapter was written against. */
 export const PR_AGENT_ENGINE_VERSION = '0.51.0'
@@ -305,7 +305,7 @@ export function createPrAgentReviewEngine(options: PrAgentEngineOptions = {}): R
         if (!mapped.ok) return mapped
         const result: ReviewResult = { ...mapped.review, durationMs: Math.max(0, Math.round(now() - started)) }
         const valid = ReviewResultContract.validate(result)
-        return valid.ok ? { ok: true, review: valid.value } : refuse(`PR-Agent result violates the review contract: ${valid.errors.map(error => `${error.path}: ${error.message}`).join('; ')}`)
+        return valid.ok ? { ok: true, review: valid.value, raw } : refuse(`PR-Agent result violates the review contract: ${valid.errors.map(error => `${error.path}: ${error.message}`).join('; ')}`)
       } catch (error) {
         // A filesystem or unexpected adapter failure is still a closed refusal; the caller never gets a thrown error.
         return refuse(`PR-Agent review failed before a result could be read: ${String(error)}`)

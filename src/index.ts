@@ -37,3 +37,8 @@ export { createPrAgentReviewEngine, mapPrAgentOutput, PR_AGENT_ENGINE_VERSION, t
 export { prAgentEngine, prAgentChildEnvironment, prAgentEnvNameAllowed, readProviderEnvFile, type PrAgentComposition,
   type PrAgentSetting } from './review/engines/configure.ts'
 export { checkPrAgentVersion, parsePrAgentVersion, type PrAgentVersionReport } from './review/engines/version.ts'
+// The CLI-facing review invocation contract: envelope, one-document artifact, receipt verifier and strict diff scope.
+export { ReviewInvocationSchema, parseReviewInvocation, invocationJob, artifactText, artifactDigest, verifyArtifact,
+  type ReviewInvocation, type ReviewArtifact, type ReviewArtifactUsage, type ReviewReceipt } from './review/invocation.ts'
+export { DiffScopeError, strictDiffPaths } from './review/diff.ts'
+export { verifyDelegation, delegationDigest, type SignedDelegation, type ReviewDelegationPayload } from './review/delegation.ts'

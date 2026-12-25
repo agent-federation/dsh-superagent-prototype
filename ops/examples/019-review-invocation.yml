@@ -40,7 +40,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT: ${{ github.event.action }}
-        # Not implemented yet: scripts/review/run.ts writes review.run/1 and review.receipt/1 from the envelope.
+        # The CLI exists; the Action wrapper and split-file layout are not implemented yet.
         run: node scripts/review/run.ts --out "$RUNNER_TEMP/review.run/1"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

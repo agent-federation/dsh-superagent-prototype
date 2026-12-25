@@ -1,10 +1,8 @@
 # 019 Review invocation contract
 
-**Status:** `Documented intent` (design-only). This record defines the stable, CI-independent contract for invoking a
-review as one bounded job — the inputs a runner supplies, the output artifact it gets back, the verification receipt that
-says what was proven, and the authority needed to act on it — plus a thin GitHub Actions adapter that invokes that
-contract on `pull_request`. It is design and documentation only: no review engine was changed, no workflow was added and
-no code in `src/` implements the receipt or the adapter yet. Each section says what exists and what does not.
+**Status:** `Partially implemented`. The envelope, one-document artifact, CLI and `chain` receipt exist. The split-file
+artifact layout, the GitHub Actions adapter, `attested` mode and publication remain design-only. Each section says what
+exists and what does not.
 
 **Type:** Contract (input/output specification plus one adapter design).
 
@@ -41,7 +39,8 @@ Three existing contracts are reused unchanged:
   `engineName` (`src/review/records.ts`, in `main`).
 
 Everything else below — the invocation envelope, the run artifact, the verification receipt and its modes — is defined
-here for the first time and is **not implemented**.
+here. The first CLI slice implements the envelope, a one-document `review.run.json`, the CLI and `chain`; the split-file
+layout, Actions adapter, `attested` and publication are still design-only.
 
 ## 2. Input contract
 
@@ -192,6 +191,7 @@ review.run/1            the artifact, by the review engine (untrusted)
   usage.json            promptTokens, completionTokens, totalTokens, durationMs, optional costUsd
   engine.json           engine, engineVersion, engineName, configDigest, model
   limitations.json      what the engine could not read or check
+  checkout.json         the resolved remote owner/name and whether the base is an ancestor of the head
   record.json           the stored ReviewRecord, when the runner persists one
   delegation.json       the signed envelope the invocation referenced
 review.receipt/1        the verification receipt, by the verifier (trusted for what it checked)
@@ -295,6 +295,7 @@ them is repaired by a default.
 | F-12 | The engine stops without a normalized result | A typed refusal (`timeout`, `provider_error`, `cancelled`) with a receipt; no review |
 | F-13 | The revocation lists the verifier needs cannot be read | `fail`: an unreadable fact is not a passing one |
 | F-14 | `verification.mode` is `none` | `unverified`; the artifact may be uploaded as build evidence, never published as a review |
+| F-15 | The checkout's `remote.origin.url` does not name the delegated repository (and no `--remote owner/name` was supplied), or the delegated base is not an ancestor of the head | `fail`: `checkout/remote` or `checkout/ancestry`; no review |
 
 A producer (a runner, an engine wrapper or a fork workflow) can always write a receipt saying `pass`. What it cannot do
 without the trust anchor's key is produce a receipt a consumer accepts: consumer-side re-verification of the artifact
@@ -409,7 +410,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT: ${{ github.event.action }}
-        # Not implemented yet: scripts/review/run.ts writes review.run/1 and review.receipt/1 from the envelope.
+        # The CLI exists; the Action wrapper and split-file layout are not implemented yet.
         run: node scripts/review/run.ts --out "$RUNNER_TEMP/review.run/1"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
@@ -443,8 +444,8 @@ jobs:
         run: node scripts/review/publish.ts --run-id "${{ github.event.workflow_run.id }}"
 ```
 
-`scripts/review/run.ts` and `scripts/review/publish.ts` are **not implemented**; they mark where a command line adapter
-would consume the envelope and where a publisher would consume the receipt.
+`scripts/review/run.ts` is implemented for the one-document artifact and `chain` receipt; `scripts/review/publish.ts`
+is not, and the example's Action wrapper still needs the split-file layout.
 
 ### 6.6 What the example does not do
 
@@ -460,13 +461,41 @@ and a verifier, and reuses the engine, the contract parsers and the artifact sch
 
 | Adapter | How it produces the envelope | Publication authority |
 | --- | --- | --- |
-| CLI (`dsh review run --invocation envelope.json --out ./review.run/1`) | The operator writes or generates the envelope; the CLI resolves the SHAs from the local checkout | The operator |
+| CLI (`dsh review run --invocation envelope.json --out /tmp/review.run/1`) | The operator writes or generates the envelope; the CLI resolves the SHAs from the local checkout | The operator |
 | dsh-superagent host | The host already holds the job, the record and the delegation; the envelope is a serialization of them | The host's in-process refusal rules (016) |
 | GitLab CI | `CI_MERGE_REQUEST_DIFF_BASE_SHA` and `CI_COMMIT_SHA`, with `rules: if: $CI_PIPELINE_SOURCE` on merge request events | Out of scope; the shape is the same |
 | Jenkins | A multibranch `changeRequest()` job carrying `GIT_COMMIT` and the target branch | Out of scope; the shape is the same |
 
 What an adapter must **not** do: add fields the contract does not have, relax the fail-closed rules, or let a
 pull-request-controlled file become the envelope. The envelope is runner data.
+
+### 7.1 The implemented CLI slice
+
+`scripts/review/run.ts` reads the envelope, checks out the two pinned commits from an existing clone, runs the composed
+PR-Agent engine, and writes `review.run.json` plus `review.receipt.json`. It never clones, fetches, posts or merges.
+
+```sh
+node scripts/review/run.ts \
+  --invocation envelope.json \
+  --checkout /srv/widgets \
+  --out /tmp/review.run \
+  --delegation delegation.json \
+  --issuer-key issuer.pem \
+  --engine-command /opt/pr-agent/bin/pr-agent \
+  --engine-model gpt-4.1 \
+  --engine-env-file provider.env \
+  --engine-env-names OPENAI__KEY,CONFIG__MODEL \
+  [--remote owner/name] [--git /usr/bin/git]
+```
+
+`--checkout` and `--out` must be absolute paths. The CLI resolves the checkout's `remote.origin.url` (or the explicit
+`--remote owner/name` for an SSH alias or mirror) and the base/head ancestry into `checkout` facts on the artifact;
+`chain` checks them as `checkout/remote` and `checkout/ancestry`. `--git` selects the absolute Git binary; the default
+is `/usr/bin/git`.
+`--delegation` and `--issuer-key` are required for `verification.mode: chain`; without them the artifact is
+`unverified`. `attested` is refused. The artifact is one canonical JSON document in this slice; the split-file layout
+and the GitHub Actions wrapper remain future work. Exit status is `0` for `pass` or `unverified`, `1` for `fail`, and
+`2` for a refusal before an artifact exists.
 
 ## 8. What is implemented, what is design-only, what is blocked
 
@@ -476,14 +505,14 @@ pull-request-controlled file become the envelope. The envelope is runner data.
 | Review record with `findingsDigest`, engine identity | **Implemented** | `src/review/records.ts` |
 | Head pinning, refusals, delta on re-review, advisory boundary | **Implemented (advisory)** | `src/review/*`, [016](../docs/016-reviewer-workflow.md) |
 | Offline chain verifier over a bundle (signed delegation, job, producer claim, record, anchors, budget, secrets) | **Implemented, spike-only** | `scripts/review-spike/verify.ts` (#221 / #227) |
-| PR-Agent adapter and strict output mapping | **Implemented, not wired** | `src/review/engines/pr-agent.ts` |
-| `review.invocation/0` envelope, `review.run/1` artifact, `review.receipt/1` receipt | **Design-only** (this record) | — |
+| PR-Agent adapter and strict output mapping | **Implemented and wired** (#198 / #232) | `src/review/engines/pr-agent.ts`, `src/review/engines/configure.ts` |
+| `review.invocation/0` envelope, one-document `review.run/1`, `review.receipt/1` with `chain` | **Implemented** (this record) | `src/review/invocation.ts`, `tests/review-invocation.spec.ts` |
 | GitHub Actions adapter, review and publication workflows | **Design-only** (this record) | — |
-| CLI adapter (`dsh review run`) | **Design-only** | — |
+| CLI adapter (`scripts/review/run.ts`) | **Implemented** for the one-document artifact and `chain` receipt | `scripts/review/run.ts`, `tests/review-invocation-cli.spec.ts` |
 | Publication authority options | **Open decision**, default A (artifact only) | Section 4 |
-| Runtime wiring of a model-backed engine with budget enforcement and cancellation | **Blocked on #198** | #198 |
+| Runtime wiring of a model-backed engine with budget enforcement and cancellation | **Implemented for configuration and timeout; cancellation remains #222** | #198 / #232 |
 | Typed one-shot execution boundary, isolation and egress evidence, credential allowlist from scratch | **Blocked on #222** | #222 |
-| Pinned issuer key and revocation for `review.delegation/0` | **Blocked**: the G-spike uses an ephemeral key | #221 record, section "Delegation envelope" |
+| Pinned issuer key and revocation for `review.delegation/0` | **CLI requires `--issuer-key`; revocation is not implemented** | `scripts/review/run.ts`, `src/review/invocation.ts` |
 | Independent federation verifier path | **Blocked on #216** | #216 |
 | Builder-side execution attestation (`attested` mode) | **Planned** | — |
 
@@ -523,12 +552,13 @@ The smallest useful next slice, touching no engine code:
 3. Add a CLI that writes `review.run/1` from an envelope, with a fake engine behind the existing `ReviewEngine` seam.
 4. Only then turn the section 6.5 example into a workflow, update `action-pins.json`, and let the pin guard read it.
 
+Steps 1–3 are implemented in `src/review/invocation.ts` and `scripts/review/run.ts`; step 4 remains.
+
 ## 11. Limits
 
-- Design-only: nothing in `src/` implements the envelope, the artifact or the receipt; the examples are documentation
-  and their commands do not exist yet.
-- The delegation format is the G-spike's draft with an ephemeral key; a deployment must pin the issuer key before
-  `chain` mode means anything.
+- The artifact is one canonical JSON document in this slice; the split-file layout is still design-only.
+- The delegation format is the G-spike's draft; the CLI requires a pinned issuer key, but revocation and nonce
+  one-use are not implemented.
 - The budget guard is post-run and provider-side spend is not capped (#198).
 - The engine environment on GitHub-hosted runners is not isolated from the host; `attested` mode is where that would
   become evidence, and no attestation path exists.

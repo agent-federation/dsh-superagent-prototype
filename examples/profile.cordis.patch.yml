@@ -19,6 +19,9 @@
     #   brokerFsBytes: 1678770176
     # Optional PR-Agent review backend (#198): reviews run on PR-Agent instead of Guardian only when
     # command names an operator-installed pr-agent; see docs/006-deployment.md "PR-Agent review backend".
+    # A review reads a detached worktree from this clone, independent of the Execution settings root.
+    # review:
+    #   checkout: /home/me/src/widgets
     # prAgent:
     #   command: /home/me/.local/bin/pr-agent
     #   model: gpt-4.1

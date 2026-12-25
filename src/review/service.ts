@@ -9,6 +9,8 @@
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { parseReviewJob, publishable, reviewEngineFingerprint, type ReviewJob, type ReviewResult } from './contracts.ts'
+import { changedPaths } from './diff-paths.ts'
+export { changedPaths } from './diff-paths.ts'
 import { reviewDelta } from './delta.ts'
 import {
   ReviewRefusal, authorsOwnRequest, bounded, independentReviewer, readPullEvidence, type Requester, type ReviewCommands, type ReviewOutcome,
@@ -67,16 +69,6 @@ export interface ReviewServiceHost {
 }
 /** The review as a caller reads it, with whether it is still the review of the pull request's head. */
 export interface ReviewAnswer { review: ReviewRecord; view: ReviewView; current: boolean }
-
-/** The files a diff changes, as its `+++ b/<path>` lines name them. */
-export function changedPaths(diff: string): string[] {
-  const kept = new Set<string>()
-  for (const line of diff.split('\n')) {
-    const added = /^\+\+\+ b\/(.+?)\s*$/.exec(line)
-    if (added) kept.add(added[1]!)
-  }
-  return [...kept]
-}
 
 /** The engine of a job, as the job reads it back, so a fingerprint taken before a job exists matches the job's own. */
 function engineOf(engine: ReviewEngineConfig): ReviewJob['engine'] {

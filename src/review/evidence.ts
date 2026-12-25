@@ -228,4 +228,5 @@ export interface ReviewRequest {
   changedPaths?: string[]
 }
 /** The outcome of a review request: a stored review, or a refusal naming why none was produced. */
-export type ReviewOutcome<T> = { ok: true; review: T } | { ok: false; refusal: { reason: ReviewRefusalReason; message: string } }
+export type ReviewOutcome<T> = { ok: true; review: T; /** The engine's own output bytes, when the adapter kept them. */ raw?: string }
+  | { ok: false; refusal: { reason: ReviewRefusalReason; message: string } }
