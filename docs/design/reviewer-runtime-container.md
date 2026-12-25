@@ -198,6 +198,29 @@ artifact may still record the observed value. This is a proposal for a follow-up
 
 ## Credentials and FER
 
+### GitHub Actions on Sandcovery
+
+Sandcovery CI is a **GitHub Actions runner**, not the FER execution API. Setting
+`runs-on: sandcovery/4x16:cheapest` gives the job a fresh x64 Linux runner with Docker, Compose,
+Buildx, Git, Python, GCC and Make; Node is not preinstalled, so a job that runs the CLI directly
+needs `actions/setup-node` first. Runners have a one-hour TTL and are replaced after the job, so
+they fit a bounded review but not a persistent agent.
+
+This is a usable launch path for the reviewer runner once the image exists:
+
+- pull `ghcr.io/agent-federation/dsh-reviewer@sha256:...` and run one container, or install Node
+  and the pinned PR-Agent venv directly in the job;
+- keep `permissions: contents: read`, use `pull_request` (not `pull_request_target`) and do not
+  give fork PRs a provider key;
+- upload `review.run.json` and `review.receipt.json` as artifacts, with a bounded
+  `timeout-minutes`;
+- pin every action by SHA, and treat the job's network as a trusted-CI boundary, not as FER's
+  explicit egress policy.
+
+A Sandcovery CI job produces **no FER receipt**. It is the near-term trusted-CI model path, not a
+replacement for the FER execution contract; the two entry points must not be described as the same
+runtime.
+
 FER's contract says `env` is for non-secret values and its architecture gate requires a credential-free worker. PR-Agent
 needs a provider key for the model call. These statements are both correct, and they conflict. The design therefore
 splits the work:
