@@ -197,10 +197,11 @@ fi
 # pinned runtimes fails here, on a host without Docker, before anyone builds.
 say "the image pins the runtimes it asserts"
 check "the pinned Node 26.15.1 stage is the only source of the Node runtime" \
-  sh -c 'test "$(grep -c "^FROM node:26[.]15[.]1-bookworm-slim" "$1")" -ge 1 \
+  sh -c 'n="$(grep -c "FROM \${NODE_IMAGE} AS" "$1")"; test "$n" -ge 2 \
+    && grep -q "^ARG NODE_IMAGE=node:26[.]15[.]1-bookworm-slim$" "$1" \
     && grep -q "^COPY --from=nodebuild /usr/local/bin/node" "$1"' _ docker/review-runner/Dockerfile
-check "the runtime base is the official Python 3.12 image on bookworm" \
-  sh -c 'grep -q "^FROM python:3[.]12-slim-bookworm$" "$1" && ! grep -qE "^FROM node:" "$1" | grep -v "AS"' _ docker/review-runner/Dockerfile
+check "the runtime base is the Python 3.12 build argument, on bookworm" \
+  sh -c 'grep -q "^FROM .*PYTHON_IMAGE}" "$1" && grep -q "^ARG PYTHON_IMAGE=python:3[.]12-slim-bookworm$" "$1"' _ docker/review-runner/Dockerfile
 check "the build refuses any interpreter but 3.12, and refuses a 3.12 without ssl or venv" \
   sh -c 'grep -q -F "python3 --version | grep -q" "$1" && grep -q -F "import ssl, venv" "$1"' _ docker/review-runner/Dockerfile
 check "the build writes no package source or bootstrap and no apt pin for an interpreter" \
@@ -217,8 +218,9 @@ chmod 0755 "$IMAGE_ROOT" "$IMAGE_ROOT/opt/pr-agent" "$IMAGE_ROOT/opt/pr-agent/bi
 
 # ----------------------------------------------------------------------------------------------------------- surface
 say "image definition"
-check "the Dockerfile starts from the pinned Node 26.15.1 image" grep -q '^FROM node:26\.15\.1-bookworm-slim AS nodebuild$' docker/review-runner/Dockerfile
-check "the runtime base is the Python 3.12 image on the same Debian release" grep -q '^FROM python:3\.12-slim-bookworm$' docker/review-runner/Dockerfile
+check "the Dockerfile's Node stages build from the Node build argument, whose default pins 26.15.1" bash -c 'grep -q "^FROM \${NODE_IMAGE} AS nodebuild$" "$1" && grep -q "^ARG NODE_IMAGE=node:26[.]15[.]1-bookworm-slim$" "$1"' _ docker/review-runner/Dockerfile
+check "the runtime base is the Python build argument, whose default is the 3.12 bookworm image" bash -c 'grep -q "^FROM \${PYTHON_IMAGE}$" "$1" && grep -q "^ARG PYTHON_IMAGE=python:3[.]12-slim-bookworm$" "$1"' _ docker/review-runner/Dockerfile
+check "the Dockerfile takes both bases and zod as build arguments a release can pin" bash -c 'grep -q "^ARG ZOD_VERSION=4[.]4[.]3$" "$1" && grep -q "zod@\${ZOD_VERSION}" "$1"' _ docker/review-runner/Dockerfile
 check "the Dockerfile pins pr-agent 0.51.0" grep -q '^ARG PR_AGENT_VERSION=0\.51\.0$' docker/review-runner/Dockerfile
 check "the build asserts the PR-Agent version at build time" grep -q -F "pr-agent --version" docker/review-runner/Dockerfile
 check "the final base's own python3 3.12 is asserted, with ssl and venv" bash -c 'grep -q -F "python3 --version | grep -q" "$1" && grep -q -F "import ssl, venv" "$1"' _ docker/review-runner/Dockerfile

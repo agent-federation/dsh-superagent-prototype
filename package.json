@@ -56,6 +56,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "verify:workflow-pins": "node scripts/verify-action-pins.ts",
+    "verify:review-image": "node scripts/review/verify-image.ts",
     "visual:capture": "node scripts/visual/capture.mjs",
     "check": "pnpm typecheck && pnpm test && pnpm build"
   },

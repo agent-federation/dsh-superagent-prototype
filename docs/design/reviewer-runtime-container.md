@@ -369,6 +369,36 @@ engine profile, `--profile host` (the default, the operator's own runner) or `--
   fake engine through it; `docs/runbooks/review-pr-agent.md` section 5 has the commands. Still not built: GHCR, cosign,
   the `runner` block and its expected-digest argument, FER, the endpoint refusal, and any provider key.
 
+## Phase 2 as built (#257)
+
+The image of #255 is published, signed and admitted by policy, and by nothing else:
+
+- **Publication.** `.github/workflows/review-image.yml` runs on a push to `main` (and on an operator `workflow_dispatch`
+  of `main`). It builds `docker/review-runner/Dockerfile` from that commit, resolves the two base tags to the digests they
+  name and passes them as build arguments, pushes to `ghcr.io/agent-federation/review-engine-runner` with the one tag
+  `sha-<full commit>` and by digest, and signs the digest with cosign keyless through the job's OIDC token. No `latest` and
+  no moving alias is ever pushed. The signing identity is `…/.github/workflows/review-image.yml@refs/heads/main` and is
+  fixed in the workflow, not taken from the event; a run at another ref fails before signing. The job's permissions are
+  `contents: read`, `packages: write` and `id-token: write`; it reads no repository secret, no provider key and no personal
+  token, and it calls no model.
+- **Evidence.** SLSA v1 build provenance and an SPDX SBOM are attested on the same digest with the same identity and read
+  back with `cosign verify-attestation` before the run ends. Both describe the build inputs; neither is a vulnerability
+  inventory nor a statement about the container's behaviour.
+- **The allowlist.** `ops/reviewer-image.digests.json` is read by `src/ci/reviewer-image.ts` and enforced by
+  `scripts/review/verify-image.ts` (`pnpm verify:review-image`). It names only this repository, only
+  `review-image.yml@refs/heads/main` and only the GitHub OIDC issuer, and refuses a tag, `latest`, an unlisted digest, a
+  retired digest, another repository, another workflow or ref, another issuer, a malformed digest or source revision, a
+  duplicate id and a duplicate digest. The release workflow prints the entry for the digest it just published but never
+  writes the file: an entry becomes active in a reviewed pull request. A launcher verifies the digest with the identity
+  arguments the allowlist names before it runs anything, and runs the verified digest, never a tag.
+- **Rollback** is a reviewed status change — the withdrawn entry becomes `retired`, the earlier image's entry becomes
+  active again — documented in `docs/runbooks/review-pr-agent.md` section 6.
+- **Not built here:** no run has published a digest yet, so the allowlist ships empty and admits nothing; the `runner`
+  block and its expected-digest argument, FER, the endpoint refusal, the provider key and the Sandcovery CI workflow
+  (#258) remain open. `docs/design/reviewer-runtime-container.md` phase 3 therefore has an image to pull and a policy to
+  satisfy, and no admitted digest until a human adds one.
+
+
 ## Non-goals
 
 - A general-purpose container runtime, scheduler, queue or worker pool.
@@ -385,7 +415,7 @@ engine profile, `--profile host` (the default, the operator's own runner) or `--
 | --- | --- | --- |
 | 0 | this record | review by AI lead and `@it-start`; no code |
 | 1 | local container with fake engine, no GHCR | non-root, read-only, bundle→worktree, `/out` owned by the runner, artifact/receipt, no credentials; no push |
-| 2 | signed GHCR image, digest policy | cosign verify, no `latest`, launcher refuses an unverified digest; still fake engine |
+| 2 | signed GHCR image, digest policy (**built in #257**: workflow, allowlist, verifier) | cosign verify, no `latest`, launcher refuses an unverified digest; still fake engine. Open until a `main` run has published a signed digest that a reviewed pull request has admitted |
 | 3 | FER credential-free POC | same image, `egress: deny_all`, repo bundle, FER receipt + review receipt; no provider key |
 | 4a | trusted host/CI real PR-Agent | provider key only in the trusted runner; review receipt; no FER |
 | 4b | FER + model gateway | mandatory gateway/broker before the first model call; no provider key in the worker; #222 |
@@ -405,8 +435,8 @@ is blocked until a gateway/broker exists.
 4. Direct Docker/podman for phases 1–2; **FER is the default from phase 3**. Direct launch is not the long-term
    default; process/cleanup policy is what FER already owns.
 5. GHCR package is owned by this repository. The signing identity is the release workflow on `refs/heads/main` (or the
-   release tag); the digest allowlist is checked in (for example `ops/reviewer-image.digests.json`) and updated by a
-   reviewable pull request, never by a bot pushing a digest directly.
+   release tag); the digest allowlist is checked in (#257: `ops/reviewer-image.digests.json`, whose reader refuses any
+   other ref than `refs/heads/main`) and updated by a reviewable pull request, never by a bot pushing a digest directly.
 6. A provider key in the trusted runner comes first (phase 4a). A gateway/broker is **mandatory** before any model call
    inside FER (phase 4b).
 7. No second input for the deletion path; missing paths are already `limitations`. A previous reviewed head for an

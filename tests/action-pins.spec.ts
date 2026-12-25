@@ -469,9 +469,9 @@ describe('the repository pins, the pin file and the CI lane', () => {
     return parsed.policy
   }
 
-  it('reads the workflows the guard reads: check, docker-smoke, release and visual, and nothing else', () => {
+  it('reads the workflows the guard reads: check, docker-smoke, release, review-image and visual, and nothing else', () => {
     expect(workflows().map(file => file.slice(process.cwd().length + 1)).sort())
-      .toEqual(['.github/workflows/check.yml', '.github/workflows/docker-smoke.yml', '.github/workflows/release.yml', '.github/workflows/visual.yml'])
+      .toEqual(['.github/workflows/check.yml', '.github/workflows/docker-smoke.yml', '.github/workflows/release.yml', '.github/workflows/review-image.yml', '.github/workflows/visual.yml'])
   })
 
   it('records every pin the workflows use, with the release its own comment claims', () => {

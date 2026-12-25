@@ -1,0 +1,305 @@
+# The signed release of the review-engine runner image (#257, docs/design/reviewer-runtime-container.md phase 2).
+#
+# docker/review-runner/Dockerfile is the phase-1 image (#255): a local, unsigned build. This workflow is the only thing that
+# publishes it. A push to main builds the image from that exact commit, pushes it to
+# ghcr.io/agent-federation/review-engine-runner by digest (the source commit is the one tag, and a tag never moves to
+# another commit), signs the digest keyless through GitHub OIDC, attests its build provenance and an SBOM on the same
+# digest, verifies both back with the identity the digest allowlist expects, and prints the allowlist entry for an
+# operator to add in a reviewed pull request.
+#
+# What this workflow deliberately does not do:
+#   * it does not push `latest`, or any alias that moves to another image: the allowlist is keyed by digest, so the mutable
+#     tag would only ever name an image no launcher may run;
+#   * it does not write ops/reviewer-image.digests.json. A digest becomes launchable when a person adds it in a pull request;
+#     a bot that edited the file and the digest it describes in one step would make the allowlist describe itself;
+#   * it needs no provider key and no secret of any kind: the keyless signature comes from the job's OIDC token, and the
+#     only GitHub token involved is the job's own for the package push. The image runs a fake engine; no model is called.
+#
+# Default deny: each job states exactly the permission it needs.
+name: Review image
+
+on:
+  push:
+    # The only ref the allowlist's expected identity names: allowlist entries are
+    # https://github.com/<repository>/.github/workflows/review-image.yml@refs/heads/main. A pull request cannot reach a
+    # signature (its certificate names refs/pull/...), and a tag release is not part of this policy.
+    branches: [main]
+  # An operator's re-run of the same commit. The digest of a rebuilt image is new, and the allowlist entry it prints is
+  # the one that would be added; nothing is admitted until a reviewed pull request says so.
+  workflow_dispatch:
+
+permissions: {}
+
+# One publish per commit: two builds of the same commit would produce two digests, two signatures and two suggested
+# allowlist entries for one source revision. A queued run waits rather than cancelling a push in flight, because a pushed
+# digest is signed before it is useful.
+concurrency:
+  group: review-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_REPOSITORY: ghcr.io/agent-federation/review-engine-runner
+  # The digest-pinned inputs of the image build (#255 pinned them by tag; the release resolves those tags to digests and
+  # passes them as the build arguments the Dockerfile re-tags FROM).
+  NODE_IMAGE: node:26.15.1-bookworm-slim
+  PYTHON_IMAGE: python:3.12-slim-bookworm
+  PR_AGENT_VERSION: 0.51.0
+  ZOD_VERSION: 4.4.3
+
+jobs:
+  publish:
+    name: Build, sign and attest
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read # checkout only; nothing is written to the repository
+      packages: write # the image and its attestations in ghcr.io
+      id-token: write # the keyless Sigstore certificate, through the job's OIDC token
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.1
+          cache: pnpm
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+        with:
+          cosign-release: v2.4.3
+      - name: Refuse every run that is not a push-shaped run on main
+        # Before anything is built or pushed: a `workflow_dispatch` can be started on a branch, and an image pushed from
+        # that branch would be a `sha-<commit>` tag in ghcr.io that no allowlist entry could ever describe. The signing
+        # step checks the same fact again against this run's ref, as defence in depth.
+        run: |
+          set -euo pipefail
+          expected="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/review-image.yml@refs/heads/main"
+          actual="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/review-image.yml@${GITHUB_REF}"
+          [ "$actual" = "$expected" ] || { echo "::error::this run is at $actual, not the allowlisted identity $expected: no image is built or pushed"; exit 1; }
+      - name: Install and build
+        # The image copies lib/ (AGENTS.md: lib/ is generated, never hand-edited), so the same build CI checks is the one
+        # the image packages.
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Resolve the pinned base and toolchain digests
+        id: pins
+        env:
+          NODE_IMAGE: ${{ env.NODE_IMAGE }}
+          PYTHON_IMAGE: ${{ env.PYTHON_IMAGE }}
+          PR_AGENT_VERSION: ${{ env.PR_AGENT_VERSION }}
+          ZOD_VERSION: ${{ env.ZOD_VERSION }}
+        # The Dockerfile names its bases by tag, because a local build (#255) has no registry helper to resolve a digest. The
+        # release resolves each tag to the digest it names right now and passes that digest as a build argument, so the
+        # published image records exactly which runtime base and which Node CLI stage it was built from. A tag that does not
+        # resolve to a sha256 digest fails the release here, before the build.
+        run: |
+          set -euo pipefail
+          digest() {
+            local reference="$1" value
+            value="$(docker buildx imagetools inspect "$reference" --format '{{json .Manifest}}' | node -e 'let text="";process.stdin.on("data",part=>{text+=part}).on("end",()=>{process.stdout.write(JSON.parse(text).digest)})')"
+            [[ "$value" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no sha256 digest for $reference"; exit 1; }
+            printf '%s' "$value"
+          }
+          node_digest="$(digest "$NODE_IMAGE")"
+          python_digest="$(digest "$PYTHON_IMAGE")"
+          {
+            echo "node_digest=$node_digest"
+            echo "python_digest=$python_digest"
+          } >> "$GITHUB_OUTPUT"
+          printf 'Base Node %s@%s\nBase Python %s@%s\nPR-Agent %s\nzod %s\n' \
+            "$NODE_IMAGE" "$node_digest" "$PYTHON_IMAGE" "$python_digest" "$PR_AGENT_VERSION" "$ZOD_VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Log in to GHCR
+        uses: docker/login-action@184bdaa0721073962dff0199f1fb9940f07167d1 # v3.5.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push by digest
+        id: build
+        env:
+          SHA: ${{ github.sha }}
+          NODE_IMAGE: ${{ env.NODE_IMAGE }}
+          PYTHON_IMAGE: ${{ env.PYTHON_IMAGE }}
+          NODE_DIGEST: ${{ steps.pins.outputs.node_digest }}
+          PYTHON_DIGEST: ${{ steps.pins.outputs.python_digest }}
+          PR_AGENT_VERSION: ${{ env.PR_AGENT_VERSION }}
+          ZOD_VERSION: ${{ env.ZOD_VERSION }}
+        # One tag, the source commit: it names one digest for ever until a human moves it, so pulling it can never hand a
+        # launcher a different image than the one the allowlist verified. The digest is what the signature, the
+        # attestations and every later step use. `linux/amd64` only, as #255's image is.
+        run: |
+          set -euo pipefail
+          docker buildx build --pull --file docker/review-runner/Dockerfile \
+            --platform linux/amd64 \
+            --build-arg "NODE_IMAGE=${NODE_IMAGE}@${NODE_DIGEST}" \
+            --build-arg "PYTHON_IMAGE=${PYTHON_IMAGE}@${PYTHON_DIGEST}" \
+            --build-arg "PR_AGENT_VERSION=${PR_AGENT_VERSION}" \
+            --build-arg "ZOD_VERSION=${ZOD_VERSION}" \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${SHA}" \
+            --label "org.opencontainers.image.version=${SHA}" \
+            --label "io.agent-federation.runtime-kind=review-engine-runner" \
+            --tag "${IMAGE_REPOSITORY}:sha-${SHA}" \
+            --output "type=image,name=${IMAGE_REPOSITORY},push=true" \
+            .
+          digest="$(docker buildx imagetools inspect "${IMAGE_REPOSITORY}:sha-${SHA}" --format '{{json .Manifest}}' | node -e 'let text="";process.stdin.on("data",part=>{text+=part}).on("end",()=>{process.stdout.write(JSON.parse(text).digest)})')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::the push produced no image digest"; exit 1; }
+          {
+            echo "digest=$digest"
+            echo "image=${IMAGE_REPOSITORY}@${digest}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Pushed ${IMAGE_REPOSITORY}@${digest} (tag sha-${SHA})"
+      - name: Sign the digest keylessly
+        id: sign
+        env:
+          IMAGE: ${{ steps.build.outputs.image }}
+        # The identity the allowlist names is this workflow file at refs/heads/main, and that is exactly the certificate a
+        # push to main obtains. The ref was checked before the build; it is checked again here, and `cosign verify` then asks
+        # the certificate itself, which is the fact that matters.
+        run: |
+          set -euo pipefail
+          expected="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/review-image.yml@refs/heads/main"
+          actual="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/review-image.yml@${GITHUB_REF}"
+          [ "$actual" = "$expected" ] || { echo "::error::this run is at $actual, not the allowlisted identity $expected"; exit 1; }
+          for attempt in 1 2 3; do
+            if cosign sign --yes "$IMAGE"; then break; fi
+            [ "$attempt" = 3 ] && { echo "::error::cosign sign failed three times"; exit 1; }
+            sleep 5
+          done
+          cosign verify "$IMAGE" \
+            --certificate-identity "$expected" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          echo "identity=$expected" >> "$GITHUB_OUTPUT"
+      - name: Attest provenance and an SBOM
+        id: attest
+        env:
+          IMAGE: ${{ steps.build.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SHA: ${{ github.sha }}
+          IDENTITY: ${{ steps.sign.outputs.identity }}
+          NODE_IMAGE: ${{ env.NODE_IMAGE }}
+          PYTHON_IMAGE: ${{ env.PYTHON_IMAGE }}
+          NODE_DIGEST: ${{ steps.pins.outputs.node_digest }}
+          PYTHON_DIGEST: ${{ steps.pins.outputs.python_digest }}
+          PR_AGENT_VERSION: ${{ env.PR_AGENT_VERSION }}
+        # Both predicates are bound to the digest and signed with the same keyless identity as the image. Provenance is
+        # traceable, not reproducible. The SBOM is assembled from the build inputs, not from a scanner, and says so.
+        run: |
+          set -euo pipefail
+          provenance="$(mktemp)"
+          node -e '
+            const repository = process.env.GITHUB_REPOSITORY
+            const revision = process.env.SHA
+            process.stdout.write(JSON.stringify({
+              buildDefinition: {
+                buildType: "https://github.com/actions/setup-buildx-action/buildx",
+                externalParameters: { repository, revision, workflow_ref: `${repository}/.github/workflows/review-image.yml@refs/heads/main` },
+                internalParameters: {},
+                resolvedDependencies: [{ uri: "git+https://github.com/" + repository, digest: { gitCommit: revision } }],
+              },
+              runDetails: {
+                builder: { id: process.env.IDENTITY, version: { "ci.builder": "github-actions" } },
+                metadata: { invocationId: process.env.GITHUB_RUN_ID + "-" + process.env.GITHUB_RUN_ATTEMPT },
+              },
+            }))
+          ' > "$provenance"
+          sbom="$(mktemp)"
+          node -e '
+            const digest = process.argv[1]
+            const version = process.env.SHA
+            process.stdout.write(JSON.stringify({
+              spdxVersion: "SPDX-2.3",
+              SPDXID: "SPDXRef-DOCUMENT",
+              name: process.env.GITHUB_REPOSITORY + "/review-engine-runner",
+              packages: [
+                { SPDXID: "SPDXRef-Package-review-engine-runner", name: "review-engine-runner", versionInfo: version, externalRefs: [{ referenceCategory: "PACKAGE-MANAGER", referenceType: "purl", referenceLocator: "pkg:oci/review-engine-runner@" + digest }] },
+                { SPDXID: "SPDXRef-Package-node", name: "node", versionInfo: process.env.NODE_IMAGE ?? "", externalRefs: [{ referenceCategory: "PACKAGE-MANAGER", referenceType: "purl", referenceLocator: "pkg:oci/node@" + process.env.NODE_DIGEST }] },
+                { SPDXID: "SPDXRef-Package-python", name: "python", versionInfo: process.env.PYTHON_IMAGE ?? "", externalRefs: [{ referenceCategory: "PACKAGE-MANAGER", referenceType: "purl", referenceLocator: "pkg:oci/python@" + process.env.PYTHON_DIGEST }] },
+                { SPDXID: "SPDXRef-Package-pr-agent", name: "pr-agent", versionInfo: process.env.PR_AGENT_VERSION ?? "", externalRefs: [{ referenceCategory: "PACKAGE-MANAGER", referenceType: "purl", referenceLocator: "pkg:pypi/pr-agent@" + process.env.PR_AGENT_VERSION }] },
+              ],
+              comment: "Build inputs only: this SBOM is assembled by the release workflow from the digests the build was pinned to. It is evidence, not a vulnerability inventory.",
+            }))
+          ' "$DIGEST" > "$sbom"
+          cosign attest --yes --type slsaprovenance1 --predicate "$provenance" "$IMAGE"
+          cosign attest --yes --type spdxjson --predicate "$sbom" "$IMAGE"
+      - name: Verify the signature and both attestations
+        env:
+          IMAGE: ${{ steps.build.outputs.image }}
+          IDENTITY: ${{ steps.sign.outputs.identity }}
+        # Read back what was published, exactly the way a launcher does: the same cosign arguments
+        # scripts/review/verify-image.ts resolves from ops/reviewer-image.digests.json. Fulcio and Rekor are eventually
+        # consistent, so each read is retried; a failure to read back fails the release rather than publishing evidence no
+        # launcher can verify.
+        run: |
+          set -euo pipefail
+          for type in https://slsa.dev/provenance/v1 https://spdx.dev/Document; do
+            raw="$(mktemp)"
+            for attempt in 1 2 3 4 5 6; do
+              if cosign verify-attestation --type "$type" \
+                --certificate-identity "$IDENTITY" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE" > "$raw"; then break; fi
+              [ "$attempt" = 6 ] && { echo "::error::the $type attestation does not verify"; exit 1; }
+              sleep 15
+            done
+            node -e '
+              const fs = require("node:fs")
+              const lines = fs.readFileSync(process.argv[1], "utf8").split("\n").filter(line => line.trim().startsWith("{"))
+              if (lines.length === 0) { console.error("no verified attestation payloads"); process.exit(1) }
+            ' "$raw"
+          done
+      - name: Offer the allowlist entry
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SHA: ${{ github.sha }}
+        # The one output a person needs next: the entry to add to ops/reviewer-image.digests.json in a reviewed pull
+        # request, with the digest just signed, its source commit, the run that signed it, and the identity the policy
+        # names. Nothing here writes the file; the artifact is what the pull request copies.
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types -e '
+            const { reviewerImageAllowlistEntry } = await import("./src/ci/reviewer-image.ts")
+            process.stdout.write(JSON.stringify(reviewerImageAllowlistEntry({
+              digest: process.env.DIGEST,
+              sourceRevision: process.env.SHA,
+              workflowRunId: process.env.GITHUB_RUN_ID,
+              workflowRunAttempt: process.env.GITHUB_RUN_ATTEMPT,
+            }), null, 2) + "\n")
+          ' > allowlist-entry.json
+          cat allowlist-entry.json
+      - name: Summarize
+        if: always()
+        env:
+          IMAGE: ${{ steps.build.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          IDENTITY: ${{ steps.sign.outputs.identity }}
+          NODE_DIGEST: ${{ steps.pins.outputs.node_digest }}
+          PYTHON_DIGEST: ${{ steps.pins.outputs.python_digest }}
+          SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "## Review-engine image"
+            echo
+            echo "| Fact | Value |"
+            echo "| --- | --- |"
+            echo "| Source commit | \`$SHA\` |"
+            echo "| Image | \`$IMAGE\` |"
+            echo "| Signing identity | \`${IDENTITY:-not verified in this run}\` |"
+            echo "| Node base | \`node@$NODE_DIGEST\` |"
+            echo "| Python base | \`python@$PYTHON_DIGEST\` |"
+            echo "| Tags pushed | \`sha-$SHA\` only; no \`latest\` |"
+            echo
+            echo "The digest is launchable only after a reviewed pull request adds it to \`ops/reviewer-image.digests.json\`."
+            echo "Verify with \`node scripts/review/verify-image.ts --image <digest reference>\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the offered entry
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: review-engine-runner-allowlist-entry
+          path: allowlist-entry.json
+          if-no-files-found: ignore
+          retention-days: 90

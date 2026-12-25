@@ -212,12 +212,115 @@ docker image rm review-engine-runner:local
 
 Nothing leaves the machine: no registry push, no signature, no layer carrying a key.
 
-## 6. What is not proven
+## 6. The published image: signature, digest allowlist and launch gate
+
+#255's image is built locally and is not launchable under policy. `.github/workflows/review-image.yml` publishes a signed
+copy of it and `ops/reviewer-image.digests.json` is the allowlist that decides which digest any launcher may run. A
+digest is never launchable because it exists in `ghcr.io`; it is launchable because a reviewer read a pull request that
+added it. This section is the operator's half. The design is [the container design](../design/reviewer-runtime-container.md),
+"Supply chain and signing".
+
+### What the release does, and what it does not
+
+A push to `main` runs the workflow. It builds `docker/review-runner/Dockerfile` from that commit with `pnpm install
+--frozen-lockfile` and `pnpm build` (the image packages `lib/`), resolves the two base images and the pinned PR-Agent
+version to their digests, pushes the image to `ghcr.io/agent-federation/review-engine-runner`, signs the **digest** with
+cosign keyless through the job's GitHub OIDC token, attests SLSA v1 build provenance and an SPDX SBOM on the same digest,
+reads both back with the identity `ops/reviewer-image.digests.json` names, and prints the allowlist entry for the digest it
+just published. `workflow_dispatch` on `main` runs the same job for a re-build of the same commit.
+
+- The only tag a push writes is `sha-<full commit>`: it names exactly one digest for that commit, so pulling it can never
+  hand a launcher another image. No `latest`, and no `v1`/`v1.2`-style alias, is ever pushed.
+- The signing identity is fixed in the workflow, not taken from the event: a run at any other ref fails before it signs.
+  It is `https://github.com/agent-federation/dsh-superagent-prototype/.github/workflows/review-image.yml@refs/heads/main`.
+- The job's permissions are `contents: read`, `packages: write` and `id-token: write`. It uses no repository secret, no
+  provider key and no personal token; the image it builds is the #255 fake-engine image, and no model is called.
+- It does **not** edit `ops/reviewer-image.digests.json`. The artifact `review-engine-runner-allowlist-entry` holds the
+  entry a person adds in a pull request, and that review is the admission.
+
+The signing identity is only known after a real run, so the first release is what pins it. Until a run has signed a digest,
+the allowlist has no entry and admits nothing; that is the state of `ops/reviewer-image.digests.json` in this repository.
+
+### Verify a digest before launching it
+
+```sh
+node scripts/review/verify-image.ts --image ghcr.io/agent-federation/review-engine-runner@sha256:<digest>
+```
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | the reference is an active allowlist entry **and** cosign verified the signature and both attestations |
+| 1 | the policy refuses it: a tag, `latest`, an unlisted digest, a retired digest, another repository |
+| 2 | bad invocation, or `ops/reviewer-image.digests.json` is missing or invalid |
+| 3 | the policy allows the digest but cosign refused it, or cosign is not installed |
+
+`--offline` stops after the policy and prints the exact cosign commands without running them or contacting a registry; it
+proves the allowlist decision, not the signature. `--json` prints the same decision as a document for a launcher.
+`--allowlist <path>` and `--repository <owner/name>` point it at another checkout or fork; a fork's allowlist is checked
+against the fork's own workflow identity, never this repository's.
+
+The verifier runs `cosign verify` and `cosign verify-attestation` with exactly the identity arguments the allowlist
+names, and never with a certificate-identity regexp, an issuer alone, or no policy at all:
+
+```sh
+cosign verify \
+  --certificate-identity https://github.com/agent-federation/dsh-superagent-prototype/.github/workflows/review-image.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/agent-federation/review-engine-runner@sha256:<digest>
+cosign verify-attestation --type https://slsa.dev/provenance/v1 ... # the same identity arguments
+cosign verify-attestation --type https://spdx.dev/Document ...     # the same identity arguments
+```
+
+Each failure is a refusal and each one is expected somewhere: a wrong `--certificate-identity` (any other workflow,
+repository or ref) fails, a digest that was never signed fails, and a tag fails the policy before cosign runs at all. A
+successful `cosign verify` of a *tag* would prove only that some digest behind the tag is signed, which is why no tag
+reaches the launcher.
+
+### Add a digest to the allowlist
+
+1. Wait for the release run on `main` to finish green, and read its summary: it names the image reference, the signing
+   identity, both base digests and the `sha-<commit>` tag.
+2. Download `allowlist-entry` from the run's artifacts (`review-engine-runner-allowlist-entry`). It is one JSON entry with
+   the digest, the source commit, the run and the expected identity.
+3. Append it to `entries` in `ops/reviewer-image.digests.json` in a pull request, and say in the description which run it
+   came from. The reader refuses an entry that names another repository, another workflow or ref, another issuer, a tag, a
+   digest that is not `sha256:` with 64 lowercase hex characters, a source revision that is not a full commit SHA, or an id
+   or digest another entry already holds. A file with no entry is valid and admits nothing.
+4. Before opening the pull request, run `pnpm test tests/reviewer-image.spec.ts` and
+   `node scripts/review/verify-image.ts --image ghcr.io/...@sha256:<digest>`; the first proves the file and the policy, the
+   second proves the signature against the running network.
+5. After the merge, a launcher passes the verified digest from `verify-image.ts`, never a tag.
+
+### Roll back
+
+A digest is withdrawn by one reviewed pull request, and the withdrawal is not a deletion:
+
+1. Set the withdrawn entry's `"status": "retired"` and set `"status": "active"` on the entry of the earlier, still valid
+   image to run instead (an entry that is already in the file, with its own digest and source commit).
+2. Put the reason in the retired entry's `note`, and in the pull request.
+3. Merge, then confirm with `verify-image.ts --image <the withdrawn digest>` (exit 1, naming the retired entry) and
+   `verify-image.ts --image <the restored digest>` (exit 0).
+
+Rolling back the *file* to an older active entry works the same way: the older digest must still be in `ghcr.io` and still
+verify, and re-running the verifier is the check. If the older image is the one that was wrong, publish a new release of a
+fixed commit and admit its new digest instead; rewriting history of a tag, or pushing a signature over a digest by hand, is
+not a rollback this policy can see.
+
+### What this section does not prove
+
+A verified image signature proves that this repository's release workflow at `main` signed that digest from that source
+commit. It proves nothing about the container's behaviour, its isolation or the review it produces; the review receipt and
+(someday) a FER receipt are separate evidence layers, and none of them is a publication authority. A release builds
+`linux/amd64` only. This record claims traceable provenance, not a reproducible build. No release run, image digest or
+`cosign verify` output is reported for this repository yet: the workflow has not run on `main`, and no digest is invented
+here.
+
+## 7. What is not proven
 
 No provider-side spend cap, no cancellation, no OS isolation and no egress control: #222 owns those. A `chain` receipt
 proves the artifact's internal binding, not that the review is correct or isolated. Publication is a separate,
 opt-in stage with its own write credential; this runbook publishes nothing.
 
 The local image of section 5 is unsigned, unpublished and not digest-pinned by any policy: it proves the filesystem and
-artifact boundary of the container profile with a fake engine, and nothing about a model-backed review. Phase 2 (GHCR,
-cosign, the digest allowlist) and phase 4a (a trusted runner with a provider key) are separate work.
+artifact boundary of the container profile with a fake engine, and nothing about a model-backed review. Section 6 adds the
+signed, digest-allowlisted copy of it, and its own limits; phase 4a (a trusted runner with a provider key) is separate work.

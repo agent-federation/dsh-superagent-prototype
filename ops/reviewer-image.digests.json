@@ -1,0 +1,7 @@
+{
+  "kind": "reviewer-image.digests/1",
+  "imageRepository": "ghcr.io/agent-federation/review-engine-runner",
+  "signingIdentity": "https://github.com/agent-federation/dsh-superagent-prototype/.github/workflows/review-image.yml@refs/heads/main",
+  "oidcIssuer": "https://token.actions.githubusercontent.com",
+  "entries": []
+}
