@@ -42,3 +42,4 @@ export { ReviewInvocationSchema, parseReviewInvocation, invocationJob, artifactT
   type ReviewInvocation, type ReviewArtifact, type ReviewArtifactUsage, type ReviewReceipt } from './review/invocation.ts'
 export { DiffScopeError, strictDiffPaths } from './review/diff.ts'
 export { verifyDelegation, delegationDigest, type SignedDelegation, type ReviewDelegationPayload } from './review/delegation.ts'
+export { runReviewInvocation, resolveReviewInvocation, type ReviewRunOptions, type ReviewRunResult, type ReviewRunFacts } from './review/runner.ts'

@@ -49,6 +49,7 @@ The L1 CLI is for a runner outside the host. It needs a signed delegation, a pin
 checkout; it writes `review.run.json` and `review.receipt.json` and never clones, fetches, posts or merges.
 
 ```sh
+# or the built bin: dsh-review
 node scripts/review/run.ts \
   --invocation envelope.json \
   --checkout /home/me/src/widgets \
@@ -65,6 +66,10 @@ node scripts/review/run.ts \
 `chain` requires the pinned key, a PR-Agent raw claim, a checkout whose `remote.origin.url` or explicit `--remote`
 names the envelope's repository, and a base that is an ancestor of the head. `attested` is refused until #222. Exit status is `0` for
 `pass`/`unverified`, `1` for `fail`, and `2` for a refusal before an artifact exists.
+
+`--dry-run` prints the resolved remote, ancestry, path set, engine and budget and starts no engine. An engine refusal
+still writes `review.run.json` (with `refusal` and no `result`) and `review.receipt.json` with `verdict: unverified`;
+the exit status is `0` because the job ran and recorded its refusal, not `2` for a usage error.
 
 ## 5. What is not proven
 

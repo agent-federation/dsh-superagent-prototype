@@ -159,11 +159,12 @@ claim about PR-Agent's judgment, so severity stays `major` in this slice.
 ## Running outside the host
 
 A runner that is not this host — a command line, a CI job or a later federation adapter — uses
-`ops/019-review-invocation-contract.md` instead of `ReviewService`. The first CLI
-slice (`scripts/review/run.ts`) reads a `review.invocation/0` envelope, checks out the two pinned commits from an
-existing clone, runs the composed PR-Agent engine and writes a one-document `review.run/1` plus a `review.receipt/1`.
-It needs a pinned issuer key for `chain`; it never posts, merges, approves or clones. The GitHub Actions wrapper and the
-split-file layout are still design-only.
+`ops/019-review-invocation-contract.md` instead of `ReviewService`. `runReviewInvocation()` reads a
+`review.invocation/0` envelope, checks out the two pinned commits from an existing clone, runs the supplied engine and
+returns a one-document `review.run/1` plus `review.receipt/1`. The CLI (`scripts/review/run.ts`, built bin `dsh-review`)
+writes them; `--dry-run` resolves the checkout without an engine, and a refusal produces an `unverified` artifact rather
+than an empty directory. It needs a pinned issuer key for `chain`; it never posts, merges, approves or clones. The
+GitHub Actions wrapper and the split-file layout are still design-only.
 
 ## Advisory, never authoritative
 

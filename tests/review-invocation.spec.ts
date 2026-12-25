@@ -117,8 +117,8 @@ describe('review.receipt/1', () => {
 
   it('fails when a normalized finding is edited and its digest is recomputed', () => {
     const tampered = artifact()
-    tampered.result.findings[0]!.problem = 'Edited after the fact'
-    tampered.findingsDigest = reviewDigest(tampered.result)
+    tampered.result!.findings[0]!.problem = 'Edited after the fact'
+    tampered.findingsDigest = reviewDigest(tampered.result!)
     const receipt = verifyArtifact(tampered, { now: NOW, trustedIssuerKey: publicKey })
     expect(receipt.verdict).toBe('fail')
     expect(receipt.checks.find(check => check.id === 'producer/mapping')).toMatchObject({ ok: false })
@@ -182,5 +182,17 @@ describe('review.receipt/1', () => {
     const receipt = verifyArtifact(malformed, { now: NOW, trustedIssuerKey: publicKey })
     expect(receipt.verdict).toBe('fail')
     expect(receipt.checks.find(check => check.id === 'bundle/invocation')).toMatchObject({ ok: false })
+  })
+
+  it('returns unverified for a refusal artifact with no result', () => {
+    const refused = artifact()
+    delete refused.result
+    delete refused.findingsDigest
+    refused.producer = {}
+    refused.refusal = { reason: 'evidence_unavailable', message: 'the engine timed out' }
+    refused.limitations = ['the engine timed out']
+    const receipt = verifyArtifact(refused, { now: NOW, trustedIssuerKey: publicKey })
+    expect(receipt.verdict).toBe('unverified')
+    expect(receipt.checks.find(check => check.id === 'refusal/engine')).toMatchObject({ ok: true })
   })
 })

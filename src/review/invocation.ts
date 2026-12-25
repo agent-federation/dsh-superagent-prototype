@@ -16,6 +16,7 @@ import { parseReviewResult } from './contracts.ts'
 import { mapPrAgentOutput } from './engines/pr-agent.ts'
 import { verifyDelegation, type SignedDelegation, type VerificationCheck } from './delegation.ts'
 import { strictDiffPaths } from './diff.ts'
+import type { ReviewRefusalReason } from './evidence.ts'
 
 const HEX_40 = /^[0-9a-f]{40}$/
 const DIGEST = /^sha256:[0-9a-f]{64}$/
@@ -122,13 +123,14 @@ export interface ReviewArtifact {
   kind: 'review.run/1'
   invocation: ReviewInvocation
   job: ReviewJob
-  producer: { raw: string; digest: string }
-  result: ReviewResult
-  findingsDigest: string
+  producer: { raw?: string; digest?: string }
+  result?: ReviewResult
+  findingsDigest?: string
+  refusal?: { reason: ReviewRefusalReason; message: string }
   usage?: ReviewArtifactUsage
   engine: { name: string; version?: string; engineName?: string; finderModel?: string; configDigest: string }
   /** Facts the runner resolved from the checkout, checked against the envelope by the receipt. */
-  checkout?: { remote?: string; baseAncestor: boolean }
+  checkout?: { remote?: string; remoteSource?: 'origin' | 'override'; baseAncestor: boolean }
   limitations: string[]
   delegation?: SignedDelegation
 }
@@ -165,6 +167,15 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
       authority: { mode: 'artifact', basis: 'none' }, createdAt: (options.now ?? new Date()).toISOString() }
   }
   const mode = parsedInvocation.data.verification.mode
+  if (artifact.refusal) {
+    check('refusal/engine', true, `${artifact.refusal.reason}: ${artifact.refusal.message}`)
+    const raw = artifact.producer.raw ?? ''
+    if (raw.length > 0 || artifact.producer.digest !== undefined) {
+      check('producer/digest', raw.length > 0 && artifact.producer.digest === digest(raw), 'the refused raw claim hashes to its digest')
+    }
+    return { schemaVersion: 1, kind: 'review.receipt/1', mode, verdict: 'unverified', artifactDigest: artifactDigest(artifact), checks,
+      authority: { mode: 'artifact', basis: 'none' }, createdAt: (options.now ?? new Date()).toISOString() }
+  }
   if (mode === 'none') {
     return { schemaVersion: 1, kind: 'review.receipt/1', mode, verdict: 'unverified', artifactDigest: artifactDigest(artifact), checks,
       authority: { mode: 'artifact', basis: 'none' }, createdAt: (options.now ?? new Date()).toISOString() }
@@ -228,10 +239,13 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
       'the invocation delegation ref equals the signed delegation digest')
   }
 
-  const raw = artifact.producer.raw
+  const raw = artifact.producer.raw ?? ''
   check('producer/digest', raw.length > 0 && artifact.producer.digest === digest(raw), 'the raw claim hashes to its digest')
   let result: ReviewResult | undefined
-  try { result = parseReviewResult(artifact.result) } catch (error) { check('result/contract', false, `the result does not parse: ${String(error)}`) }
+  try {
+    if (artifact.result === undefined) throw new Error('the artifact has no result')
+    result = parseReviewResult(artifact.result)
+  } catch (error) { check('result/contract', false, `the result does not parse: ${String(error)}`) }
   if (result) {
     const mapped = job?.engine.name === 'pr-agent'
       ? mapPrAgentOutput(raw, { changed: new Set(paths), model: job.engine.finderModel, engineVersion: job.engine.version ?? '0.51.0' })
