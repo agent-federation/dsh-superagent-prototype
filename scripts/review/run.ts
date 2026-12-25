@@ -25,7 +25,7 @@ import type { PrAgentSetting } from '../../src/review/engines/configure.ts'
 import type { SignedDelegation } from '../../src/review/delegation.ts'
 
 const args = process.argv.slice(2)
-const GIT = '/usr/bin/git'
+const GIT = flag('--git') ?? '/usr/bin/git'
 function flag(name: string): string | undefined {
   const at = args.indexOf(name)
   return at >= 0 ? args[at + 1] : undefined
@@ -51,6 +51,7 @@ const sha256 = (text: string): string => `sha256:${createHash('sha256').update(t
 
 try {
   const invocation = parseReviewInvocation(json(required('--invocation')))
+  if (!isAbsolute(GIT)) throw new Error('--git must be an absolute path')
   const checkout = required('--checkout')
   if (!isAbsolute(checkout)) throw new Error('--checkout must be an absolute path')
   const out = required('--out')

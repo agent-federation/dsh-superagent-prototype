@@ -485,12 +485,13 @@ node scripts/review/run.ts \
   --engine-model gpt-4.1 \
   --engine-env-file provider.env \
   --engine-env-names OPENAI__KEY,CONFIG__MODEL \
-  [--remote owner/name]
+  [--remote owner/name] [--git /usr/bin/git]
 ```
 
 `--checkout` and `--out` must be absolute paths. The CLI resolves the checkout's `remote.origin.url` (or the explicit
 `--remote owner/name` for an SSH alias or mirror) and the base/head ancestry into `checkout` facts on the artifact;
-`chain` checks them as `checkout/remote` and `checkout/ancestry`.
+`chain` checks them as `checkout/remote` and `checkout/ancestry`. `--git` selects the absolute Git binary; the default
+is `/usr/bin/git`.
 `--delegation` and `--issuer-key` are required for `verification.mode: chain`; without them the artifact is
 `unverified`. `attested` is refused. The artifact is one canonical JSON document in this slice; the split-file layout
 and the GitHub Actions wrapper remain future work. Exit status is `0` for `pass` or `unverified`, `1` for `fail`, and
