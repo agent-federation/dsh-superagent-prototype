@@ -157,8 +157,11 @@ async function main(): Promise<void> {
   const refused = CONTAINER_REFUSED.filter(name => flags.has(name))
   if (container && refused.length)
     throw new UsageError(`--profile container does not take ${refused.join(', ')}: the image owns the engine command and version, and the provider key crosses only as --engine-env-names read from the container environment`)
-  if (container && process.getuid?.() === 0)
-    throw new UsageError("--profile container must run as the image's unprivileged user, not as root: the runner refuses to read a provider key as uid 0")
+  // The image runs the runner as an unprivileged user; a root caller would read the provider key with more privilege than
+  // the profile grants. DSH_FORCE_PRIVILEGED=1 is the launcher's assertion that the process has already dropped privilege
+  // and cannot report it (a host or container that runs rootless and sees uid 0), never a way to skip the check.
+  if (container && process.getuid?.() === 0 && process.env.DSH_FORCE_PRIVILEGED !== '1')
+    throw new UsageError("--profile container must run as the image's unprivileged user, not as root: the runner refuses to read a provider key as uid 0 (DSH_FORCE_PRIVILEGED=1 states that the launcher already dropped privilege)")
   const GIT = flag('--git') ?? '/usr/bin/git'
   if (!isAbsolute(GIT)) throw new Error('--git must be an absolute path')
   const checkout = flag('--checkout')

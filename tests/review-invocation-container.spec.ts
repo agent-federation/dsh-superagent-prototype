@@ -18,7 +18,7 @@ import { strictDiffPaths } from '../src/review/diff.ts'
 import { runReviewInvocation } from '../src/review/runner.ts'
 import { CONTAINER_ENGINE_COMMAND, CONTAINER_ENGINE_VERSION, resolveContainerProfile } from '../src/review/engines/container-profile.ts'
 import type { ReviewArtifact } from '../src/review/invocation.ts'
-import { bundlesV3, unprivileged } from './fixtures/container-identity.ts'
+import { bundlesV3, privilegedCli } from './fixtures/container-identity.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 const FILE = 'src/math.ts'
@@ -94,6 +94,10 @@ function engineScript(name: string, body = 'cat > "$out" <<\'JSON\'\n' + RAW + '
   execFileSync('chmod', ['0755', path])
   return path
 }
+
+/** This process's environment without the provider names: a child spawned with an `undefined` value would still see the name. */
+const withoutProvider = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
+  Object.fromEntries(Object.entries(env).filter(([name]) => name !== 'OPENAI__KEY' && name !== 'CONFIG__MODEL'))
 
 /** One unrelated commit in `repo`, so two fixtures of the same shape never share a head. */
 function elseWhereCommit(repo: string): void {
@@ -286,16 +290,16 @@ describe('the provider value seam', () => {
     expect(existsSync(join(dir, 'container-out'))).toBe(false)
   })
 
-  it.skipIf(!unprivileged())('reports the provider allowlist the image engine is missing when the launcher supplies no key, as an unprivileged user', () => {
+  it.skipIf(!privilegedCli())('reports the provider allowlist the image engine is missing when the launcher supplies no key', () => {
     const target = repository('container-run')
     const { invocation } = envelopeOf(target)
     writeFileSync(join(dir, 'container-run-invocation.json'), JSON.stringify(invocation))
-    // The image's own engine path does not exist on this host, and the launcher may not name another one: a real run with
-    // the profile's default allowlist is refused before anything executes, and no provider file or key is involved.
+    // No `--engine-env-names` and no key in this process: the image's default allowlist has nothing to give PR-Agent, and
+    // that is refused before any directory is made. The image's engine path does not exist on this host either, so a run
+    // that got past the allowlist would fail later; the assertion is that it never gets that far.
     const run = spawnSync('node', ['scripts/review/run.ts', '--profile', 'container', '--invocation', join(dir, 'container-run-invocation.json'),
       '--repo-bundle', target.bundle, '--remote', 'acme/widgets', '--out', join(dir, 'container-run-out'), '--delegation', join(dir, 'delegation.json'),
-      '--issuer-key', join(dir, 'issuer.pem'), '--engine-env-names', ''],
-    { cwd: process.cwd(), encoding: 'utf8' })
+      '--issuer-key', join(dir, 'issuer.pem')], { cwd: process.cwd(), encoding: 'utf8', env: { ...withoutProvider(process.env), ...process.env.DSH_FORCE_PRIVILEGED === '1' ? { DSH_FORCE_PRIVILEGED: '1' } : {} } })
     expect(run.status).toBe(2)
     expect(`${run.stderr}${run.stdout}`).toMatch(/OPENAI__KEY|allowlists/)
     expect(existsSync(join(dir, 'container-run-out'))).toBe(false)

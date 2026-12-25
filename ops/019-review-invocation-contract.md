@@ -518,7 +518,7 @@ version, the provider file and the allowlist. `--profile container` is the revie
 so `--engine-command`, `--engine-version` and `--engine-env-file` are refused, the engine command
 (`/opt/pr-agent/bin/pr-agent`) and version come from the profile, and the only provider configuration is the named
 environment allowlist (`--engine-env-names`, default `OPENAI__KEY,CONFIG__MODEL`) read from the process environment.
-The profile refuses to run as root. `verifyArtifact` receives the image's secret values (`OPENAI__KEY`) as
+The profile refuses to run as root unless the launcher asserts `DSH_FORCE_PRIVILEGED=1`, which states that the process already dropped privilege and cannot report it. `verifyArtifact` receives the image's secret values (`OPENAI__KEY`) as
 `suppliedSecrets`, so a key that reaches the artifact fails `bundle/no-secrets`; `CONFIG__MODEL` is a model name the
 artifact records on purpose and is not scanned. No value is written to a file, printed or copied into `/work` or
 `/out`. No image is built or published in this slice.

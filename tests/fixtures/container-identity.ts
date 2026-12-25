@@ -14,6 +14,13 @@ import { join } from 'node:path'
 /** Whether this process may run the container profile's CLI path: an unprivileged uid. */
 export const unprivileged = (): boolean => (process.getuid?.() ?? 0) !== 0
 
+/**
+ * Whether a CLI that refuses root can be exercised here: the process is unprivileged, or DSH_FORCE_PRIVILEGED=1
+ * asserts that it runs as the image's user elsewhere (a host or container that has already dropped privilege and cannot
+ * report it as uid 0). The assertion is the operator's, never the test's.
+ */
+export const privilegedCli = (): boolean => unprivileged() || process.env.DSH_FORCE_PRIVILEGED === '1'
+
 /** Whether the Git that runs here writes version 3 bundle headers, as `--filter` and `--version=3` need. */
 export function bundlesV3(): boolean {
   const root = mkdtempSync(join(tmpdir(), 'dsh-bundle-v3-'))
