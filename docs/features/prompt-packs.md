@@ -21,6 +21,8 @@ status is the [README capability table](../../README.md#what-it-does-today).
   that is a symlink or resolves outside the registry is never read.
 - Proves through the real `promptParts()` that `runtime/admission` is composed only for the orchestrator, as a check `verify`
   reports.
+- Previews (Slice B B1, #274) what applying a pack to a current `PromptConfig` would produce: the scoped result, the parts it
+  changes, removes, overwrites and preserves, and its `result_digest`. It writes nothing and reserves no revision.
 
 ## How to use it
 
@@ -30,6 +32,8 @@ A registry checkout holds `packs/<role>/<name>/<version>/{manifest.json,payload.
 node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts list --registry <dir>
 node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts inspect worker/my-pack/1.2.0 --registry <dir>
 node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts verify worker/my-pack/1.2.0 --registry <dir>
+node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts preview worker/my-pack/1.2.0 --registry <dir> \
+  --config <config.json> --base-revision <n>
 ```
 
 Each prints JSON. `verify` exits 0 only when nothing failed and nothing was left unchecked; it reports `manifest_schema`,

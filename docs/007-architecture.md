@@ -386,6 +386,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/packs/baseline.ts` | This installation's baseline facts: its plugin version and the built-in part hashes `builtInParts()` holds, for the check a pack's baseline passes or fails |
 | `src/packs/admission.ts` | The `runtime/admission` composition check: the real `promptParts()` under a probe configuration, proving the part reaches only the orchestrator prompt |
 | `src/packs/index.ts` | The read-only surfaces `list`, `inspect` and `verify` over a registry directory; no route, tool, lock or write (docs/017) |
+| `src/packs/result.ts` | The domain-separated `result_digest` of a previewed `PromptConfig`, `SHA-256("dsh-prompt-result:v1" \|\| 0x00 \|\| JCS(result))` (docs/017) |
+| `src/packs/preview.ts` | `previewPack`: the scoped preview of Slice B B1 over a `ValidatedPack` and a current config, pure and read-only, with changed, removed, overwritten and preserved parts (docs/017) |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions, including the positive `probe` existence result used by the optional diagnostics host Session probe |
@@ -638,6 +640,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/prompt-packs.spec.ts` | The Slice A matrix of the prompt-pack contract: fixed RFC 8785 and identity vectors, the role allow-list refusals, tampering, baseline and schema compatibility, malformed and oversized artifacts, and read-only surfaces that leave a registry unchanged |
 | `tests/prompt-packs-cli.spec.ts` | The operator entry point `scripts/prompt-packs.ts`, run as a child process: list, inspect and verify, and the exit codes of a wrong invocation and a missing registry |
+| `tests/prompt-pack-preview.spec.ts` | The Slice B B1 preview: the scoped result with the other role preserved byte for byte, removed and overwritten parts, a fixed `result_digest` vector, the `stale_base` refusal, no reserved revision, no file written and no store reached, and the read-only `preview` command's exit codes |
 | `tests/prompt-pack-admission.spec.ts` | `runtime/admission` composed by the real `promptParts()` for the orchestrator and never for the worker |
 | `tests/prompt-pack-pilot.spec.ts` | The #242 pilot: the committed `packs/worker/worker-pilot/0.1.0` verified clean by the CLI with `admission_composition` reported and nothing unchecked, a one-byte payload change refused as `content_mismatch`, a baseline hash and an unknown `plugin_version` refused as `incompatible_baseline`, and no pack file written |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |

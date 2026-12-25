@@ -105,22 +105,33 @@ otherwise turn a read-only surface into a read of any file the process can open.
 
 ## Read-only surfaces
 
-`list`, `inspect` and `verify` live in `src/packs/index.ts` and are reached through `scripts/prompt-packs.ts`:
+`list`, `inspect` and `verify` live in `src/packs/index.ts`, and the Slice B B1 `preview` in `src/packs/preview.ts`; all are
+reached through `scripts/prompt-packs.ts`:
 
 ```bash
 node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts list --registry <dir>
 node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts inspect <role/name/version> --registry <dir>
 node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts verify <role/name/version> --registry <dir>
+node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts preview <role/name/version> --registry <dir> \
+  --config <config.json> --base-revision <n> [--current-revision <n>]
 ```
 
 There is no management route, no main-Session tool and no write: `src/packs` imports no store, settings, versions, route, tool or
 audit module and calls no filesystem write; a test holds that boundary. A surface reads a registry directory and reports; it
 opens no path outside it, holds no lock and leaves no state behind.
 
+`preview` computes what applying a validated pack to a full `PromptConfig` would produce (Slice B §3, OD-6): it replaces only
+the role-owned override set — a part the pack carries is set, an allowed part it omits loses its override, nothing outside the
+role's allow-list is read or written — and reports `changedParts`, `removedParts`, `overwrittenLocalEdits` and
+`preservedParts` in code-unit order, the full `result`, its `resultDigest`, and `expectedRevision` as a prediction the preview
+does not reserve. A `--base-revision` that differs from `--current-revision` is the `stale_base` refusal; nothing is written in
+either case.
+
 ## What is not here
 
-Slice B owns preview and apply, the operator-only mutation path, `baseRevision` compare-and-swap and commit revalidation,
-`result_digest`, revision provenance, audit, rollback and remove. Slice C owns OCI/ORAS, TUF/Sigstore, signatures, attestations
+Slice B owns apply (B2), rollback and remove (B3) and provenance and audit (B4): the operator-only mutation path, `baseRevision`
+compare-and-swap and commit revalidation, revision provenance, audit, rollback and remove. Of `result_digest`, only the
+read-only computation is here (#274, B1); nothing writes a revision, pin, audit record or settings value. Slice C owns OCI/ORAS, TUF/Sigstore, signatures, attestations
 and key rotation. None of them is authorized by this slice.
 
 ## Pilot: one worker pack, verified in CI (#242)
