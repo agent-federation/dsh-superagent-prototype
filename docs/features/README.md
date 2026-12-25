@@ -18,6 +18,7 @@ One page per capability in the [README capability table](../../README.md#what-it
 | Panel | Implemented | [Panel](panel.md) |
 | Management API | Implemented | [Management API](management-api.md) |
 | Decision export | Implemented | [Decision export](decision-export.md) |
+| PAP decision-window receipt | Implemented | [Decision export: PAP receipt](decision-export.md#pap-decision-window-receipt) |
 | Diagnostics | Implemented (S1, opt-in) | [Diagnostics](diagnostics.md) |
 | Prompt packs | Implemented | [Prompt packs](prompt-packs.md) |
 | Federation participant | Planned | [Federation participant](federation.md) |

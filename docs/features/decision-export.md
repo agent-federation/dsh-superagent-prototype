@@ -47,9 +47,26 @@ node scripts/decision-export-consumer.ts --url http://127.0.0.1:3082 --state-dir
 
 A Decision record carries its id, the related trigger/thread/eval/ticket identifiers where they exist, the source and actor, the reason and matched rules, and the time. A disposition record carries the Trigger it settled and the outcome. The full field list, validation rules and versioning are in [013 Decision export contract](../013-decision-export-contract.md).
 
+## PAP decision-window receipt
+
+One window of the export can be packed into a **PAP v0.1** package and put to the **pinned external `pap` verifier**, which reads it offline and produces a receipt. This is a CLI and a receipt; there is no panel, no automatic posting and no trust decision. The design, the package shape and the exact limits are in [020 PAP adapter and independent-verifier receipt](../020-pap-decision-window.md).
+
+```sh
+export PAP_VERIFIER=/opt/pap-verifier/package/dist/node-entry.js   # absolute path to the pinned v0.1.0 artifact
+node scripts/pap-decision-window.ts --state-dir /srv/dsh-superagent/state \
+  --checkpoints /ops/audit/checkpoints.jsonl --release /srv/dsh-superagent/dsh-runtime-release.json \
+  --since 2026-12-01T00:00:00.000Z --until 2027-01-01T00:00:00.000Z \
+  --work-dir /srv/dsh-superagent/pap/packages --receipts /srv/dsh-superagent/pap/receipts \
+  --pin-artifact <sha256 of PAP_VERIFIER>
+```
+
+The receipt lists one entry per check the package declares (`pap.check.digest-integrity/1`), the package identity, the verifier's build and artifact digests, this host's decision-window digest, and the coverage and dimension statuses. A **`PASS` proves** that the pinned verifier recomputed every declared digest of the packed evidence, the export lines and the audit checkpoint and found each one equal to its declaration. It does **not** prove that the decisions were right, that anyone may act on them, that this deployment authored the package, that the checkpoint's signature is valid, or that the local store is tamper-evident. Every receipt ends with that statement.
+
+A missing, unpinned or mismatched verifier, a missing checkpoint or release manifest, a malformed window and a verifier run without a report are **closed refusals**: no receipt, and nothing printed as a verdict. A skipped real-verifier test is not the independent check; CI runs it with the pinned artifact.
+
 ## Limits
 
-- The export is a local database report. It is not signed, not hash-chained and not an independent verifier input; a same-UID process can modify the local store before or after the export ([012 Federation boundary](../012-federation-boundary.md)).
+- The export is a local database report. It is not signed and not hash-chained; a same-UID process can modify the local store before or after the export ([012 Federation boundary](../012-federation-boundary.md)). The PAP adapter of [020](../020-pap-decision-window.md) fixes what one window was read as and has the pinned verifier check that the package is intact; it does not make the store tamper-evident.
 - The aggregate is descriptive. It does not judge whether a Decision was right.
 - The export does not classify content by repository sensitivity or redact private material; that is a separate, unimplemented confidentiality rule.
 - The consumer needs the instance token and a loopback URL; it is not a remote API.
@@ -60,4 +77,5 @@ A Decision record carries its id, the related trigger/thread/eval/ticket identif
 - `src/app/http.ts` — the export and aggregate routes, the token boundary and streaming.
 - `scripts/decision-export-consumer.ts` — the consumer CLI.
 - `tests/decision-export-consumer.spec.ts` — record validation, streaming, lookup and failure behavior.
+- `src/pap/` and `scripts/pap-decision-window.ts` — the PAP v0.1 adapter and receipt ([020](../020-pap-decision-window.md)); `tests/pap-adapter.spec.ts`, `tests/pap-real-verifier.spec.ts` and `tests/pap-window-cli.spec.ts`.
 - [013 Decision export contract](../013-decision-export-contract.md) — the contract and versioning.

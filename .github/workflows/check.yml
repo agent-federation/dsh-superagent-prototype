@@ -66,5 +66,22 @@ jobs:
         run: node scripts/verify-action-pins.ts --repair --offline --verbose
       - name: Install
         run: pnpm install --frozen-lockfile
+      # The independent check of #216 (docs/020): the PAP adapter is verified by the pinned external PAP v0.1.0 verifier, not by a
+      # test double. The artifact is installed from the npm release, its registry shasum is checked, and tests/pap-real-verifier.spec.ts
+      # runs only when both PAP_VERIFIER and PAP_VERIFIER_SHA256 are set — a skipped real-verifier test is not the independent check.
+      # The SHA-256 is the artifact the slice was developed against; a different release changes it, and the step says so rather than
+      # verifying with whatever the registry serves today.
+      - name: Install the pinned PAP v0.1.0 verifier
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pap-verifier"
+          cd "$RUNNER_TEMP/pap-verifier"
+          npm pack @agent-federation/pap-verifier@0.1.0 --silent
+          sha=$(npm view @agent-federation/pap-verifier@0.1.0 dist.shasum)
+          test "${sha}" = "71110df605318c5de73b39d2522645c4f455f48f" || { echo "the registry shasum of @agent-federation/pap-verifier@0.1.0 is ${sha}, not the pinned 71110df6…"; exit 1; }
+          tar -xzf agent-federation-pap-verifier-0.1.0.tgz
+          node package/dist/node-entry.js --version
+          echo "PAP_VERIFIER=$PWD/package/dist/node-entry.js" >> "$GITHUB_ENV"
+          node -e "const {createHash}=require('node:crypto');const fs=require('node:fs');const path=require('node:path');const f=path.join(process.cwd(),'package','dist','node-entry.js');fs.appendFileSync(process.env.GITHUB_ENV,'PAP_VERIFIER_SHA256='+createHash('sha256').update(fs.readFileSync(f)).digest('hex')+'\\n')"
       - name: Check (typecheck, tests, build)
         run: pnpm check
