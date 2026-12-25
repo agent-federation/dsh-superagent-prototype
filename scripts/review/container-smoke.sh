@@ -156,6 +156,7 @@ check "the build asserts the PR-Agent version at build time" grep -q -F "pr-agen
 check "the final base's own python3 3.12 is asserted, with ssl and venv" bash -c 'grep -q -F "python3 --version | grep -q" "$1" && grep -q -F "import ssl, venv" "$1"' _ docker/review-runner/Dockerfile
 check "the pinned Node runtime is copied from the pinned node stage" bash -c 'grep -q "^COPY --from=nodebuild /usr/local/bin/node /usr/local/bin/node$" "$1" && grep -q -F "the copied Node is" "$1"' _ docker/review-runner/Dockerfile
 check "the build writes no non-https package source" bash -c '! grep -qE "^[^#]*https?://deb[.]debian[.]org" "$1"' _ docker/review-runner/Dockerfile
+check "the copied Node's shared libraries are installed and checked with ldd" bash -c 'grep -q -F "libatomic1" "$1" && grep -q -F "ldd /usr/local/bin/node" "$1"' _ docker/review-runner/Dockerfile
 check "the image runs as the unprivileged runner" grep -q '^USER runner:runner$' docker/review-runner/Dockerfile
 check "the image declares exactly one entrypoint" bash -c 'test "$(grep -c "^ENTRYPOINT" docker/review-runner/Dockerfile)" = 1'
 # The entrypoint is a fixed command line: it passes no caller argument through, names no launcher-owned engine flag,

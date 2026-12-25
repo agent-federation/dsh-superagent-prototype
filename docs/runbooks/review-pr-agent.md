@@ -116,7 +116,9 @@ Python does not come from Debian's package archive: bookworm's own `python3` is 
 revisions of this image failed exactly there). Neither runtime is installed by a package manager in the final image, so
 no source or pin can silently change it; `apt` installs only `ca-certificates` and `git`, over the base's own https
 sources. The build asserts the copied Node is `v26.15.1`, that `python3` is 3.12 with `ssl` and `venv`,
-`pr-agent --version == 0.51.0` and `/app/lib/review-runner.js`; it fails rather than shipping a different runtime.
+`pr-agent --version == 0.51.0` and `/app/lib/review-runner.js`; it fails rather than shipping a different
+runtime. A slim base does not ship every library the copied Node links, so the build installs `libatomic1` and
+`libstdc++6` and then runs `ldd` on the binary: a library it still cannot find fails the build by name.
 
 ### Run
 

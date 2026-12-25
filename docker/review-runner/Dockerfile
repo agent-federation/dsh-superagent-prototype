@@ -51,16 +51,20 @@ ARG REVIEW_RUNNER_GID=10001
 COPY --from=nodebuild /usr/local/bin/node /usr/local/bin/node
 COPY --from=cli /app /app
 
-# The build asserts every pinned runtime: the copied Node is 26.15.1, Python is 3.12 with ssl and venv available, and
-# PR-Agent is 0.51.0 (below).
+# The copied Node is Debian's own build for this release (the node image is bookworm, as this base is), but a slim base
+# does not ship every library a linking binary may ask for — node asks for libatomic.so.1 — so the libraries are
+# installed first and the assertion then covers the binary itself: `ldd` names any library it still cannot find, and
+# the build fails on that rather than leaving "error while loading shared libraries" for the smoke.
 RUN set -eux; \
-    [ "$(node --version)" = "v26.15.1" ] || { echo "the copied Node is $(node --version), not v26.15.1"; exit 1; }; \
     python3 --version | grep -q ' 3\.12\.'; \
     python3 -c 'import ssl, venv'; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates git; \
+    apt-get install -y --no-install-recommends ca-certificates git libatomic1 libstdc++6; \
     rm -rf /var/lib/apt/lists/*; \
-    git --version
+    git --version; \
+    missing="$(ldd /usr/local/bin/node | grep 'not found' || true)"; \
+    if [ -n "$missing" ]; then echo "the copied Node misses shared libraries: $missing"; exit 1; fi; \
+    [ "$(node --version)" = "v26.15.1" ] || { echo "the copied Node is $(node --version), not v26.15.1"; exit 1; }
 
 # PR-Agent in a virtual environment of its own, at the path the container profile pins
 # (src/review/engines/container-profile.ts: CONTAINER_ENGINE_COMMAND). The version is asserted here, so an image whose
