@@ -165,7 +165,9 @@ and unpublished.
 ### Smoke
 
 `scripts/review/container-smoke.sh` is the opt-in check of this section. It builds the image, stages a two-commit
-fixture bundle with a signed envelope, swaps in the fake engine of `tests/fixtures/review-container/fake-pr-agent.mjs`
+fixture bundle with a signed envelope (`scripts/review/prepare-container-input.mjs`, which takes no path: it makes its
+fixture in `fixture/` under the work directory it runs from), swaps in the fake engine of
+`tests/fixtures/review-container/fake-pr-agent.mjs`
 (no model, no key, no network) and runs the image's own entrypoint three times — a passing review, an engine refusal and
 an input the runner refuses before the engine starts — then probes `/app`, `/work`, `/out`, `/tmp` and the entrypoint from
 inside the container:

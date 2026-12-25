@@ -190,7 +190,9 @@ fi
 
 # ----------------------------------------------------------------------------------------------------------- fixture
 say "inputs"
-node ./scripts/review/prepare-container-input.mjs --dir "$WORK/fixture" --label smoke --repo acme/widgets --pr 42 >"$WORK/fixture.json"
+# The helper takes no path: it makes its fixture in `fixture` under the directory it runs from — this run's work
+# directory — and the smoke reads nothing else from there.
+( cd "$WORK" && node "$ROOT/scripts/review/prepare-container-input.mjs" --label smoke --repo acme/widgets --pr 42 >"$WORK/fixture.json" )
 MODEL="$(node -e 'process.stdout.write(require(process.argv[1]).review.engine.finderModel)' "$WORK/fixture/invocation.json")"
 check "the fixture bundle holds both pinned commits" node -e 'const { execFileSync } = require("node:child_process"); const { readFileSync } = require("node:fs"); const [bundle, invocation] = process.argv.slice(1); const heads = execFileSync("git", ["bundle", "list-heads", bundle], { encoding: "utf8" }); const target = JSON.parse(readFileSync(invocation, "utf8")).target; if (!heads.includes(target.headSha)) process.exit(1)' "$WORK/fixture/repo.bundle" "$WORK/fixture/invocation.json"
 
