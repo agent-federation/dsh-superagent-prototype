@@ -116,7 +116,7 @@ try {
       receipt: join(out, 'review.receipt.json'), checks: receipt.checks.length, failed: receipt.checks.filter(check => !check.ok).map(check => check.id) }, null, 2))
     process.exitCode = receipt.verdict === 'fail' ? 1 : 0
   } finally {
-    await releaseHead(join(worktreeRoot, 'head'), checkout)
+    await releaseHead(join(worktreeRoot, 'head'), checkout).catch(() => undefined)
     rmSync(worktreeRoot, { recursive: true, force: true })
   }
 } catch (error) {
