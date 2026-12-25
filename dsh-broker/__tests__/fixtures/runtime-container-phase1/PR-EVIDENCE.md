@@ -24,13 +24,13 @@ was handed and writes the captured PR-Agent shape, echoing the provider value in
 | --- | --- |
 | `--profile container` with `--engine-command` / `--engine-version` / `--engine-env-file` | exit 2, the profile's sentence, no output directory (`profile-refusals/`) |
 | `--profile container` as root on this host | exit 2, "must run as the image's unprivileged user" (`profile-refusals/root.*`) |
-| A bundle input, host profile, dummy key in `--engine-env-names` | `review.run/1` with the echoed value in its raw claim, `review.receipt/1` verdict `unverified` (`provider-seam/`) |
+| A bundle input, host profile, dummy key in `--engine-env-names` | `review.run/1` with the echoed key in its raw claim; the CLI verifies it into `verdict: unverified` because the host profile supplies no secret to the scan (`provider-seam/`) |
 | The same artifact re-verified with the value as a supplied secret | `bundle/no-secrets` fails, verdict `fail`; the value is absent from the receipt text (`provider-seam/no-secrets.json`) |
+| The same run re-verified with no supplied secret, as the CLI itself verifies a host-profile run | `bundle/no-secrets` passes: the host profile supplies no secret unless `verification.mode: chain` runs through the CLI catch path |
 | An engine that exits 7 after the envelope was accepted | `review.run.json` with a `refusal` and no `result`, `review.receipt.json` verdict `unverified`, exit 2 (`refusal-artifact/`) |
 | A shallow bundle; a blobless bundle; a bundle of another repository's head | exit 2 with one sentence each, before the engine runs (`bundle-refusals/`) |
 
-The child environment the fake engine recorded is `provider-seam/child-env.txt` when the host lets it
-write one; on this host the temporary-directory mount is `noexec` for scripts, so that file is optional in the capture.
+The fake engine also records the environment it was handed; that record is not kept with the evidence, because it is the only place the key, the model name and the token would be written. Nothing the token reaches is in any captured file, and the key appears only in the artifact the scan rejects.
 
 ## Limits
 

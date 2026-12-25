@@ -338,9 +338,13 @@ engine profile, `--profile host` (the default, the operator's own runner) or `--
   envelope's budget, and the provider allowlist names.
 - **The provider key crosses as the environment only.** The profile reads the allowlisted names (`--engine-env-names`,
   default `OPENAI__KEY,CONFIG__MODEL`) from the container process environment into `PrAgentSetting.env`, refuses a name
-  `prAgentEnvNameAllowed` rejects, an empty value and a value over the limit, and gives the same values to
-  `verifyArtifact` as `suppliedSecrets`, so `bundle/no-secrets` can fail. It writes no provider file, and it refuses to
-  run as root; every temporary directory it makes is `0700` and removed with the run.
+  `prAgentEnvNameAllowed` rejects, an empty value and a value over the limit. It writes no provider file, and it refuses
+  to run as root; every temporary directory it makes is `0700` and removed with the run.
+- **The secret scan is the image's list, not the engine's.** `verifyArtifact` receives as `suppliedSecrets` only the
+  values of the image's secret names (`OPENAI__KEY`), never a configuration value: `CONFIG__MODEL` is a model name the
+  artifact records on purpose (`job.engine.finderModel`), so scanning for it would fail every ordinary container review at
+  `bundle/no-secrets`, while a key that reached the artifact is always found. Both lists are constants of the profile
+  module, so a launcher can widen neither and narrow neither.
 - **A repository bundle is refused before the engine runs** when it is not a bundle, when its clone leaves it shallow,
   when the clone is partial (promisor, blobless or treeless), when its head is not the delegated head, or when a pinned
   commit is absent from the clone. The runner fetches with the local-clone optimisation disabled

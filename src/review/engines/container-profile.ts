@@ -20,15 +20,26 @@ import { PR_AGENT_ENGINE_VERSION } from './pr-agent.ts'
 export const CONTAINER_ENGINE_COMMAND = '/opt/pr-agent/bin/pr-agent'
 /** The PR-Agent release the image pins; the launcher cannot override it in the container profile. */
 export const CONTAINER_ENGINE_VERSION = PR_AGENT_ENGINE_VERSION
-/** The provider variables the image allows by default: the PR-Agent provider key and its configuration-model name. */
+/** The variables the image passes to PR-Agent by default: the provider key and its configuration-model name. */
 export const CONTAINER_PROVIDER_ENV_NAMES = ['OPENAI__KEY', 'CONFIG__MODEL'] as const
+/**
+ * The provider variables the image treats as secrets by default: the key only.
+ *
+ * The engine environment and the secret scan are two different questions. `CONFIG__MODEL` is a model name the artifact
+ * records on purpose (`job.engine.finderModel`), so scanning for it would fail every ordinary container review at
+ * `bundle/no-secrets`; a key is never recorded and must always be found. The image owns this list, exactly as it owns
+ * the engine command and version, so a deployment cannot widen or narrow the scan.
+ */
+export const CONTAINER_SECRET_ENV_NAMES = ['OPENAI__KEY'] as const
 
 /** The container profile resolved from the launcher's environment, before the engine is composed. */
 export interface ContainerProfile {
   /** The complete `PrAgentSetting` the profile composes: engine, model, budget and the allowlisted provider values. */
   setting: PrAgentSetting
-  /** The provider values that were read, one entry per allowlisted name that had a value, in the setting's order. */
+  /** The secret values that were read, one per secret name that had a value, in the secret names' order. */
   suppliedSecrets: string[]
+  /** The names whose values are the supplied secrets: the image's secret list, limited to names the environment allowlists. */
+  secretNames: string[]
   /** The allowlisted names that were read (with or without a value). */
   envNames: string[]
 }
@@ -49,11 +60,12 @@ export class ContainerProfileError extends Error {
  * `PATH`. An allowlisted name that resolves to no value is reported instead of being passed empty, because an empty
  * provider key would surface later as an unexplained PR-Agent failure.
  *
- * `suppliedSecrets` lists the values themselves, never the names: it is what the receipt verifier compares against the
- * artifact, so a name alone would prove nothing.
+ * `suppliedSecrets` lists the values of the secret names, never the names and never a configuration value: it is what the
+ * receipt verifier compares against the artifact, so a model name the artifact records on purpose (`CONFIG__MODEL`) is not
+ * in it, and a key that reached the artifact always is.
  */
 export function resolveContainerProfile(options: { model?: string; timeoutMs: number; envNames?: readonly string[];
-  env?: NodeJS.ProcessEnv }): ContainerProfile {
+  secretNames?: readonly string[]; env?: NodeJS.ProcessEnv }): ContainerProfile {
   const envNames = [...new Set((options.envNames ?? CONTAINER_PROVIDER_ENV_NAMES).map(name => name.trim()).filter(Boolean))]
   const rejected = envNames.filter(name => !prAgentEnvNameAllowed(name))
   if (rejected.length)
@@ -70,6 +82,9 @@ export function resolveContainerProfile(options: { model?: string; timeoutMs: nu
   }
   if (missing.length)
     throw new ContainerProfileError(`the container profile allowlists ${missing.join(', ')} but the launcher passed no value; pass it as the container environment, never as a file`)
+  // A secret name is only evidence of a leak when it was read: a name the launcher allowlists but the image does not treat
+  // as a secret (or the other way round) is not scanned, so the scan always matches what the run actually received.
+  const secretNames = (options.secretNames ?? CONTAINER_SECRET_ENV_NAMES).filter(name => values[name] !== undefined)
   return {
     setting: {
       command: CONTAINER_ENGINE_COMMAND,
@@ -82,7 +97,8 @@ export function resolveContainerProfile(options: { model?: string; timeoutMs: nu
       env: values,
       providerEnvFiles: [],
     },
-    suppliedSecrets: envNames.map(name => values[name]!),
+    suppliedSecrets: secretNames.map(name => values[name]!),
+    secretNames,
     envNames,
   }
 }

@@ -221,9 +221,37 @@ describe('the provider value seam', () => {
     const profile = resolveContainerProfile({ model: 'gpt-4.1', timeoutMs: 600_000, env: { OPENAI__KEY: SECRET, CONFIG__MODEL: 'gpt-4.1', GITHUB_TOKEN: 'ghs-x' } })
     expect(profile.setting).toMatchObject({ command: CONTAINER_ENGINE_COMMAND, engineVersion: CONTAINER_ENGINE_VERSION, model: 'gpt-4.1',
       env: { OPENAI__KEY: SECRET, CONFIG__MODEL: 'gpt-4.1' }, providerEnvFiles: [] })
-    expect(profile.suppliedSecrets).toEqual([SECRET, 'gpt-4.1'])
+    // The engine reads both; only the key is a secret the receipt scan compares against the artifact.
+    expect(profile.secretNames).toEqual(['OPENAI__KEY'])
+    expect(profile.suppliedSecrets).toEqual([SECRET])
     expect(() => resolveContainerProfile({ timeoutMs: 600_000, env: { CONFIG__MODEL: 'gpt-4.1' } })).toThrow(/OPENAI__KEY.*passed no value/)
     expect(() => resolveContainerProfile({ timeoutMs: 600_000, envNames: ['GITHUB_TOKEN'], env: { GITHUB_TOKEN: 'x' } })).toThrow(/GITHUB_TOKEN/)
+    // A secret name the environment allowlist does not carry is not evidence of anything the run received.
+    expect(resolveContainerProfile({ timeoutMs: 600_000, envNames: ['CONFIG__MODEL'], env: { CONFIG__MODEL: 'gpt-4.1' } }).suppliedSecrets)
+      .toEqual([])
+  })
+
+  it('passes a clean container-profile review with CONFIG__MODEL set, and fails only the key leak at bundle/no-secrets', async () => {
+    const target = repository('clean')
+    const { invocation, signed, publicKey } = envelopeOf(target)
+    // CONFIG__MODEL is the same value the artifact records as the engine's finder model, and that is not a leak.
+    const profile = resolveContainerProfile({ model: 'gpt-4.1', timeoutMs: 600_000, env: { OPENAI__KEY: SECRET, CONFIG__MODEL: 'gpt-4.1' } })
+    const diff = execFileSync('git', ['-C', target.repo, 'diff', target.base, target.head], { env: gitEnv() }).toString()
+    const mapped = mapPrAgentOutput(RAW, { changed: new Set(strictDiffPaths(diff)), model: 'gpt-4.1', engineVersion: CONTAINER_ENGINE_VERSION })
+    if (!mapped.ok) throw new Error(mapped.refusal.message)
+    const clean = await runReviewInvocation({ invocation, repoBundle: target.bundle, delegation: signed, trustedIssuerKey: publicKey,
+      remote: 'acme/widgets', suppliedSecrets: profile.suppliedSecrets, engine: { run: async () => ({ ok: true, raw: RAW, review: mapped.review }) } })
+    expect(JSON.stringify(clean.artifact.job)).toContain('gpt-4.1')
+    expect(clean.receipt.checks.find(check => check.id === 'bundle/no-secrets')).toMatchObject({ ok: true })
+    expect(clean.receipt.verdict).toBe('pass')
+    // The same run whose raw claim carries the key instead still fails the scan.
+    const leaking = RAW.replace('The function divides', `The function divides (key ${SECRET})`)
+    const leaked = mapPrAgentOutput(leaking, { changed: new Set(strictDiffPaths(diff)), model: 'gpt-4.1', engineVersion: CONTAINER_ENGINE_VERSION })
+    if (!leaked.ok) throw new Error(leaked.refusal.message)
+    const leaky = await runReviewInvocation({ invocation, repoBundle: target.bundle, delegation: signed, trustedIssuerKey: publicKey,
+      remote: 'acme/widgets', suppliedSecrets: profile.suppliedSecrets, engine: { run: async () => ({ ok: true, raw: leaking, review: leaked.review }) } })
+    expect(leaky.receipt.verdict).toBe('fail')
+    expect(leaky.receipt.checks.find(check => check.id === 'bundle/no-secrets')).toMatchObject({ ok: false })
   })
 
   it('passes the provided value into the child environment, hands it to the receipt, and fails bundle/no-secrets when it leaks', async () => {
@@ -265,7 +293,8 @@ describe('the provider value seam', () => {
     // The image's own engine path does not exist on this host, and the launcher may not name another one: a real run with
     // the profile's default allowlist is refused before anything executes, and no provider file or key is involved.
     const run = spawnSync('node', ['scripts/review/run.ts', '--profile', 'container', '--invocation', join(dir, 'container-run-invocation.json'),
-      '--repo-bundle', target.bundle, '--remote', 'acme/widgets', '--out', join(dir, 'container-run-out'), '--engine-env-names', ''],
+      '--repo-bundle', target.bundle, '--remote', 'acme/widgets', '--out', join(dir, 'container-run-out'), '--delegation', join(dir, 'delegation.json'),
+      '--issuer-key', join(dir, 'issuer.pem'), '--engine-env-names', ''],
     { cwd: process.cwd(), encoding: 'utf8' })
     expect(run.status).toBe(2)
     expect(`${run.stderr}${run.stdout}`).toMatch(/OPENAI__KEY|allowlists/)

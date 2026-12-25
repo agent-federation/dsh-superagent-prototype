@@ -308,7 +308,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/review/invocation.ts` | The CLI-facing `review.invocation/0`, one-document `review.run/1`, and `review.receipt/1` verifier; `chain` binds the signed delegation, pinned issuer key, raw producer claim, normalized result, usage and diff paths |
 | `src/review/runner.ts` | The caller-facing `runReviewInvocation()` and `resolveReviewInvocation()`: checkout facts, engine run, artifact and receipt; no filesystem writes |
 | `src/review/runner-cli.ts` | The `dsh-review` CLI and built bin; thin flag parsing over `runReviewInvocation`, with `--dry-run`, the `host` and `container` engine profiles and refusal artifacts |
-| `src/review/engines/container-profile.ts` | The review-engine runner image profile: the engine command and version the image owns, the provider allowlist read from the process environment, and the values the receipt is given as `suppliedSecrets` |
+| `src/review/engines/container-profile.ts` | The review-engine runner image profile: the engine command and version the image owns, the provider allowlist read from the process environment, and the image's secret names whose values the receipt is given as `suppliedSecrets` |
 | `src/review/delegation.ts` | The draft `review.delegation/0` signed envelope, canonical digest and Ed25519 verification reused from the G-spike |
 | `src/review/diff.ts` | The strict `diff --git` path parser used where a diff is a trust boundary; `src/review/diff-paths.ts` keeps the legacy loose parser for the host's own diff |
 | `src/review/diff-paths.ts` | The legacy loose `+++ b/<path>` parser the review service uses for its own diff; a trust boundary uses the strict parser instead |

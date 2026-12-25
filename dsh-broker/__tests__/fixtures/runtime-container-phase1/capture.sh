@@ -44,7 +44,8 @@ OPENAI__KEY=chrome-phase1-dummy-value CONFIG__MODEL=gpt-4.1 node scripts/review/
   > "$EVIDENCE/profile-refusals/root.stdout" 2> "$EVIDENCE/profile-refusals/root.stderr" || printf 'exit=%s\n' "$?" >> "$EVIDENCE/profile-refusals/root.stderr"
 # 3. The provider seam: the allowlisted value reaches the child and a token the allowlist does not name does not; the raw
 #    claim carries the value, so the receipt's bundle/no-secrets check has to fail.
-PR_AGENT_ENV_RECORD="$WORK/child-env.txt" OPENAI__KEY=chrome-phase1-dummy-value CONFIG__MODEL=gpt-4.1 GITHUB_TOKEN=ghs-not-for-the-child \
+# The launcher exports a token the profile does not read and passes no provider file, so this is a host-profile run of the seam.
+PR_AGENT_AUDIT="$WORK/engine-audit.txt" PR_AGENT_ENV_RECORD="$WORK/child-env.txt" OPENAI__KEY=chrome-phase1-dummy-value CONFIG__MODEL=gpt-4.1 GITHUB_TOKEN=ghs-not-for-the-child \
   node scripts/review/run.ts --invocation "$WORK/review.json" --repo-bundle "$WORK/repo.bundle" --remote acme/widgets \
   --out "$WORK/leaky" --engine-command "$ROOT/$FIX/fake-pr-agent.mjs" --engine-model gpt-4.1 --engine-env-names OPENAI__KEY,CONFIG__MODEL \
   > "$EVIDENCE/provider-seam/run.stdout" 2> "$EVIDENCE/provider-seam/run.stderr" || printf 'exit=%s\n' "$?" >> "$EVIDENCE/provider-seam/run.stderr"

@@ -518,9 +518,10 @@ version, the provider file and the allowlist. `--profile container` is the revie
 so `--engine-command`, `--engine-version` and `--engine-env-file` are refused, the engine command
 (`/opt/pr-agent/bin/pr-agent`) and version come from the profile, and the only provider configuration is the named
 environment allowlist (`--engine-env-names`, default `OPENAI__KEY,CONFIG__MODEL`) read from the process environment.
-The profile refuses to run as root. The values it reads are also passed to `verifyArtifact` as `suppliedSecrets`, so a
-provider value that reaches the artifact fails `bundle/no-secrets`; no value is written to a file, printed or copied
-into `/work` or `/out`. No image is built or published in this slice.
+The profile refuses to run as root. `verifyArtifact` receives the image's secret values (`OPENAI__KEY`) as
+`suppliedSecrets`, so a key that reaches the artifact fails `bundle/no-secrets`; `CONFIG__MODEL` is a model name the
+artifact records on purpose and is not scanned. No value is written to a file, printed or copied into `/work` or
+`/out`. No image is built or published in this slice.
 
 **Exit status and refusals.** `0` for a `pass` or `unverified` run that produced a review, `1` for a receipt verdict of
 `fail`, and `2` for a refused command line or for an accepted envelope that produced no review. An engine refusal
