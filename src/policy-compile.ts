@@ -118,8 +118,6 @@ const BYTE_ORDER = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0
 
 /** Split a document's bytes into lines: UTF-8, a leading BOM dropped, every line ending (LF, CRLF, CR) read as one, and the
  * empty line a trailing newline leaves dropped. The digest covers the bytes themselves, so this split never moves it. */
-/** Split a document's bytes into lines: UTF-8, a leading BOM dropped, every line ending (LF, CRLF, CR) read as one, and the
- * empty line a trailing newline leaves dropped. The digest covers the bytes themselves, so this split never moves it. */
 export function documentLines(bytes: Uint8Array): string[] {
   const text = new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, '')
   if (text === '') return []
