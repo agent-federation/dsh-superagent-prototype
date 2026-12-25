@@ -49,3 +49,20 @@ Each prints JSON. `verify` exits 0 only when nothing failed and nothing was left
 
 [017 Prompt packs](../017-prompt-packs.md) is the design record: the artifact contract, the canonical byte formulas, the failure
 codes and what each slice owns. [004 Prompts](../004-prompts.md) describes the prompt model the payload carries.
+
+## The pilot pack (#242)
+
+`packs/worker/worker-pilot/0.1.0/` is one committed **worker** pack the CI suite verifies read-only on every run:
+
+```bash
+node --import ./tests/helpers/ts-register.mjs scripts/prompt-packs.ts verify worker/worker-pilot/0.1.0 --registry .
+```
+
+It carries only `runtime/worker`, `runtime/work` and `runtime/handoff/worker`, set to the built-in texts, with a baseline pinning
+the plugin version `0.1.0` and those three part hashes. Its limits are the ones above, plus two of its own:
+
+- It is a **verification pilot**, not an installation and not a source of truth: nothing is applied, pinned or written, and the
+  live prompts do not read it.
+- The baseline is pinned to a fixed `plugin_version`. A `package.json` version bump makes `verify` refuse the pack as
+  `incompatible_baseline` until the pack is re-pinned on purpose; it is never restamped automatically.
+- v1 is unsigned, so the pilot proves digests, allow-list and baseline only — no signature, provenance or federation claim.

@@ -1,0 +1,17 @@
+{
+  "schema": "dsh-prompt-pack/v1",
+  "kind": "prompt-pack",
+  "role": "worker",
+  "name": "worker-pilot",
+  "version": "0.1.0",
+  "prompt_schema": "dsh-prompt-config/v1",
+  "baseline": {
+    "plugin_version": "0.1.0",
+    "parts": {
+      "runtime/worker": "8c7e4c3f3592006fb52e9493906e7a007b246b211b5cf99ef809efa035796793",
+      "runtime/work": "123cf75d91c6df6e19fce11a543d112da1f2fbb1ba28a63ec3d4ef35076eee77",
+      "runtime/handoff/worker": "5f25e025121122c5bf41b7037b40b3a1e9f1fd8a73286998468c643739091720"
+    }
+  },
+  "content_digest": "6c3b2c77e5e12cecbee199d672096951c1c2ce3d5741570c0712d6a7a9273062"
+}
