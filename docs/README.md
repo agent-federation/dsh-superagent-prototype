@@ -15,7 +15,7 @@ This directory holds the design records, operating guides and evidence for dsh-s
 | Run it | [SETUP.md](../SETUP.md) | [006 Deployment](006-deployment.md) |
 | Operate it | [006 Deployment](006-deployment.md) | [002 Authorization](002-authorization.md), [005 Panel](005-panel.md), [010 Management API](010-management-api.md), [015 Mutation guard](015-configuration-mutation-guard.md), [016 Reviewer workflow](016-reviewer-workflow.md) |
 | Extend it | [008 Cookbook](008-cookbook.md) | [004 Prompts](004-prompts.md), [009 Organization scope](009-organization-scope.md), [011 Telegram Source](011-telegram-source.md) |
-| Read the evidence and limits | [012 Federation boundary](012-federation-boundary.md) | [013 Decision export](013-decision-export-contract.md), [014 Diagnostics](014-s1-readonly-diagnostics.md), [016 Reviewer workflow](016-reviewer-workflow.md), [ADR](design/), [experiments](experiments/), [runbooks](runbooks/), [acceptance](acceptance/) |
+| Read the evidence and limits | [012 Federation boundary](012-federation-boundary.md) | [013 Decision export](013-decision-export-contract.md), [014 Diagnostics](014-s1-readonly-diagnostics.md), [016 Reviewer workflow](016-reviewer-workflow.md), [019 Reviewer identity](019-reviewer-identity.md), [ADR](design/), [experiments](experiments/), [runbooks](runbooks/), [acceptance](acceptance/) |
 | Place it in the federation | [012 Federation boundary](012-federation-boundary.md) | [federation map](https://github.com/agent-federation/.github/blob/main/docs/federation/README.md), [integration status](https://github.com/agent-federation/.github/blob/main/docs/federation/status.md) |
 
 ## Capability pages
@@ -61,6 +61,7 @@ The numbers are stable IDs, not a sequence. A later number can describe an older
 | 016 | [Reviewer workflow](016-reviewer-workflow.md) | Design record | Independent review of the agent's pull requests: head pinning, refusals, the delta on re-review, and why the result is advisory. |
 | 017 | [Prompt packs](017-prompt-packs.md) | Design record | Slice A of the role prompt-pack contract: the artifact, the role allow-list, RFC 8785 canonical identities, the baseline check and the read-only surfaces. |
 | 018 | [GitHub webhook ingress](018-github-webhooks.md) | Design record | The optional wake-only GitHub App webhook ingress: admission, the atomic `in_flight → wake → done` claim, rotation, the two switches, the loopback listener, and 24-hour/4096-record retention. Slice 1 is implemented; public exposure is open. |
+| 019 | [Reviewer identity](019-reviewer-identity.md) | Design record | The durable reviewer participant above the replaceable review engine: the four layers, the reviewer descriptor and portable dossier, the conformance condition across engine/model changes, revival and local acceptance, multi-active idempotency, and the reviewer-level read. Design-only: no schema or code change. |
 
 ## Design records, evidence and runbooks
 
