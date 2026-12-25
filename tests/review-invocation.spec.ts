@@ -176,6 +176,15 @@ describe('review.receipt/1', () => {
       .toMatchObject({ ok: false })
   })
 
+  it('keeps an asserted --remote distinct from observed origin evidence', () => {
+    const asserted = artifact()
+    asserted.checkout = { remote: REPOSITORY, remoteSource: 'override', baseAncestor: true }
+    const receipt = verifyArtifact(asserted, { now: NOW, trustedIssuerKey: publicKey })
+    expect(receipt.verdict).toBe('pass')
+    expect(receipt.checks.find(check => check.id === 'checkout/remote-source'))
+      .toMatchObject({ ok: true, detail: expect.stringContaining('asserted --remote') })
+  })
+
   it('returns a failed receipt for a malformed invocation instead of throwing', () => {
     const malformed = artifact()
     delete (malformed as { invocation?: unknown }).invocation
