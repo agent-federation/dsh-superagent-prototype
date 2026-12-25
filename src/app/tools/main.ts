@@ -416,9 +416,12 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       execute: async args => {
         const repository = host.repository()
         if (!repository) throw new Error('Name the repository: this deployment has no single repository')
+        const configured = host.reviews.configuredEngine()
+        // A stored-review read needs no checkout. Only a request that runs the engine does, so an unset checkout is named
+        // here, and not for a read of records that are already stored.
+        const checkoutUnset = configured !== undefined && !host.reviews.checkoutConfigured()
         if (args.head_sha) {
           if (!/^[0-9a-f]{40}$/.test(args.head_sha)) throw new Error('head_sha must be a 40-character lowercase hex commit')
-          const configured = host.reviews.configuredEngine()
           if (!configured) throw new Error('No review is stored: reviews are not configured on this deployment')
           const engine = args.engine === undefined || args.engine === configured.name ? configured : { name: args.engine }
           try {
@@ -433,6 +436,11 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
           }
         }
         if (args.engine) throw new Error('engine selects a stored review line and requires head_sha')
+        // A review request runs the engine on the reviewed head, read from the clone the Execution settings name. Naming the
+        // setting here is more useful than the service's closed "no checkout" reason, which still applies when that clone
+        // does not hold the head.
+        if (checkoutUnset)
+          throw new Error(`A review of ${repository}#${args.pr_number} cannot run: no repository checkout is configured. Clone the watched repository and set its path as the Execution settings' directory root.`)
         return reviewAnswer(await host.reviews.requesting({ repository, prNumber: args.pr_number, requester: { sessionId: agent.id },
           authorTicketId: host.pullAuthors.get(args.pr_number) }))
       },

@@ -105,6 +105,7 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 | --- | --- | --- |
 | `stateDir` | yes | Absolute path: the database, the lock, the management capability token, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. It must be a private `0700` directory owned by the service user; startup fails if an existing directory has group or other permission bits. Back it up before upgrades |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
+| `prAgent` | no | The optional PR-Agent review backend; absent, reviews run on Guardian. See "PR-Agent review backend" below |
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
 
@@ -134,6 +135,63 @@ Enabling the sandbox requires host provisioning that `agent` cannot do itself (r
 With the sandbox enabled, host-visible guarantees are the Worker-plane C-2/G3 boundary from the U16-C specification (revision 13): the container is rootless-only, runs with `--user 0:0` (root only inside the rootless user namespace, mapped to the host service user that owns the Assignment directory; the image itself defaults to the non-root `node` user), has `--network none` by default, no host home/state/Docker socket, only the Assignment directory writable plus read-only bootstrap, release, broker and mirror mounts, and the capability is delivered over stdin into `/tmp/dsh-capability` after attestation and before the release line, followed on the next line by the non-secret Assignment binding (Ticket/Assignment generations, grant id/generation and scope) that the container CLI sends with every request. Every broker request is checked at the point of use against the caller principal, the current Ticket/Assignment generations and a host-side Ticket/Assignment grant (K-11.1; code and protocol detail is in `docs/007-architecture.md`, section "Broker request binding"); the broker is still not a per-Ticket credential (K-11.3). If a host Git scope cannot be confirmed empty, the broker keeps the operation's temporary data and disk reservation, enters degraded mode and refuses new Git operations and sandbox starts until an operator resolves it; startup recovery does not treat an inactive unit alone as proof that a scope is empty. Host `git`/`gh`/`lark-cli` run only in sanitized host-owned contexts through the broker. The main/plugin-process residual is accepted for this gate and is not closed: a compromised process running as the service user can still reach host state and the rootless Docker socket. Runtime acceptance rows AC-36 and AC-43..AC-54 require a run on the fleet host; they are not proven by unit tests. The acceptance runner is `scripts/acceptance/run-c2.sh` (see `docs/acceptance/issue-35-c2-acceptance-harness.md` and `docs/runbooks/c2-disposable-contour.md`); a demo-instance runbook is `docs/runbooks/c2-demo-instance.md`. Admission allows at most one host Git operation per Assignment at a time, in addition to the global concurrency, memory and disk limits; `RuntimeMaxSec` is verified against the user manager before the gate is unlocked. Changes to the `sandbox` block apply after restarting dsh-superagent.
 
 The **Settings → Deployment** page also shows a read-only version block: the running DSH, the prototype's git commit, the database schema version and the Node version. If the running DSH version cannot be read, the block shows `unknown` with a note that the `engines.dsh` startup check was skipped, and startup logs a warning. The same facts are in `GET state` under `versions`.
+
+### PR-Agent review backend (optional, #198)
+
+Reviews run on Guardian unless the deployment configures PR-Agent. With no `prAgent` block nothing changes: the review
+tool, its records and its refusals behave as they did before. To review with PR-Agent, install it on the host yourself,
+pin the release, and add the block to the `dsh-superagent` entry in the profile's `cordis.patch.yml` (see
+[examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml)):
+
+```yaml
+- id: dsh-superagent
+  config:
+    stateDir: /home/me/.dsh/state/superagent
+    prAgent:
+      command: /home/me/.local/bin/pr-agent
+      model: gpt-4.1
+      engineVersion: 0.51.0
+      timeoutMs: 600000
+      envNames: [OPENAI__KEY, OPENAI__API_BASE, CONFIG__MODEL]
+      providerEnvFiles: [/home/me/.config/dsh/pr-agent.env]
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `command` | yes, in this block | The `pr-agent` executable: a command name on the service's `PATH` or an absolute path. Empty leaves reviews on Guardian |
+| `commandArgs` | no | Wrapper flags before the adapter's own. `--diff-file` and `--json-output` are the adapter's |
+| `model` | no | The model recorded in the review for attribution. PR-Agent reads the model it actually uses from `CONFIG__MODEL` or its own settings |
+| `engineVersion` | no | The release recorded in the review identity and checked at startup; empty takes `0.51.0`, the shape the adapter parses |
+| `timeoutMs` | no | Ceiling of one run, default `600000`. The review job's own 900-second budget can still lower it |
+| `tempRoot` | no | Parent of the disposable run directory; the system temp directory by default |
+| `envNames` | no | **The whole environment allowlist.** The child starts with an empty environment; only these names reach it. A name that looks like a token, a credential or a Git/SSH variable (`GH_TOKEN`, `GIT_ASKPASS`, `GITHUB_TOKEN`, `SOME_SECRET`, …) is refused at startup |
+| `env` | no | Values for allowlisted names written here. Volatile: read on each review |
+| `providerEnvFiles` | no | Operator-owned `NAME=value` files. Only allowlisted names are kept, so a file that also holds a Git token hands over only what was allowlisted. Volatile: read on each review |
+
+The child never inherits the service environment: `process.env` is not copied, so the deployment's own credentials, a Git
+token or a credential helper cannot reach PR-Agent. Keep the provider key in the environment file with mode `0600`.
+
+**Installation and version.** This repository builds no Python environment. Install PR-Agent v0.51.0 (the release whose
+plain-diff JSON the adapter parses) in its own virtual environment and point `command` at its `pr-agent` entry:
+
+```sh
+python3 -m venv /home/me/.local/venv/pr-agent
+/home/me/.local/venv/pr-agent/bin/pip install 'pr-agent==0.51.0'
+/home/me/.local/venv/pr-agent/bin/pr-agent --version   # pr-agent, version 0.51.0
+# then set command: /home/me/.local/venv/pr-agent/bin/pr-agent
+```
+
+At startup the deployment runs `<command> --version` and logs whether it reports the configured `engineVersion`; a
+different release or an executable that cannot run is a warning, not a refusal to start, and every review run against a
+shape the adapter does not parse is refused closed.
+
+**Checkout.** A review reads the reviewed head from a `git checkout` of the watched repository. Clone it on the host and set
+its path as the **Execution settings' directory root** (Settings → Execution); a Ticket's own checkout lives there anyway.
+Without that setting the review tool refuses a request and names the setting.
+
+**What this does not give you.** The PR-Agent child runs as the service user with the host's network reach and no
+cancellation path; #222 owns isolation, egress control and cancellation, and this slice claims none of them. Every finding is
+recorded as `major` because PR-Agent reports no per-finding severity. See `docs/016-reviewer-workflow.md`.
 
 ## Release manifest and remote admission (Slice 1)
 

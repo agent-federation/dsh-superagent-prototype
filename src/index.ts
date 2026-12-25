@@ -30,6 +30,10 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'
 export * from './core/index.ts'
-// The optional PR-Agent review backend is exported for a deployment's composition; it is not wired by default.
+// The optional PR-Agent review backend: composed from the deployment's `prAgent` block, and exported for a deployment that
+// composes it itself. Without a configured command, reviews stay on Guardian.
 export { createPrAgentReviewEngine, mapPrAgentOutput, PR_AGENT_ENGINE_VERSION, type PrAgentEngineOptions,
   type PrAgentMappingOptions, type PrAgentRunner } from './review/engines/pr-agent.ts'
+export { prAgentEngine, prAgentChildEnvironment, prAgentEnvNameAllowed, readProviderEnvFile, type PrAgentComposition,
+  type PrAgentSetting } from './review/engines/configure.ts'
+export { checkPrAgentVersion, parsePrAgentVersion, type PrAgentVersionReport } from './review/engines/version.ts'

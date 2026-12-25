@@ -42,7 +42,8 @@ commit; when the checkout does not hold both commits, the review runs without a 
 
 The request itself never carries a diff, a file path, a command or a Git revision chosen by the
 caller. The reviewed checkout is a `git worktree` at the job's head SHA under the review root
-(`review.checkoutRoot`, default `<stateDir>/review-worktrees`). It is write-free: no push, no merge, no
+(`review.checkoutRoot`, default `<stateDir>/review-worktrees`). The checkout it is made from is the clone at the Execution
+settings' directory root, resolved for the head each request read (see "The engine" below). It is write-free: no push, no merge, no
 comment and no credential reaches it, and the reviewer's own tool surface is still only the
 read/search/`todo_write`/`skill` set that the host guard of the preset already enforces.
 
@@ -112,6 +113,48 @@ flag existed reads with `retargeted: null`, meaning its origin is unknown; it is
 the stored record instead of producing a fresh one, so a re-read never invents a changed result. A
 review stops being presented as current, and is marked `stale`, as soon as a newer review of the same
 pull request is stored: then only a review of the new head, with its delta, is current.
+
+## The engine: Guardian by default, PR-Agent when configured
+
+The engine is the deployment's choice, never the request's. Guardian remains the default: a deployment with no
+`dsh-superagent.prAgent` block behaves exactly as before. The optional PR-Agent backend (#198) runs when that block names an
+executable, and its configuration is the deployment file's (`docs/006-deployment.md`, "PR-Agent review backend"):
+
+| Setting | Holds |
+| --- | --- |
+| `prAgent.command`, `prAgent.commandArgs` | The operator-installed `pr-agent` executable and any wrapper flags. The adapter owns `--diff-file` and `--json-output` |
+| `prAgent.model` | The model recorded for attribution; PR-Agent reads the model it uses from its own allowlisted configuration |
+| `prAgent.engineVersion` | The engine version in the review identity. Empty takes the adapter's own, `0.51.0` |
+| `prAgent.timeoutMs`, `prAgent.tempRoot` | The run's ceiling, and where its disposable directory is created |
+| `prAgent.envNames`, `prAgent.env`, `prAgent.providerEnvFiles` | The explicit allowlist of provider/config values the child may receive. The child environment starts empty: no value is inherited from `process.env`, and an allowlisted name with no value is an error rather than an empty variable |
+
+A configured engine's identity always carries a `version` (the configured one or `0.51.0`) and a `finderModel` when
+`prAgent.model` is set, so a PR-Agent review is keyed on a line that names the backend and its version. An upgrade that
+changes `engineVersion` is a new line: the previous version's reviews stay stored and are read by a name-only `engine:
+'pr-agent'` read, which covers every version of that engine, newest first.
+
+The child's environment is a boundary only for what it *hands over*: a Git host token, a credential helper, `GH_CONFIG_DIR`
+or a name that looks like a secret is never passed, whether or not the allowlist names it, and the allowlist itself refuses
+such a name at startup. It is **not** an isolation boundary. The child runs as the deployment user, with the host's network
+reach and the reviewed diff in its own copy of the changed files; #222 owns isolation, egress control and cancellation, and
+this wiring claims none of them.
+
+The reviewed head is read from a checkout, and a checkout holds one commit. The review service therefore asks the host for
+the checkout of the head it just read, and the host answers with the directory root the Execution settings name — where a
+Ticket's checkout and the deployment's clone of the watched repository live. Without that setting a review request is
+refused before any evidence is read, naming the setting; a request that names a head the clone does not hold is refused by
+the existing closed reason that the reviewed head could not be checked out. A stored-review read (`head_sha`) needs no
+checkout.
+
+Everything else is unchanged by the backend choice: the request surface carries no engine field, the stored record's shape
+is the contract's, a PR-Agent finding stays `major` (see below), and the adapter's refusals — a missing diff or executable,
+a timeout, a non-zero exit, malformed or unsupported JSON, partial coverage, a finding outside the change, a contract
+rejection or unreadable output — remain closed refusals with no record stored.
+
+**Severity.** PR-Agent classifies key issues as bugs, security or significant performance concerns and reports no severity
+per finding. The adapter maps every finding to `major`, the conservative contract value, and the record says so through its
+engine identity rather than through an invented severity. A derivation over `issue_header` or `confidence` would be a new
+claim about PR-Agent's judgment, so severity stays `major` in this slice.
 
 ## Advisory, never authoritative
 

@@ -184,6 +184,21 @@ The receipt records `verifiedAt`; re-running the verifier with `now: new Date(re
 32/32 after the envelope has expired. The receipt also carries `producedAt` and `uncancellable: true`: the first real
 run still needs the `ReviewEngine` stop/abort path (#198), so this spike refuses to claim cancellation.
 
+## Wiring update (#198)
+
+The adapter is now wired into the deployment's review path, and the environment gap this spike found is closed there. With
+the deployment's `prAgent` block, `src/review/engines/configure.ts` builds the child environment from the explicit
+`envNames` allowlist and operator-owned `providerEnvFiles` alone: `process.env` is not inherited at all, a file that also
+holds a Git token hands over only the allowlisted names, and an allowlist naming a secret-like or Git/SSH variable is refused
+at startup. The `GH_CONFIG_DIR` row below described the spike's caller, which passed an environment; a deployment now cannot.
+
+The reviewed head is read the same way the spike's chain read it: the review service checks it out and hands the adapter a
+copy of the changed files, drawn from the clone the Execution settings name at the head that request read.
+
+**Not claimed by this wiring.** #222 still owns isolation, egress control and cancellation: the child runs as the service
+user with the host's network reach, and the review still has no stop path, so the `uncancellable` limit below stands. A real
+provider run remains an optional eval, not a merge gate: the deployment tests use a fake executable.
+
 ## Child environment observed
 
 The fake executable recorded what actually reached it:
@@ -195,7 +210,7 @@ The fake executable recorded what actually reached it:
 | `OPENAI__API_BASE`, `CONFIG__MODEL` | set | model endpoint and model name |
 | `GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_PAT`, `GIT_ASKPASS`, `SSH_AUTH_SOCK` | null | stripped by the adapter's list |
 | `GH_CONFIG_DIR` in the main run | null | the caller did not pass it |
-| `GH_CONFIG_DIR` when passed by the caller | **reaches the child** | the adapter strips a fixed list, not everything; #198 must build the env from scratch (#222) |
+| `GH_CONFIG_DIR` when passed by the caller | **reaches the child** | the spike's caller passed it; the deployment path of #198 builds the child environment from an explicit allowlist and cannot pass it |
 | `PATH` | `/usr/local/bin:/usr/bin:/bin` | fixed, minimal; the node binary is passed as an absolute command |
 | `cwd` | disposable `.../workspace` | not the reviewed head, not the repository |
 
@@ -263,7 +278,7 @@ review assets rather than a new runtime.
 
 It does **not** yet prove the hackathon demo:
 
-- the model is fake; a real model-backed run needs #198 wiring (or the opt-in eval harness) and a provider;
+- the model is fake; a real model-backed run needs a provider (the wiring itself landed with #198, see the wiring update);
 - the "console" is a JSON bundle, receipt and `summary.md`, not a UI;
 - the verifier is not independent (shared imports) and the independent reviewer role is pending;
 - the issuer key is ephemeral;
@@ -283,13 +298,14 @@ verifier path; keep the same P0/P1 checks. If that does not fit the hackathon wi
 - The token-budget guard is post-run: the adapter cannot stop a provider-side spend, it only refuses an over-budget
   result.
 - The `GH_CONFIG_DIR` gap shows why #198's credential wiring must build the environment from scratch rather than
-  delegate that to the adapter.
+  delegate that to the adapter; the deployment path does, and its allowlist refuses a name like that.
 - The signature is an ephemeral key; production needs a pinned issuer key and a revocation story.
 
 ## Next steps
 
 1. Have an independent reviewer (not the implementer) re-run and verify the evidence; this is the remaining P1 gate.
-2. #198 — wire the adapter into `Runtime` with config, checkout, allowlisted env and version probe.
+2. #198 — done: the adapter is wired into `Runtime` with the `prAgent` config block, the Execution settings' checkout, the
+   allowlisted child environment and the `--version` startup expectation (docs/006, docs/016).
 3. #222 — model-backed one-shot execution boundary and the raw producer claim / isolation fields.
 4. #220 — reviewer identity and dossier above the engine, with behavioural conformance.
 5. #216 — PAP adapter / independent verifier path.
