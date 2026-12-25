@@ -41,9 +41,11 @@ export class PreviewInputError extends Error {
 /** A full `PromptConfig` as an operator saved it: the same schema the prompt save path takes, refused rather than defaulted. */
 export function readPromptConfig(path: string): PromptConfig {
   let text: string
-  // NOSONAR(S8707): `--config` is the operator's own local file, read and never written by this read-only surface; the
-  // path reaches no remote input and no model, exactly as the `--registry` directory below.
-  try { text = readFileSync(path, 'utf8') } catch (error) {
+  try {
+    // NOSONAR(S8707): `--config` is the operator's own local file, read and never written by this read-only surface; the path
+    // reaches no remote input and no model, exactly as the `--registry` directory the other surfaces read.
+    text = readFileSync(path, 'utf8') // NOSONAR(S8707)
+  } catch (error) {
     throw new PreviewInputError(`--config ${path} cannot be read: ${error instanceof Error ? error.message : 'unreadable'}`)
   }
   let value: unknown
