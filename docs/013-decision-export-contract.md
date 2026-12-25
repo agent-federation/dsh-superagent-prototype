@@ -9,7 +9,7 @@ in [006 Deployment](006-deployment.md), and the architecture in [007 Architectur
 The export is a local audit trail of stored Decisions and Trigger dispositions. It is not a
 tamper-evident log, a trust score, or a measure of whether a decision was correct. One window of it
 can be packed into a PAP v0.1 package and put to the pinned external `pap` verifier, which produces a
-per-check receipt (docs/019, the PAP adapter); that fixes what was read and says
+per-check receipt (docs/020, the PAP adapter); that fixes what was read and says
 whether the package is intact, and still says nothing about whether the local records were truthful. A companion
 endpoint, `GET /orchestrator/api/decisions/aggregate`, exports the descriptive per-admission-rule
 aggregation of Tickets and regret facts plus disposition-independent Worker capability-denial
@@ -296,7 +296,7 @@ guessing. The companion per-rule aggregate has its own `schemaVersion: 2`
 
 ## Independent verification of a window
 
-The export is the input of the PAP adapter of docs/019. The adapter does not
+The export is the input of the PAP adapter of docs/020. The adapter does not
 re-shape a record and does not validate the stream itself: it reads the endpoint through the same
 management credential, media-type check and record validation as the consumer above, keeps each
 record as its exact source line, and packs those lines as the package's PAP input with an LF
@@ -313,4 +313,4 @@ This contract and consumer do not add dashboards, trust scoring, reputation rank
 approval, a federation gateway adapter, or any change to decision-making or admission behavior.
 Local records are not tamper-evident evidence, and an exported Decision is a system-reported
 decision, not independently verified truth; a PAP `PASS` over a window of them says the package is
-intact, not that the decisions are right (docs/019).
+intact, not that the decisions are right (docs/020).

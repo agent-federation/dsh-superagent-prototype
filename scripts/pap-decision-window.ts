@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Packs one decision window into a PAP v0.1 package and puts it to the pinned `pap` verifier (`#216`, `docs/019`).
+ * Packs one decision window into a PAP v0.1 package and puts it to the pinned `pap` verifier (`#216`, `docs/020`).
  *
  *   PAP_VERIFIER=/opt/pap-verifier/dist/node-entry.js node scripts/pap-decision-window.ts \
  *     --state-dir /srv/dsh-superagent/state --checkpoints /ops/audit/checkpoints.jsonl \

@@ -63,6 +63,7 @@ The numbers are stable IDs, not a sequence. A later number can describe an older
 | 017 | [Prompt packs](017-prompt-packs.md) | Design record | Slice A of the role prompt-pack contract: the artifact, the role allow-list, RFC 8785 canonical identities, the baseline check and the read-only surfaces. |
 | 018 | [GitHub webhook ingress](018-github-webhooks.md) | Design record | The optional wake-only GitHub App webhook ingress: admission, the atomic `in_flight → wake → done` claim, rotation, the two switches, the loopback listener, and 24-hour/4096-record retention. Slice 1 is implemented; public exposure is open. |
 | 019 | [Reviewer identity](019-reviewer-identity.md) | Design record | The durable reviewer participant above the replaceable review engine: the four layers, the reviewer descriptor and portable dossier, the conformance condition across engine/model changes, revival and local acceptance, multi-active idempotency, and the reviewer-level read. Design-only: no schema or code change. |
+| 020 | [PAP decision-window receipt](020-pap-decision-window.md) | Design record | The PAP v0.1 producer for one decision window, the pinned external verifier, the per-check receipt and the explicit limits of a PASS. |
 
 ## Design records, evidence and runbooks
 

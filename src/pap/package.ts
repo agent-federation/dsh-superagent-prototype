@@ -1,6 +1,6 @@
 /**
  * Builds one PAP v0.1 package from one decision window (`#216`): the adapter between this host's local records and the format
- * the pinned `pap` verifier reads (`docs/019`).
+ * the pinned `pap` verifier reads (`docs/020`).
  *
  * The evidence travels in the classes the RFC defines, not in invented ones: the export lines are the package's **input** (an
  * LF-normalized JSON Lines snapshot), the host's own canonical **artifact** is the packed evidence a reader refers to, the

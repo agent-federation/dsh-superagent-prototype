@@ -1,5 +1,5 @@
 /**
- * The independent check of #216 (docs/019): the **pinned external** PAP v0.1.0 `pap` verifier, run as a subprocess over a package
+ * The independent check of #216 (docs/020): the **pinned external** PAP v0.1.0 `pap` verifier, run as a subprocess over a package
  * this host packed, and over a copy of that package after each kind of tampering.
  *
  * It is opt-in. `PAP_VERIFIER` names the installed v0.1.0 artifact (an executable, its `dist/node-entry.js`, or its package

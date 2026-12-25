@@ -49,7 +49,7 @@ A Decision record carries its id, the related trigger/thread/eval/ticket identif
 
 ## PAP decision-window receipt
 
-One window of the export can be packed into a **PAP v0.1** package and put to the **pinned external `pap` verifier**, which reads it offline and produces a receipt. This is a CLI and a receipt; there is no panel, no automatic posting and no trust decision. The design, the package shape and the exact limits are in [019 PAP adapter and independent-verifier receipt](../019-pap-decision-window.md).
+One window of the export can be packed into a **PAP v0.1** package and put to the **pinned external `pap` verifier**, which reads it offline and produces a receipt. This is a CLI and a receipt; there is no panel, no automatic posting and no trust decision. The design, the package shape and the exact limits are in [020 PAP adapter and independent-verifier receipt](../020-pap-decision-window.md).
 
 ```sh
 export PAP_VERIFIER=/opt/pap-verifier/package/dist/node-entry.js   # absolute path to the pinned v0.1.0 artifact
@@ -66,7 +66,7 @@ A missing, unpinned or mismatched verifier, a missing checkpoint or release mani
 
 ## Limits
 
-- The export is a local database report. It is not signed and not hash-chained; a same-UID process can modify the local store before or after the export ([012 Federation boundary](../012-federation-boundary.md)). The PAP adapter of [019](../019-pap-decision-window.md) fixes what one window was read as and has the pinned verifier check that the package is intact; it does not make the store tamper-evident.
+- The export is a local database report. It is not signed and not hash-chained; a same-UID process can modify the local store before or after the export ([012 Federation boundary](../012-federation-boundary.md)). The PAP adapter of [020](../020-pap-decision-window.md) fixes what one window was read as and has the pinned verifier check that the package is intact; it does not make the store tamper-evident.
 - The aggregate is descriptive. It does not judge whether a Decision was right.
 - The export does not classify content by repository sensitivity or redact private material; that is a separate, unimplemented confidentiality rule.
 - The consumer needs the instance token and a loopback URL; it is not a remote API.
@@ -77,5 +77,5 @@ A missing, unpinned or mismatched verifier, a missing checkpoint or release mani
 - `src/app/http.ts` — the export and aggregate routes, the token boundary and streaming.
 - `scripts/decision-export-consumer.ts` — the consumer CLI.
 - `tests/decision-export-consumer.spec.ts` — record validation, streaming, lookup and failure behavior.
-- `src/pap/` and `scripts/pap-decision-window.ts` — the PAP v0.1 adapter and receipt ([019](../019-pap-decision-window.md)); `tests/pap-adapter.spec.ts`, `tests/pap-real-verifier.spec.ts` and `tests/pap-window-cli.spec.ts`.
+- `src/pap/` and `scripts/pap-decision-window.ts` — the PAP v0.1 adapter and receipt ([020](../020-pap-decision-window.md)); `tests/pap-adapter.spec.ts`, `tests/pap-real-verifier.spec.ts` and `tests/pap-window-cli.spec.ts`.
 - [013 Decision export contract](../013-decision-export-contract.md) — the contract and versioning.

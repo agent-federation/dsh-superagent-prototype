@@ -1,5 +1,5 @@
 /**
- * The PAP adapter and its independent-verifier receipt (#216, docs/019).
+ * The PAP adapter and its independent-verifier receipt (#216, docs/020).
  *
  * The adapter matrix runs against `tests/fixtures/pap/fake-pap.mjs`, a test-only executable that stands in for the pinned CLI's
  * contract: it answers `--version`, reads `verify PACKAGE --format json`, exits with the codes of RFC 9.7, and computes PAP's

@@ -1,5 +1,5 @@
 /**
- * The independent-verifier receipt (`#216`, `docs/019`): what the pinned `pap` verifier said about one window's package, check
+ * The independent-verifier receipt (`#216`, `docs/020`): what the pinned `pap` verifier said about one window's package, check
  * by check, with the identities that let a person find both halves of the claim again.
  *
  * Three identities meet here and are never merged: the **package identity** the verifier computed from the manifest, the

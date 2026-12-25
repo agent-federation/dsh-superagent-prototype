@@ -66,7 +66,7 @@ jobs:
         run: node scripts/verify-action-pins.ts --repair --offline --verbose
       - name: Install
         run: pnpm install --frozen-lockfile
-      # The independent check of #216 (docs/019): the PAP adapter is verified by the pinned external PAP v0.1.0 verifier, not by a
+      # The independent check of #216 (docs/020): the PAP adapter is verified by the pinned external PAP v0.1.0 verifier, not by a
       # test double. The artifact is installed from the npm release, its registry shasum is checked, and tests/pap-real-verifier.spec.ts
       # runs only when both PAP_VERIFIER and PAP_VERIFIER_SHA256 are set — a skipped real-verifier test is not the independent check.
       # The SHA-256 is the artifact the slice was developed against; a different release changes it, and the step says so rather than

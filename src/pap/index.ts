@@ -1,5 +1,5 @@
 /**
- * The PAP adapter of one decision window (`#216`, `docs/019`): read a window, pack it, and put it to the pinned verifier.
+ * The PAP adapter of one decision window (`#216`, `docs/020`): read a window, pack it, and put it to the pinned verifier.
  *
  * The order is fixed and every step is a gate: a verifier that is missing, unpinned or of another build is refused **before** a
  * package is written anywhere, so a refusal never leaves a package that looks verified; a package that cannot be packed is

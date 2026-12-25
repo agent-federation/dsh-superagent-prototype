@@ -1,5 +1,5 @@
 /**
- * The pinned `pap` verifier as this host calls it: one subprocess, one report, no import (`#216`, `docs/019`).
+ * The pinned `pap` verifier as this host calls it: one subprocess, one report, no import (`#216`, `docs/020`).
  *
  * The verifier is a different project by construction (RFC 9.1): this host runs its installed CLI as a child process with a
  * fixed argument list and a scrubbed-by-default environment, reads exactly one JSON document from its stdout and its exit code,

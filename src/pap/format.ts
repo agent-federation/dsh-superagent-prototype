@@ -1,5 +1,5 @@
 /**
- * The PAP v0.1 primitives this producer needs, reimplemented from the RFC rather than imported (`#216`, `docs/019`).
+ * The PAP v0.1 primitives this producer needs, reimplemented from the RFC rather than imported (`#216`, `docs/020`).
  *
  * The verifier is a separate project and stays one: nothing here imports `@agent-federation/pap-verifier`, its producer or any
  * federation package, and no runtime dependency is added. What this module owns is the producer half — the strict-JSON reading

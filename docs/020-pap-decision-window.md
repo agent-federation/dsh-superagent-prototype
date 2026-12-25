@@ -1,4 +1,4 @@
-# 019 PAP adapter and independent-verifier receipt
+# 020 PAP adapter and independent-verifier receipt
 
 **Status: Implemented** as a CLI and receipt. No UI, no automatic posting and no trust decision.
 

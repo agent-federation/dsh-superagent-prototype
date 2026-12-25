@@ -1,5 +1,5 @@
 /**
- * What one decision-window package is made of (`#216`, `docs/019`): the window's records, the Policy and audit state they were
+ * What one decision-window package is made of (`#216`, `docs/020`): the window's records, the Policy and audit state they were
  * read with, the producer's runtime/release identity, and the closed vocabulary a refusal uses.
  *
  * These are the adapter's own types. They are not the verifier's: the receipt is built here from the verifier's report, and the
@@ -191,7 +191,7 @@ export interface VerifierIdentity {
 /**
  * The independent-verifier receipt for one window: everything a person needs to see what was verified and what was not. It
  * reports a verification result and its coverage; `verdict: "PASS"` is never a trust, authorization or truth verdict (RFC
- * 6.1–6.2, `docs/019` section "What a PASS proves").
+ * 6.1–6.2, `docs/020` section "What a PASS proves").
  */
 export interface Receipt {
   readonly receiptVersion: '1'

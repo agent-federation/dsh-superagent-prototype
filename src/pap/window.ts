@@ -1,5 +1,5 @@
 /**
- * What one decision window is read from (`#216`, `docs/019`): the decision export, the Policy in force and the management-audit
+ * What one decision window is read from (`#216`, `docs/020`): the decision export, the Policy in force and the management-audit
  * checkpoint, each through the boundary that already owns it.
  *
  * The export is read with the same management credential and contract validation as `scripts/decision-export-consumer.ts`; the

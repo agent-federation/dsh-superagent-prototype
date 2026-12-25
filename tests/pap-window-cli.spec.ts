@@ -1,5 +1,5 @@
 /**
- * Reading the window and writing the receipt: the CLI's own edges (#216, docs/019).
+ * Reading the window and writing the receipt: the CLI's own edges (#216, docs/020).
  *
  * The export is served by a loopback stub that answers exactly what `GET /orchestrator/api/decisions/export` answers, and the
  * settings come from a small SQLite file with the store's own `kv` layout, so no instance runs and no network leaves the host.
