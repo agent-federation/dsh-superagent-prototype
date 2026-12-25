@@ -200,6 +200,13 @@ const stateView = (): StateView => ({
   // The panel does not read health; the service script does.
   health: {}, capabilityDenied: { total: 0, tools: [] },
 })
+/** The per-instance capacity route is read by the fleet aggregate, not the panel; the fake answers the same shape. */
+const capacityView = (): ApiResponse<'GET capacity'> => ({ schema: 'dsh-fleet-instance-capacity/v1', instance: {
+  id: 'superagent-dev', mode: 'repo', target: REPOSITORY, service: { state: 'ready', port: 3082 },
+  load: { running: 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers, available: Math.max(0, server.settings.executor.maxWorkers - 2) },
+  paused: server.settings.paused, setup_problem: null,
+  health: { github: 'ready', delivery: 'ready', relay: 'ready', notice: 'ready' },
+  budget: { state: 'unknown', remaining: null, source: null } } })
 const settingsView = (): ApiResponse<'GET settings'> => ({
   policyVersion: 'abcdef1234567890', panelUrl: server.panelUrl,
   blocks: { policy: { value: server.settings.policy, revision: server.revisions.policy ?? 0 },
@@ -334,6 +341,7 @@ const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET state': { answer: stateView },
+  'GET capacity': { answer: capacityView },
   'GET overview': { answer: overviewView },
   'GET search': { query: ['q'], answer: async ({ query }) => {
     const q = query.q ?? ''

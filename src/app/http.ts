@@ -45,6 +45,7 @@ import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionExport, decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { regretAggregate } from './views/regret.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
+import { capacityView, type CapacityInstance } from './views/capacity.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -57,6 +58,11 @@ export interface HttpHost {
   readonly engine: EngineForPeople
   readonly executor: Pick<DshExecutor, 'activeCount'>
   readonly health: Record<string, Health>
+  /**
+   * This instance's own identity and health for `GET capacity` (`docs/023`): the Web server port the route answers on, the
+   * configured instance id, and the runtime's health entry. Read on each request, never at registration.
+   */
+  readonly capacity: CapacityInstance
   readonly machine: Machine
   readonly managementToken: ManagementToken
   /** Operator credentials held by this instance; absent means no operator principal can be admitted. */
@@ -297,7 +303,7 @@ const WRITE = (path: string) => ({ scopes: mutationPath(path)?.scopes, operator:
  */
 function accessTable(): Record<string, Access> {
   const table: Record<string, Access> = {
-    'GET state': READ, 'GET overview': READ, 'GET search': READ, 'GET sources': READ, 'GET settings': READ,
+    'GET state': READ, 'GET capacity': READ, 'GET overview': READ, 'GET search': READ, 'GET sources': READ, 'GET settings': READ,
     'GET threads': READ, 'GET threads/:key': READ, 'GET decisions': READ, 'GET decisions/export': READ,
     'GET decisions/aggregate': READ, 'GET tickets': READ, 'GET tickets/:id': READ, 'GET policy/history': READ,
     'GET models': READ, 'GET prompts': READ,
@@ -488,6 +494,10 @@ function routes(runtime: HttpHost, panelOrigin: () => string): Routes {
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
   return {
     'GET state': ({ principal }) => stateView(runtime, principal),
+    // Read-only per-instance capacity (`docs/023`, section 2): no host metric, no lease and no mutation, the ordinary read scope.
+    'GET capacity': () => capacityView({ store, executor: runtime.executor, health: runtime.health, machine: runtime.machine,
+      configured: () => runtime.configured(), get deployment() { return runtime.deployment }, setupProblem: runtime.setupProblem,
+      capacity: runtime.capacity }),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),
     'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),

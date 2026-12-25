@@ -56,7 +56,7 @@ declaration disagree:
 
 | Scope | Kind | Routes |
 | --- | --- | --- |
-| `inspection:read` | read | `GET state`, `GET overview`, `GET search`, `GET sources`, `GET settings`, `GET threads`, `GET threads/:key`, `GET decisions`, `GET decisions/export`, `GET decisions/aggregate`, `GET tickets`, `GET tickets/:id`, `GET policy/history`, `GET models`, `GET prompts`, `GET audit`, `GET operator/credentials` |
+| `inspection:read` | read | `GET state`, `GET capacity` (read-only per-instance capacity, `docs/023`), `GET overview`, `GET search`, `GET sources`, `GET settings`, `GET threads`, `GET threads/:key`, `GET decisions`, `GET decisions/export`, `GET decisions/aggregate`, `GET tickets`, `GET tickets/:id`, `GET policy/history`, `GET models`, `GET prompts`, `GET audit`, `GET operator/credentials` |
 | `diagnostics:read` | read | the separately mounted diagnostics surface (`docs/014`); never a panel route and never the instance management token |
 | `sources:write` | mutation, operator only | `POST sources/:id/labels` |
 | `threads:write` | mutation, operator only | `POST threads/:key/unsubscribe` |
