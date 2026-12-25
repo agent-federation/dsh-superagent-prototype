@@ -132,7 +132,7 @@ check "the Dockerfile pins pr-agent==0.51.0" grep -q '^ARG PR_AGENT_VERSION=0\.5
 check "the build asserts the PR-Agent version at build time" grep -q -F "pr-agent --version" docker/review-runner/Dockerfile
 check "the build installs Python 3.12 explicitly and asserts its version" bash -c 'grep -q "python3 --version" "$1" && grep -q -F "python3 --version | grep -q" "$1"' _ docker/review-runner/Dockerfile
 check "the Dockerfile is the CLI stage and the final image, and copies only the CLI between them" bash -c 'test "$(grep -c "^FROM" "$1")" -eq 2 && test "$(grep -c "^COPY --from=" "$1")" -eq 1 && grep -q "^COPY --from=cli /app /app$" "$1"' _ docker/review-runner/Dockerfile
-check "the build adds a bookworm-backports source before installing Python 3.12" bash -c 'grep -q -F "bookworm-backports main" "$1" && test "$(grep -n "apt-get update" "$1" | head -1 | cut -d: -f1)" -lt "$(grep -n "bookworm-backports python3" "$1" | head -1 | cut -d: -f1)"' _ docker/review-runner/Dockerfile
+check "the build adds a bookworm-backports source before installing Python 3.12" bash -c 'grep -q -F "https://deb.debian.org/debian bookworm-backports main" "$1" && test "$(grep -n "apt-get update" "$1" | head -1 | cut -d: -f1)" -lt "$(grep -n "bookworm-backports python3" "$1" | head -1 | cut -d: -f1)"' _ docker/review-runner/Dockerfile
 check "the image runs as the unprivileged runner" grep -q '^USER runner:runner$' docker/review-runner/Dockerfile
 check "the image declares exactly one entrypoint" bash -c 'test "$(grep -c "^ENTRYPOINT" docker/review-runner/Dockerfile)" = 1'
 # The entrypoint is a fixed command line: it passes no caller argument through, names no launcher-owned engine flag,

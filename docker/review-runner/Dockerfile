@@ -56,10 +56,10 @@ RUN set -eux; \
     [ "$(node --version)" = "v26.15.1" ] || { echo "the base is Node $(node --version), not v26.15.1"; exit 1; }; \
     rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
     printf '%s\n' \
-      'deb http://deb.debian.org/debian bookworm main' \
-      'deb http://deb.debian.org/debian bookworm-updates main' \
-      'deb http://deb.debian.org/debian-security bookworm-security main' \
-      'deb http://deb.debian.org/debian bookworm-backports main' > /etc/apt/sources.list; \
+      'deb https://deb.debian.org/debian bookworm main' \
+      'deb https://deb.debian.org/debian bookworm-updates main' \
+      'deb https://deb.debian.org/debian-security bookworm-security main' \
+      'deb https://deb.debian.org/debian bookworm-backports main' > /etc/apt/sources.list; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates git; \
     apt-get install -y --no-install-recommends -t bookworm-backports python3 python3-venv; \
