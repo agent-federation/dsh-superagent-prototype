@@ -352,7 +352,7 @@ check "the receipt's no-secrets check passed with no key supplied" node -e 'cons
 LOG="$(find "$A1" -name "fake-pr-agent.engine.log" | head -1)"
 check "the fake engine ran and left its log" test -n "$LOG"
 cat > "$WORK/engine-log.mjs" <<'ENGINE'
-// One fact about the last answer the fake engine gave, read from the log it wrote beside its output. Node strips this
+// One fact about the last answer the fake engine gave, read from the log it wrote under /out. Node strips this
 // file's types-free JavaScript directly; the facts are a closed set so a typo in the smoke can never pass by accident.
 import { readFileSync } from 'fs'
 const [log, fact] = process.argv.slice(2)
@@ -365,14 +365,20 @@ const facts = {
   cwdUnderScratch: () => under(last.cwd, process.env.REVIEW_SMOKE_SCRATCH + '/') || under(last.cwd, containerScratch),
   homePrivate: () => under(last.home, process.env.REVIEW_SMOKE_SCRATCH + '/dsh-pr-agent-') || under(last.home, containerScratch + 'dsh-pr-agent-'),
   notRoot: () => last.uid !== 0 && last.uid !== undefined,
-  onlyModelAndHome: () => JSON.stringify(last.envNames) === JSON.stringify(['CONFIG__MODEL', 'HOME']),
+  // The invariant, not the exact list: the model name and HOME are there, and no secret name is — the profile also adds
+  // its own CONFIG__ names (publish mode, verbosity), and the smoke adds its two controls.
+  modelHomeNoSecret: () => {
+    const names = last.envNames ?? []
+    return names.includes('CONFIG__MODEL') && names.includes('HOME')
+      && !names.some((name) => name === 'OPENAI__KEY' || name.endsWith('__KEY') || /TOKEN|SECRET|PASSWORD/.test(name))
+  },
   sawDiff: () => under(last.diffFile, process.env.REVIEW_SMOKE_SCRATCH + '/') || under(last.diffFile, containerScratch),
 }
 if (!Object.hasOwn(facts, fact) || !facts[fact]()) { console.error(`${fact}: ${JSON.stringify(last)}`); process.exit(1) }
 ENGINE
 check "the fake engine ran in a checkout under the run's scratch root" node "$WORK/engine-log.mjs" "$LOG" cwdUnderScratch
 check "the fake engine's HOME is the run's private directory" node "$WORK/engine-log.mjs" "$LOG" homePrivate
-check "the fake engine received the model name and HOME, and no provider key" node "$WORK/engine-log.mjs" "$LOG" onlyModelAndHome
+check "the fake engine received the model name and HOME, and no provider key or secret name" node "$WORK/engine-log.mjs" "$LOG" modelHomeNoSecret
 check "the fake engine ran as the runner, not root" node "$WORK/engine-log.mjs" "$LOG" notRoot
 check "the review left the read-only /work untouched" bash -c 'test "$(find "$1" -mindepth 1 -newer "$1/invocation.json" | wc -l)" -eq 0' _ "$W1"
 if [[ -z "$OUT_OWNER_CALLER" ]]; then
