@@ -10,7 +10,8 @@
  * consumer contract, and the caller's state directory supplies the checkpoint. It is the CLI (`scripts/pap-decision-window.ts`)
  * that wires those together, and a Worker or a test can call this directly.
  */
-import { rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MANIFEST_MEDIA_TYPE } from './format.ts'
 import { PackRefusal, buildPackage, decisionWindowDigest } from './package.ts'
@@ -159,9 +160,9 @@ export function verifyPackage(request: { readonly verifierSpec: string | undefin
 /** The scratch directories a package was written to, so the in-memory path can remove them after the run. */
 const scratchDirectories: string[] = []
 function writeTemporaryPackage(built: BuiltPackage): string {
-  const base = join(process.env.TMPDIR ?? '/tmp', `pap-window-${process.pid}-${Math.random().toString(36).slice(2)}`)
+  const base = mkdtempSync(join(tmpdir(), 'pap-window-'))
   const directory = writePackage(built, base)
-  scratchDirectories.push(directory)
+  scratchDirectories.push(directory, base)
   return directory
 }
 function scrub(directories: string[]): void {

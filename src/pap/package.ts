@@ -99,7 +99,7 @@ export function buildPackage(input: PackageInput): BuiltPackage {
   if (input.identity.release === undefined) throw new PackRefusal('release_identity_missing', 'the runtime release identity is missing')
   if (!isPapDigest(input.identity.release.manifestDigest)) throw new PackRefusal('release_identity_malformed', 'the release manifest digest is not a PAP digest')
   const versions = new Set(input.window.records.map(policyVersionOf))
-  if (versions.size > 1) throw new PackRefusal('window_policy_mixed', `the window mixes policies ${[...versions].sort().join(', ')}`)
+  if (versions.size > 1) throw new PackRefusal('window_policy_mixed', `the window mixes policies ${[...versions].sort((a, b) => a.localeCompare(b)).join(', ')}`)
   const order = recordOrder(input.window.records)
   if (order !== undefined) throw new PackRefusal('window_not_ordered', order)
 

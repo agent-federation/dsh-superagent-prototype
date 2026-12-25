@@ -23,9 +23,9 @@ const ERROR_BODY_LIMIT = 64 * 1024
 export function profilePort(profile: string): string {
   if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(profile)) throw new Error(`invalid profile name: ${profile}`)
   try {
-    // NOSONAR: fixed repository script and action, with an argv-array profile validated above; PATH finds the launcher's interpreter.
+    // NOSONAR(S4036,S8705): fixed repository script and action, with an argv-array profile validated above; PATH finds the launcher's interpreter.
     return execFileSync('python3', [join(import.meta.dirname, 'dsh-superagent'), 'profile-port', '--profile', profile],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim() // NOSONAR
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim() // NOSONAR(S4036,S8705)
   } catch (error) {
     const stderr = error && typeof error === 'object' && 'stderr' in error ? String((error as { stderr?: unknown }).stderr).trim() : ''
     throw new Error(`cannot resolve the webserver port for profile ${profile}: ${stderr || (error instanceof Error ? error.message : String(error))}`)
@@ -74,12 +74,12 @@ export async function readExport(stateDir: string, baseUrl: string, range: { sin
 export function readSettings(stateDir: string): { policy: unknown; eval: unknown; sources: unknown } {
   const path = join(stateDir, DATABASE_FILE)
   let db: DatabaseSync
-  try { db = new DatabaseSync(path, { readOnly: true }) } catch (error) {
+  try { db = new DatabaseSync(path, { readOnly: true }) } catch (error) { // NOSONAR(S8706): operator state dir + fixed DB file, read-only.
     throw new Error(`the instance database ${path} cannot be opened read-only: ${error instanceof Error ? error.message : String(error)}`)
   }
   try {
     const row = db.prepare('SELECT value FROM kv WHERE key = ?').get('settings-revision') as { value?: unknown } | undefined
-    const revision = row?.value === undefined ? NaN : Number(row.value)
+    const revision = row?.value === undefined ? Number.NaN : Number(row.value)
     if (!Number.isInteger(revision) || revision < 1) throw new Error(`the instance database ${path} holds no saved settings, so the Policy digest cannot be taken`)
     const version = db.prepare('SELECT value FROM kv WHERE key = ?').get(`settings-version:${revision}`) as { value?: unknown } | undefined
     if (version?.value === undefined || typeof version.value !== 'string') throw new Error(`the instance database ${path} holds no settings revision ${revision}`)
@@ -101,7 +101,7 @@ export function windowPolicyVersion(window: DecisionWindow): string {
     const record = JSON.parse(line) as { type?: unknown; policyVersion?: unknown }
     if (record.type === 'decision' && typeof record.policyVersion === 'string') versions.add(record.policyVersion)
   }
-  return [...versions].sort().join(', ')
+  return [...versions].sort((a, b) => a.localeCompare(b)).join(', ')
 }
 
 async function errorBody(response: Response): Promise<string> {

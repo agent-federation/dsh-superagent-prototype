@@ -46,7 +46,7 @@ export function windowPolicyVersion(window: DecisionWindow): string {
     const record = JSON.parse(line) as { type?: unknown; policyVersion?: unknown }
     if (record.type === 'decision' && typeof record.policyVersion === 'string') versions.add(record.policyVersion)
   }
-  return [...versions].sort().join(',')
+  return [...versions].sort((a, b) => a.localeCompare(b)).join(',')
 }
 
 /**
@@ -57,7 +57,7 @@ export function windowPolicyVersion(window: DecisionWindow): string {
 export function readCheckpoint(file: string): AuditCheckpoint {
   const path = file
   let text: string
-  try { text = readFileSync(path, 'utf8') } catch (error) {
+  try { text = readFileSync(path, 'utf8') } catch (error) { // NOSONAR(S8707): operator-supplied absolute checkpoint path.
     throw new WindowError(`the management-audit checkpoint ${path} cannot be read: ${error instanceof Error ? error.message : String(error)}`)
   }
   const parsed: Checkpoint[] = []

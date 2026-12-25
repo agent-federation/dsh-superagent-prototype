@@ -122,7 +122,7 @@ function normalizeInstant(value: string): string {
 /** The release identity a PAP package declares, read from the manifest the running image published. */
 export function releaseIdentity(manifestPath: string): ReleaseIdentity {
   let text: string
-  try { text = readFileSync(manifestPath, 'utf8') } catch (error) {
+  try { text = readFileSync(manifestPath, 'utf8') } catch (error) { // NOSONAR(S8707): operator-supplied absolute manifest path.
     throw new UsageError(`the release manifest ${manifestPath} cannot be read: ${error instanceof Error ? error.message : String(error)}`)
   }
   let manifest
@@ -142,16 +142,17 @@ export function releaseIdentity(manifestPath: string): ReleaseIdentity {
   }
 }
 
-export async function main(argv: string[], io: { stdout: NodeJS.WritableStream; stderr: NodeJS.WritableStream } = { stdout: process.stdout, stderr: process.stderr }): Promise<number> {
+export async function main(argv: string[], io?: { stdout: NodeJS.WritableStream; stderr: NodeJS.WritableStream }): Promise<number> {
+  const output = io ?? { stdout: process.stdout, stderr: process.stderr }
   const write = (stream: NodeJS.WritableStream, text: string): void => { stream.write(`${text}\n`) }
   let options: CliOptions | 'help'
-  try { options = parseCli(argv) } catch (error) { write(io.stderr, `pap-decision-window: ${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`); return 2 }
-  if (options === 'help') { write(io.stdout, USAGE); return 0 }
-  if (options.stateDir === undefined || !isAbsolute(options.stateDir)) { write(io.stderr, `pap-decision-window: --state-dir must be an absolute path\n\n${USAGE}`); return 2 }
-  if (options.checkpoints === undefined || !isAbsolute(options.checkpoints)) { write(io.stderr, `pap-decision-window: --checkpoints must be an absolute path\n\n${USAGE}`); return 2 }
-  if (options.release === undefined || !isAbsolute(options.release)) { write(io.stderr, `pap-decision-window: --release must be an absolute path to the running release manifest\n\n${USAGE}`); return 2 }
-  if (options.workDir !== undefined && !isAbsolute(options.workDir)) { write(io.stderr, 'pap-decision-window: --work-dir must be an absolute path\n'); return 2 }
-  if (!isAbsolute(options.receipts)) { write(io.stderr, 'pap-decision-window: --receipts must be an absolute path\n'); return 2 }
+  try { options = parseCli(argv) } catch (error) { write(output.stderr, `pap-decision-window: ${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`); return 2 }
+  if (options === 'help') { write(output.stdout, USAGE); return 0 }
+  if (options.stateDir === undefined || !isAbsolute(options.stateDir)) { write(output.stderr, `pap-decision-window: --state-dir must be an absolute path\n\n${USAGE}`); return 2 }
+  if (options.checkpoints === undefined || !isAbsolute(options.checkpoints)) { write(output.stderr, `pap-decision-window: --checkpoints must be an absolute path\n\n${USAGE}`); return 2 }
+  if (options.release === undefined || !isAbsolute(options.release)) { write(output.stderr, `pap-decision-window: --release must be an absolute path to the running release manifest\n\n${USAGE}`); return 2 }
+  if (options.workDir !== undefined && !isAbsolute(options.workDir)) { write(output.stderr, 'pap-decision-window: --work-dir must be an absolute path\n'); return 2 }
+  if (!isAbsolute(options.receipts)) { write(output.stderr, 'pap-decision-window: --receipts must be an absolute path\n'); return 2 }
 
   try {
     const baseUrl = options.url ?? (process.env.DSH_SUPERAGENT_URL || `http://127.0.0.1:${profilePort(options.profile ?? (process.env.DSH_SUPERAGENT_PROFILE || 'superagent'))}`)
@@ -177,14 +178,14 @@ export async function main(argv: string[], io: { stdout: NodeJS.WritableStream; 
       ...(options.now === undefined ? {} : { now: normalizeInstant(options.now) }),
     })
     if (!outcome.ok) {
-      write(io.stderr, formatRefusal(outcome.refusal))
+      write(output.stderr, formatRefusal(outcome.refusal))
       return 3
     }
-    if (options.json) write(io.stdout, JSON.stringify(outcome.receipt, null, 2))
-    else write(io.stdout, `${formatReceipt(outcome.receipt)}${outcome.packageDirectory === undefined ? '' : `\nPackage directory: ${outcome.packageDirectory}`}${outcome.receiptPath === undefined ? '' : `\nReceipt: ${outcome.receiptPath}`}`)
+    if (options.json) write(output.stdout, JSON.stringify(outcome.receipt, null, 2))
+    else write(output.stdout, `${formatReceipt(outcome.receipt)}${outcome.packageDirectory === undefined ? '' : `\nPackage directory: ${outcome.packageDirectory}`}${outcome.receiptPath === undefined ? '' : `\nReceipt: ${outcome.receiptPath}`}`)
     return outcome.receipt.verdict === 'PASS' ? 0 : 1
   } catch (error) {
-    write(io.stderr, `pap-decision-window: ${error instanceof Error ? error.message : String(error)}`)
+    write(output.stderr, `pap-decision-window: ${error instanceof Error ? error.message : String(error)}`)
     return 2
   }
 }
