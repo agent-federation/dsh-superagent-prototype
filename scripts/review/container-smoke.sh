@@ -94,11 +94,15 @@ CANARY="sk-smoke-not-a-real-key-0000"
 # The runner's UID is the image's (ARG REVIEW_RUNNER_UID). The launcher creates /out owned by it.
 RUNNER_UID=10001
 RUNNER_GID=10001
-# The launcher's step the smoke cannot reproduce on every host: chown of /out to the runner UID. A host without that
-# privilege is a limitation of the proof, recorded for the summary, never a failure by itself.
+# The launcher's step the smoke cannot reproduce on every host: chown of /out to the runner UID. Where the host has no
+# such privilege the smoke opens /out to every user for the run and records that ownership is not proved — never a
+# failure of the image, whose entrypoint is right to refuse a directory the runner cannot write.
 own_out() { chown "$RUNNER_UID:$RUNNER_GID" "$1" 2>/dev/null || true; }
-# The launcher's /out: owned by the runner where the host allows a chown, otherwise owned by the caller and recorded.
-mkdir_out() { mkdir -p "$1"; own_out "$1"; [[ "$(stat -c %u "$1")" = "$RUNNER_UID" ]] || OUT_OWNER_CALLER="$1"; chmod 0700 "$1"; }
+# The launcher's /out: owned by the runner where the host allows a chown. A host that cannot chown (a rootless or
+# non-root engine) cannot create that directory for the runner at all, so /out is opened to every user for the length of
+# the run and the ownership check below reports that it is NOT proved. Tightening it to 0700 would fail every artefact
+# because the runner — correctly — refuses an /out it cannot write.
+mkdir_out() { mkdir -p "$1"; own_out "$1"; if [[ "$(stat -c %u "$1")" != "$RUNNER_UID" ]]; then OUT_OWNER_CALLER="$1"; chmod 0777 "$1"; else chmod 0700 "$1"; fi; }
 OUT_OWNER_CALLER=
 cleanup() {
   if [[ "$KEEP" -eq 1 ]]; then echo; echo "container-smoke: --keep: inputs and outputs stay under $WORK"; return; fi
@@ -341,7 +345,8 @@ check "the review left the read-only /work untouched" bash -c 'test "$(find "$1"
 if [[ -z "$OUT_OWNER_CALLER" ]]; then
   check "the outputs are owned by the runner UID" bash -c 'test "$(stat -c %u "$1")" = "$3" && test "$(stat -c %u "$2")" = "$3"' _ "$O1/review.run.json" "$O1/review.receipt.json" "$RUNNER_UID"
 else
-  ok "/out ownership by the runner UID is NOT proved here: the host cannot chown, so the caller owns /out"
+  ok "/out ownership by the runner UID is NOT proved here: this host cannot chown, so /out is caller-owned mode 0777"
+  echo "                for the run; a rootful Docker host or podman --userns=keep-id proves the real contract."
 fi
 fi
 
