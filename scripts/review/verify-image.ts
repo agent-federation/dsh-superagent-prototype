@@ -77,7 +77,10 @@ function run(command: string, args: string[]): { status: number; stdout: string;
   // as unavailable (status -1) rather than as a verifier's refusal.
   const executable = command.includes('/') ? command : resolveOnPath(command)
   if (executable === null) return { status: -1, stdout: '', stderr: `${command} is not on PATH` }
-  const result = spawnSync(realpath(executable), args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
+  // NOSONAR(typescript:S8701): the executable is an operator-selected local verifier (`--cosign`), never LLM or remote
+  // input; spawnSync runs it without a shell, and this script is a local launch gate. The justification is the local CLI
+  // trust boundary, not a claim that the path is untrusted-free.
+  const result = spawnSync(realpath(executable), args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }) // NOSONAR
   if (result.error !== undefined) return { status: -1, stdout: '', stderr: result.error.message }
   return { status: result.status ?? -1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
 }
@@ -112,7 +115,9 @@ export function main(argv: readonly string[]): number {
   // The policy first: it needs no network, and a tag or an unlisted digest must not reach a registry request or a subprocess.
   let reference: string
   try {
-    const allowlist = parseReviewerImageAllowlist(JSON.parse(readFileSync(allowlistPath, 'utf8')), values.repository as string | undefined)
+    // NOSONAR(typescript:S8707): `--allowlist` is an operator-selected local file, not remote or LLM-supplied content.
+    // The bytes are parsed and the document is schema-validated before it can decide anything.
+    const allowlist = parseReviewerImageAllowlist(JSON.parse(readFileSync(allowlistPath, 'utf8')), values.repository as string | undefined) // NOSONAR
     const decision = decideReviewerImage(allowlist, image)
     if (!decision.allowed) {
       result.reason = decision.reason
