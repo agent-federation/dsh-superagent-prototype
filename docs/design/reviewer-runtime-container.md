@@ -123,8 +123,8 @@ Proposed image name: `ghcr.io/agent-federation/review-engine-runner`.
 
 The image must print its own version and the PR-Agent version at build/CI time, and the orchestrator should record the
 image digest on the job. A runtime without a digest-pinned image is not a valid federation runner. The image profile
-pins the engine command (`/opt/pr-agent/bin/pr-agent`) and the engine version; `--engine-command` and
-`--engine-version` are not launcher-supplied deviations from that profile.
+pins the engine command (`/opt/pr-agent/bin/pr-agent`) and the engine version. `--engine-command` and
+`--engine-version` have no role in the container contract; the profile owns both values.
 
 ### Filesystem
 
@@ -136,7 +136,8 @@ pins the engine command (`/opt/pr-agent/bin/pr-agent`) and the engine version; `
 | `/out` | writable | `review.run.json`, `review.receipt.json` |
 
 Run as an unprivileged UID, with a read-only root filesystem, `tmpfs` for `/tmp`, `--cap-drop=ALL`,
-`no-new-privileges`, no Docker socket and no host bind mounts beyond `/work` and `/out`.
+`no-new-privileges`, no Docker socket and no host bind mounts beyond `/work` and `/out`. The launcher creates `/out`
+owned by the runner UID; the refusal artifact and the final artifact are the only things that must land there.
 
 ### Entrypoint
 
@@ -157,8 +158,8 @@ dsh-review-container \
 The wrapper clones the bundle into `/tmp/repo`, then calls the existing `dsh-review --checkout /tmp/repo`. A
 `--repo-bundle` option on the library/CLI is preferred over a shell wrapper because it keeps the input boundary in typed
 code and testable. `--profile container` resolves the engine command and version from the image, rejects
-`--engine-command`/`--engine-version` supplied by the launcher, and rejects `--engine-env-file`; the only provider
-configuration that crosses the boundary is the named environment allowlist.
+`--engine-command` supplied by the launcher, does not take `--engine-version` at all, and rejects
+`--engine-env-file`; the only provider configuration that crosses the boundary is the named environment allowlist.
 
 `--out` must be writable by the runner even when the review is refused. The CLI's catch path must attempt a
 refusal-shaped `review.run/1` before exiting non-zero; an empty `/out` plus a bare exit code is the failure this record
@@ -233,11 +234,13 @@ Add an optional `runner` block to `review.run/1`:
 ```
 
 The `runner` block belongs only in `review.run/1`; adding it to `review.invocation/0` would break the `strictObject`
-envelope and the L1.1 delegation path. The receipt can check `runner/digest` only when the launcher supplies an explicit
-expected digest; `verifyArtifact` currently accepts only the repository/PR/commit expectation, so that argument must
-land with the block. The image signature is verified by the launcher before the envelope is accepted. The bundle and
-the reviewed checkout need their own digests for the bundle-versus-mount choice to be verifiable; one field for each,
-same slice. This is phase-1 work, not L1.1.
+envelope and the L1.1 delegation path. It stays **optional** in `review.run/1`: `--profile container` always writes it
+with `checkoutDigest`/`bundleDigest`, while the current host path may omit it, so fixtures and existing artifacts do not
+start failing `bundle/schema` on an unversioned schema. The receipt can check `runner/digest` only when the launcher
+supplies an explicit expected digest; `verifyArtifact` currently accepts only the repository/PR/commit expectation, so
+that argument must land with the block. The image signature is verified by the launcher before the envelope is
+accepted. The bundle and the reviewed checkout need their own digests for the bundle-versus-mount choice to be
+verifiable; one field for each, same slice. This is phase-1 work, not L1.1.
 
 ## Credentials and FER
 
@@ -296,9 +299,10 @@ keeping the FER receipt next to the review receipt. FER must not run the DSH coo
 review authority.
 
 Two details matter for phase 4b. `env` is not the leak; **secret values** are. A named env map is already part of the
-invocation and the FER envelope, so the rule is "no provider key in the FER worker", not "no env at all". And FER's
-`fer.check.egress-policy/1` compares the requested policy with the provider's reported policy; it is consistency, not
-proof of enforcement. That is why phase 4b may allowlist only the gateway and must not use `allow_all`.
+invocation and the FER envelope, so the rule is "no provider key in the FER worker", not "no env at all". And DSH's
+FER-owned validator records `fer-poc.check.egress/1`, which compares the request with the policy reported in the
+receipt; it is consistency, not proof of enforcement. That is why phase 4b may allowlist only the gateway and must not
+use `allow_all`.
 
 ## Failure and refusal behavior
 
@@ -332,7 +336,7 @@ launcher's failure record covers that case and must not be presented as a review
 | Phase | Work | Gate |
 | --- | --- | --- |
 | 0 | this record | review by AI lead and `@it-start`; no code |
-| 1 | local container with fake engine, no GHCR | non-root, read-only, `/work`/`/out`, artifact/receipt, no credentials; no push |
+| 1 | local container with fake engine, no GHCR | non-root, read-only, bundle→worktree, `/out` owned by the runner, artifact/receipt, no credentials; no push |
 | 2 | signed GHCR image, digest policy | cosign verify, no `latest`, launcher refuses an unverified digest; still fake engine |
 | 3 | FER credential-free POC | same image, `egress: deny_all`, repo bundle, FER receipt + review receipt; no provider key |
 | 4a | trusted host/CI real PR-Agent | provider key only in the trusted runner; review receipt; no FER |
@@ -344,8 +348,10 @@ is blocked until a gateway/broker exists.
 ## Decisions taken from the design review
 
 1. The image/profile is **`review-engine-runner`**; `source.runner` keeps its existing meaning and is not replaced.
-2. The input is a **full `git bundle`** — no partial/blobless/treeless bundle. `runReviewInvocation` needs
-   `cat-file -e`, `merge-base --is-ancestor` and `diff`; a partial bundle fails at the diff step.
+2. The input is a **full, non-shallow `git bundle`**. The caller's clone must hold both commits; the bundle and the
+   extracted worktree must be one repository; `.git` is reachable read-only inside the tmpfs. No partial/blobless/
+   treeless bundles. `runReviewInvocation` needs `cat-file -e`, `merge-base --is-ancestor` and `diff`; a shallow or
+   partial bundle fails at the worktree/diff step.
 3. The `runner` block belongs only in `review.run/1`, with phase 1, an explicit expected-digest argument, and bundle and
    checkout digests. It is not added to `review.invocation/0`.
 4. Direct Docker/podman for phases 1–2; **FER is the default from phase 3**. Direct launch is not the long-term
@@ -371,13 +377,15 @@ is blocked until a gateway/broker exists.
 5. The runner passes the provider key as `suppliedSecrets` to `verifyArtifact`, so `bundle/no-secrets` can actually
    fail.
 6. `/tmp` is executable (the adapter creates its `mkdtemp` workspace and `HOME` there); Node is pinned at 26.15.1 in the
-   image, while 24 remains only the plugin compatibility gate.
+   image, while 24 remains only the plugin compatibility gate. The bundle is full and non-shallow, and the extracted
+   worktree is the same repository as the bundle. The launcher creates `/out` owned by the runner UID.
 
 ## Decision requested from the AI lead
 
 Approve phase 1 as a **local, fake-engine container POC with no GHCR publication and no provider key**, with the six
-blocking amendments above as its acceptance criteria. That proves the image/filesystem/artifact boundary without
-settling the model path; phase 4a can follow on a trusted runner while phase 4b waits for #222.
+blocking amendments above as its acceptance criteria, including the bundle-to-worktree step and `/out` ownership. That
+proves the image/filesystem/artifact boundary without settling the model path; phase 4a can follow on a trusted runner
+while phase 4b waits for #222.
 
 ## References
 
