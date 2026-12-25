@@ -143,8 +143,8 @@ The first version supports exactly these two anchors. UIA `identity_version_id` 
 
 ### 3.1 Canonical bytes and digests
 
-- The announcement is signed over all fields except `signature`; `announcement_id` is included in the signed bytes, not computed around them.
-- `announcement_id = H("agent-federation/runtime-announcement/v1" || 0x00 || canonical-bytes-without-signature)`, domain-separated like `manifestDigest` in `src/release/manifest.ts`.
+- `announcement_id` is computed as `H("agent-federation/runtime-announcement/v1" || 0x00 || canonical-bytes-with-announcement_id-and-signature-omitted)`, domain-separated like `manifestDigest` in `src/release/manifest.ts`.
+- The signature covers the canonical bytes **including `announcement_id`** and excluding only `signature`. The receiver recomputes the id from the document with `announcement_id` and `signature` omitted, then verifies the signature over the document with `announcement_id` present; this makes the id signed without making it self-referential.
 - `manifest_digest` is the domain-separated digest of the **signed manifest bytes**, not of the pretty-printed asset. The receiver fetches the signed asset and checks that the bytes match.
 - `image_digest` is the bare image digest, equal to the manifest's `image.digest`; `image_repository` supplies the reference, so a receiver compares `image_repository@image_digest` exactly.
 - `release_sequence` is a publisher claim scoped by `sequence_scope`. It is not a global clock, and a lower value is not automatically a downgrade when the scope or release line differs; see §5.3.
