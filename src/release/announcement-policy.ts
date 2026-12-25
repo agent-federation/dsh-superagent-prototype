@@ -264,8 +264,8 @@ export function verifyAnnouncement(input: {
   const floors = checkSequence(announcement, receiver, refusals, replay)
 
   if (refusals.list.length > 0) return { verified: false, announcement, expired, refusals: refusals.list }
-  // Every check above passed, so a manifest was read and the compatibility facts below are the manifest's own.
-  const verified: ReleaseManifest = manifest as ReleaseManifest
+  // Every check above passed, so a manifest was read: a document without one is refused as manifest_invalid before this point.
+  if (manifest === null) throw new AnnouncementError('invalid_document', 'the release manifest was not read, so nothing is verified')
   const own = floors.find(floor => floor.scope === announcement.release.sequence_scope)
   const facts: VerifiedAnnouncementFacts = {
     verification: 'announcement-signature+release-manifest',
@@ -280,7 +280,7 @@ export function verifyAnnouncement(input: {
     manifest_digest: announcement.release.manifest_digest,
     image_repository: announcement.release.image_repository,
     image_digest: announcement.release.image_digest,
-    compatibility: { dsh: verified.dsh, node: verified.node, broker_protocol: verified.broker_protocol, platform: verified.platform },
+    compatibility: { dsh: manifest.dsh, node: manifest.node, broker_protocol: manifest.broker_protocol, platform: manifest.platform },
     release_sequence: announcement.release.release_sequence,
     sequence_scope: announcement.release.sequence_scope,
     floor: own === undefined ? [] : [{ ...own }],

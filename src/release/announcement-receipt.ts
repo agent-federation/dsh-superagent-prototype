@@ -331,7 +331,7 @@ export function openStore(root: string): ReceiptStore {
 function readDocumentFile<T>(path: string, schema: z.ZodType<T>, what: string): T {
   let text: string
   try { text = readFileSync(path, 'utf8') }
-  catch (error) { throw new ReceiptStoreError(`${what}: unreadable (${(error as NodeJS.ErrnoException).code ?? 'error'})`) }
+  catch (error) { throw new ReceiptStoreError(`${what}: unreadable (${(error instanceof Error && 'code' in error ? (error as { code: unknown }).code : undefined) ?? 'error'})`) }
   let value: unknown
   try { value = JSON.parse(text) }
   catch { throw new ReceiptStoreError(`${what}: not JSON`) }
@@ -351,7 +351,7 @@ function writeOnce(path: string, text: string): StoredFile {
     linkSync(temporary, path)
     return { path, created: true }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    if ((error instanceof Error && 'code' in error ? (error as { code: unknown }).code : undefined) !== 'EEXIST') throw error
     return { path, created: false }
   } finally {
     try { unlinkSync(temporary) } catch { /* the link is what counts; a temporary left behind is not a receipt */ }
@@ -413,7 +413,7 @@ export function readStore(store: ReceiptStore): StoreContents {
 /** The `.json` names of one store directory, sorted, so a read is deterministic. A missing directory reads as empty. */
 function listJson(directory: string): string[] {
   try { return readdirSync(directory).filter(name => name.endsWith('.json') && !name.endsWith('.tmp')).sort() }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error }
+  catch (error) { if ((error instanceof Error && 'code' in error ? (error as { code: unknown }).code : undefined) === 'ENOENT') return []; throw error }
 }
 
 /** The retained records as the policy's inputs, so a second verification sees exactly what the first one stored. */
@@ -439,8 +439,8 @@ export function readAdoptedRecord(store: ReceiptStore): AdoptedReleaseRecord | n
   let text: string
   try { text = readFileSync(path, 'utf8') }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-    throw new ReceiptStoreError(`adopted-release.json: unreadable (${(error as NodeJS.ErrnoException).code ?? 'error'})`)
+    if ((error instanceof Error && 'code' in error ? (error as { code: unknown }).code : undefined) === 'ENOENT') return null
+    throw new ReceiptStoreError(`adopted-release.json: unreadable (${(error instanceof Error && 'code' in error ? (error as { code: unknown }).code : undefined) ?? 'error'})`)
   }
   let value: unknown
   try { value = JSON.parse(text) } catch { throw new ReceiptStoreError('adopted-release.json: not JSON') }

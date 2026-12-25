@@ -127,10 +127,11 @@ export interface Report {
 }
 
 /** Reads one JSON input; a syntax or schema error is a usage error, never a decision. */
+/** The three files this tool reads by an operator's own path: an input file, named for its refusals. */
 export function readText(path: string, name: string): string {
-  // NOSONAR: every path is an operator CLI argument; no Worker or model supplies it.
-  try { return readFileSync(path, 'utf8') } // NOSONAR
-  catch (error) { throw new UsageError(`${name}: unreadable (${(error as NodeJS.ErrnoException).code ?? 'error'})`) }
+  // Every path here is the operator's own command-line argument, and this tool reads nothing else on the host.
+  try { return readFileSync(path, 'utf8') }
+  catch (error) { throw new UsageError(`${name}: unreadable (${error instanceof Error ? error.message : String(error)})`) }
 }
 
 export function parseJson(text: string, name: string): unknown {
@@ -166,21 +167,30 @@ export function anchorOf(anchor: AnchorFile): AnnouncementTrustAnchor {
 }
 
 /** Runs one verification over files: reads, decides, writes the receipt (and a record for a verified outcome) and reports. */
-export function verifyAnnouncementFiles(options: {
-  announcement: string
-  evidence: unknown
-  anchor: AnchorFile
-  store: string
-  now: string
-}): Report {
+/** What one run needs to decide: the inputs, parsed, and the receiver's facts. */
+interface Prepared {
+  evidence: AnnouncementEvidence
+  anchor: AnnouncementTrustAnchor
+  store: ReceiptStore
+  receiver: ReceiverFacts
+}
+
+/**
+ * Prepares one run: the inputs through their schemas, the store opened and read whole, and the receiver's facts from what the store keeps.
+ * It answers a refusal report instead of the prepared run when the store cannot be read whole, because the records are the operands of
+ * every sequence check and an ambiguous store decides nothing (§5.1).
+ */
+function prepare(options: { evidence: unknown, anchor: AnchorFile, store: string, now: string }): Prepared | Report {
   const evidence: AnnouncementEvidence = EvidenceFileSchema.parse(options.evidence)
   const anchor = anchorOf(options.anchor)
-  const announced = readSubject(options.announcement)
   const store = openStore(resolve(options.store))
   const contents = readStore(store)
-  let receiver: ReceiverFacts
+  // A store that refuses this run names the document it was about, when the store already knows one: the report keeps an id a reader can
+  // look up, and an expired context record still resolves.
+  const announced = contents.records[0]?.announcement_id ?? null
+  if (contents.invalid.length > 0) return { ...emptyReport(options.store), announcement_id: announced, refusals: contents.invalid.map(entry => ({ code: 'store_invalid' as const, detail: `${entry.file}: ${entry.reason}` })) }
   try {
-    receiver = {
+    const receiver: ReceiverFacts = {
       observed_at: options.now,
       platform: options.anchor.receiver.platform,
       node_version: options.anchor.receiver.node_version,
@@ -189,89 +199,29 @@ export function verifyAnnouncementFiles(options: {
       verified_records: policyRecords(contents.records),
       adopted: readAdoptedRecord(store),
     }
+    return { evidence, anchor, store, receiver }
   } catch (error) {
     if (!(error instanceof ReceiptStoreError)) throw error
-    // The records are the operands of every sequence check: a store this run cannot read whole is ambiguous, and an ambiguous store
-    // decides nothing and is not written to (§5.1: a record is retained because later checks read it).
-    return {
-      ...emptyReport(options.store),
-      announcement_id: announced?.announcement_id ?? null,
-      expired: false,
-      refusals: [{ code: 'store_invalid', detail: error.message }],
-    }
+    return { ...emptyReport(options.store), announcement_id: announced, refusals: [{ code: 'store_invalid', detail: error.message }] }
   }
-  // The receipt store's own files are believed only whole: a receipt or record this run cannot read could be hiding exactly the replay or
-  // the floor it is about to disagree with, so it is refused before any sequence check runs.
-  if (contents.invalid.length > 0) {
-    return {
-      ...emptyReport(options.store),
-      announcement_id: announced?.announcement_id ?? null,
-      refusals: contents.invalid.map(entry => ({ code: 'store_invalid' as const, detail: `${entry.file}: ${entry.reason}` })),
-    }
-  }
+}
+
+/** Runs one verification over files: reads, decides, writes the receipt (and the record) and reports. */
+export function verifyAnnouncementFiles(options: {
+  announcement: string
+  evidence: unknown
+  anchor: AnchorFile
+  store: string
+  now: string
+}): Report {
+  const prepared = prepare({ evidence: options.evidence, anchor: options.anchor, store: options.store, now: options.now })
+  if (!('receiver' in prepared)) return prepared
+  const { evidence, anchor, store, receiver } = prepared
   const outcome = verifyAnnouncement({ announcement: options.announcement, evidence, anchor, receiver })
-  // §5.2: an expired announcement is context. A document whose only reasons are the expiry and a replay of the record it already has is
-  // retained as a `context` record (the record survives expiry, §5.1), and no receipt that could read as adoption grounds is written for
-  // it. A document that fails anything else has already been refused for that reason and gets no record.
-  const expired = !outcome.verified && outcome.refusals.some(refusal => refusal.code === 'announcement_expired')
-  const context = expired && outcome.refusals.every(refusal => refusal.code === 'announcement_expired' || refusal.code === 'sequence_duplicate') && outcome.refusals.some(refusal => refusal.code === 'announcement_expired')
-  const reading = outcome
-  const refusals = reading.verified ? reading.refusals ?? [] : reading.refusals
-  // A document the reader refused before reading its subject has no announcement to receipt: that is the one case with no id.
-  if (reading.announcement === null) return { ...emptyReport(options.store), announcement_id: null, refusals: refusals.map(refusal => ({ ...refusal })) }
-  const announcement = reading.announcement
-  const signer = {
-    kind: announcement.signer.kind,
-    identity: announcement.signer.identity,
-    issuer: announcement.signer.issuer,
-    key_id: announcement.signer.kind === 'participant-key' ? announcement.signer.key_id : null,
+  if (outcome.announcement === null) {
+    return { ...emptyReport(options.store), announcement_id: null, refusals: (outcome.verified ? [] : outcome.refusals).map(refusal => ({ ...refusal })) }
   }
-  const facts = reading.verified ? reading.facts : null
-  // A replay of a verified announcement is the same outcome, not a second adoption: the stored verified receipt answers it and nothing
-  // is written again (§5.6), while the reason is still reported. A document that now fails another check is refused for that reason, so
-  // a stored receipt answers only a document whose one refusal is the replay itself.
-  // Expiry is context (§5.2): an expired announcement is retained as a context record, so the retained record survives expiry, and it
-  // is never grounds for adoption — a host updater reads the record's outcome, and no receipt says otherwise.
-  const replayOnly = !reading.verified && !context && refusals.length === 1 && refusals[0]?.code === 'sequence_duplicate'
-  const answered = replayOnly ? storedReceipt(store, announcement) : null
-  const replay = answered !== null && answered.decision === 'verified'
-  const decision: 'verified' | 'refused' = reading.verified || replay ? 'verified' : 'refused'
-  let receipt: AnnouncementReceipt | null = null
-  let stored: { file: string, created: boolean, receipt: AnnouncementReceipt } | null = null
-  if (!context) {
-    // A replay is answered by the receipt already stored; every other outcome builds its receipt once and stores it once, so a second
-    // run never rewrites the history the first one recorded.
-    receipt = reading.verified || answered === null ? buildReceipt({ announcement, signer, facts, refusals: reading.verified ? [] : reading.refusals, expired: reading.expired }) : answered
-    stored = reading.verified || answered === null ? storeReceipt(store, receipt) : { file: receiptFileName(receiptKeyOf({ announcement_id: receipt.announcement_id, publisher: receipt.publisher, signer: { identity: receipt.signer.identity, key_id: receipt.signer.key_id } })), created: false, receipt }
-  }
-  // A refused document is duplicated against the refusal already stored for it: the same code, the same reason.
-  const repeated = stored !== null && stored.receipt.decision === 'refused' && documentText(stored.receipt) === documentText(receipt)
-  // A verified outcome is recorded as `verified`, a replayed one keeps the record it already has, and an expired announcement is recorded
-  // as `context`: the record survives expiry (§5.1) and never reads as grounds for adoption (§5.2).
-  let record: Report['record'] = null
-  if (context) {
-    // §5.1: the record of an expired announcement survives expiry and says so. Its facts are the document's own digests and signer and the
-    // manifest's compatibility, and the record says `context`: a host updater never adopts it.
-    const manifest = parseManifestText(evidence.manifest.text)
-    const written = storeVerifiedRecord(store, buildVerifiedRecord({ announcement, facts: contextFacts(announcement, manifest, evidence, receiver, []), outcome: 'context' }))
-    record = { file: written.path, created: written.created }
-  } else if (facts !== null) {
-    const written = storeVerifiedRecord(store, buildVerifiedRecord({ announcement, facts, outcome: 'verified' }))
-    record = { file: written.path, created: written.created }
-  }
-  return {
-    schema: 'dsh-runtime-announcement-verification/v1',
-    decision,
-    announcement_id: announcement.announcement_id,
-    expired,
-    context,
-    refusals: (outcome.verified ? [] : outcome.refusals).map(refusal => ({ ...refusal })),
-    receipt: stored === null ? null : { file: `${RECEIPT_DIRECTORY}/${stored.file}`, created: stored.created, repeated, document: stored.receipt },
-    record,
-    store: resolve(options.store),
-    effects: { wrote_outside_store: false, pulled_image: false, restarted_runtime: false, wrote_adopted_release: false, mutated_host: false },
-    limitation: LOCAL_STORE_LIMITATION,
-  }
+  return decide(outcome, evidence, receiver, store, options.store)
 }
 
 /**
@@ -294,6 +244,78 @@ function contextFacts(announcement: RuntimeAnnouncement, manifest: ReleaseManife
     sequence_scope: announcement.release.sequence_scope,
     floor: floor.map(entry => ({ ...entry })),
   }
+}
+
+/**
+ * The decision over one observed reading, and what it leaves in the store: a verified receipt and record, a refused receipt, an answered
+ * replay, or a context record for an expired announcement (§5.1, §5.2, §5.6).
+ */
+function decide(outcome: AnnouncementReading, evidence: AnnouncementEvidence, receiver: ReceiverFacts, store: ReceiptStore, root: string): Report {
+  const announcement = outcome.announcement
+  if (announcement === null) return { ...emptyReport(root), announcement_id: null, refusals: [] }
+  const observations = outcome.verified ? [] : outcome.refusals
+  // §5.2: an expired announcement is context. A document whose only reasons are the expiry and a replay of the record it already has is
+  // retained as a `context` record (the record survives expiry, §5.1), and no receipt that could read as adoption grounds is written for
+  // it. A document that fails anything else has already been refused for that reason and gets no record.
+  const expired = observations.some(refusal => refusal.code === 'announcement_expired')
+  const context = expired && observations.every(refusal => refusal.code === 'announcement_expired' || refusal.code === 'sequence_duplicate')
+  const signer = {
+    kind: announcement.signer.kind,
+    identity: announcement.signer.identity,
+    issuer: announcement.signer.issuer,
+    key_id: announcement.signer.kind === 'participant-key' ? announcement.signer.key_id : null,
+  }
+  const facts = outcome.verified ? outcome.facts : null
+  // A replay of a verified announcement is the same outcome, not a second adoption: the stored verified receipt answers it and nothing is
+  // written again (§5.6), while the reason is still reported. A document that now fails another check is refused for that reason, so a
+  // stored receipt answers only a document whose one refusal is the replay itself.
+  const replayOnly = !outcome.verified && !context && observations.length === 1 && observations[0]?.code === 'sequence_duplicate'
+  const answered = replayOnly ? storedReceipt(store, announcement) : null
+  const replay = answered !== null && answered.decision === 'verified'
+  const decision: 'verified' | 'refused' = outcome.verified || replay ? 'verified' : 'refused'
+  // The receipt this outcome would store: a replay keeps the one already there, and an expired announcement has none (it is context).
+  const receipt: AnnouncementReceipt | null = context ? null : outcome.verified || answered === null
+    ? buildReceipt({ announcement, signer, facts, refusals: observations, expired: outcome.expired })
+    : answered
+  // A replay is answered by the receipt already stored; every other outcome stores its receipt once, so a second run never rewrites the
+  // history the first one recorded.
+  let stored: { file: string, created: boolean, document: AnnouncementReceipt } | null = null
+  if (receipt !== null && !replay) {
+    const written = storeReceipt(store, receipt)
+    stored = { file: written.file, created: written.created, document: written.receipt }
+  } else if (receipt !== null) {
+    stored = { file: receiptFileName(receiptKeyOf({ announcement_id: receipt.announcement_id, publisher: receipt.publisher, signer: { identity: receipt.signer.identity, key_id: receipt.signer.key_id } })), created: false, document: receipt }
+  }
+  // A refused document is duplicated against the refusal already stored for it: the same code, the same reason.
+  const repeated = receipt !== null && stored !== null && receipt.decision === 'refused' && documentText(stored.document) === documentText(receipt)
+  const record = recordOf({ announcement, facts, context, evidence, receiver, store })
+  return {
+    schema: 'dsh-runtime-announcement-verification/v1',
+    decision,
+    announcement_id: announcement.announcement_id,
+    expired,
+    context,
+    refusals: observations.map(refusal => ({ ...refusal })),
+    receipt: stored === null ? null : { file: `${RECEIPT_DIRECTORY}/${stored.file}`, created: stored.created, repeated, document: stored.document },
+    record,
+    store: resolve(root),
+    effects: { wrote_outside_store: false, pulled_image: false, restarted_runtime: false, wrote_adopted_release: false, mutated_host: false },
+    limitation: LOCAL_STORE_LIMITATION,
+  }
+}
+
+/** The record of one outcome: a `verified` record of a verified reading, a `context` record of an expired one, nothing for a refusal. */
+function recordOf(input: { announcement: RuntimeAnnouncement, facts: VerifiedAnnouncementFacts | null, context: boolean, evidence: AnnouncementEvidence, receiver: ReceiverFacts, store: ReceiptStore }): Report['record'] {
+  if (input.context) {
+    // §5.1: the record of an expired announcement survives expiry and says so. Its facts are the document's own digests and signer and the
+    // manifest's compatibility, and the record says `context`: a host updater never adopts it.
+    const manifest = parseManifestText(input.evidence.manifest.text)
+    const written = storeVerifiedRecord(input.store, buildVerifiedRecord({ announcement: input.announcement, facts: contextFacts(input.announcement, manifest, input.evidence, input.receiver, []), outcome: 'context' }))
+    return { file: written.path, created: written.created }
+  }
+  if (input.facts === null) return null
+  const written = storeVerifiedRecord(input.store, buildVerifiedRecord({ announcement: input.announcement, facts: input.facts, outcome: 'verified' }))
+  return { file: written.path, created: written.created }
 }
 
 /** The announced subject of a document, or null when even its schema refuses it: used to name the store-invalid report. */
