@@ -16,7 +16,7 @@ const run = promisify(execFile)
  * a range's commits and only ever runs with `--count`, so it prints a number and never a revision a caller could use;
  * `worktree prune` forgets a worktree whose directory is gone and changes no repository content.
  */
-export const REVIEW_GIT_COMMANDS = ['worktree', 'rev-parse', 'rev-list', 'diff', 'config', 'merge-base'] as const
+export const REVIEW_GIT_COMMANDS = ['worktree', 'rev-parse', 'rev-list', 'diff', 'merge-base'] as const
 
 /** A git failure with the operation that failed, never the repository's contents. */
 export class ReviewGitError extends Error {

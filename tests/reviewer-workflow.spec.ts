@@ -65,7 +65,7 @@ describe('the reviewer tool surface stays read-only', () => {
     for (const command of ['pr', 'issue', 'repo', 'api --method POST', 'api --method PATCH']) expect(REVIEW_READ_COMMANDS, command).not.toContain(command)
     expect([...REVIEW_READ_PATHS]).toEqual(['pulls/<n>', 'pulls/<n> (with the diff accept header)', 'commits/<sha>/check-runs', 'commits/<sha>/status'])
     // The only git commands are the read-only checkout and head resolution; none writes, pushes or resets.
-    expect([...REVIEW_GIT_COMMANDS].sort()).toEqual(['diff', 'rev-list', 'rev-parse', 'worktree'])
+    expect([...REVIEW_GIT_COMMANDS].sort()).toEqual(['diff', 'merge-base', 'rev-list', 'rev-parse', 'worktree'])
     for (const command of ['push', 'commit', 'checkout', 'reset', 'clean', 'merge', 'fetch', 'pull']) expect(REVIEW_GIT_COMMANDS, command).not.toContain(command)
   })
 
@@ -852,4 +852,3 @@ function bigRepository(): string {
   commit(repo, 'src/app/x.ts', 'export const x = 1\n')
   return repo
 }
-
