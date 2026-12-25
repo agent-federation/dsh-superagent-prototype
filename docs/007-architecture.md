@@ -310,6 +310,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
 | `src/preflight.ts` | The startup DSH and Node range preflight against `package.json` engines, the running DSH version lookup (reported as `null` when unreadable so the skipped DSH check is visible), the prototype commit, and the read-only version facts on Deployment |
 | `src/policy.ts` | The Policy: the settings schemas by block, the Policy version, the gate and Mandate revalidation |
+| `src/policy-rules.ts` | The rule id/name/instruction schemas the policy compiler loads without importing the runtime setup graph; `src/policy.ts` re-exports them |
 | `src/policy-compile.ts` | The deterministic Markdown policy compiler (docs/022): one policy document and the current rules in, a canonical proposal (rules, clause coverage, diff, diagnostic-free) or a refusal out. Pure: writes nothing, calls no settings API, runs no model |
 | `src/admission.ts` | The admission table's values, each cell's options and defaults, shared with the panel |
 | `src/limits.ts` | The limits of the values a person sets, which the settings schemas check and the panel's fields offer |

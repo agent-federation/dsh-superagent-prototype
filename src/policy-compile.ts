@@ -15,7 +15,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { LIMITS } from './limits.ts'
-import { RuleIdSchema, RuleSchema, type Rule } from './policy.ts'
+import { RuleIdSchema, RuleSchema, type Rule } from './policy-rules.ts'
 
 /** The name the proposal carries as its compiler, and its version: a reader pins both before trusting a proposal. */
 export const COMPILER_NAME = 'markdown-policy-compiler' as const

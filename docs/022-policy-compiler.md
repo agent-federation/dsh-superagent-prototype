@@ -10,7 +10,7 @@ and they are deliberate, not missing pieces.
 | Is | Is not |
 |---|---|
 | A pure compiler: `compilePolicy(bytes, path, currentRules)` in [`src/policy-compile.ts`](../src/policy-compile.ts) returns a frozen-by-convention proposal or a refusal, and writes nothing. | A settings writer. It never calls `Settings.save`, a management API route or the mutation guard. |
-| A proposal a person reviews: the rules, every clause's target, a diff against the current rules, and the source's digest. | An applied change. Applying it stays the operator's existing path ([Policy and admission](features/policy.md), [Management API](010-management-api.md)). |
+| A proposal a person reviews: the rules, every clause's target, a diff against the current rules, and the source's digest. | An applied change. Applying it stays the operator's existing path (`docs/features/policy.md`, [Management API](010-management-api.md)). |
 | Deterministic: equal document bytes and equal current rules give byte-identical proposal JSON. | Model-assisted. No model reads the document; unknown structures are refused, never guessed at. |
 
 ## 2. The document format
@@ -143,8 +143,8 @@ under a preload that throws on every outgoing connection and asserts that none w
 - [`src/policy-compile.ts`](../src/policy-compile.ts) — the compiler, the proposal types and the strict proposal schema
   (`isPolicyProposal`).
 - [`scripts/compile-policy.ts`](../scripts/compile-policy.ts) — the CLI: file in, proposal out, exit statuses.
-- [`tests/fixtures/policy/sample-policy.md`](../tests/fixtures/policy/sample-policy.md) — a policy that compiles into rules which
-  parse with `RuleSchema`; [`broken-policy.md`](../tests/fixtures/policy/broken-policy.md) — a document that is refused for
+- `tests/fixtures/policy/sample-policy.md` — a policy that compiles into rules which
+  parse with `RuleSchema`; `tests/fixtures/policy/broken-policy.md` — a document that is refused for
   seven findings at once.
 - [`tests/policy-compile.spec.ts`](../tests/policy-compile.spec.ts) — the valid document, each refusal, digest stability,
   determinism and the compiler's purity.
@@ -154,7 +154,7 @@ under a preload that throws on every outgoing connection and asserts that none w
 ## 8. Limits, and what comes later
 
 - **No application.** A proposal is a file for a person to read. Applying it — through the panel's **Settings → Eval** group or
-  the management API — is the operator's path and is unchanged by this slice ([Policy and admission](features/policy.md),
+  the management API — is the operator's path and is unchanged by this slice (`docs/features/policy.md`,
   [Management API](010-management-api.md)).
 - **Rules only.** A document describes `Settings.policy.rules`. Sources, allowed lists, admission cells and the accept mode are
   not part of its format.

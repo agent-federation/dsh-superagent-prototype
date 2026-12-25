@@ -23,7 +23,7 @@ import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
 import { compilePolicy, isPolicyProposal, proposalText, type CurrentRules } from '../src/policy-compile.ts'
-import { RuleSchema, type Rule } from '../src/policy.ts'
+import { RuleSchema, type Rule } from '../src/policy-rules.ts'
 
 /** The exit status of a refusal: the document is readable, and the compiler will not turn it into a proposal. */
 export const REFUSED = 1
