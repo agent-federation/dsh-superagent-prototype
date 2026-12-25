@@ -56,6 +56,7 @@ import { Sessions } from './sessions.ts'
 import { WorkerSandboxes } from './worker-sandbox.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
+import { processInstanceId } from './views/capacity.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { ReviewService, type ReviewEngineConfig } from '../review/service.ts'
@@ -396,6 +397,9 @@ export class Runtime extends Service implements SourceHost {
       attribution: { store, settings: () => settingsView({ store, sources, health, setup: runtime.setupState(),
         stateDir: machine.stateDir, panelUrl: '' }), promptRevision: () => prompts.current().revision, setupProblem: () => setup.problem },
       versions: this.versions, diagnostics: disabledDiagnosticsBinding(),
+      // The per-instance capacity route reports who this runtime is, the port it answers on and its own health, each read
+      // per request; an instance whose deployment names no id reports `null` rather than a name invented from its state path.
+      capacity: { port: this.ctx.webServer.port ?? 0, id: processInstanceId(), runtime: this.runtimeHealth },
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),

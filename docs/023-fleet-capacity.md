@@ -1,6 +1,6 @@
 # 023 Fleet capacity and ready-work dispatch
 
-**Status: design only.** This record defines the contract and the host-local run loop. No capacity route, lease store or dispatcher is implemented by this document.
+**Status: slice 1 implemented.** `GET /orchestrator/api/capacity` is implemented in the repository (section 2, below); the host aggregate, the lease store and the dispatcher of sections 3–6 are not. This record defines the contract and the host-local run loop.
 
 The goal is narrow: answer **where a ready issue can go now**, without letting an agent invent work and without putting host credentials or thresholds in the repository.
 
@@ -35,6 +35,7 @@ The split matters. The route is code and tests in the repository; the host loop 
 - `available = maxWorkers - running - queued`, clamped at zero.
 - `budget.state` is `unknown`, `configured` or `exhausted`. A provider that exposes no quota reports `unknown`; the route must not guess. The dispatcher treats `unknown` according to host config, never by inventing a number.
 - The route is read-only, requires the ordinary inspection scope and contains no token, model prompt, credential path or host path.
+- **Implemented** (#244) by `GET /orchestrator/api/capacity` (`src/app/http.ts`, `src/app/views/capacity.ts`), tested in `tests/capacity-route.spec.ts`. The payload carries what this slice can observe: `instance.id` is the configured instance id (`DSH_SUPERAGENT_INSTANCE`, else the `DSH_PROFILE` the instance was started with) and `null` when the deployment names none rather than a name invented from a state path; `mode` is `org` when the deployment watches an organization and `repo` otherwise; `health` summarizes the `github`, `delivery`, `relay` and `notice` entries (`off` when no part claims one); `setup_problem` is `{place, code}` only, since its detail may quote a value; and `budget` is always `{"state": "unknown", "remaining": null, "source": null}`. `service.state` follows the runtime: `starting` until setup resolves, `error` once it stopped, else `ready`.
 - `paused` and `setup_problem` are hard blockers even when slots are free.
 
 ## 3. Fleet aggregate
@@ -150,7 +151,7 @@ The dispatcher must never use "we have tokens" as an invitation to over-dispatch
 
 ## 10. Implementation slices
 
-1. **Capacity route** in the repository: schema, read-only route, tests, no host metrics.
+1. **Capacity route** in the repository: schema, read-only route, tests, no host metrics. — **Implemented** (#244): `GET /orchestrator/api/capacity`, section 2.
 2. **Host aggregate + dry-run**: read every instance's route, add host metrics/budget state, print decisions; no comment and no lease writes.
 3. **Lease + real dispatch** for one repo/instance, then multiple.
 4. **Budget ledger** when a provider exposes it; then auto-created `agent-candidate` only if a human explicitly enables a planner.
