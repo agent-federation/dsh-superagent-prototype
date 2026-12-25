@@ -98,6 +98,7 @@ export function buildPackage(input: PackageInput): BuiltPackage {
   if (input.checkpoint.raw.trim() === '') throw new PackRefusal('checkpoint_missing', 'the management-audit checkpoint is missing')
   if (input.identity.release === undefined) throw new PackRefusal('release_identity_missing', 'the runtime release identity is missing')
   if (!isPapDigest(input.identity.release.manifestDigest)) throw new PackRefusal('release_identity_malformed', 'the release manifest digest is not a PAP digest')
+  checkWindowBounds(input.window)
   const versions = new Set(input.window.records.map(policyVersionOf))
   if (versions.size > 1) throw new PackRefusal('window_policy_mixed', `the window mixes policies ${[...versions].sort((a, b) => a.localeCompare(b)).join(', ')}`)
   const order = recordOrder(input.window.records)
@@ -191,6 +192,30 @@ function policyVersionOf(line: string): string {
   if (type !== 'decision' && type !== 'disposition') throw new PackRefusal('window_malformed', 'a window record names no export record type')
   if (typeof at !== 'string' || !INSTANT.test(at)) throw new PackRefusal('window_malformed', 'a window record carries no canonical timestamp')
   return typeof policyVersion === 'string' ? policyVersion : ''
+}
+
+/**
+ * A window's since/until must be canonical instants and every record it carries must fall inside them. A record read outside
+ * the requested window would let the package's own digest and the verifier's view describe a different evidence set.
+ */
+function checkWindowBounds(window: PackageInput['window']): void {
+  const bound = (value: string | undefined, name: string): number | undefined => {
+    if (value === undefined) return undefined
+    if (!INSTANT.test(value) || !Number.isFinite(Date.parse(value))) throw new PackRefusal('window_malformed', `the window ${name} is not a canonical ISO-8601 instant`)
+    return Date.parse(value)
+  }
+  const since = bound(window.since, 'since')
+  const until = bound(window.until, 'until')
+  if (since !== undefined && until !== undefined && since > until) throw new PackRefusal('window_malformed', 'the window since bound is after its until bound')
+  for (const line of window.records) {
+    let record: unknown
+    try { record = JSON.parse(line) } catch { throw new PackRefusal('window_malformed', 'a window record is not JSON') }
+    const at = typeof record === 'object' && record !== null && !Array.isArray(record) ? (record as Record<string, unknown>).at : undefined
+    if (typeof at !== 'string' || !INSTANT.test(at) || !Number.isFinite(Date.parse(at))) throw new PackRefusal('window_malformed', 'a window record carries no canonical timestamp')
+    const instant = Date.parse(at)
+    if (since !== undefined && instant < since) throw new PackRefusal('window_malformed', `a window record at ${at} is before the requested since bound`)
+    if (until !== undefined && instant > until) throw new PackRefusal('window_malformed', `a window record at ${at} is after the requested until bound`)
+  }
 }
 
 /** Where the window leaves the export's order, or `undefined` when it keeps it (RFC 013 transport and ordering). */

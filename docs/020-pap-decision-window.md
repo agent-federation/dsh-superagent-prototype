@@ -69,14 +69,16 @@ trust pin may come from. The adapter:
 1. resolves the file and hashes its **exact bytes** for the receipt's artifact digest;
 2. runs `<verifier> --version` and reads the `implementationDigest` line it prints;
 3. compares both against the operator's pin (`--pin-artifact`, `--pin-implementation`, `--pin-version`), and refuses on any
-   difference;
+   difference. At least one pin is required: an empty pin is the closed refusal `verifier_identity_unpinned`, never “whatever
+   executable happens to be installed”;
 4. runs `verify PACKAGE --format json [--now …]` in a child process with an environment that **drops every credential-shaped
    variable** (anything matching `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `API_KEY`, `PRIVATE_KEY`, `COOKIE` or `AUTH`) and
    carries only `PATH`, `HOME`, `TZ`, `LC_ALL`, `LANG` and `TMPDIR`;
 5. reads exactly one strict JSON document and the exit code, and refuses exit 64, 70 and 74, which the CLI contract says carry no
    report;
-6. refuses a report whose verdict disagrees with its exit code (RFC 9.7), whose package identity is not the one it submitted, or
-   whose checks are not the ones the package declared.
+6. refuses a report whose verdict disagrees with its exit code (RFC 9.7), whose package identity is not the one it submitted,
+   whose checks are not the ones the package declared, or whose declared required check has no reported result. A missing
+   required check is a refusal, not a `NOT_EVALUATED` receipt.
 
 A missing, unpinned, mismatched or unusable verifier is a **closed refusal**: no receipt is produced and nothing is printed as a
 verdict.
@@ -100,10 +102,15 @@ One receipt per verified window, written as canonical JSON beside the packages a
 | `decisionWindow.digest`, `.since`, `.until`, `.records` | this host's window digest and what it covered |
 | `coverage.full`, `coverage.dimensions`, `coverage.limitations` | whether the verifier covered the package fully, every dimension's own status, and its limitation codes |
 | `verificationRecordIdentity` | PAP's identity of one verification record (RFC 5.9) |
+| `receiptSignature` | optional Ed25519 signature over the receipt body, added when the receipt is written |
 | `evaluatedAt`, `recordedAt` | the verifier's clock and this host's, kept apart |
 | `limits` | the statement of section 5, repeated in every receipt |
 
 There is no boolean-only verdict: a caller reading the receipt sees the verdict, every check and every dimension status.
+When a receipt is written, the adapter creates a host-local Ed25519 key beside the receipts
+(`.pap-receipt-key.json`, mode 0600) and signs the canonical receipt body. The receipt carries the public key and key id; a
+consumer that pins that public key can tell a receipt produced by this host from a hand-written JSON document. The signature is
+tamper evidence, not remote attestation: a compromised host can replace both the key and the receipt.
 
 ## 5. What a PASS proves, and what it does not
 

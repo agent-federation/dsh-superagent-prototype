@@ -25,6 +25,7 @@ export { buildPackage, decisionWindowDigest, evidenceDocument, PackRefusal, MANI
 export { writePackage } from './package-writer.ts'
 export { CHECK_IDS, PAP_VERSION, MANIFEST_MEDIA_TYPE, MANIFEST_FILE } from './format.ts'
 export { PASS_LIMITS, receiptFrom } from './receipt.ts'
+export { verifyReceiptSignature } from './receipt-key.ts'
 export { PINNED_VERIFIER, PINNED_NPM_SHASUM, artifactDigest, resolveVerifier, runVerify } from './verifier.ts'
 export { CHECKPOINT_FILE, policyClaim, readCheckpoint, windowFrom, windowPolicyVersion, WindowError } from './window.ts'
 
@@ -126,8 +127,9 @@ export function verifyWindow(request: VerifyRequest): VerifyOutcome {
       windowDigest,
     }, built, recordedAt })
     if (!receipt.ok) return { ...receipt, built, ...(directory === undefined ? {} : { packageDirectory: directory }) }
-    const receiptPath = request.receiptDirectory === undefined ? undefined : writeReceipt(request.receiptDirectory, receipt.receipt)
-    return { ok: true, receipt: receipt.receipt, built, ...(directory === undefined ? {} : { packageDirectory: directory }), ...(receiptPath === undefined ? {} : { receiptPath }) }
+    const written = request.receiptDirectory === undefined ? undefined : writeReceipt(request.receiptDirectory, receipt.receipt)
+    return { ok: true, receipt: written?.receipt ?? receipt.receipt, built, ...(directory === undefined ? {} : { packageDirectory: directory }),
+      ...(written === undefined ? {} : { receiptPath: written.path }) }
   } finally {
     // A package under a caller's work directory stays for a person to open; the in-memory path's scratch copy does not.
     if (directory === undefined) scrub(scratchDirectories)

@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { PackRefusal } from '../src/pap/package.ts'
 import {
-  CHECK_IDS, MANIFEST_FILE, buildPackage, decisionWindowDigest, policyClaim, readCheckpoint, resolveVerifier, verifyWindow,
+  CHECK_IDS, MANIFEST_FILE, artifactDigest, buildPackage, decisionWindowDigest, policyClaim, readCheckpoint, resolveVerifier, verifyReceiptSignature, verifyWindow,
   windowFrom, writePackage, type AuditCheckpoint, type DecisionWindow, type PackageInput, type ProducerIdentity, type VerifyOutcome,
 } from '../src/pap/index.ts'
 import { canonicalBytes, canonicalJson, digest, duplicateMembers, frameRecord, parseStrictJson, DOMAINS } from '../src/pap/format.ts'
@@ -63,6 +63,7 @@ const REQUEST = (overrides: Partial<Parameters<typeof verifyWindow>[0]> = {}): P
   checkpoint: CHECKPOINT,
   identity: IDENTITY,
   verifierSpec: FAKE,
+  pin: { artifactDigest: artifactDigest(FAKE) },
   environment,
   ...overrides,
 })
@@ -148,6 +149,7 @@ describe('packing one decision window', () => {
     const cases: [Partial<PackageInput>, string][] = [
       [{ window: windowFrom([], {}) }, 'window_empty'],
       [{ window: windowFrom(['not json'], {}) }, 'window_malformed'],
+      [{ window: windowFrom(fixtureLines(), { since: '2026-12-24T10:00:00.000Z' }) }, 'window_malformed'],
       [{ policy: { version: 'v', digest: 'sha256:short', basis: '' } }, 'policy_digest_missing'],
       [{ policy: { version: ' ', digest: `sha256:${ZERO}`, basis: '' } }, 'policy_digest_missing'],
       [{ checkpoint: { raw: ' ' } }, 'checkpoint_missing'],
@@ -191,6 +193,9 @@ describe('the pinned verifier as a subprocess', () => {
     expect(outcome).toMatchObject({ ok: false, refusal: { code: 'verifier_not_configured' } })
     expect('receipt' in outcome).toBe(false)
   })
+  it('refuses an unpinned verifier instead of silently accepting whatever runs', () => {
+    expect(verifyWindow(REQUEST({ pin: {} }))).toMatchObject({ ok: false, refusal: { code: 'verifier_identity_unpinned' } })
+  })
   it('refuses a verifier whose bytes, build or version differ from the pin', () => {
     const honest = verifyWindow(REQUEST())
     if (!honest.ok) throw new Error(honest.refusal.code)
@@ -211,13 +216,21 @@ describe('the pinned verifier as a subprocess', () => {
     setMode('mismatch')
     expect(verifyWindow(REQUEST())).toMatchObject({ ok: false, refusal: { code: 'package_mismatch' } })
   })
+  it('refuses a PASS that omits a required check instead of reporting NOT_EVALUATED', () => {
+    setMode('missing-check')
+    expect(verifyWindow(REQUEST())).toMatchObject({ ok: false, refusal: { code: 'verifier_report_invalid' } })
+  })
   it('hands the verifier no credential-shaped environment variable', () => {
     const probe = join(work, 'probe-pap.mjs')
     writeFileSync(probe, `#!/usr/bin/env node\nimport { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(join(work, 'env.json'))}, JSON.stringify(process.env))\n`
       + 'process.stdout.write("pap 0.1.0\\nimplementationDigest: sha256:' + 'f'.repeat(64) + '\\n")\n')
-    verifyWindow(REQUEST({ verifierSpec: probe, environment: { ...process.env as Record<string, string>, DSH_SESH_TEST_TOKEN: 'secret-value' } }))
+    verifyWindow(REQUEST({ verifierSpec: probe, pin: { artifactDigest: artifactDigest(probe) },
+      environment: { ...process.env as Record<string, string>, DSH_SESH_TEST_TOKEN: 'secret-value',
+      DSH_SUPERAGENT_API_TOKEN: 'super-secret', DSH_SUPERAGENT_URL: 'http://127.0.0.1:9999' } }))
     const seen = JSON.parse(readFileSync(join(work, 'env.json'), 'utf8')) as Record<string, string>
     expect(seen.DSH_SESH_TEST_TOKEN).toBeUndefined()
+    expect(seen.DSH_SUPERAGENT_API_TOKEN).toBeUndefined()
+    expect(seen.DSH_SUPERAGENT_URL).toBeUndefined()
     expect(seen.PATH).toBe(process.env.PATH)
   })
 })
@@ -237,9 +250,13 @@ describe('the receipt', () => {
     expect(receipt.verifier.implementationDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
     expect(receipt.limits).toMatch(/not a trust or authorization verdict/)
     expect(receipt.coverage.dimensions.integrity).toContain('package=')
+    expect(receipt.receiptSignature?.algorithm).toBe('ed25519')
+    expect(verifyReceiptSignature(receipt)).toBe(true)
     const written = JSON.parse(readFileSync(outcome.receiptPath!, 'utf8')) as { decisionWindow: { digest: string }; checks: unknown[] }
     expect(written.decisionWindow.digest).toBe(decisionWindowDigest(window()))
     expect(written.checks).toHaveLength(1)
+    expect(verifyReceiptSignature(written as never)).toBe(true)
+    expect(verifyReceiptSignature({ ...receipt, verdict: 'FAIL' })).toBe(false)
   })
   it('reports a FAIL verdict with its failing check, never a boolean-only verdict', () => {
     setMode('always-fail')

@@ -226,6 +226,13 @@ export interface Receipt {
   readonly recordedAt: string
   /** The `verificationRecordIdentity` the verifier reported, which names one verification record (RFC 5.9). */
   readonly verificationRecordIdentity: string | null
+  /** Optional detached Ed25519 signature over the receipt body, added when a receipt is written. */
+  readonly receiptSignature?: {
+    readonly algorithm: 'ed25519'
+    readonly keyId: string
+    readonly publicKey: string
+    readonly signature: string
+  }
   /** Always this note: a PASS is a mechanical verification result, not a trust or authorization verdict. */
   readonly limits: string
 }

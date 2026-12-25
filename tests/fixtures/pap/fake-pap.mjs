@@ -12,6 +12,7 @@
  *   FAKE_PAP_MODE=mismatch            report a PASS for another package identity
  *   FAKE_PAP_MODE=protocol            report a verdict whose exit code contradicts it
  *   FAKE_PAP_MODE=crash               exit 70 with no report
+ *   FAKE_PAP_MODE=missing-check       PASS with no result for the declared required check
  *
  * The real CLI's contract the receipt depends on (RFC 9.2–9.9): `--version` prints `pap <v>` and an `implementationDigest:` line;
  * `verify PACKAGE --format json [--now ...]` writes one JSON report and exits 0/1/2/3/4, or 64/70/74 with no report.
@@ -106,6 +107,7 @@ const report = {
 }
 if (mode === 'garbage') { process.stdout.write('not a report {\n'); process.exit(0) }
 if (mode === 'protocol') { process.stdout.write(`${JSON.stringify({ ...report, verdict: 'PASS' })}\n`); process.exit(1) }
+if (mode === 'missing-check') { report.dimensions.checks.results = [] }
 const exit = mode === 'mismatch' ? 0 : verdict === 'PASS' ? 0 : 1
 process.stdout.write(`${JSON.stringify(report)}\n`)
 process.exit(exit)

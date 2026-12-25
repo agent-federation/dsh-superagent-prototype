@@ -121,7 +121,7 @@ export function runVerify(resolved: ResolvedVerifier, packageDir: string, option
 
 /** The environment a verifier process gets: this host's PATH and locale, and nothing it may need a credential for. */
 function childEnvironment(source: Record<string, string | undefined>): Record<string, string> {
-  return { ...scrub(source), PAP_VERIFIER_KEEP_ENV: (source.PAP_VERIFIER_KEEP_ENV ?? '') }
+  return scrub(source)
 }
 
 /**
@@ -134,6 +134,9 @@ function scrub(source: Record<string, string | undefined>): Record<string, strin
   const out: Record<string, string> = {}
   for (const [name, value] of Object.entries(source)) {
     if (value === undefined) continue
+    // A host-injected deployment variable is never part of a verifier's environment, even if a test names it in KEEP_ENV.
+    if (/^DSH_SUPERAGENT_/i.test(name)) continue
+    if (name === 'PAP_VERIFIER_KEEP_ENV') continue
     if (keep.has(name)) { out[name] = value; continue }
     if (/(?:TOKEN|SECRET|PASSWORD|CREDENTIAL|API_KEY|PRIVATE_KEY|COOKIE|AUTH)/i.test(name)) continue
   }
@@ -157,7 +160,8 @@ export function verifierIdentity(resolved: ResolvedVerifier, version: readonly s
 
 /** A refused pin: the verifier is missing, of another build, or its bytes changed since the operator pinned them. */
 export function pinRefusal(identity: VerifierIdentity, expected: { readonly version?: string; readonly implementationDigest?: string; readonly artifactDigest?: string }): Refusal | undefined {
-  if (expected.version === undefined && expected.implementationDigest === undefined && expected.artifactDigest === undefined) return undefined
+  if (expected.version === undefined && expected.implementationDigest === undefined && expected.artifactDigest === undefined)
+    return { code: 'verifier_identity_unpinned', message: 'no verifier identity is pinned: an operator must pin at least the artifact digest, implementation digest or version before anything is verified' }
   if (expected.artifactDigest !== undefined && identity.artifactDigest !== expected.artifactDigest)
     return { code: 'verifier_identity_mismatch', message: `the verifier file is ${identity.artifactDigest}, not the pinned ${expected.artifactDigest}` }
   if (expected.implementationDigest !== undefined && identity.implementationDigest !== expected.implementationDigest)

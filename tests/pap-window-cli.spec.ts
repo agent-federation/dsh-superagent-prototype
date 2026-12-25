@@ -184,7 +184,7 @@ describe('the CLI', () => {
 
 describe('the reports', () => {
   it('state the limits and never reduce the result to one word', async () => {
-    const { verifyWindow, windowFrom, policyClaim } = await import('../src/pap/index.ts')
+    const { artifactDigest, verifyWindow, windowFrom, policyClaim } = await import('../src/pap/index.ts')
     const lines = readFileSync(FIXTURE, 'utf8').trim().split('\n')
     const outcome = verifyWindow({
       packageId: 'urn:dsh-superagent:decision-window:cli', createdAt: '2026-12-24T12:00:00.000Z',
@@ -193,6 +193,7 @@ describe('the reports', () => {
       checkpoint: { raw: '{}' },
       identity: { runtime: { producer: { name: 'dsh-superagent', version: '0.1.0' } }, release: { manifestDigest: `sha256:${'1'.repeat(64)}`, facts: {} } },
       verifierSpec: FAKE,
+      pin: { artifactDigest: artifactDigest(FAKE) },
       environment: { ...process.env as Record<string, string>, FAKE_PAP_MODE: 'honest' },
     })
     if (!outcome.ok) throw new Error(outcome.refusal.code)
@@ -205,4 +206,3 @@ describe('the reports', () => {
     expect(formatRefusal({ code: 'verifier_not_configured', message: 'none' })).toMatch(/No receipt: nothing was verified\./)
   })
 })
-

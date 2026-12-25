@@ -45,6 +45,7 @@ const REQUEST = (overrides: Partial<Parameters<typeof verifyWindow>[0]> = {}): P
   checkpoint: CHECKPOINT,
   identity: IDENTITY,
   verifierSpec: SPEC,
+  ...(configured ? { pin: { artifactDigest: `sha256:${EXPECTED_SHA256}` } } : {}),
   // A fixed clock makes the run deterministic; a package's `createdAt` is a claim and never freshness (RFC 5.11).
   now: '2026-12-24T12:30:00Z',
   ...overrides,
@@ -190,4 +191,3 @@ it('is deterministic: one window and one clock give one package identity and one
     expect(second.verificationRecordIdentity).toBe(first.verificationRecordIdentity)
   } finally { rmSync(work, { recursive: true, force: true }) }
 }, CASE_TIMEOUT)
-

@@ -10,6 +10,7 @@
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { CHECK_IDS, canonicalBytes } from './format.ts'
+import { signReceipt } from './receipt-key.ts'
 import type { BuiltPackage, CheckVerdict, PackageInput, Receipt, Refusal, VerifierIdentity } from './types.ts'
 
 /** The one sentence every receipt repeats, so a verdict lifted from it cannot be read as trust. */
@@ -50,23 +51,28 @@ export function receiptFrom(input: ReportInput): { ok: true; receipt: Receipt } 
   const dimensions = asObject(report.dimensions)
   const coverage = asObject(report.coverage)
   if (dimensions === undefined || coverage === undefined) return invalid('the report carries no dimensions or coverage block')
-  const declared = (input.built.manifest.checkSpecs as { id: string }[]).map(spec => spec.id)
+  const specs = input.built.manifest.checkSpecs as { id: string; required?: boolean }[]
+  const declared = specs.map(spec => spec.id)
+  const required = new Set(specs.filter(spec => spec.required !== false).map(spec => spec.id))
   const results = asObject(dimensions.checks)
   const reported = Array.isArray(results?.results) ? results.results.map(entry => asObject(entry)).filter((entry): entry is Record<string, unknown> => entry !== undefined) : []
-  const checks: CheckVerdict[] = declared.map(checkId => {
+  const checks: CheckVerdict[] = []
+  for (const checkId of declared) {
     const entry = reported.find(result => result.checkId === checkId)
+    if (entry === undefined && required.has(checkId)) return invalid(`the verifier did not report the required check ${checkId}`)
+    if (entry !== undefined && entry.required === false && required.has(checkId)) return invalid(`the verifier reported the declared required check ${checkId} as optional`)
     const record = Array.isArray(report.checks) ? report.checks.map(item => asObject(item)).find(item => item?.checkId === checkId) : undefined
     const diagnostics = Array.isArray(record?.diagnostics)
       ? record.diagnostics.map(item => asObject(item)).filter((item): item is Record<string, unknown> => item !== undefined)
         .map(item => ({ code: String(item.code ?? ''), severity: String(item.severity ?? '') }))
       : []
-    return {
+    checks.push({
       checkId: typeof checkId === 'string' ? checkId : String(checkId),
       outcome: typeof entry?.outcome === 'string' ? entry.outcome : 'NOT_EVALUATED',
-      required: typeof entry?.required === 'boolean' ? entry.required : true,
+      required: required.has(checkId),
       diagnostics,
-    }
-  })
+    })
+  }
   if (reported.some(entry => typeof entry.checkId === 'string' && !declared.includes(entry.checkId) && !CHECK_IDS.includes(entry.checkId as typeof CHECK_IDS[number])))
     return invalid('the report names a check the package did not declare')
   const identities = asObject(report.identities)
@@ -115,13 +121,13 @@ function dimensionStatuses(dimensions: Record<string, unknown>): Record<string, 
   return out
 }
 
-/** Writes one receipt as canonical JSON with a terminal LF, atomically: the file name is the window digest's hex part. */
-export function writeReceipt(directory: string, receipt: Receipt): string {
+/** Writes one signed receipt as canonical JSON with a terminal LF, atomically: the file name is the window digest's hex part. */
+export function writeReceipt(directory: string, receipt: Receipt): { path: string; receipt: Receipt } {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
+  const signed = signReceipt(directory, receipt)
   const path = join(directory, `receipt-${receipt.decisionWindow.digest.slice('sha256:'.length)}.json`)
   const temporary = `${path}.${process.pid}.tmp`
-  writeFileSync(temporary, canonicalBytes(receipt), { mode: 0o600 })
+  writeFileSync(temporary, canonicalBytes(signed), { mode: 0o600 })
   renameSync(temporary, path)
-  return path
+  return { path, receipt: signed }
 }
-
