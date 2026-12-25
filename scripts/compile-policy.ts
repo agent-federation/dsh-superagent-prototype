@@ -41,19 +41,20 @@ const USAGE_TEXT = `usage: node scripts/compile-policy.ts --input <policy.md> --
   --current  the current Settings.policy.rules to diff against: {"rules": [...]} or a settings file with "policy": {"rules": [...]}
   --disable  propose every rule with "enabled": false (the default proposes every rule enabled)`
 
-/** The json shapes `--current` accepts: a rules list, or a settings object whose `policy.rules` block is that list. Each shape is written out here so the parsed value is typed, not cast. */
-const CurrentSchema = z.union([
-  z.object({ rules: z.array(RuleSchema) }).strict(),
+/** A `--current` file as it is read: the rules themselves, or a whole settings file carrying them. */
+type CurrentFile = { rules: Rule[] } | { policy: { rules: Rule[] } }
+/** The two json shapes `--current` accepts, each written out; the annotation types the parsed value, so no branch needs a cast. */
+const CurrentSchema: z.ZodType<CurrentFile> = z.union([
+  z.object({ rules: z.array(RuleSchema) }).strict() as z.ZodType<{ rules: Rule[] }>,
   // A whole settings file is accepted without strictness: only its policy.rules block is read.
-  z.object({ policy: z.object({ rules: z.array(RuleSchema) }).loose() }).loose(),
+  z.object({ policy: z.object({ rules: z.array(RuleSchema) }).loose() }).loose() as z.ZodType<{ policy: { rules: Rule[] } }>,
 ])
 
 /** The rules a `--current` file holds, in the shape the compiler expects. */
 export function currentRules(value: unknown): CurrentRules {
   const parsed = CurrentSchema.safeParse(value)
   if (!parsed.success) throw new UsageError(`--current is not a rules list or a settings object with policy.rules: ${parsed.error.issues[0]?.message ?? 'invalid'}`)
-  const current: readonly Rule[] = 'rules' in parsed.data ? parsed.data.rules : parsed.data.policy.rules
-  return current
+  return 'rules' in parsed.data ? parsed.data.rules : parsed.data.policy.rules
 }
 
 /** Print every diagnostic as one line, in the compiler's order, and say how many there were. */
@@ -84,8 +85,8 @@ export function main(argv: readonly string[], io: { stdout: (text: string) => vo
   }
   let bytes: Uint8Array, rules: unknown = { rules: [] }
   try {
-    bytes = readFileSync(resolve(input))
-    if (current !== undefined) rules = JSON.parse(readFileSync(resolve(current), 'utf8'))
+    bytes = readFileSync(resolve(input)) // NOSONAR(S8707): the input path is the operator's own argument to this local CLI; it reads that file and nothing is decided by it
+    if (current !== undefined) rules = JSON.parse(readFileSync(resolve(current), 'utf8')) // NOSONAR(S8707): the current-rules path is the operator's own argument; it is read as the diff baseline only
   } catch (error) {
     io.stderr(`${(error as NodeJS.ErrnoException).code === 'ENOENT' ? 'not found' : 'unreadable'}: ${error instanceof Error ? error.message : String(error)}\n`)
     return USAGE
@@ -109,7 +110,7 @@ export function main(argv: readonly string[], io: { stdout: (text: string) => vo
     return USAGE
   }
   try {
-    writeFileSync(resolve(output), text, { encoding: 'utf8' })
+    writeFileSync(resolve(output), text, { encoding: 'utf8' }) // NOSONAR(S8707): the output path is the operator's own argument and the one file this tool writes; nothing is applied
   } catch (error) {
     io.stderr(`cannot write ${resolve(output)}: ${error instanceof Error ? error.message : String(error)}\n`)
     return USAGE
