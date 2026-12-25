@@ -12,19 +12,20 @@
 #
 # then prove it with scripts/review/container-smoke.sh, which builds the same image and runs it. See the local container
 # section of docs/runbooks/review-pr-agent.md.
-
-# One base, pinned by tag: Debian bookworm userland, Node 26.15.1 on PATH for the build, and an interpreter installed
-# beside it for PR-Agent. The same base supplies both pinned runtimes, so no binary is copied across images.
 #
-# The CLI stage installs the built CLI into /app, from the pinned Node base of the final image. Node is the image's
-# runtime, not the plugin's compatibility gate.
+# Three pinned sources, one per thing the image needs, and no package manager decides a runtime:
+#   * node:26.15.1-bookworm-slim asks Node 26.15.1 and builds nothing: the final image copies the runtime binary from it;
+#   * the same tag again is the CLI stage, which installs the built lib/ and zod into /app;
+#   * python:3.12-slim-bookworm is the runtime base and brings Python 3.12 and a CA bundle.
+
+# The pinned Node runtime. Node is the image's runtime, not the plugin's compatibility gate.
+FROM node:26.15.1-bookworm-slim AS nodebuild
+
+# The CLI stage: `pnpm build` writes lib/; this stage installs the built CLI and the one module it does not bundle,
+# `zod` (dependencies.neverBundle in tsdown.config.ts). This COPY is what the "never hand-edit lib/" rule of AGENTS.md
+# means for the image.
 FROM node:26.15.1-bookworm-slim AS cli
-
 WORKDIR /app
-
-# The built CLI (lib/review-runner.js and the chunks it imports) and the one dependency it is not bundled with: `zod`,
-# which tsdown.config.ts lists in dependencies.neverBundle. `pnpm build` writes lib/; this COPY is what the "never
-# hand-edit lib/" rule of AGENTS.md means for the image. The version is the one package.json and pnpm-lock.yaml pin.
 COPY lib/ /app/lib/
 RUN set -eux; \
     [ "$(node --version)" = "v26.15.1" ] || { echo "the CLI stage is Node $(node --version), not v26.15.1"; exit 1; }; \
@@ -36,45 +37,29 @@ RUN set -eux; \
     [ -d /app/node_modules/zod ] || { echo "zod is not installed beside lib/: the built CLI would not start"; exit 1; }; \
     chmod 0755 /app/lib/review-runner.js
 
-# The final image runs on Python 3.12. Debian bookworm's own `python3` is 3.11 and the image failed exactly on that, so
-# Python 3.12 is installed from Debian's `bookworm-backports` archive: the same distribution and libc, one interpreter,
-# and no third-party repository. The base's `/etc/apt` is replaced rather than edited, because a slim image may key its
-# sources to its own base tag (a `{codename}-slim` suffix) and some of them are files under `sources.list.d` that
-# outlive a rewrite of `sources.list`.
-#
-# A slim base ships no CA bundle, so https sources cannot be validated until `ca-certificates` is installed. One http
-# source exists for that bootstrap alone — Debian's own archive, which signs its lists with the key that base images
-# ship — and every other source in the build is https. The build asserts the interpreter it got is really 3.12.
-FROM node:26.15.1-bookworm-slim
+# The image: Python 3.12 from the official Debian bookworm image, because Debian's slim bookworm base cannot provide it
+# (bookworm's own python3 is 3.11, and backports' 3.12 is only the versioned package) and three earlier revisions failed
+# exactly there. The base is the same Debian release and libc as the Node stages above. Git and CA certificates are the
+# tools the engine needs for a diff and for TLS; the base's own CA bundle is what https needs, so nothing bootstraps it.
+# `gh`, a credential helper and every Git token stay out.
+FROM python:3.12-slim-bookworm
 
 ARG PR_AGENT_VERSION=0.51.0
 ARG REVIEW_RUNNER_UID=10001
 ARG REVIEW_RUNNER_GID=10001
 
-# The build asserts every pinned runtime: Node is 26.15.1, the interpreter is 3.12, and PR-Agent is 0.51.0. Git and CA
-# certificates are the tools the engine itself needs for a diff and TLS; `gh`, a credential helper and every Git token
-# stay out of the image. The pinned Node is the base's own, so the CLI stage's binary is not needed here.
+COPY --from=nodebuild /usr/local/bin/node /usr/local/bin/node
 COPY --from=cli /app /app
 
+# The build asserts every pinned runtime: the copied Node is 26.15.1, Python is 3.12 with ssl and venv available, and
+# PR-Agent is 0.51.0 (below).
 RUN set -eux; \
-    [ "$(node --version)" = "v26.15.1" ] || { echo "the base is Node $(node --version), not v26.15.1"; exit 1; }; \
-    rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
-    # NOSONAR (one http source): the bootstrap that makes https possible. A slim base has no CA bundle, so
-    # ca-certificates has to come over http first; every other source in this file is https.
-    printf '%s\n' 'deb http://deb.debian.org/debian bookworm main' > /etc/apt/sources.list; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates; \
-    printf '%s\n' \
-      'deb https://deb.debian.org/debian bookworm main' \
-      'deb https://deb.debian.org/debian bookworm-updates main' \
-      'deb https://deb.debian.org/debian-security bookworm-security main' \
-      'deb https://deb.debian.org/debian bookworm-backports main' > /etc/apt/sources.list; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends git; \
-    apt-get install -y --no-install-recommends -t bookworm-backports python3 python3-venv; \
-    rm -rf /var/lib/apt/lists/*; \
+    [ "$(node --version)" = "v26.15.1" ] || { echo "the copied Node is $(node --version), not v26.15.1"; exit 1; }; \
     python3 --version | grep -q ' 3\.12\.'; \
-    python3 -m venv --help >/dev/null; \
+    python3 -c 'import ssl, venv'; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates git; \
+    rm -rf /var/lib/apt/lists/*; \
     git --version
 
 # PR-Agent in a virtual environment of its own, at the path the container profile pins

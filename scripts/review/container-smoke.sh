@@ -28,6 +28,10 @@
 # The engine is an executable, and some sandboxes mount /tmp noexec (see .gitignore): the smoke keeps its scratch space
 # in the checkout's `.tmp-exec` unless REVIEW_SMOKE_TMP names a directory that allows execution.
 #
+# Before it builds, the smoke reads the image definition the way the build reads it — the pinned Node stage, the
+# Python 3.12 runtime base, the interpreter assertions, and no package source or apt pin for a runtime — so a base that
+# cannot give the pinned runtimes fails here, on a host without Docker, before anyone builds.
+#
 # The image build is the only step that reads the network. Nothing is pushed, signed or published. This is the opt-in
 # check of the issue; `pnpm check` never builds an image.
 
@@ -47,7 +51,7 @@ while [ "$#" -gt 0 ]; do
     --image) IMAGE="${2:?--image needs a tag}"; shift 2 ;;
     --work) WORK="${2:?--work needs a directory}"; shift 2 ;;
     --keep) KEEP=1; shift ;;
-    -h|--help) sed -n '2,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,36p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "container-smoke: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -117,50 +121,23 @@ if [ ! -f lib/review-runner.js ]; then
   node_modules/.bin/tsdown >/dev/null
 fi
 
-# ------------------------------------------------------------------------------------------------- archive, ahead of Docker
-# The build this smoke would run installs Python 3.12 from Debian bookworm-backports, and a host this smoke runs on may
-# have no Docker. So the smoke asks Debian itself, offline, whether a slim bookworm base can get Python 3.12: it reads
-# the Packages.xz of every suite the build's sources name (main, contrib, non-free and non-free-firmware of bookworm,
-# bookworm-updates, bookworm-security and bookworm-backports) and looks for python3.12 and its venv module among
-# bookworm-backports' packages. That is the step the first revisions of this image got wrong — bookworm's own python3 is
-# 3.11, its sources must name bookworm-backports, and a slim base needs ca-certificates before it can validate an https
-# source — and it is checked here on every run, Docker or not.
-say "the Debian archive resolves Python 3.12"
-APT_ROOT="$WORK/apt"
-mkdir -p "$APT_ROOT"
-check "the build bootstraps ca-certificates over http and then installs from https sources, bookworm-backports among them" \
-  sh -c 'http="$(grep -n -F "http://deb.debian.org/debian bookworm main" "$1" | head -1 | cut -d: -f1)"; \
-    https="$(grep -n -F "https://deb.debian.org/debian bookworm-backports main" "$1" | head -1 | cut -d: -f1)"; \
-    [ -n "$http" ] && [ -n "$https" ] && [ "$http" -lt "$https" ]' _ docker/review-runner/Dockerfile
-if command -v apt-helper >/dev/null 2>&1 && command -v xz >/dev/null 2>&1; then
-  for suite in bookworm bookworm-updates bookworm-security bookworm-backports; do
-    mkdir -p "$APT_ROOT/$suite"
-    for component in main contrib non-free non-free-firmware; do
-      # A distribution ships the components it has; a missing one is not a failed download.
-      apt-helper download-file "http://deb.debian.org/debian/dists/$suite/$component/binary-amd64/Packages.xz" \
-        "$APT_ROOT/$suite/$component.xz" 2>/dev/null || true
-    done
-    for index in "$APT_ROOT/$suite"/*.xz; do
-      [ -e "$index" ] || continue
-      xz -d -c "$index" > "${index%.xz}.Packages"
-      rm -f "$index"
-    done
-  done
-  # One grep over the four suites' indexes: python3.12 and its venv module are published in bookworm-backports.
-  backports_indexes=( "$APT_ROOT"/bookworm-backports/*.Packages )
-  if grep -q -h "^Package: python3\.12$" "${backports_indexes[@]}" 2>/dev/null \
-    && grep -q -h "^Package: python3\.12-venv$" "${backports_indexes[@]}" 2>/dev/null; then
-    check "bookworm-backports publishes python3.12 and python3.12-venv" true
-  else
-    check "bookworm-backports publishes python3.12 and python3.12-venv" false
-  fi
-  version_line="$(grep -h -A1 "^Package: python3\.12$" "$APT_ROOT"/bookworm-backports/*.Packages 2>/dev/null | grep -h "^Version:" | head -1)"
-  check "the published python3.12 is a real 3.12 release (${version_line:-no version read})" \
-    sh -c 'printf "%s" "$1" | grep -qE "^Version: 3[.]12[.][0-9]+"' _ "$version_line"
-else
-  ok "apt-helper is not on this host: the Debian archive is NOT queried here"
-fi
-unset apt_failures
+# ------------------------------------------------------------------------------------------------ runtime, ahead of Docker
+# Three revisions of this image failed on the interpreter: Debian bookworm's own python3 is 3.11, and bookworm-backports
+# publishes 3.12 only as the versioned package, so `apt-get install -t bookworm-backports python3` stayed 3.11. The image
+# now takes Python 3.12 from `python:3.12-slim-bookworm` and Node 26.15.1 from the node stage; both are asserted in the
+# build. The checks below read the image definition for exactly that shape, so a base or a source that cannot give the
+# pinned runtimes fails here, on a host without Docker, before anyone builds.
+say "the image pins the runtimes it asserts"
+check "the pinned Node 26.15.1 stage is the only source of the Node runtime" \
+  sh -c 'test "$(grep -c "^FROM node:26[.]15[.]1-bookworm-slim" "$1")" -ge 1 \
+    && grep -q "^COPY --from=nodebuild /usr/local/bin/node" "$1"' _ docker/review-runner/Dockerfile
+check "the runtime base is the official Python 3.12 image on bookworm" \
+  sh -c 'grep -q "^FROM python:3[.]12-slim-bookworm$" "$1" && ! grep -qE "^FROM node:" "$1" | grep -v "AS"' _ docker/review-runner/Dockerfile
+check "the build refuses any interpreter but 3.12, and refuses a 3.12 without ssl or venv" \
+  sh -c 'grep -q -F "python3 --version | grep -q" "$1" && grep -q -F "import ssl, venv" "$1"' _ docker/review-runner/Dockerfile
+check "the build writes no package source or bootstrap and no apt pin for an interpreter" \
+  sh -c '! grep -qE "^[^#]*(https?://deb[.]debian[.]org|-t bookworm-backports|sources.list)" "$1" \
+    && ! grep -qE "apt-get install .*python3" "$1"' _ docker/review-runner/Dockerfile
 
 # The engine root: /opt/pr-agent/bin/pr-agent (the fake engine) and the entrypoint for both kinds of run, plus the CLI
 # tree at /app for the harness only. A container runs the image's own /app and gets the fake engine and the entrypoint
@@ -172,12 +149,13 @@ chmod 0755 "$IMAGE_ROOT" "$IMAGE_ROOT/opt/pr-agent" "$IMAGE_ROOT/opt/pr-agent/bi
 
 # ----------------------------------------------------------------------------------------------------------- surface
 say "image definition"
-check "the Dockerfile starts from the pinned Node 26.15.1 image" grep -q '^FROM node:26\.15\.1-bookworm-slim$' docker/review-runner/Dockerfile
-check "the Dockerfile pins pr-agent==0.51.0" grep -q '^ARG PR_AGENT_VERSION=0\.51\.0$' docker/review-runner/Dockerfile
+check "the Dockerfile starts from the pinned Node 26.15.1 image" grep -q '^FROM node:26\.15\.1-bookworm-slim AS nodebuild$' docker/review-runner/Dockerfile
+check "the runtime base is the Python 3.12 image on the same Debian release" grep -q '^FROM python:3\.12-slim-bookworm$' docker/review-runner/Dockerfile
+check "the Dockerfile pins pr-agent 0.51.0" grep -q '^ARG PR_AGENT_VERSION=0\.51\.0$' docker/review-runner/Dockerfile
 check "the build asserts the PR-Agent version at build time" grep -q -F "pr-agent --version" docker/review-runner/Dockerfile
-check "the build installs Python 3.12 explicitly and asserts its version" bash -c 'grep -q "python3 --version" "$1" && grep -q -F "python3 --version | grep -q" "$1"' _ docker/review-runner/Dockerfile
-check "the Dockerfile is the CLI stage and the final image, and copies only the CLI between them" bash -c 'test "$(grep -c "^FROM" "$1")" -eq 2 && test "$(grep -c "^COPY --from=" "$1")" -eq 1 && grep -q "^COPY --from=cli /app /app$" "$1"' _ docker/review-runner/Dockerfile
-check "the build adds a bookworm-backports source before installing Python 3.12" bash -c 'grep -q -F "https://deb.debian.org/debian bookworm-backports main" "$1" && test "$(grep -n "apt-get update" "$1" | head -1 | cut -d: -f1)" -lt "$(grep -n "bookworm-backports python3" "$1" | head -1 | cut -d: -f1)"' _ docker/review-runner/Dockerfile
+check "the final base's own python3 3.12 is asserted, with ssl and venv" bash -c 'grep -q -F "python3 --version | grep -q" "$1" && grep -q -F "import ssl, venv" "$1"' _ docker/review-runner/Dockerfile
+check "the pinned Node runtime is copied from the pinned node stage" bash -c 'grep -q "^COPY --from=nodebuild /usr/local/bin/node /usr/local/bin/node$" "$1" && grep -q -F "the copied Node is" "$1"' _ docker/review-runner/Dockerfile
+check "the build writes no non-https package source" bash -c '! grep -qE "^[^#]*https?://deb[.]debian[.]org" "$1"' _ docker/review-runner/Dockerfile
 check "the image runs as the unprivileged runner" grep -q '^USER runner:runner$' docker/review-runner/Dockerfile
 check "the image declares exactly one entrypoint" bash -c 'test "$(grep -c "^ENTRYPOINT" docker/review-runner/Dockerfile)" = 1'
 # The entrypoint is a fixed command line: it passes no caller argument through, names no launcher-owned engine flag,

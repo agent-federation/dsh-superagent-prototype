@@ -105,20 +105,18 @@ docker build -f docker/review-runner/Dockerfile -t review-engine-runner:local .
 docker image inspect --format '{{.Id}}' review-engine-runner:local   # the local image id
 ```
 
-`podman build` with the same arguments makes the same image. The image has one base,
-`node:26.15.1-bookworm-slim`, and a CLI stage that installs `lib/` and `zod` into `/app`; the final stage copies
-`/app` from it. Debian bookworm's own `python3` is 3.11 — an earlier revision of this image failed exactly there — so
-the build replaces the base's apt configuration with bookworm main, updates, security and `bookworm-backports` over
-`https://deb.debian.org`, and installs Python 3.12 from the backports archive: the same Debian release and libc. A slim
-base ships no CA bundle, so `ca-certificates` itself is the one package fetched over plain http, from Debian's own
-archive and before the https sources are written; every other source in the build is https. The build asserts Node
-`v26.15.1`, `python3` 3.12 (and that it can make virtual environments), `pr-agent --version == 0.51.0` and
-`/app/lib/review-runner.js`; it fails rather than shipping a different runtime.
+`podman build` with the same arguments makes the same image. Three pinned sources, one per thing the image needs:
 
-The smoke asks Debian the same question before it builds, so a wrong base or source is caught on a host without Docker:
-it reads the `Packages.xz` of bookworm, bookworm-updates, bookworm-security and bookworm-backports and checks that
-bookworm-backports publishes `python3.12` and `python3.12-venv`. When `apt-helper` is not installed it says so
-instead of skipping silently.
+- `node:26.15.1-bookworm-slim` twice: one `nodebuild` stage whose only job is the Node runtime binary the image copies,
+  and one `cli` stage that installs `lib/` and `zod` into `/app`;
+- `python:3.12-slim-bookworm`, the runtime base, which brings Python 3.12 and its CA bundle.
+
+Python does not come from Debian's package archive: bookworm's own `python3` is 3.11, and bookworm-backports publishes
+3.12 only as the versioned package, so an `apt-get install -t bookworm-backports python3` stays 3.11 (three earlier
+revisions of this image failed exactly there). Neither runtime is installed by a package manager in the final image, so
+no source or pin can silently change it; `apt` installs only `ca-certificates` and `git`, over the base's own https
+sources. The build asserts the copied Node is `v26.15.1`, that `python3` is 3.12 with `ssl` and `venv`,
+`pr-agent --version == 0.51.0` and `/app/lib/review-runner.js`; it fails rather than shipping a different runtime.
 
 ### Run
 
@@ -193,6 +191,11 @@ documents under `/out`, the runner's bundle refusal and the input modes. It does
 profile pins the engine at the absolute `/opt/pr-agent/bin/pr-agent`, which such a host cannot create — nor the
 runner's uid, the read-only root or the network namespace; its summary says so. A `docker` or `podman` smoke is the
 evidence for the image itself, and its summary prints the local image digest.
+
+Before it builds, the smoke reads the image definition the way the build reads it: the pinned Node stage is the
+only source of the Node runtime, the runtime base is the official `python:3.12-slim-bookworm` image, the build refuses any
+interpreter but 3.12 (or a 3.12 without `ssl` or `venv`), and no package source or apt pin installs an interpreter. A
+base that cannot give the pinned runtimes therefore fails on a host without Docker too.
 
 The smoke keeps its scratch space in the gitignored `.tmp-exec` because this repository records that some sandboxes mount
 `/tmp` noexec, and the engine it starts is an executable; `REVIEW_SMOKE_TMP` names another directory. The build stays out
