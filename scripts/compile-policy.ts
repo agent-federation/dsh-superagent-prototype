@@ -23,7 +23,7 @@ import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
 import { compilePolicy, isPolicyProposal, proposalText, type CurrentRules } from '../src/policy-compile.ts'
-import { RuleSchema } from '../src/policy.ts'
+import { RuleSchema, type Rule } from '../src/policy.ts'
 
 /** The exit status of a refusal: the document is readable, and the compiler will not turn it into a proposal. */
 export const REFUSED = 1
@@ -52,7 +52,8 @@ const CurrentSchema = z.union([
 export function currentRules(value: unknown): CurrentRules {
   const parsed = CurrentSchema.safeParse(value)
   if (!parsed.success) throw new UsageError(`--current is not a rules list or a settings object with policy.rules: ${parsed.error.issues[0]?.message ?? 'invalid'}`)
-  return 'rules' in parsed.data ? parsed.data.rules : parsed.data.policy.rules
+  const current: readonly Rule[] = 'rules' in parsed.data ? parsed.data.rules : parsed.data.policy.rules
+  return current
 }
 
 /** Print every diagnostic as one line, in the compiler's order, and say how many there were. */
@@ -65,7 +66,7 @@ export function formatDiagnostics(input: string, diagnostics: readonly { code: s
 
 /** Run one compile: returns the exit status, writes the proposal on success and prints every diagnostic on a refusal. */
 export function main(argv: readonly string[], io: { stdout: (text: string) => void; stderr: (text: string) => void } = {
-  stdout: text => process.stdout.write(text), stderr: text => process.stderr.write(text),
+  stdout: text => { process.stdout.write(text) }, stderr: text => { process.stderr.write(text) },
 }): number {
   let input: string, output: string, current: string | undefined, disable: boolean
   try {

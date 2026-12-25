@@ -5,12 +5,12 @@
 import { LIMITS } from './limits.ts'
 import { z } from 'zod'
 import { ADMISSION_DEFAULTS, type Admission, type AdmissionCell, type AdmissionRow } from './admission.ts'
-// The one value this module needs from the core comes from its own module, and the types are typed imports: the Markdown policy
-// compiler (src/policy-compile.ts, docs/022) imports these schemas, and node runs it with type stripping, which cannot load the
-// core's class modules (src/core/index.ts) for a type-only name.
+// The one value this module needs from the core comes from its own module, and every type from the module that defines it: the
+// Markdown policy compiler (src/policy-compile.ts, docs/022) imports these schemas, and node runs it with type stripping, which
+// cannot load the core's class modules (src/core/index.ts) for a type-only name.
 import { key } from './core/ids.ts'
-import type { ActorRef } from './core/model.ts'
-import type { AssessmentOutcome, GateResult, Mandate, Policy, PolicyEffect, SourceScope, Strength, Thread, Ticket, Trigger } from './core/ports.ts'
+import type { ActorRef, Mandate, PolicyEffect, Strength, Thread, Ticket, Trigger } from './core/model.ts'
+import type { AssessmentOutcome, GateResult, Policy, SourceScope } from './core/ports.ts'
 import { sameName } from './infra/text.ts'
 import { WORKER_COMMANDS } from './infra/environment.ts'
 

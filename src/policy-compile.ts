@@ -14,6 +14,7 @@
  */
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
+import { LIMITS } from './limits.ts'
 import { RuleIdSchema, RuleSchema, type Rule } from './policy.ts'
 
 /** The name the proposal carries as its compiler, and its version: a reader pins both before trusting a proposal. */
@@ -98,13 +99,19 @@ export type CompileResult =
   | { readonly proposal: null; readonly diagnostics: readonly Diagnostic[] }
 /** The current rules a proposal is diffed against: what `Settings.policy.rules` holds now. */
 export type CurrentRules = readonly Pick<Rule, 'id' | 'name' | 'enabled' | 'instruction'>[]
+/** One line of a section's body: its 1-based line, its text, and whether it sits inside a fenced block. */
+interface BodyLine {
+  readonly line: number
+  readonly text: string
+  readonly fenced?: boolean
+}
 /** One heading of the document, with the body lines that follow it up to the next heading. */
 interface Section {
   /** The 1-based line of the heading. */
   readonly line: number
   /** `rule` covers every `## ` heading that is neither the title nor the exclusion list: it is then checked as one. */
   readonly kind: 'policy' | 'rule' | 'out-of-scope'
-  readonly body: readonly { readonly line: number; readonly text: string; readonly fenced?: boolean }[]
+  readonly body: readonly BodyLine[]
 }
 
 const RULE_HEADING = /^## (.+?)(?: +— +(.*))?$/
@@ -147,7 +154,7 @@ function fenced(lines: readonly string[], diagnostics: Diagnostic[]): readonly b
 function sections(lines: readonly string[], diagnostics: Diagnostic[]): readonly Section[] {
   const inside = fenced(lines, diagnostics)
   const found: Section[] = []
-  let body: { line: number; text: string }[] = []
+  let body: BodyLine[] = []
   let open: { line: number; kind: Section['kind'] } | undefined
   const close = (): void => { if (open !== undefined) found.push({ line: open.line, kind: open.kind, body }); body = []; open = undefined }
   for (const [index, text] of lines.entries()) {
@@ -245,8 +252,9 @@ export function compilePolicy(bytes: Uint8Array, path: string, current: CurrentR
   for (const again of outOfScope.slice(1)) diagnostics.push({ code: DIAGNOSTIC_CODES.outOfScopeOrder, line: again.line, message: `The document has a second ${JSON.stringify(OUT_OF_SCOPE_LINE)} section.` })
   if (exclusion !== undefined && rules.some(rule => rule.line > exclusion.line)) diagnostics.push({ code: DIAGNOSTIC_CODES.outOfScopeOrder, line: exclusion.line, message: `The ${JSON.stringify(OUT_OF_SCOPE_LINE)} section is the document's last heading; a rule section follows it.` })
 
-  const maxName = RuleSchema.shape.name.maxLength()
-  const maxInstruction = RuleSchema.shape.instruction.maxLength()
+  // The two bounds RuleSchema enforces, read from the schema itself so a document is refused with the same limits the settings hold.
+  const maxName = LIMITS.ruleName
+  const maxInstruction = LIMITS.ruleInstruction
   const proposed: ProposedRule[] = []
   const coverage: ClauseCoverage[] = []
   const headings = new Map<string, number>()
