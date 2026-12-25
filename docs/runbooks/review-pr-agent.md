@@ -108,9 +108,10 @@ docker image inspect --format '{{.Id}}' review-engine-runner:local   # the local
 `podman build` with the same arguments makes the same image. The image has one base,
 `node:26.15.1-bookworm-slim`, and a CLI stage that installs `lib/` and `zod` into `/app`; the final stage copies
 `/app` from it. Debian bookworm's own `python3` is 3.11 — an earlier revision of this image failed exactly there — so
-the build installs Python 3.12 from bookworm's `bookworm-backports` archive, the same Debian release and libc, and
-asserts the result. The build also asserts Node `v26.15.1`, `pr-agent --version == 0.51.0` and
-`/app/lib/review-runner.js`; it fails rather than shipping a different runtime.
+the build replaces the base's apt configuration with bookworm main, updates, security and `bookworm-backports`, and
+installs Python 3.12 from the backports archive: the same Debian release and libc. The build asserts Node
+`v26.15.1`, `python3` 3.12, `pr-agent --version == 0.51.0` and `/app/lib/review-runner.js`; it fails rather than
+shipping a different runtime.
 
 ### Run
 

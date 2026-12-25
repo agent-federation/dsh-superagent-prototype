@@ -36,10 +36,11 @@ RUN set -eux; \
     [ -d /app/node_modules/zod ] || { echo "zod is not installed beside lib/: the built CLI would not start"; exit 1; }; \
     chmod 0755 /app/lib/review-runner.js
 
-# The final image runs on Python 3.12. Debian bookworm's `python3` is 3.11 and the image failed exactly on that, so
-# Python 3.12 is installed and pinned how the image installs every other package: Debian bookworm ships 3.12 in its
-# `bookworm-backports` archive, the same distribution and libc, one interpreter, and no third-party repository. The first
-# assertion below refuses a base on which those packages do not resolve to 3.12.
+# The final image runs on Python 3.12. Debian bookworm's own `python3` is 3.11 and the image failed exactly on that, so
+# Python 3.12 is installed from Debian's `bookworm-backports` archive: the same distribution and libc, one interpreter,
+# and no third-party repository. The base's `/etc/apt` is replaced rather than edited, because a slim image may key its
+# sources to its own base tag (a `{codename}-slim` suffix) and some of them are files under `sources.list.d` that
+# outlive a rewrite of `sources.list`. The build then asserts the interpreter it got is really 3.12.
 FROM node:26.15.1-bookworm-slim
 
 ARG PR_AGENT_VERSION=0.51.0
@@ -53,11 +54,18 @@ COPY --from=cli /app /app
 
 RUN set -eux; \
     [ "$(node --version)" = "v26.15.1" ] || { echo "the base is Node $(node --version), not v26.15.1"; exit 1; }; \
+    rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
+    printf '%s\n' \
+      'deb http://deb.debian.org/debian bookworm main' \
+      'deb http://deb.debian.org/debian bookworm-updates main' \
+      'deb http://deb.debian.org/debian-security bookworm-security main' \
+      'deb http://deb.debian.org/debian bookworm-backports main' > /etc/apt/sources.list; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates git; \
     apt-get install -y --no-install-recommends -t bookworm-backports python3 python3-venv; \
     rm -rf /var/lib/apt/lists/*; \
     python3 --version | grep -q ' 3\.12\.'; \
+    python3 -m venv --help >/dev/null; \
     git --version
 
 # PR-Agent in a virtual environment of its own, at the path the container profile pins
