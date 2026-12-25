@@ -54,6 +54,12 @@ export interface ReviewRunResult {
 
 const sha256 = (text: string): string => `sha256:${createHash('sha256').update(text).digest('hex')}`
 
+/**
+ * The CLI-side git runner. It is a separate closed helper, not a bypass of a missing check: `head.ts`'s guarded
+ * `git()` enforces the host path, while this CLI needs `cat-file` and `remote get-url` before it can create a worktree.
+ * The commands issued here are the read-only set documented at the call sites: `cat-file -e`, `remote get-url`,
+ * `merge-base --is-ancestor` and `diff`; none writes a ref, object or worktree.
+ */
 function remoteRepository(git: (cwd: string, argv: string[]) => string, checkout: string): string | undefined {
   let url: string
   try { url = git(checkout, ['remote', 'get-url', 'origin']) } catch { return undefined }

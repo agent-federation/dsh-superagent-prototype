@@ -14,7 +14,9 @@ const run = promisify(execFile)
 /**
  * The git program the reviewed head is checked out with: the host's, and read-only subcommands only. `rev-list` counts
  * a range's commits and only ever runs with `--count`, so it prints a number and never a revision a caller could use;
- * `worktree prune` forgets a worktree whose directory is gone and changes no repository content.
+ * `worktree prune` forgets a worktree whose directory is gone and changes no repository content. `merge-base
+ * --is-ancestor` only answers an ancestry question with an exit status and output; it writes no ref, object or
+ * worktree, so it belongs in the guarded set rather than being mistaken for a history-changing command.
  */
 export const REVIEW_GIT_COMMANDS = ['worktree', 'rev-parse', 'rev-list', 'diff', 'merge-base'] as const
 
