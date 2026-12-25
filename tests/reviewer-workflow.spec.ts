@@ -71,7 +71,7 @@ describe('the reviewer tool surface stays read-only', () => {
 
   it('exposes no approve, merge, comment or mutation step on a review', () => {
     const names = Object.getOwnPropertyNames(ReviewService.prototype).filter(name => name !== 'constructor')
-    expect(names.sort()).toEqual(['configuredEngine', 'presented', 'refuse', 'request', 'requesting', 'run', 'stored', 'storedOf'])
+    expect(names.sort()).toEqual(['checkoutConfigured', 'configuredEngine', 'presented', 'refuse', 'request', 'requesting', 'run', 'stored', 'storedOf'])
     for (const name of names) expect(name).not.toMatch(/approve|merge|comment|push|post|mutate|label|close/)
     // A review view names no action either.
     const store = memoryStore()

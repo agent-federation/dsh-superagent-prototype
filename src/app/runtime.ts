@@ -22,7 +22,7 @@ import { WEBHOOK_HEALTH } from '../sources/github-webhook.ts'
 import { githubKind } from '../sources/github.ts'
 import { webhookSaveRule } from '../sources/github-webhook-ingress.ts'
 import { Commands } from '../infra/commands.ts'
-import type { Deployment, Machine } from '../deployment.ts'
+import { reviewCheckoutOf, type Deployment, type Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
@@ -64,6 +64,8 @@ import type { ReviewKeyFamily } from '../review/records.ts'
 import type { CheckoutSource } from '../review/head.ts'
 import { pullsOf } from '../sources/github-pull.ts'
 import { unconfiguredReviewEngine, type ReviewEngine, type ReviewHost } from './review-engine.ts'
+import { prAgentEngine } from '../review/engines/configure.ts'
+import { checkPrAgentVersion } from '../review/engines/version.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { ConfigurationGuard } from './mutation-guard.ts'
 
@@ -104,15 +106,20 @@ export class Runtime extends Service implements SourceHost {
   readonly versions: RuntimeVersions
   /**
    * The host-side review path: an independent review of a pull request, requested here rather than by the author's
-   * Worker. It runs only once a review engine and a repository checkout are configured, which this build does not do;
-   * until then every request is refused with a closed reason and nothing is stored (docs/016-reviewer-workflow.md).
+   * Worker. It runs once a review engine and a repository checkout are configured; Guardian is the default, and the
+   * optional PR-Agent engine of #198 is composed from the deployment's `prAgent` block (docs/016-reviewer-workflow.md).
    */
   readonly reviews: ReviewService
-  /** The review engine and repository checkout, when a deployment configures them; undefined otherwise. */
+  /** The review engine. */
   reviewEngine: ReviewEngine = unconfiguredReviewEngine
-  /** The engine configuration reviews run with, set only together with a review engine. */
+  /**
+   * The engine configuration to use instead of the composed default, which a test sets to drive the review path. Unset, a
+   * deployment with `prAgent.command` reviews with PR-Agent and one without it reviews with Guardian.
+   */
   reviewEngineConfig: ReviewEngineConfig | undefined
-  /** The repository checkout the reviewed head commit is read from, set with the engine. */
+  /** Why the configured PR-Agent engine cannot run, when its block is invalid; null when it is usable or not configured. */
+  prAgentProblem: string | null = null
+  /** A repository checkout to use instead of the one the Execution settings name. */
   reviewCheckout: CheckoutSource | undefined
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
@@ -223,9 +230,19 @@ export class Runtime extends Service implements SourceHost {
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime, closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+      // The composed engine: PR-Agent when the deployment names an executable for it, Guardian otherwise. Its identity is
+      // the review job's engine, so a stored review is keyed on the engine and version that produced it.
+      const prAgent = prAgentEngine(machine.prAgent)
+      this.reviewEngine = prAgent.engine
+      // An invalid PR-Agent block leaves its engine refusing every request with the reason; it is recorded here so startup
+      // can report it once. It never stops the deployment, which keeps running with Guardian otherwise.
+      this.prAgentProblem = prAgent.problem ?? null
+      // The reviewed head is read from the clone the Execution settings name, at the head the request captured. The service
+      // asks for a checkout of that head, so the source follows the pull request and never pins the commit the deployment
+      // started at; a deployment that injects a checkout source keeps it.
       const reviewHost: ReviewHost = {
-        engine: () => this.reviewEngineConfig,
-        checkout: () => this.reviewCheckout,
+        engine: () => this.reviewEngineConfig ?? prAgent.identity,
+        checkout: headSha => this.reviewCheckout ?? reviewCheckoutOf(store.settings().executor.directory, headSha ?? ''),
         checkoutRoot: () => join(machine.stateDir, 'review-worktrees'),
         // The service hands the engine the job and the reviewed head; the seam runs it under the runtime's lifetime.
         run: (job, head) => this.reviewEngine.run(job, head),
@@ -318,6 +335,20 @@ export class Runtime extends Service implements SourceHost {
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
   private closing(): boolean { return this.closingFlag }
+  /**
+   * Reports the PR-Agent expectation once at startup: an invalid block, a command that cannot run, or a release other than
+   * the configured one is logged so the operator sees it before the first review; a usable engine logs its version.
+   */
+  private reportPrAgent(): void {
+    const setting = this.machine.prAgent
+    if (this.prAgentProblem) { this.ctx.logger.warn('dsh-superagent leaves PR-Agent reviews refusing: %s', this.prAgentProblem); return }
+    if (!setting.command.trim()) return
+    const session = this.stopped.signal
+    void checkPrAgentVersion(this.ctx.subprocess, setting.command, setting.commandArgs, setting.engineVersion,
+      { cwd: this.machine.stateDir, signal: session })
+      .then(result => result.ok ? this.ctx.logger.info('%s', result.detail) : this.ctx.logger.warn('%s', result.detail))
+      .catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent could not check the PR-Agent version: %s', String(error)) })
+  }
   /** Drops what an interrupted run left under the review worktree root; a review never outlives the process that ran it. */
   private async pruneReviews(): Promise<void> {
     await pruneReviewWorktrees(join(this.machine.stateDir, 'review-worktrees'), this.reviewCheckout?.path)
@@ -328,6 +359,9 @@ export class Runtime extends Service implements SourceHost {
   private async initialize(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
+    // The PR-Agent expectation is reported whether or not setup resolves, because it is a property of this deployment's
+    // file, not of the repository access that setup checks.
+    this.reportPrAgent()
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return

@@ -54,8 +54,12 @@ export interface ReviewServiceHost {
   agentLogin(): string
   /** The configured engine, or undefined while reviews are not configured. */
   engine(): ReviewEngineConfig | undefined
-  /** The reviewed head's checkout source, or undefined while no repository checkout is configured. */
-  checkout(): CheckoutSource | undefined
+  /**
+   * The reviewed head's checkout source, or undefined while no repository checkout is configured. The review service reads
+   * it once the pull request's head is known, because a checkout holds one commit: the host resolves it for `headSha`, the
+   * head this request captured, so a review never reads a commit the checkout no longer holds by construction.
+   */
+  checkout(headSha?: string): CheckoutSource | undefined
   checkoutRoot(): string
   /** Runs the review engine on `job` with the changed files of its reviewed head in `head.root`. */
   run(job: ReviewJob, head: { root: string; paths: string[] }): Promise<ReviewOutcome<ReviewResult>>
@@ -127,6 +131,13 @@ export class ReviewService {
     return this.host.engine()
   }
   /**
+   * Whether a repository checkout is configured. A review request reads the reviewed head from it; the head is named only
+   * once the pull request is read, so this answers whether one is configured at all, without naming a commit.
+   */
+  checkoutConfigured(): boolean {
+    return this.host.checkout() !== undefined
+  }
+  /**
    * The stored reviews of one head, one per comparison the host has reviewed it in: after a retarget the same head is
    * reviewed against another base, and that is a second review rather than a replacement of the first.
    */
@@ -182,9 +193,9 @@ export class ReviewService {
       throw new ReviewRefusal('ticket_mismatch', `Pull request ${input.repository}#${input.prNumber} does not belong to the named Ticket`)
     const engine = this.host.engine()
     if (!engine) throw new ReviewRefusal('evidence_unavailable', 'Reviews are not configured on this deployment')
-    const source = this.host.checkout()
-    if (!source) throw new ReviewRefusal('evidence_unavailable', 'No repository checkout is configured for reviews')
     const snapshot = await readPullEvidence(this.host.commands(), { repository: input.repository, prNumber: input.prNumber })
+    const source = this.host.checkout(snapshot.headSha)
+    if (!source) throw new ReviewRefusal('evidence_unavailable', 'No repository checkout is configured for reviews')
     // A review covers the agent's own pull request: one authored by anyone else is not this workflow's to review.
     if (snapshot.author.toLowerCase() !== this.host.agentLogin().toLowerCase())
       throw new ReviewRefusal('ticket_mismatch', `Pull request ${input.repository}#${input.prNumber} is not authored by ${this.host.agentLogin()}`)
