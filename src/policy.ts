@@ -5,12 +5,18 @@
 import { LIMITS } from './limits.ts'
 import { z } from 'zod'
 import { ADMISSION_DEFAULTS, type Admission, type AdmissionCell, type AdmissionRow } from './admission.ts'
-import { key, type AssessmentOutcome, type Mandate, type Policy, type PolicyEffect, type SourceScope, type Strength, type Thread, type Ticket,
-  type Trigger, type ActorRef, type GateResult } from './core/index.ts'
+// The one value this module needs from the core comes from its own module, and every type from the module that defines it: the
+// Markdown policy compiler (src/policy-compile.ts, docs/022) imports these schemas, and node runs it with type stripping, which
+// cannot load the core's class modules (src/core/index.ts) for a type-only name.
+import { key } from './core/ids.ts'
+import type { ActorRef, Mandate, PolicyEffect, Strength, Thread, Ticket, Trigger } from './core/model.ts'
+import type { AssessmentOutcome, GateResult, Policy, SourceScope } from './core/ports.ts'
 import { sameName } from './infra/text.ts'
 import { WORKER_COMMANDS } from './infra/environment.ts'
+import { RuleIdSchema, RuleSchema, type Rule } from './policy-rules.ts'
 
-export const RuleIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
+export { RuleIdSchema, RuleSchema, type Rule } from './policy-rules.ts'
+
 export const RuleMatchSchema = z.object({ rule_id: RuleIdSchema, reason: z.string().trim().min(1).max(500) }).strict()
 export type RuleMatch = z.infer<typeof RuleMatchSchema>
 export const RuleAssessmentSchema = RuleMatchSchema.extend({ matched: z.boolean() }).strict()
@@ -65,9 +71,6 @@ const DEFAULT_RULES = [
   { id: 'visual', name: 'Visual fixes', enabled: true, instruction: 'Explicit implementation requests for local spacing, alignment, overflow or styling, with a specified target or an objectively established existing standard/correct state to restore. Locating an element or calling it inconsistent, unattractive or hard to understand does not establish a target. Do not invent visual style, information hierarchy, rendering or interaction decisions. No redesign, new interaction or behavior. A known spacing defect does not authorize adjacent undefined restyling; assess only a clearly separable authorized scope. If direction or scope is unsettled, observe only: no acknowledgement, worker or unsolicited question.' },
 ]
 /** An assessment rule; its instruction may also specify PR reviewers and whether to wait for their approval. */
-export const RuleSchema = z.object({ id: RuleIdSchema, name: z.string().trim().min(1).max(LIMITS.ruleName), enabled: z.boolean(),
-  instruction: z.string().trim().min(1).max(LIMITS.ruleInstruction) }).strict()
-export type Rule = z.infer<typeof RuleSchema>
 export const RoleModelSchema = z.object({ provider: z.string().trim().min(1), model: z.string().trim().min(1), reasoningEffort: z.string().trim().min(1).optional() }).strict()
 export type RoleModel = z.infer<typeof RoleModelSchema>
 

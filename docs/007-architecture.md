@@ -310,6 +310,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
 | `src/preflight.ts` | The startup DSH and Node range preflight against `package.json` engines, the running DSH version lookup (reported as `null` when unreadable so the skipped DSH check is visible), the prototype commit, and the read-only version facts on Deployment |
 | `src/policy.ts` | The Policy: the settings schemas by block, the Policy version, the gate and Mandate revalidation |
+| `src/policy-rules.ts` | The rule id/name/instruction schemas the policy compiler loads without importing the runtime setup graph; `src/policy.ts` re-exports them |
+| `src/policy-compile.ts` | The deterministic Markdown policy compiler (docs/022): one policy document and the current rules in, a canonical proposal (rules, clause coverage, diff, diagnostic-free) or a refusal out. Pure: writes nothing, calls no settings API, runs no model |
 | `src/admission.ts` | The admission table's values, each cell's options and defaults, shared with the panel |
 | `src/limits.ts` | The limits of the values a person sets, which the settings schemas check and the panel's fields offer |
 | `src/kv.ts` | `KV`: every family of `kv` records with its key, its value's type and its owner, and the `Key` and `Family` types the Store and `SourceContext.state` take |
@@ -529,6 +531,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/configuration-guard.spec.ts` | The configuration and policy mutation guard: the inventory against the route table, the guarded tools and the attribution; the service principal and partial operators refused; the approval reason for widening saves and its absence for narrowing ones; the main-Session identity, the explicit-request Trigger and the applied record with its digests and authorization |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
+| `tests/policy-compile.spec.ts` | The Markdown policy compiler (docs/022): a valid document into `RuleSchema` rules, every refusal with its code and line, clause coverage, digest stability, determinism, the diff, and the compiler's purity |
+| `tests/policy-compile-cli.spec.ts` | The policy compiler's CLI (docs/022): exit statuses, an untouched output on a refusal, `--current` and `--disable`, and a run with every outgoing connection refused |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
 | `tests/github-webhook.spec.ts` | The wake-only GitHub webhook ingress (docs/018): admission refusals that write no record, the `in_flight → wake → done` order and every crash window, the wake hint, retention and the cap, secret rotation, the two switches, the loopback listener and its bind failure, and the boundary that no handler path builds a Trigger or reads GitHub
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, revert-commit regret facts, health |

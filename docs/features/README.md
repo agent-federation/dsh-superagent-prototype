@@ -12,6 +12,7 @@ One page per capability in the [README capability table](../../README.md#what-it
 | Feishu Source | Implemented (optional) | [Sources](sources.md#feishu) |
 | Telegram Source | Partially implemented | [Sources](sources.md#telegram) |
 | Policy and admission | Implemented | [Policy and admission](policy.md) |
+| Policy compiler | Implemented | [Policy and admission: policy compiler](policy.md#policy-compiler) |
 | Execution | Implemented | [Execution](execution.md) |
 | Worker sandbox | Partially implemented | [Execution: worker sandbox](execution.md#worker-sandbox) |
 | Reviewer workflow | Implemented (advisory) | [Reviewer workflow](review.md) |

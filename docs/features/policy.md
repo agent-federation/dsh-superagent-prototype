@@ -36,6 +36,43 @@ Explicit requests work in every mode. Start in `observe`, review the recorded De
 
 The panel's **Settings → Eval** group edits the Policy version and rules, each Source's allowed list, membership sync, admission table and bot list. The accept mode, timeout and assessment model are in the same group. A save that changes the Policy returns a new version and discards running Evals. The management API exposes the same blocks for an operator credential ([Management API](management-api.md)).
 
+## Policy compiler
+
+The rules can also be written as one Markdown document and compiled into a **proposal**, which a person reviews before anything
+changes. The compiler is deterministic and pure, and the CLI makes no network call and writes no settings. This is Slice 1 of the
+policy compiler: rules only, nothing applied ([022 Deterministic Markdown policy compiler](../022-policy-compiler.md)).
+
+```
+node scripts/compile-policy.ts --input policy.md --output policy.proposal.json [--current settings.json] [--disable]
+```
+
+| Part | Meaning |
+|---|---|
+| `## Policy` | The document's first line; its section holds `<!-- policy-compiler: 1 -->`. |
+| `## <rule-id> — <rule-name>` | One section per rule. The id must satisfy `RuleIdSchema`; the name is the rule's name. |
+| `<!-- clause: P-1 -->` | Binds a policy clause to the rule; a rule section needs at least one. |
+| First paragraph | The rule's `instruction`. Nothing else may follow it in the section. |
+| `## Out of scope` | A final list of the clauses the document deliberately excludes: `- P-3 — reason`. |
+| `--current` | The rules to diff against: `{ "rules": [...] }` or a settings file; without it every rule reads `added`. |
+| `--disable` | Propose every rule disabled; the default proposes them enabled. |
+
+The proposal is the canonical JSON the CLI writes: `source` (path, `sha256` digest and byte count of the document), `compiler`
+(name and version), `rules` (settings-rule fields only, so each parses with `RuleSchema`), `coverage` (every clause to a rule id
+or `out_of_scope`) and `diff` (a per-rule summary and a unified diff against `--current`).
+
+- **Applied by nobody.** The proposal is a file. Saving it is the panel's **Settings → Eval** group or the management API, as
+  before ([Management API](management-api.md)).
+- **Refused whole.** Any diagnostic — an invalid id, a duplicate id or clause, an empty or over-long instruction, a rule without a
+  clause marker, an unsupported heading or prose — refuses the document: exit status `1`, every finding with its line and code on
+  stderr, and no output file written or touched.
+- **Coverage is checked.** A document declares its clauses with rule markers and the `Out of scope` list; each clause maps once,
+  and a clause bound twice is refused.
+- **Not in this slice.** No settings write, no model, no PDF or OCR, no admission table, allowlist or accept-mode change, and no
+  panel UI.
+- **Evidence.** [`tests/policy-compile.spec.ts`](../../tests/policy-compile.spec.ts) and
+  [`tests/policy-compile-cli.spec.ts`](../../tests/policy-compile-cli.spec.ts), with the fixtures under
+  [`tests/fixtures/policy/`](../../tests/fixtures/policy/sample-policy.md).
+
 ## Limits
 
 - This is **local authorization**, not a federation delegation. The Mandate has no federation issuer, expiry or per-action revocation; a Policy change is delivered to a live Ticket rather than enforced on every action ([012 Federation boundary](../012-federation-boundary.md)).

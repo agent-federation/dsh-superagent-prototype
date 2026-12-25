@@ -65,6 +65,7 @@ The numbers are stable IDs, not a sequence. A later number can describe an older
 | 019 | [Reviewer identity](019-reviewer-identity.md) | Design record | The durable reviewer participant above the replaceable review engine: the four layers, the reviewer descriptor and portable dossier, the conformance condition across engine/model changes, revival and local acceptance, multi-active idempotency, and the reviewer-level read. Design-only: no schema or code change. |
 | 020 | [PAP decision-window receipt](020-pap-decision-window.md) | Design record | The PAP v0.1 producer for one decision window, the pinned external verifier, the per-check receipt and the explicit limits of a PASS. |
 | 021 | [C3 as a UIA service participant](021-c3-uia-service-participant.md) | Design record | The C3 control plane as a SERVICE participant: participant/identity-version/runtime-instance separation, operator key custody, release binding, local acceptance, and no authority. Design/pilot only while UIA is NOT_READY. |
+| 022 | [Deterministic Markdown policy compiler](022-policy-compiler.md) | Design record | Slice 1 of the policy compiler: the closed document format, clause coverage, the canonical proposal and its diff, every refusal, the CLI with no network and no settings write, and what stays out of the slice. |
 
 ## Design records, evidence and runbooks
 
