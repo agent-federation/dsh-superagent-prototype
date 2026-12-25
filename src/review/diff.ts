@@ -31,9 +31,9 @@ export function strictDiffPaths(diff: string): string[] {
       declared.add(right)
       continue
     }
-    const plus = /^\+\+\+ b\/(.+?)\s*$/.exec(line)
-    if (plus) {
-      const path = plus[1]!
+    if (line.startsWith('+++ b/')) {
+      const path = line.slice('+++ b/'.length).trimEnd()
+      if (path.length === 0) throw new DiffScopeError('the diff has an empty +++ path')
       if (!isRepositoryPath(path)) throw new DiffScopeError(`the diff names a non-repository path: ${path}`)
       plusPaths.add(path)
     }

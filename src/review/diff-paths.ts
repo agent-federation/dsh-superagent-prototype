@@ -5,8 +5,9 @@
 export function changedPaths(diff: string): string[] {
   const kept = new Set<string>()
   for (const line of diff.split('\n')) {
-    const added = /^\+\+\+ b\/(.+?)\s*$/.exec(line)
-    if (added) kept.add(added[1]!)
+    if (!line.startsWith('+++ b/')) continue
+    const path = line.slice('+++ b/'.length).trimEnd()
+    if (path.length > 0) kept.add(path)
   }
   return [...kept]
 }

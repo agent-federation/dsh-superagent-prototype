@@ -25,6 +25,7 @@ import type { PrAgentSetting } from '../../src/review/engines/configure.ts'
 import type { SignedDelegation } from '../../src/review/delegation.ts'
 
 const args = process.argv.slice(2)
+const GIT = '/usr/bin/git'
 function flag(name: string): string | undefined {
   const at = args.indexOf(name)
   return at >= 0 ? args[at + 1] : undefined
@@ -35,7 +36,7 @@ function required(name: string): string {
   return value
 }
 function git(cwd: string, argv: string[]): string {
-  return execFileSync('git', ['-C', cwd, ...argv], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }).trim()
+  return execFileSync(GIT, ['-C', cwd, ...argv], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }).trim()
 }
 const json = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'))
 const sha256 = (text: string): string => `sha256:${createHash('sha256').update(text).digest('hex')}`
@@ -55,7 +56,7 @@ try {
 
   // Both commits must be present; a missing one is a refusal, not an empty diff.
   for (const sha of [invocation.target.baseSha, invocation.target.headSha]) git(checkout, ['cat-file', '-e', `${sha}^{commit}`])
-  const diff = execFileSync('git', ['-C', checkout, 'diff', '--no-color', '--no-ext-diff', '--no-textconv', invocation.target.baseSha, invocation.target.headSha],
+  const diff = execFileSync(GIT, ['-C', checkout, 'diff', '--no-color', '--no-ext-diff', '--no-textconv', invocation.target.baseSha, invocation.target.headSha],
     { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }).trimEnd()
   if (diff.length === 0) throw new Error('the checkout has no diff for the delegated commit pair')
 
