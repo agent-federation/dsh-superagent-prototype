@@ -345,8 +345,11 @@ check "the review left the read-only /work untouched" bash -c 'test "$(find "$1"
 if [[ -z "$OUT_OWNER_CALLER" ]]; then
   check "the outputs are owned by the runner UID" bash -c 'test "$(stat -c %u "$1")" = "$3" && test "$(stat -c %u "$2")" = "$3"' _ "$O1/review.run.json" "$O1/review.receipt.json" "$RUNNER_UID"
 else
-  ok "/out ownership by the runner UID is NOT proved here: this host cannot chown, so /out is caller-owned mode 0777"
-  echo "                for the run; a rootful Docker host or podman --userns=keep-id proves the real contract."
+  # The container wrote, so the artifacts above could be checked; their owner is not the runner, and this says so
+  # instead of passing silently. The real contract — a /out created for uid $RUNNER_UID — needs a host that can chown.
+  ok "/out OWNERSHIP IS UNPROVEN: this host cannot chown, so /out is caller-owned mode 0777 for the run"
+  echo "                (the artifacts were written and checked; a rootful Docker host or podman --userns=keep-id proves the uid)"
+  ok "the outputs are owned by the runner UID is NOT checked: their owner is $(stat -c %u "$O1/review.run.json" 2>/dev/null || echo 'not written')"
 fi
 fi
 
