@@ -30,14 +30,15 @@
 # usage error. A refused envelope still leaves review.run.json and review.receipt.json under the output directory.
 set -eu
 
+APP_ROOT="${DSH_REVIEW_APP:-/app}"
+WORK_DIR="${DSH_REVIEW_WORK:-/work}"
+OUT_DIR="${DSH_REVIEW_OUT:-/out}"
+
 if [ "$#" -ne 0 ]; then
   echo "review-engine-runner: this image runs one fixed entrypoint and takes no command (it received $# argument(s))" >&2
   echo "review-engine-runner: put the inputs in /work as described in docs/runbooks/review-pr-agent.md" >&2
   exit 2
 fi
-
-WORK_DIR="${DSH_REVIEW_WORK:-/work}"
-OUT_DIR="${DSH_REVIEW_OUT:-/out}"
 
 for required in "$WORK_DIR/invocation.json" "$WORK_DIR/repo.bundle" "$WORK_DIR/delegation.json" "$WORK_DIR/issuer.pem"; do
   if [ ! -r "$required" ]; then
@@ -59,7 +60,7 @@ if [ -z "${REVIEW_REMOTE:-}" ]; then
   exit 2
 fi
 
-exec node "${DSH_REVIEW_APP:-/app}/lib/review-runner.js" \
+exec node "$APP_ROOT/lib/review-runner.js" \
   --profile container \
   --invocation "$WORK_DIR/invocation.json" \
   --repo-bundle "$WORK_DIR/repo.bundle" \

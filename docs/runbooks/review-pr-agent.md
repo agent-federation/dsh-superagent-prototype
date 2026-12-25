@@ -102,12 +102,15 @@ Build from the repository root after `pnpm build` (the image copies the gitignor
 pnpm install --frozen-lockfile
 pnpm build
 docker build -f docker/review-runner/Dockerfile -t review-engine-runner:local .
-docker image inspect --format '{{index .RepoDigests 0}}' review-engine-runner:local   # the local image id
+docker image inspect --format '{{.Id}}' review-engine-runner:local   # the local image id
 ```
 
-The build asserts the Node major, the Python line (`python3 --version`), `pr-agent --version == 0.51.0` and the presence
-of `/app/lib/review-runner.js`; it fails rather than shipping a different runtime. `podman build` with the same
-arguments makes the same image.
+`podman build` with the same arguments makes the same image. The image has one base,
+`node:26.15.1-bookworm-slim`, and a CLI stage that installs `lib/` and `zod` into `/app`; the final stage copies
+`/app` from it. Debian bookworm's own `python3` is 3.11 — an earlier revision of this image failed exactly there — so
+the build installs Python 3.12 from bookworm's `bookworm-backports` archive, the same Debian release and libc, and
+asserts the result. The build also asserts Node `v26.15.1`, `pr-agent --version == 0.51.0` and
+`/app/lib/review-runner.js`; it fails rather than shipping a different runtime.
 
 ### Run
 
@@ -171,9 +174,19 @@ scripts/review/container-smoke.sh                    # docker if present, then p
 scripts/review/container-smoke.sh --engine docker --keep   # keep the inputs, the outputs and the fake engine's log
 ```
 
-On a host with neither Docker nor Podman, `--engine none` runs the same entrypoint from a private root and proves the
-entrypoint, the refusal documents and the filesystem modes; it cannot prove the passing review, the runner's uid or the
-isolation, and its summary lists what it did not prove. The build stays out of `pnpm check`: the smoke is the check.
+A container run mounts only the fake engine over `/opt/pr-agent` and the entrypoint over its own path; `/app` is the
+image's own, so the CLI, `zod` and Node are the ones the build installed.
+
+On a host with neither Docker nor Podman, `--engine none` runs the image's entrypoint from a private root, with the
+CLI tree staged beside it. That path proves the image definition, the entrypoint's fixed command line, the refusal
+documents under `/out`, the runner's bundle refusal and the input modes. It does not prove the passing review — the
+profile pins the engine at the absolute `/opt/pr-agent/bin/pr-agent`, which such a host cannot create — nor the
+runner's uid, the read-only root or the network namespace; its summary says so. A `docker` or `podman` smoke is the
+evidence for the image itself, and its summary prints the local image digest.
+
+The smoke keeps its scratch space in the gitignored `.tmp-exec` because this repository records that some sandboxes mount
+`/tmp` noexec, and the engine it starts is an executable; `REVIEW_SMOKE_TMP` names another directory. The build stays out
+of `pnpm check`: the smoke is the check.
 
 ### Clean up
 

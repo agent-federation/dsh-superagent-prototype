@@ -13,10 +13,11 @@
  * Node runs this file with its own type stripping (as it runs tests/fixtures/no-network.mjs), so it has no type-only
  * imports and every import names a builtin without the `node:` prefix for the same reason.
  */
-import { execFileSync } from 'child_process'
 import { createHash } from 'crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'fs'
-import { join, resolve } from 'path'
+import { constants } from 'fs'
+import { accessSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { isAbsolute, join, resolve } from 'path'
+import { spawnSync } from 'child_process'
 import { parseArgs } from 'util'
 import { canonicalJson } from '../../src/packs/jcs.ts'
 import { createDelegationKeys, signDelegation } from '../../src/review/delegation.ts'
@@ -41,11 +42,34 @@ const identity = ['-c', 'user.name=review-smoke', '-c', 'user.email=review-smoke
   '-c', 'commit.gpgsign=false', '-c', 'gpg.format=openpgp']
 const gitEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))),
   GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', LC_ALL: 'C' }
-const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...identity, ...args], { env: gitEnv, encoding: 'utf8' }).trim()
+
+/**
+ * The Git this helper runs: `/usr/bin/git` unless `REVIEW_SMOKE_GIT` names another absolute path, never a name
+ * `PATH` would resolve and never a file this helper or the fixture could write. The review runner selects its Git the
+ * same way (`/usr/bin/git`, overridable only by an absolute `--git`).
+ */
+function resolveGit() {
+  const override = process.env.REVIEW_SMOKE_GIT
+  if (override !== undefined && override !== '') {
+    if (!isAbsolute(override)) throw new Error(`REVIEW_SMOKE_GIT must be an absolute path, not ${override}`)
+    accessSync(resolve(override), constants.X_OK)
+  }
+  return override === undefined || override === '' ? '/usr/bin/git' : resolve(override)
+}
+const GIT = resolveGit()
+
+/** One Git command in `cwd`, as an argument array (never a shell) under the fixture's identity and environment. */
+function git(cwd, ...args) {
+  const result = spawnSync(GIT, ['-C', cwd, ...identity, ...args], { env: gitEnv, encoding: 'utf8' })
+  if (result.error) throw result.error
+  if (result.status !== 0) throw new Error(`${GIT} ${args.join(' ')} failed: ${result.stderr.trim()}`)
+  return result.stdout.trim()
+}
 
 const repo = join(dir, 'repo')
 mkdirSync(join(repo, 'src'), { recursive: true })
-execFileSync('git', ['init', '-q', '--initial-branch=main', repo], { env: gitEnv })
+git(dir, 'init', '-q', '--initial-branch=main', repo)
+
 writeFileSync(join(repo, 'src', 'math.ts'), 'export const add = (a, b) => a + b\n')
 writeFileSync(join(repo, 'README.md'), '# fixture\n')
 git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'base', '--date', '2026-01-01T00:00:00Z')

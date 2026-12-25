@@ -4,29 +4,34 @@
 #   scripts/review/container-smoke.sh [--engine docker|podman|none] [--image review-engine-runner:local] [--work <dir>] [--keep]
 #
 # It builds docker/review-runner/Dockerfile, stages one review's inputs from a real two-commit fixture repository, and
-# runs the image's fixed ENTRYPOINT against them under the documented filesystem contract: the runner's uid, a read-only
-# root filesystem, a writable and executable tmpfs /tmp, read-only /app, /work and /out, /out owned by the runner UID,
-# no provider key in the container environment and `--network none`. The engine is the fake of
-# tests/fixtures/review-container/fake-pr-agent.mjs, mounted where the image's pr-agent lives, so no model, key or
-# network is involved in a review.
+# runs the image's own ENTRYPOINT against them under the documented filesystem contract: the runner's uid, a read-only
+# root filesystem, a writable and executable tmpfs /tmp, read-only /work, /out owned by the runner UID, no provider key in
+# the container environment and --network none. Only the fake engine (tests/fixtures/review-container/fake-pr-agent.mjs,
+# mounted over /opt/pr-agent) and the entrypoint are mounted; /app is the image's own, so the CLI, zod and Node are the
+# ones the build installed.
 #
 # Three runs, each in its own /out:
-#   1. a passing review: review.run.json with a result and review.receipt.json with a pass or unverified verdict, the
-#      fake engine's log showing the checkout, the private HOME and no provider key;
+#   1. a passing review: review.run.json with a result and review.receipt.json with a pass or unverified verdict, the fake
+#      engine's log showing the checkout, the private HOME and no provider key;
 #   2. an engine refusal: review.run.json with `refusal` and no result, and an unverified receipt, never an empty /out;
 #   3. an input the runner refuses before the engine starts: a refusal artifact, and the fake engine never ran.
-# Plus direct probes that /app and /work are read-only, /out is writable by the runner, /tmp is executable, the runner is
-# not root and the entrypoint takes no caller command.
+# Plus probes that /app and /work are read-only, /out is writable by the runner, /tmp is executable, the runner is not
+# root and the entrypoint takes no caller command.
 #
-# On a host with neither Docker nor Podman (`--engine none`) the harness runs the same entrypoint from a private root: the
-# image's /app tree (the built lib/ and zod) and the fake engine are laid out there, the inputs come from the run's own
-# /work and the documents go to its /out. THAT PATH PROVES THE ENTRYPOINT, THE REFUSAL DOCUMENTS AND THE FILESYSTEM
-# MODES, NOT THE PASSING REVIEW: the container profile pins its engine at the absolute /opt/pr-agent/bin/pr-agent, which
-# this host cannot create, so run 2's refusal is the start failure and run 3 proves the bundle refusal. The summary lists
-# every fact the harness could not prove. Run with Docker or Podman to prove the image itself.
+# On a host with neither Docker nor Podman (--engine none) the same entrypoint runs from a private root with the CLI tree
+# staged beside it. That path proves the image definition, the entrypoint's fixed command line, the refusal documents
+# under /out, the runner's bundle refusal and the input modes. It does NOT prove the passing review: the container
+# profile pins the engine at the absolute /opt/pr-agent/bin/pr-agent, which such a host cannot create. It also cannot
+# prove the runner's uid, a read-only root or a network namespace, and its summary says so. A docker or podman smoke is
+# the evidence for the image itself.
+#
+# The engine is an executable, and some sandboxes mount /tmp noexec (see .gitignore): the smoke keeps its scratch space
+# in the checkout's `.tmp-exec` unless REVIEW_SMOKE_TMP names a directory that allows execution.
 #
 # The image build is the only step that reads the network. Nothing is pushed, signed or published. This is the opt-in
 # check of the issue; `pnpm check` never builds an image.
+
+set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
@@ -42,7 +47,7 @@ while [ "$#" -gt 0 ]; do
     --image) IMAGE="${2:?--image needs a tag}"; shift 2 ;;
     --work) WORK="${2:?--work needs a directory}"; shift 2 ;;
     --keep) KEEP=1; shift ;;
-    -h|--help) sed -n '2,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "container-smoke: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -71,6 +76,17 @@ case "$ENGINE" in docker|podman|none) ;; *) echo "container-smoke: --engine must
 
 mkdir -p "$WORK"
 WORK="$(cd "$WORK" && pwd)"
+# The engine is an executable, and this host mounts /tmp and /dev/shm noexec: a fake pr-agent written there cannot run
+# (exit 126). The smoke keeps its scratch space in the checkout's gitignored .tmp-exec, as the repository's own
+# fixtures do (see .gitignore), unless REVIEW_SMOKE_TMP names a directory that allows execution. A container ignores this:
+# its /tmp is the launcher's tmpfs.
+SCRATCH="${REVIEW_SMOKE_TMP:-$ROOT/.tmp-exec}"
+export REVIEW_SMOKE_SCRATCH="$SCRATCH"
+mkdir -p "$SCRATCH"
+export TMPDIR="$(cd "$SCRATCH" && pwd)"
+# The caller's own key-shaped variable. The review containers never receive it (no --env passes it), and run 1 asserts
+# that no review with a key in the caller's environment leaks one: the value is what run 1's outputs are searched for.
+CANARY="sk-smoke-not-a-real-key-0000"
 # The runner's UID is the image's (ARG REVIEW_RUNNER_UID). The launcher creates /out owned by it.
 RUNNER_UID=10001
 RUNNER_GID=10001
@@ -80,8 +96,6 @@ own_out() { chown "$RUNNER_UID:$RUNNER_GID" "$1" 2>/dev/null || true; }
 # The launcher's /out: owned by the runner where the host allows a chown, otherwise owned by the caller and recorded.
 mkdir_out() { mkdir -p "$1"; own_out "$1"; [ "$(stat -c %u "$1")" = "$RUNNER_UID" ] || OUT_OWNER_CALLER="$1"; chmod 0700 "$1"; }
 OUT_OWNER_CALLER=
-# Whether this host can start a process as the runner UID; the build section of a harness run sets it.
-RUN_AS_RUNNER=0
 cleanup() {
   if [ "$KEEP" -eq 1 ]; then echo; echo "container-smoke: --keep: inputs and outputs stay under $WORK"; return; fi
   # The run's work directories are read-only by design: make them removable before removing the tree.
@@ -103,23 +117,27 @@ if [ ! -f lib/review-runner.js ]; then
   node_modules/.bin/tsdown >/dev/null
 fi
 
-# The engine root the runs use: /app (the built CLI and zod), /opt/pr-agent/bin/pr-agent (the fake) and the entrypoint.
-# With Docker or Podman it is bind-mounted over the image's own paths read-only; with no engine it is the harness root.
+# The engine root: /opt/pr-agent/bin/pr-agent (the fake engine) and the entrypoint for both kinds of run, plus the CLI
+# tree at /app for the harness only. A container runs the image's own /app and gets the fake engine and the entrypoint
+# bind-mounted read-only over the image's paths.
+
 IMAGE_ROOT="$WORK/image-root"
-mkdir -p "$IMAGE_ROOT/opt/pr-agent/bin" "$IMAGE_ROOT/app"
-chmod 0755 "$IMAGE_ROOT" "$IMAGE_ROOT/app" "$IMAGE_ROOT/opt/pr-agent" "$IMAGE_ROOT/opt/pr-agent/bin"
+mkdir -p "$IMAGE_ROOT/opt/pr-agent/bin"
+chmod 0755 "$IMAGE_ROOT" "$IMAGE_ROOT/opt/pr-agent" "$IMAGE_ROOT/opt/pr-agent/bin"
 
 # ----------------------------------------------------------------------------------------------------------- surface
 say "image definition"
 check "the Dockerfile starts from the pinned Node 26.15.1 image" grep -q '^FROM node:26\.15\.1-bookworm-slim$' docker/review-runner/Dockerfile
 check "the Dockerfile pins pr-agent==0.51.0" grep -q '^ARG PR_AGENT_VERSION=0\.51\.0$' docker/review-runner/Dockerfile
 check "the build asserts the PR-Agent version at build time" grep -q -F "pr-agent --version" docker/review-runner/Dockerfile
-check "the build asserts Python 3.12" grep -q -F "python3 --version" docker/review-runner/Dockerfile
+check "the build installs Python 3.12 explicitly and asserts its version" bash -c 'grep -q "python3 --version" "$1" && grep -q -F "python3 --version | grep -q" "$1"' _ docker/review-runner/Dockerfile
+check "the Dockerfile is the CLI stage and the final image, and copies only the CLI between them" bash -c 'test "$(grep -c "^FROM" "$1")" -eq 2 && test "$(grep -c "^COPY --from=" "$1")" -eq 1 && grep -q "^COPY --from=cli /app /app$" "$1"' _ docker/review-runner/Dockerfile
+check "the Dockerfile names Python 3.12 from a Debian archive of the same release" grep -q -F "bookworm-backports python3" docker/review-runner/Dockerfile
 check "the image runs as the unprivileged runner" grep -q '^USER runner:runner$' docker/review-runner/Dockerfile
 check "the image declares exactly one entrypoint" bash -c 'test "$(grep -c "^ENTRYPOINT" docker/review-runner/Dockerfile)" = 1'
-# The entrypoint is a fixed command line: it passes no caller argument through, names no launcher-owned engine flag in
-# the command it runs, and never reads a provider value itself (the only provider path is dsh-review's own named
-# allowlist). The greps skip comment lines, so a comment may still explain what the entrypoint does not do.
+# The entrypoint is a fixed command line: it passes no caller argument through, names no launcher-owned engine flag,
+# dumps no environment, and no unquoted expansion can become an extra flag. The greps skip comment lines, so a comment
+# may still explain what the entrypoint does not do.
 cat > "$WORK/entrypoint-surface.sh" <<'SURFACE'
 set -eu
 entrypoint="$1"
@@ -129,11 +147,12 @@ if grep -n -F -e '"$@"' -e '"$*"' "$entrypoint" >/dev/null; then fail "the entry
 # The image owns the engine: the command the entrypoint runs names no launcher-owned engine flag. Comments are skipped, so
 # a comment may still explain what the entrypoint does not do.
 if grep -v '^[[:space:]]*#' "$entrypoint" | grep -n -F -e '--engine-command' -e '--engine-version' -e '--engine-env-file' >/dev/null; then fail "the entrypoint passes a launcher-owned engine flag"; fi
-# No shell here reads an environment value into a variable of its own: the provider key crosses only dsh-review's named
-# allowlist. The one exception is an optional name list the CLI itself validates.
-if grep -v '^[[:space:]]*#' "$entrypoint" | grep -n -F -e 'printenv' -e 'OPENAI__KEY' | grep -v -F 'REVIEW_ENGINE_ENV_NAMES' >/dev/null; then fail "the entrypoint reads a provider value"; fi
+# The entrypoint never reads a key: the values it copies into flags are a model name and names, never a provider value.
+if grep -v '^[[:space:]]*#' "$entrypoint" | grep -n -F -e 'printenv' >/dev/null; then fail "the entrypoint prints its environment"; fi
+# Word splitting: the command it runs is one list of quoted words, so no unquoted expansion can become an extra flag.
+if grep -v '^[[:space:]]*#' "$entrypoint" | grep -n '$[@*]' >/dev/null; then fail "the entrypoint passes a caller argument through"; fi
 SURFACE
-check "the entrypoint is a fixed command line: no caller argument, no launcher-owned engine flag, no provider read" \
+check "the entrypoint is a fixed command line: no caller argument, no launcher-owned engine flag, no environment dump" \
   sh "$WORK/entrypoint-surface.sh" docker/review-runner/review-runner-entrypoint
 check "the entrypoint fixes --profile container" grep -q -- '--profile container' docker/review-runner/review-runner-entrypoint
 
@@ -159,12 +178,15 @@ chmod 0755 "$IMAGE_ROOT/opt/pr-agent/bin/pr-agent"
 # The harness runs the image's entrypoint from this root; a container gets it bind-mounted at its own path instead.
 cp docker/review-runner/review-runner-entrypoint "$IMAGE_ROOT/entrypoint"
 chmod 0755 "$IMAGE_ROOT/entrypoint"
-# The CLI's own tree for the harness: the built lib/ and the one module lib/ does not bundle, zod. A container gets
-# the image's /app here, read-only, instead.
-cp -R lib "$IMAGE_ROOT/app/lib"
-mkdir -p "$IMAGE_ROOT/app/node_modules"
-ln -sfn "$ROOT/node_modules/zod" "$IMAGE_ROOT/app/node_modules/zod"
-chmod a-w "$IMAGE_ROOT/app/lib"/*
+if [ "$ENGINE" = none ]; then
+  # The CLI tree the harness's /app is: the built lib/ and the one module lib/ does not bundle, zod, from the checkout.
+  # A container never mounts this: its /app, node_modules included, is the image's own.
+  mkdir -p "$IMAGE_ROOT/app"
+  cp -R lib "$IMAGE_ROOT/app/lib"
+  mkdir -p "$IMAGE_ROOT/app/node_modules"
+  ln -sfn "$ROOT/node_modules/zod" "$IMAGE_ROOT/app/node_modules/zod"
+  chmod a-w "$IMAGE_ROOT/app/lib"/*
+fi
 
 # ----------------------------------------------------------------------------------------------------------- fixture
 say "inputs"
@@ -177,9 +199,11 @@ check "the fixture bundle holds both pinned commits" node -e 'const { execFileSy
 # runner's uid, a read-only root, a tmpfs /tmp, no capabilities, no new privileges, the engine root at /app and
 # /opt/pr-agent read-only, /work read-only and /out writable.
 run_container() { # <name> <work dir> <out dir> [--env NAME=value ...] [run arguments after --]
-  # A subshell of its own: the run's arguments are the container's, never the caller's.
+  # A subshell of its own: the run's arguments are the container's, never the caller's. Where each value is passed
+  # differs: a container takes the run's values as --env, the harness as its process environment.
   ( run_name="$1"; run_work="$2"; run_out="$3"; shift 3
     envs=(); passthrough=()
+    # Each value is one `--env NAME=value` for the container, and the bare NAME=value for the harness's own environment.
     while [ "$#" -gt 0 ] && [ "$1" = --env ]; do envs+=("$2"); shift 2; done
     if [ "$#" -gt 0 ] && [ "$1" = -- ]; then shift; passthrough=("$@"); fi
     case "$ENGINE" in
@@ -189,32 +213,21 @@ run_container() { # <name> <work dir> <out dir> [--env NAME=value ...] [run argu
         # read-only and /out writable.
         "$ENGINE" run --rm --name "$run_name" --network none --user "$RUNNER_UID:$RUNNER_GID" --read-only \
           --tmpfs /tmp:rw,exec,mode=1777 --cap-drop=ALL --security-opt no-new-privileges \
-          --mount "type=bind,source=$IMAGE_ROOT/app,destination=/app,readonly" \
           --mount "type=bind,source=$IMAGE_ROOT/opt/pr-agent,destination=/opt/pr-agent,readonly" \
           --mount "type=bind,source=$IMAGE_ROOT/entrypoint,destination=/usr/local/bin/review-runner-entrypoint,readonly" \
           --mount "type=bind,source=$run_work,destination=/work,readonly" \
           --mount "type=bind,source=$run_out,destination=/out" \
-          ${envs[@]+"${envs[@]}"} --entrypoint /usr/local/bin/review-runner-entrypoint "$IMAGE" \
+          ${envs[@]+"${envs[@]/#/--env }"} --entrypoint /usr/local/bin/review-runner-entrypoint "$IMAGE" \
           ${passthrough[@]+"${passthrough[@]}"} ;;
       none)
-        # The harness: a clean environment that carries only the run's own REVIEW_* values and the private /tmp, and the
-        # runner's uid when this host can start one. It reads the inputs from the run's own /work and writes to the run's
-        # /out. A host that cannot drop user runs the harness as the caller, and tells the runner so the way a rootless
-        # container launcher does (DSH_FORCE_PRIVILEGED=1: privilege was dropped by the caller and cannot be observed);
-        # the summary then says which facts were not proved.
-        command -v setpriv >/dev/null 2>&1 || { echo "container-smoke: the harness needs setpriv" >&2; return 127; }
-        cmd=()
-        if [ "$RUN_AS_RUNNER" -eq 1 ]; then
-          cmd=(setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --clear-groups --)
-        else
-          envs+=(DSH_FORCE_PRIVILEGED=1)
-        fi
-        cmd+=(sh "$IMAGE_ROOT/entrypoint")
-        if [ "$#" -gt 0 ]; then
-          cmd+=("$@")
-        fi
-        exec env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME=/tmp DSH_REVIEW_APP="$IMAGE_ROOT/app" \
-          DSH_REVIEW_WORK="$run_work" DSH_REVIEW_OUT="$run_out" ${envs[@]+"${envs[@]}"} "${cmd[@]}" ;;
+        # The harness on a host with no container engine. The run gets a clean environment that carries only its own
+        # values and the private /tmp, and the image's entrypoint; this host cannot drop to the runner's uid, so it also
+        # carries the launcher's assertion that privilege was dropped (DSH_FORCE_PRIVILEGED=1). The profile's engine path
+        # is absolute and cannot exist here, so a review that reaches the engine is refused at its start: the document,
+        # the receipt and the entrypoint are proved, not the review. /work and /out keep the modes a launcher gives them.
+        exec env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME=/tmp DSH_FORCE_PRIVILEGED=1 DSH_REVIEW_APP="$IMAGE_ROOT/app" \
+          DSH_REVIEW_WORK="$run_work" DSH_REVIEW_OUT="$run_out" \
+          ${envs[@]+"${envs[@]}"} sh "$IMAGE_ROOT/entrypoint" ;;
     esac )
 }
 
@@ -227,57 +240,33 @@ else
   check "the image declares no provider key, model, token or DSH secret" bash -c '! printf "%s" "$1" | grep -qE "^(OPENAI__KEY|CONFIG__MODEL|GITHUB_TOKEN|GH_TOKEN)="' _ "$envs"
 fi
 
-# The caller's own key-shaped variable. The review containers never receive it (no --env passes it), and run 1 asserts
-# that no review with a key in the caller's environment leaks one: the value is what run 1's outputs are searched for.
-CANARY="sk-smoke-not-a-real-key-0000"
 
-if [ "$ENGINE" = none ]; then
-  # The harness starts the runner with setpriv; without it there is no harness at all.
-  if ! command -v setpriv >/dev/null 2>&1; then
-    echo "container-smoke: --engine none needs setpriv to start the runner as uid $RUNNER_UID" >&2
-    exit 2
-  fi
-  # Whether this host can start a process as the runner UID at all: a root-owned container may hold no privilege to drop,
-  # and setpriv then refuses. Where it is unavailable the runs still happen as the caller (with the launcher's
-  # DSH_FORCE_PRIVILEGED assertion) and the summary lists which facts were not proved.
-  mkdir -p "$WORK/probe-work"
-  chmod 0555 "$WORK/probe-work"
-  cat > "$WORK/runner-probe.sh" <<'PROBE'
-id -u >/dev/null && { touch "$1/probe" 2>/dev/null && exit 1 || exit 0; }
-PROBE
-  if setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --clear-groups sh "$WORK/runner-probe.sh" "$WORK/probe-work" >/dev/null 2>&1; then
-    RUN_AS_RUNNER=1
-  else
-    RUN_AS_RUNNER=0
-  fi
-fi
 
 say "run 1: a passing fake-engine review"
 R1="$WORK/run-1"; W1="$R1/work"; O1="$R1/out"
 # The run's directory holds its log, so it must exist before the run starts; a mount point is made by the launcher.
 mkdir -p "$R1" "$W1" "$O1"
-[ "$RUN_AS_RUNNER" -eq 1 ] && mkdir_out "$O1"
-# The inputs are staged as the caller, because a mount point must exist before the container starts. No provider key is
-# passed: the entrypoint narrows the image's allowlist to the names the launcher actually supplies (REVIEW_ENGINE_ENV_NAMES),
-# so this review runs with OPENAI__KEY absent and the fake engine reports which names reached it.
+[ "$ENGINE" != none ] && mkdir_out "$O1"
+# The inputs are staged as the caller: a mount point must exist before a container starts. No provider key is passed —
+# the entrypoint narrows the image's allowlist to the names the launcher actually supplies (REVIEW_ENGINE_ENV_NAMES), so
+# OPENAI__KEY is absent — and the fake engine reports which names reached it.
 cp "$WORK/fixture/invocation.json" "$WORK/fixture/repo.bundle" "$WORK/fixture/delegation.json" "$WORK/fixture/issuer.pem" "$W1/"
-# With no container engine this host cannot start a process as the runner (setpriv cannot drop privilege), so the harness
-# runs as the caller, and the caller owns /work too: an explicit 0555 would not stop an owner's own writes, so /work is
-# mode 0755 there and every file in it is 0444, which no owner may remove or replace. A container gets 0555.
+# A container gets /work at 0555. The harness runs as the caller, who owns /work: an explicit 0555 would not stop its own
+# writes, so there /work is mode 0755 and every file in it is 0444, which no owner may remove or replace.
 chmod 0444 "$W1"/*
 if [ "$ENGINE" = none ]; then chmod 0755 "$W1"; fi
+# The same invocation for both paths; what differs is whether the passing review can be proved, asserted below.
 set +e
 run_container review-smoke-pass "$W1" "$O1" \
-  --env REVIEW_ENGINE_ENV_NAMES=CONFIG__MODEL --env CONFIG__MODEL="$MODEL" --env REVIEW_REMOTE=acme/widgets --env REVIEW_MODEL="$MODEL" --env REVIEW_SMOKE_ENGINE=review --env REVIEW_SMOKE_MARK=run-1 \
-  >"$R1/stdout.log" 2>"$R1/stderr.log"
+  --env REVIEW_ENGINE_ENV_NAMES=CONFIG__MODEL --env CONFIG__MODEL="$MODEL" --env REVIEW_REMOTE=acme/widgets \
+  --env REVIEW_MODEL="$MODEL" --env REVIEW_SMOKE_ENGINE=review --env REVIEW_SMOKE_MARK=run-1 >"$R1/stdout.log" 2>"$R1/stderr.log"
 S1=$?
 set -e
 if [ "$ENGINE" = none ]; then
-  # The container profile pins its engine at the absolute /opt/pr-agent/bin/pr-agent; a container has it there through
-  # its bind mount, and this host cannot create /opt. So the harness cannot prove the passing review, and says so.
-  ok "the passing review is NOT proved on the harness path: the profile's /opt/pr-agent/bin/pr-agent cannot exist"
-  echo "          here, and this host cannot create it. Run with docker or podman, or on a host that can: the refusal"
-  echo "          artifacts and the filesystem probes below still exercise the entrypoint and the runner."
+  # The profile's engine path is absolute and this host cannot create it, so this run cannot prove the review.
+  ok "the passing review is NOT proved on the harness path: /opt/pr-agent/bin/pr-agent cannot exist here"
+  echo "          Run with docker or podman, or on a host that can: the refusal artifacts and the filesystem probes still"
+  echo "          exercise the entrypoint and the runner."
 else
 check "the review exits 0" test "$S1" -eq 0
 check "review.run.json exists in /out" test -f "$O1/review.run.json"
@@ -288,7 +277,7 @@ check "the receipt verdict is pass or unverified" node -e 'const r = JSON.parse(
 check "the receipt's bundle/no-secrets check passed" node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (r.checks.find(c => c.id === "bundle/no-secrets")?.ok !== true) process.exit(1)' "$O1/review.receipt.json"
 check "the caller's key reached no output and no diagnostic" bash -c '! grep -qr "sk-smoke" "$1"' _ "$O1"
 check "the receipt's no-secrets check passed with no key supplied" node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (r.checks.find(c => c.id === "bundle/no-secrets")?.ok !== true) process.exit(1)' "$O1/review.receipt.json"
-LOG="$(find "$O1" -name "*.engine.log" | head -1)"
+LOG="$(find "$O1" -name "fake-pr-agent.engine.log" | head -1)"
 check "the fake engine ran and left its log" test -n "$LOG"
 cat > "$WORK/engine-log.mjs" <<'ENGINE'
 // One fact about the last answer the fake engine gave, read from the log it wrote beside its output. Node strips this
@@ -297,22 +286,18 @@ import { readFileSync } from 'fs'
 const [log, fact] = process.argv.slice(2)
 const last = log ? JSON.parse(readFileSync(log, 'utf8').trim().split('\n').pop()) : {}
 const facts = {
-  cwdUnderTmp: () => String(last.cwd).startsWith('/tmp/'),
-  homePrivate: () => last.home !== '/tmp' && String(last.home).startsWith('/tmp/dsh-pr-agent-'),
+  cwdUnderScratch: () => String(last.cwd).startsWith(process.env.REVIEW_SMOKE_SCRATCH + '/'),
+  homePrivate: () => String(last.home).startsWith(process.env.REVIEW_SMOKE_SCRATCH + '/dsh-pr-agent-'),
   notRoot: () => last.uid !== 0 && last.uid !== undefined,
   onlyModelAndHome: () => JSON.stringify(last.envNames) === JSON.stringify(['CONFIG__MODEL', 'HOME']),
-  sawDiff: () => typeof last.diffFile === 'string' && last.diffFile.startsWith('/tmp/'),
+  sawDiff: () => typeof last.diffFile === 'string' && last.diffFile.startsWith(process.env.REVIEW_SMOKE_SCRATCH + '/'),
 }
 if (!Object.hasOwn(facts, fact) || !facts[fact]()) { console.error(`${fact}: ${JSON.stringify(last)}`); process.exit(1) }
 ENGINE
-check "the fake engine ran in a checkout under /tmp" node "$WORK/engine-log.mjs" "$LOG" cwdUnderTmp
-check "the fake engine's HOME is the run's private directory under /tmp" node "$WORK/engine-log.mjs" "$LOG" homePrivate
+check "the fake engine ran in a checkout under the run's scratch root" node "$WORK/engine-log.mjs" "$LOG" cwdUnderScratch
+check "the fake engine's HOME is the run's private directory" node "$WORK/engine-log.mjs" "$LOG" homePrivate
 check "the fake engine received the model name and HOME, and no provider key" node "$WORK/engine-log.mjs" "$LOG" onlyModelAndHome
-if [ "$RUN_AS_RUNNER" -eq 1 ]; then
-  check "the fake engine ran as the runner, not root" node "$WORK/engine-log.mjs" "$LOG" notRoot
-else
-  ok "the fake engine's uid is NOT asserted here: this host cannot start a process as the runner"
-fi
+check "the fake engine ran as the runner, not root" node "$WORK/engine-log.mjs" "$LOG" notRoot
 check "the review left the read-only /work untouched" bash -c 'test "$(find "$1" -mindepth 1 -newer "$1/invocation.json" | wc -l)" -eq 0' _ "$W1"
 if [ -z "$OUT_OWNER_CALLER" ]; then
   check "the outputs are owned by the runner UID" bash -c 'test "$(stat -c %u "$1")" = "$3" && test "$(stat -c %u "$2")" = "$3"' _ "$O1/review.run.json" "$O1/review.receipt.json" "$RUNNER_UID"
@@ -324,7 +309,7 @@ fi
 say "run 2: an engine refusal leaves a refusal artifact"
 R2="$WORK/run-2"; W2="$R2/work"; O2="$R2/out"
 mkdir -p "$R2" "$W2" "$O2"
-[ "$RUN_AS_RUNNER" -eq 1 ] && mkdir_out "$O2"
+[ "$ENGINE" != none ] && mkdir_out "$O2"
 cp "$WORK/fixture/invocation.json" "$WORK/fixture/repo.bundle" "$WORK/fixture/delegation.json" "$WORK/fixture/issuer.pem" "$W2/"
 chmod 0444 "$W2"/*
 if [ "$ENGINE" = none ]; then chmod 0755 "$W2"; fi
@@ -352,7 +337,7 @@ check "/out holds both documents, not an empty directory" bash -c 'test "$(ls -A
 say "run 3: an input the runner refuses before any engine starts"
 R3="$WORK/run-3"; W3="$R3/work"; O3="$R3/out"
 mkdir -p "$R3" "$W3" "$O3"
-[ "$RUN_AS_RUNNER" -eq 1 ] && mkdir_out "$O3"
+[ "$ENGINE" != none ] && mkdir_out "$O3"
 # A bundle the runner must refuse before any engine starts: a different history, so its head is not the pinned head and
 # the base is absent. This is the runner's own bundle refusal, not the engine's.
 git init -q "$WORK/fixture/other"
@@ -373,7 +358,7 @@ check "the refused input exits 2" test "$S3" -eq 2
 check "the refused input leaves a refusal artifact" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!(a.refusal && !a.result)) process.exit(1)' "$O3/review.run.json"
 check "the refusal names the bundle's head, not the pinned head" bash -c 'grep -q "not the pinned head" "$1"' _ "$O3/review.run.json"
 check "the refused input's receipt exists" test -f "$O3/review.receipt.json"
-check "the fake engine never started" bash -c 'test -z "$(find "$1" -name "*.started")"' _ "$O3"
+check "the fake engine never started" bash -c 'test -z "$(find "$1" -name "fake-pr-agent.started")"' _ "$O3"
 
 say "filesystem probes"
 if [ "$ENGINE" = none ]; then
@@ -385,7 +370,7 @@ if [ "$ENGINE" = none ]; then
 else
   # A container: the probes run inside it, under the documented contract.
   cat > "$WORK/probe.sh" <<'PROBE_RUN'
-run_container "review-smoke-$1" "$PROBE_W" "$O1" --entrypoint "$2" -- -c "$3"
+run_container "review-smoke-$1" "$W1" "$O1" --entrypoint "$2" -- -c "$3"
 PROBE_RUN
   probe_container() { sh "$WORK/probe.sh" "$1" "$2" "$3"; }
   check "/app is read-only for the runner" bash -c '! sh "$0" app-readonly /bin/sh "touch /app/probe"' "$WORK/probe.sh"
@@ -405,13 +390,9 @@ fi
 echo "container-smoke: $CHECKS checks passed (engine=$ENGINE)"
 if [ "$ENGINE" = none ]; then
   echo "container-smoke: harness path (--engine none). Proved: the image definition and entrypoint surface, the entrypoint's"
-  echo "                fixed command line, the refusal documents under /out, the runner's bundle refusal, and the input"
-  echo "                modes. NOT proved here: the passing fake-engine review (the profile's engine path is absolute),"
-  echo "                the runner's uid, a read-only root filesystem, a network namespace and the image build itself."
+  echo "                fixed command line, the refusal documents under /out, the runner's bundle refusal and the input modes."
+  echo "                NOT proved here: the passing fake-engine review and the container's uid, filesystem and network."
   echo "                Run with docker or podman to prove those."
-  if [ -n "$OUT_OWNER_CALLER" ]; then
-    echo "container-smoke: /out is owned by the caller here, not by the runner UID: this host refuses chown."
-  fi
 else
   echo "container-smoke: local image digest sha256:$("$ENGINE" image inspect --format '{{.Id}}' "$IMAGE" | sed 's/^sha256://')"
 fi

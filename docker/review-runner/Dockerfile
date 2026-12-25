@@ -13,21 +13,49 @@
 # then prove it with scripts/review/container-smoke.sh, which builds the same image and runs it. See the local container
 # section of docs/runbooks/review-pr-agent.md.
 
+# One base, pinned by tag: Debian bookworm userland, Node 26.15.1 on PATH for the build, and an interpreter installed
+# beside it for PR-Agent. The same base supplies both pinned runtimes, so no binary is copied across images.
+#
+# The CLI stage installs the built CLI into /app, from the pinned Node base of the final image. Node is the image's
+# runtime, not the plugin's compatibility gate.
+FROM node:26.15.1-bookworm-slim AS cli
+
+WORKDIR /app
+
+# The built CLI (lib/review-runner.js and the chunks it imports) and the one dependency it is not bundled with: `zod`,
+# which tsdown.config.ts lists in dependencies.neverBundle. `pnpm build` writes lib/; this COPY is what the "never
+# hand-edit lib/" rule of AGENTS.md means for the image. The version is the one package.json and pnpm-lock.yaml pin.
+COPY lib/ /app/lib/
+RUN set -eux; \
+    [ "$(node --version)" = "v26.15.1" ] || { echo "the CLI stage is Node $(node --version), not v26.15.1"; exit 1; }; \
+    mkdir -p /app/node_modules; \
+    cd /app/node_modules; \
+    npm install --omit=dev --ignore-scripts --no-audit --no-fund --package-lock=false --no-save zod@4.4.3; \
+    npm cache clean --force; \
+    [ -f /app/lib/review-runner.js ] || { echo "/app/lib/review-runner.js is missing: run pnpm build before building the image"; exit 1; }; \
+    [ -d /app/node_modules/zod ] || { echo "zod is not installed beside lib/: the built CLI would not start"; exit 1; }; \
+    chmod 0755 /app/lib/review-runner.js
+
+# The final image runs on Python 3.12. Debian bookworm's `python3` is 3.11 and the image failed exactly on that, so
+# Python 3.12 is installed and pinned how the image installs every other package: Debian bookworm ships 3.12 in its
+# `bookworm-backports` archive, the same distribution and libc, one interpreter, and no third-party repository. The first
+# assertion below refuses a base on which those packages do not resolve to 3.12.
 FROM node:26.15.1-bookworm-slim
 
 ARG PR_AGENT_VERSION=0.51.0
 ARG REVIEW_RUNNER_UID=10001
 ARG REVIEW_RUNNER_GID=10001
 
-# Node is the image's runtime, not the plugin's compatibility gate: the base image is pinned to 26.15.1 and the build
-# refuses any other major, so a future `node` tag that moved would fail here rather than ship a different runtime.
-# Python is Debian bookworm's 3.12 (checked below); Git and CA certificates are the tools the engine itself needs for a
-# diff and TLS. `gh`, a credential helper and every Git token stay out of the image.
+# The build asserts every pinned runtime: Node is 26.15.1, the interpreter is 3.12, and PR-Agent is 0.51.0. Git and CA
+# certificates are the tools the engine itself needs for a diff and TLS; `gh`, a credential helper and every Git token
+# stay out of the image. The pinned Node is the base's own, so the CLI stage's binary is not needed here.
+COPY --from=cli /app /app
+
 RUN set -eux; \
-    node_major="$(node --version | sed 's/^v\([0-9]*\)\..*/\1/')"; \
-    [ "${node_major}" = "26" ] || { echo "the base image is Node ${node_major}, not 26"; exit 1; }; \
+    [ "$(node --version)" = "v26.15.1" ] || { echo "the base is Node $(node --version), not v26.15.1"; exit 1; }; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates git python3 python3-venv; \
+    apt-get install -y --no-install-recommends ca-certificates git; \
+    apt-get install -y --no-install-recommends -t bookworm-backports python3 python3-venv; \
     rm -rf /var/lib/apt/lists/*; \
     python3 --version | grep -q ' 3\.12\.'; \
     git --version
@@ -47,21 +75,6 @@ RUN set -eux; \
     useradd --uid "${REVIEW_RUNNER_UID}" --gid "${REVIEW_RUNNER_GID}" --home-dir /tmp --no-create-home \
       --shell /usr/sbin/nologin runner
 
-WORKDIR /app
-
-# The built CLI (lib/review-runner.js and the chunks it imports) and the one dependency it is not bundled with: `zod`,
-# which tsdown.config.ts lists in dependencies.neverBundle. `pnpm build` writes lib/; this COPY is what the "never
-# hand-edit lib/" rule of AGENTS.md means for the image. The versions are the ones package.json and pnpm-lock.yaml pin.
-COPY lib/ /app/lib/
-RUN set -eux; \
-    mkdir -p /app/node_modules; \
-    cd /app/node_modules; \
-    npm install --omit=dev --ignore-scripts --no-audit --no-fund --package-lock=false --no-save zod@4.4.3; \
-    npm cache clean --force; \
-    [ -f /app/lib/review-runner.js ] || { echo "/app/lib/review-runner.js is missing: run pnpm build before building the image"; exit 1; }; \
-    [ -d /app/node_modules/zod ] || { echo "zod is not installed beside lib/: the built CLI would not start"; exit 1; }; \
-    chmod 0755 /app/lib/review-runner.js
-
 # The one entrypoint. It is a fixed argument list, not a shell for the caller: the container takes no command, and every
 # path it names is a mount point of the documented contract.
 COPY docker/review-runner/review-runner-entrypoint /usr/local/bin/review-runner-entrypoint
@@ -69,20 +82,22 @@ RUN chmod 0755 /usr/local/bin/review-runner-entrypoint
 
 # The filesystem contract: /app and /work are read-only, /out is writable by the runner, /tmp is a writable, executable
 # tmpfs (the adapter makes its mkdtemp workspace and HOME there). The modes are set here as well as by the launcher so the
-# container cannot start with a writable /app or /work by accident.
+# container cannot start with a writable /app or /work by accident. There is no VOLUME instruction: a declared volume
+# becomes a root-owned mount point that a `--user 10001` launcher cannot write, and the tmpfs /tmp is the launcher's flag.
 RUN set -eux; \
     mkdir -p /work /out; \
     chmod 0555 /app /app/lib; \
-    chown -R root:root /app/lib; \
+    chown -R root:root /app; \
     chmod 0555 /work; \
     chown runner:runner /out; \
     chmod 0700 /out
 
+WORKDIR /app
+
 ENV HOME=/tmp \
-    NODE_ENV=production
+    NODE_ENV=production \
+    PATH=/opt/pr-agent/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 USER runner:runner
 
-# No VOLUME instruction: a declared volume becomes a root-owned mount point that a launcher running as the runner
-# (--user 10001) cannot write, and the documented tmpfs /tmp is the launcher's flag. The filesystem is part of the run.
 ENTRYPOINT ["/usr/local/bin/review-runner-entrypoint"]

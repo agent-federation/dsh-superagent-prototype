@@ -15,21 +15,30 @@
  * shape, and leaves an artifact. A real model call is phase 4a, not this fixture.
  */
 import { appendFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 /** The raw claim in PR-Agent v0.51.0's plain-diff JSON shape, pinned to the fixture's one changed file. */
 const RAW = `__REVIEW_SMOKE_RAW__`
+/** The provider-related names the engine received, in a fixed order. A code-point comparator keeps the order independent
+ * of the host's locale, which the default `sort()` collation does not guarantee. */
+const providerNames = (environment) => Object.keys(environment)
+  .filter(name => name === 'HOME' || name.startsWith('OPENAI__') || name.startsWith('CONFIG__'))
+  .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
 const argv = process.argv.slice(2)
-const flag = (name) => { const at = argv.indexOf(name); return at < 0 ? undefined : argv[at + 1] }
+const flag = (name) => { const at = argv.indexOf(name); return (at < 0 ? undefined : argv[at + 1]) ?? undefined }
 const output = flag('--json-output')
 const diffFile = flag('--diff-file')
-const log = output === undefined ? undefined : `${output}.engine.log`
-// The smoke's mark: the diff the adapter handed the engine, so a refusal case can show the engine was never started.
-if (process.env.REVIEW_SMOKE_MARK !== undefined) appendFileSync(`${output}.started`, process.env.REVIEW_SMOKE_MARK)
+// The log sits beside the adapter's output file inside the disposable workspace, under a name fixed here rather than
+// derived by string concatenation.
+const log = output === undefined ? undefined : join(dirname(output), 'fake-pr-agent.engine.log')
+const started = output === undefined ? undefined : join(dirname(output), 'fake-pr-agent.started')
+// The smoke's mark: a line per invocation, so a refusal case can show the engine was never started.
+if (started !== undefined && process.env.REVIEW_SMOKE_MARK !== undefined) appendFileSync(started, process.env.REVIEW_SMOKE_MARK)
 if (log !== undefined) appendFileSync(log, `${JSON.stringify({
   argv, cwd: process.cwd(), diffFile, output, uid: process.getuid?.(), gid: process.getgid?.(),
   // Names only: the smoke asserts which provider names reached the engine, never their values. HOME is a name too, and
   // the smoke asserts it is the run's private directory rather than the fixture's.
-  envNames: Object.keys(process.env).filter(name => name === 'HOME' || name.startsWith('OPENAI__') || name.startsWith('CONFIG__')).sort(),
+  envNames: providerNames(process.env),
   home: process.env.HOME,
 })}\n`)
 if (output === undefined) {
