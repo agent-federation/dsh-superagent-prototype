@@ -117,6 +117,51 @@ if [ ! -f lib/review-runner.js ]; then
   node_modules/.bin/tsdown >/dev/null
 fi
 
+# ------------------------------------------------------------------------------------------------- archive, ahead of Docker
+# The build this smoke would run installs Python 3.12 from Debian bookworm-backports, and a host this smoke runs on may
+# have no Docker. So the smoke asks Debian itself, offline, whether a slim bookworm base can get Python 3.12: it reads
+# the Packages.xz of every suite the build's sources name (main, contrib, non-free and non-free-firmware of bookworm,
+# bookworm-updates, bookworm-security and bookworm-backports) and looks for python3.12 and its venv module among
+# bookworm-backports' packages. That is the step the first revisions of this image got wrong — bookworm's own python3 is
+# 3.11, its sources must name bookworm-backports, and a slim base needs ca-certificates before it can validate an https
+# source — and it is checked here on every run, Docker or not.
+say "the Debian archive resolves Python 3.12"
+APT_ROOT="$WORK/apt"
+mkdir -p "$APT_ROOT"
+check "the build bootstraps ca-certificates over http and then installs from https sources, bookworm-backports among them" \
+  sh -c 'http="$(grep -n -F "http://deb.debian.org/debian bookworm main" "$1" | head -1 | cut -d: -f1)"; \
+    https="$(grep -n -F "https://deb.debian.org/debian bookworm-backports main" "$1" | head -1 | cut -d: -f1)"; \
+    [ -n "$http" ] && [ -n "$https" ] && [ "$http" -lt "$https" ]' _ docker/review-runner/Dockerfile
+if command -v apt-helper >/dev/null 2>&1 && command -v xz >/dev/null 2>&1; then
+  for suite in bookworm bookworm-updates bookworm-security bookworm-backports; do
+    mkdir -p "$APT_ROOT/$suite"
+    for component in main contrib non-free non-free-firmware; do
+      # A distribution ships the components it has; a missing one is not a failed download.
+      apt-helper download-file "http://deb.debian.org/debian/dists/$suite/$component/binary-amd64/Packages.xz" \
+        "$APT_ROOT/$suite/$component.xz" 2>/dev/null || true
+    done
+    for index in "$APT_ROOT/$suite"/*.xz; do
+      [ -e "$index" ] || continue
+      xz -d -c "$index" > "${index%.xz}.Packages"
+      rm -f "$index"
+    done
+  done
+  # One grep over the four suites' indexes: python3.12 and its venv module are published in bookworm-backports.
+  backports_indexes=( "$APT_ROOT"/bookworm-backports/*.Packages )
+  if grep -q -h "^Package: python3\.12$" "${backports_indexes[@]}" 2>/dev/null \
+    && grep -q -h "^Package: python3\.12-venv$" "${backports_indexes[@]}" 2>/dev/null; then
+    check "bookworm-backports publishes python3.12 and python3.12-venv" true
+  else
+    check "bookworm-backports publishes python3.12 and python3.12-venv" false
+  fi
+  version_line="$(grep -h -A1 "^Package: python3\.12$" "$APT_ROOT"/bookworm-backports/*.Packages 2>/dev/null | grep -h "^Version:" | head -1)"
+  check "the published python3.12 is a real 3.12 release (${version_line:-no version read})" \
+    sh -c 'printf "%s" "$1" | grep -qE "^Version: 3[.]12[.][0-9]+"' _ "$version_line"
+else
+  ok "apt-helper is not on this host: the Debian archive is NOT queried here"
+fi
+unset apt_failures
+
 # The engine root: /opt/pr-agent/bin/pr-agent (the fake engine) and the entrypoint for both kinds of run, plus the CLI
 # tree at /app for the harness only. A container runs the image's own /app and gets the fake engine and the entrypoint
 # bind-mounted read-only over the image's paths.
