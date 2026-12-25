@@ -15,7 +15,7 @@ import {
 } from '../src/release/announcement.ts'
 import { releaseWorkflowIdentity, type AnnouncementEvidence } from '../src/release/announcement-policy.ts'
 import {
-  ADOPTED_FILE, ADOPTED_SCHEMA, LOCAL_STORE_LIMITATION, RECEIPT_DIRECTORY, RECORD_DIRECTORY, openStore, readStore, type AnnouncementReceipt,
+  ADOPTED_FILE, ADOPTED_SCHEMA, LOCAL_STORE_LIMITATION, RECEIPT_DIRECTORY, RECORD_DIRECTORY, RECORD_SCHEMA, openStore, readStore, type AnnouncementReceipt,
 } from '../src/release/announcement-receipt.ts'
 import { MANIFEST_BUNDLE_ASSET, MANIFEST_SIGNED_ASSET, canonicalManifestText, manifestBytesDigest, manifestSignatureBytes, parseManifest, type ReleaseManifest } from '../src/release/manifest.ts'
 import { releaseManifest } from '../scripts/release-manifest.ts'
@@ -181,7 +181,7 @@ describe('verify-announcement.ts over fixture files', () => {
     } finally { rmSync(empty, { recursive: true, force: true }) }
   })
 
-  it('keeps an expired announcement as context: exit 1, a refused receipt, and no record to adopt from', () => {
+  it('retains an expired announcement as context: exit 1, a context record, and no receipt that could read as adoption grounds', () => {
     const empty = mkdtempSync(join(tmpdir(), 'verify-announcement-expired-'))
     try {
       const result = verify({ store: empty, now: LATER })
@@ -189,7 +189,48 @@ describe('verify-announcement.ts over fixture files', () => {
       const report = JSON.parse(result.stdout) as Record<string, any>
       expect(report.expired).toBe(true)
       expect(report.refusals[0].code).toBe('announcement_expired')
-      expect(report.record).toBeNull()
+      // §5.1/§5.2: the retained record survives expiry, and says it is context, so no updater adopts it.
+      expect(report.record.created).toBe(true)
+      expect(report.receipt).toBeNull()
+      const record = readStore(openStore(empty)).records[0]
+      expect(record?.outcome).toBe('context')
+      expect(filesUnder(empty).every(file => file.startsWith(join(empty, RECORD_DIRECTORY)))).toBe(true)
+      // A second read of the same announcement is still context: the record is not rewritten, and no receipt appears.
+      const again = JSON.parse(verify({ store: empty, now: LATER }).stdout) as Record<string, any>
+      expect(again.record.created).toBe(false)
+      expect(again.receipt).toBeNull()
+      expect(readStore(openStore(empty)).receipts).toEqual([])
+    } finally { rmSync(empty, { recursive: true, force: true }) }
+  })
+  it('fails closed on a store it cannot read whole: exit 1, an unreadable record cannot hide a replay or a lower sequence, and nothing is written', () => {
+    const empty = mkdtempSync(join(tmpdir(), 'verify-announcement-store-'))
+    try {
+      // A verified run first, so the store holds the record a later run would have to agree with.
+      expect(verify({ store: empty }).status).toBe(0)
+      const records = join(empty, RECORD_DIRECTORY)
+      const broken = join(records, `${'f'.repeat(64)}.json`)
+      writeFileSync(broken, JSON.stringify({ schema: RECORD_SCHEMA, announcement_id: `sha256:${'f'.repeat(64)}` }))
+      const before = filesUnder(empty).sort()
+      const result = verify({ store: empty })
+      expect(result.status).toBe(1)
+      const report = JSON.parse(result.stdout) as Record<string, any>
+      expect(report.decision).toBe('refused')
+      expect(report.refusals.every((refusal: { code: string }) => refusal.code === 'store_invalid')).toBe(true)
+      expect(report.refusals[0].detail).toContain('f'.repeat(64))
+      expect(report.receipt).toBeNull()
+      // The store is byte-identical afterwards: nothing is written to a store this run cannot read whole.
+      expect(filesUnder(empty).sort()).toEqual(before)
+    } finally { rmSync(empty, { recursive: true, force: true }) }
+  })
+  it('does not crash on a malformed adopted-release record: exit 1 with the store named, and the file is left as it is', () => {
+    const empty = mkdtempSync(join(tmpdir(), 'verify-announcement-adopted-bad-'))
+    try {
+      mkdirSync(empty, { recursive: true })
+      writeFileSync(join(empty, ADOPTED_FILE), JSON.stringify({ schema: ADOPTED_SCHEMA, component: 'dsh-superagent-worker' }))
+      const result = verify({ store: empty })
+      expect(result.status).toBe(1)
+      expect(JSON.parse(result.stdout).refusals[0].code).toBe('store_invalid')
+      expect(readFileSync(join(empty, ADOPTED_FILE), 'utf8')).toContain('dsh-superagent-worker')
     } finally { rmSync(empty, { recursive: true, force: true }) }
   })
 

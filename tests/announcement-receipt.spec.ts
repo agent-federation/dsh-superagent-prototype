@@ -11,7 +11,7 @@ import {
   ANNOUNCEMENT_BUNDLE_ASSET, ANNOUNCEMENT_DESIGN_RECORD, ANNOUNCEMENT_SCHEMA, canonicalAnnouncementText, sealAnnouncement, type RuntimeAnnouncement,
 } from '../src/release/announcement.ts'
 import {
-  releaseWorkflowIdentity, verifyAnnouncement, type AnnouncementEvidence, type AnnouncementTrustAnchor, type ReceiverFacts, type VerifiedAnnouncementFacts,
+  policyRefusalCodes, releaseWorkflowIdentity, verifyAnnouncement, type AnnouncementEvidence, type AnnouncementTrustAnchor, type ReceiverFacts, type VerifiedAnnouncementFacts,
 } from '../src/release/announcement-policy.ts'
 import {
   ADOPTED_FILE, ADOPTED_SCHEMA, LOCAL_STORE_LIMITATION, RECEIPT_DIRECTORY, RECEIPT_SCHEMA, RECORD_DIRECTORY, RECORD_SCHEMA, ReceiptSchema,
@@ -120,6 +120,12 @@ describe('the split receipt', () => {
     expect(text.endsWith('}\n')).toBe(true)
     expect(text.split('\n')[1]?.startsWith('  "announcement_id"')).toBe(true)
     expect(ReceiptSchema.safeParse(JSON.parse(text)).success).toBe(true)
+  })
+  it('refuses a refusal code outside the policy vocabulary, and the receipt reader accepts every code the policy produces', () => {
+    const receipt = verifiedReceipt()
+    expect(policyRefusalCodes.every(code => ReceiptSchema.safeParse({ ...receipt, decision: 'refused', verified: null, refusals: [{ code, detail: code }] }).success)).toBe(true)
+    // A code this slice does not produce is not a receipt this receiver wrote: a later or forged vocabulary is refused, not stored.
+    expect(ReceiptSchema.safeParse({ ...receipt, decision: 'refused', verified: null, refusals: [{ code: 'looks_reasonable', detail: 'invented' }] }).success).toBe(false)
   })
   it('refuses a receipt that does not satisfy its own schema', () => {
     const broken = { ...verifiedReceipt(), limitation: 'trust me' }

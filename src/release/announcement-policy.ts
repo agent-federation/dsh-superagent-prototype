@@ -108,35 +108,45 @@ export interface AnnouncementTrustAnchor {
 // --- Refusals and outcome -----------------------------------------------------------------------------------------------------
 
 /**
+ * The closed refusal vocabulary of this slice, as a value: one stable code per reason an announcement is not a verified adoption
+ * candidate. `announcement_invalid` carries an `AnnouncementError` code in its detail, so a schema refusal stays distinguishable.
+ */
+const POLICY_REFUSAL_CODES = [
+  'announcement_invalid',
+  'signer_unpinned',
+  'signer_mismatch',
+  'issuer_mismatch',
+  'signature_invalid',
+  'bundle_missing',
+  'bundle_unverified',
+  'manifest_asset_mismatch',
+  'manifest_invalid',
+  'manifest_digest_mismatch',
+  'image_repository_mismatch',
+  'image_digest_mismatch',
+  'image_signature_invalid',
+  'projection_mismatch',
+  'source_commit_mismatch',
+  'require_unknown_capability',
+  'dsh_incompatible',
+  'node_incompatible',
+  'broker_incompatible',
+  'platform_incompatible',
+  'announcement_expired',
+  'sequence_duplicate',
+  'sequence_lower',
+  'sequence_scope_conflict',
+  'adopted_floor_lower',
+] as const
+
+/**
  * The closed refusal vocabulary of this slice: one stable code per reason an announcement is not a verified adoption candidate.
  * `announcement_invalid` carries an `AnnouncementError` code in its detail, so a schema refusal stays distinguishable.
  */
-export type AnnouncementPolicyRefusalCode =
-  | 'announcement_invalid'
-  | 'signer_unpinned'
-  | 'signer_mismatch'
-  | 'issuer_mismatch'
-  | 'signature_invalid'
-  | 'bundle_missing'
-  | 'bundle_unverified'
-  | 'manifest_asset_mismatch'
-  | 'manifest_invalid'
-  | 'manifest_digest_mismatch'
-  | 'image_repository_mismatch'
-  | 'image_digest_mismatch'
-  | 'image_signature_invalid'
-  | 'projection_mismatch'
-  | 'source_commit_mismatch'
-  | 'require_unknown_capability'
-  | 'dsh_incompatible'
-  | 'node_incompatible'
-  | 'broker_incompatible'
-  | 'platform_incompatible'
-  | 'announcement_expired'
-  | 'sequence_duplicate'
-  | 'sequence_lower'
-  | 'sequence_scope_conflict'
-  | 'adopted_floor_lower'
+export type AnnouncementPolicyRefusalCode = typeof POLICY_REFUSAL_CODES[number]
+
+/** The vocabulary as a value, for a reader that refuses a receipt naming a code this slice no longer produces. */
+export const policyRefusalCodes: readonly AnnouncementPolicyRefusalCode[] = POLICY_REFUSAL_CODES
 
 /** One refusal: `code` is closed and stable, `detail` names the member, digest or version that failed. */
 export interface AnnouncementPolicyRefusal { code: AnnouncementPolicyRefusalCode, detail: string }
@@ -221,6 +231,11 @@ export function verifyAnnouncement(input: {
   evidence: AnnouncementEvidence
   anchor: AnnouncementTrustAnchor
   receiver: ReceiverFacts
+  /**
+   * Whether a document this receiver already verified is a replay. The CLI reads an expired document twice — once at the observed instant
+   * and once with its expiry set aside — and the second read answers the facts of the first, so it is not a replay of it.
+   */
+  replay?: boolean
 }): AnnouncementReading {
   const refusals = new Refusals()
   const { evidence, anchor, receiver } = input
@@ -244,7 +259,7 @@ export function verifyAnnouncement(input: {
   if (expired) refusals.add('announcement_expired', `expires_at ${announcement.expires_at} is earlier than the observed ${receiver.observed_at}; an expired announcement is context, never adoption grounds`)
   // A document this receiver already verified is a replay rather than a step below its own floor: the duplicate is the reason it is not
   // adopted twice, and the floor check below is for documents this receiver has not seen.
-  const replay = isReplay(announcement, receiver)
+  const replay = input.replay === false ? false : isReplay(announcement, receiver)
   if (replay) refusals.add('sequence_duplicate', `release_sequence ${announcement.release.release_sequence} in scope ${JSON.stringify(announcement.release.sequence_scope)} was already verified as ${announcement.announcement_id}`)
   const floors = checkSequence(announcement, receiver, refusals, replay)
 
@@ -386,6 +401,27 @@ function isReplay(announcement: RuntimeAnnouncement, receiver: ReceiverFacts): b
   const { component, version, release_sequence: sequence, sequence_scope: scope } = announcement.release
   return receiver.verified_records.some(record => record.component === component && record.version === version && record.sequence_scope === scope && record.release_sequence === sequence
     && record.announcement_id === announcement.announcement_id && record.manifest_digest === announcement.release.manifest_digest && record.image_digest === announcement.release.image_digest)
+}
+
+/**
+ * The record facts of a document this receiver read but did not adopt: an expired announcement whose other checks passed is retained as
+ * context (§5.1, §5.2), and the record keeps the same digests and signer a verified one would, the compatibility as the manifest states it
+ * and the floor it was checked against, so no updater adopts it and no reader mistakes it for an acceptance.
+ */
+export function retainedFacts(announcement: RuntimeAnnouncement, manifest: ReleaseManifest, evidence: AnnouncementEvidence, receiver: ReceiverFacts, floor: VerifiedAnnouncementFacts['floor']): VerifiedAnnouncementFacts {
+  return {
+    verification: 'announcement-signature+release-manifest',
+    signer: { kind: announcement.signer.kind, identity: announcement.signer.identity, issuer: announcement.signer.issuer, key_id: announcement.signer.kind === 'participant-key' ? announcement.signer.key_id : null },
+    verified_at: receiver.observed_at,
+    tools: [...evidence.tools],
+    manifest_digest: announcement.release.manifest_digest,
+    image_repository: announcement.release.image_repository,
+    image_digest: announcement.release.image_digest,
+    compatibility: { dsh: manifest.dsh, node: manifest.node, broker_protocol: manifest.broker_protocol, platform: manifest.platform },
+    release_sequence: announcement.release.release_sequence,
+    sequence_scope: announcement.release.sequence_scope,
+    floor: floor.map(entry => ({ ...entry })),
+  }
 }
 
 /**

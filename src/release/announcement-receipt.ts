@@ -32,7 +32,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { canonicalJson } from '../packs/jcs.ts'
 import { ANNOUNCEMENT_DESIGN_RECORD } from './announcement.ts'
-import { sha256Of, type AdoptedReleaseRecord, type AnnouncementPolicyRefusal, type VerifiedAnnouncementFacts, type VerifiedAnnouncementRecord } from './announcement-policy.ts'
+import { policyRefusalCodes, sha256Of, type AdoptedReleaseRecord, type AnnouncementPolicyRefusal, type VerifiedAnnouncementFacts, type VerifiedAnnouncementRecord } from './announcement-policy.ts'
 
 /** The receipt schema this slice writes; a newer one is refused rather than partially read. */
 export const RECEIPT_SCHEMA = 'agent-federation/runtime-announcement-receipt/v1' as const
@@ -101,7 +101,11 @@ export const ReceiptClaimsSchema = z.object({
 }).strict()
 
 /** One refusal as the receipt records it: the closed code and the sentence naming what failed. */
-export const ReceiptRefusalSchema = z.object({ code: z.string().min(1).max(64), detail: z.string().min(1).max(2000) }).strict()
+export const ReceiptRefusalSchema = z.object({
+  // The code is the policy's closed vocabulary: a receipt naming a code this slice does not produce is not one this receiver wrote.
+  code: z.enum(policyRefusalCodes as [AnnouncementPolicyRefusal['code'], ...AnnouncementPolicyRefusal['code'][]]),
+  detail: z.string().min(1).max(2000),
+}).strict()
 
 /** One receipt. `verified` is absent only when the decision is a refusal whose document could not be read far enough to report facts. */
 export const ReceiptSchema = z.object({
@@ -374,12 +378,15 @@ export function storeReceipt(store: ReceiptStore, receipt: AnnouncementReceipt):
 
 /**
  * Stores one retained verified-announcement record, once: the same write-once rule as a receipt, since a record is the operand of
- * replay and sequence checks and replacing it would rewrite the history those checks read.
+ * replay and sequence checks and replacing it would rewrite the history those checks read. The file is read back through the record
+ * schema, exactly as a receipt is, so a store never reports a record it cannot read.
  */
 export function storeVerifiedRecord(store: ReceiptStore, record: VerifiedAnnouncementDocument): StoredFile {
   const validated = parseOrThrow(VerifiedRecordSchema, record, 'record')
   const file = recordFileName(validated.announcement_id)
   const written = writeOnce(storePath(store.root, RECORD_DIRECTORY, file), documentText(validated))
+  const stored = readDocumentFile(written.path, VerifiedRecordSchema, `record ${file}`)
+  if (stored.announcement_id !== validated.announcement_id) throw new ReceiptStoreError(`record ${file} holds another announcement's record`)
   return { path: `${RECORD_DIRECTORY}/${file}`, created: written.created }
 }
 
