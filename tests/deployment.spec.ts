@@ -49,7 +49,9 @@ describe('configuration schema', () => {
       .toEqual({ stateDir: join(dir, 'state'), promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000,
         sandbox: expect.objectContaining({ enabled: false, brokerFs: '', helperPath: join(dir, 'state', 'broker', 'bin', 'dsh-peer-helper') }),
         // A configuration that provisions no bootstrap credential has no operator, and says so explicitly.
-        bootstrap: { operator: '', scopes: [], credential: '' } })
+        bootstrap: { operator: '', scopes: [], credential: '' },
+        prAgent: { command: '', commandArgs: [], model: '', engineVersion: '', timeoutMs: 600_000, tempRoot: '',
+          envNames: [], env: {}, providerEnvFiles: [] } })
     expect(() => Config(minimal({ stateDir: 'relative/dir' }))).toThrow()
     expect(() => Config(minimal({ stateDir: '~/dir' }))).toThrow()
   })
