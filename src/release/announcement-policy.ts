@@ -34,6 +34,8 @@ import { compareProtocol, ManifestError, manifestBytesDigest, manifestSignatureB
 
 /** The bytes and the Sigstore evidence a receiver observed for one announcement, as its own tools answered. */
 export interface AnnouncementEvidence {
+  /** The evidence file's schema, as written; the policy reads it but decides nothing by it. */
+  schema?: 'dsh-runtime-announcement-evidence/v1'
   /** The release manifest asset `dsh-runtime-release.json`, exactly as published: the readable document, checked against the signed bytes. */
   manifest: { asset: string, text: string }
   /** The signed asset `dsh-runtime-release.signed.json`: what the manifest's Sigstore bundle covers. */
@@ -157,8 +159,12 @@ export interface VerifiedAnnouncementFacts {
 }
 
 /** The outcome: the verified facts and the document, or the complete list of refusals in the order the checks ran. */
+/**
+ * The outcome. A verified reading may still name reasons it is not adopted a second time: a stored receipt answers a replay, and the
+ * reason it was not written again stays visible.
+ */
 export type AnnouncementReading =
-  | { verified: true, announcement: RuntimeAnnouncement, facts: VerifiedAnnouncementFacts, expired: boolean, refused?: AnnouncementPolicyRefusal[] }
+  | { verified: true, announcement: RuntimeAnnouncement, facts: VerifiedAnnouncementFacts, expired: boolean, refusals?: AnnouncementPolicyRefusal[] }
   | { verified: false, announcement: RuntimeAnnouncement | null, expired: boolean, refusals: AnnouncementPolicyRefusal[] }
 
 /**

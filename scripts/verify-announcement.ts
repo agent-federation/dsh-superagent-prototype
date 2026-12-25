@@ -28,7 +28,7 @@ import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
-import { ANNOUNCEMENT_BUNDLE_ASSET } from '../src/release/announcement.ts'
+import { ANNOUNCEMENT_BUNDLE_ASSET, type RuntimeAnnouncement } from '../src/release/announcement.ts'
 import {
   verifyAnnouncement, type AnnouncementEvidence, type AnnouncementTrustAnchor, type ReceiverFacts,
 } from '../src/release/announcement-policy.ts'
@@ -183,6 +183,7 @@ export function verifyAnnouncementFiles(options: {
     adopted: readAdoptedRecord(store),
   }
   const reading = verifyAnnouncement({ announcement: options.announcement, evidence, anchor, receiver })
+  const refusals = reading.verified ? reading.refusals ?? [] : reading.refusals
   // A document the reader refused before reading its subject has no announcement to receipt: that is the one case with no id.
   if (reading.announcement === null) {
     return {
@@ -190,7 +191,7 @@ export function verifyAnnouncementFiles(options: {
       decision: 'refused',
       announcement_id: null,
       expired: false,
-      refusals: reading.refusals.map(refusal => ({ ...refusal })),
+      refusals: refusals.map(refusal => ({ ...refusal })),
       receipt: { file: '', created: false, repeated: false, document: null },
       record: null,
       store: resolve(options.store),
@@ -208,7 +209,7 @@ export function verifyAnnouncementFiles(options: {
   // A replay of a verified announcement is the same outcome, not a second adoption: the stored verified receipt answers it and nothing
   // is written again (§5.6), while the reason is still reported. A document that now fails another check is refused for that reason, so
   // a stored receipt answers only a document whose one refusal is the replay itself.
-  const replayOnly = !reading.verified && reading.refusals.length === 1 && reading.refusals[0]?.code === 'sequence_duplicate'
+  const replayOnly = !reading.verified && refusals.length === 1 && refusals[0]?.code === 'sequence_duplicate'
   const answered = replayOnly ? storedReceipt(store, announcement) : null
   const replay = answered !== null && answered.decision === 'verified'
   const decision: 'verified' | 'refused' = reading.verified || replay ? 'verified' : 'refused'
@@ -229,7 +230,7 @@ export function verifyAnnouncementFiles(options: {
     decision,
     announcement_id: announcement.announcement_id,
     expired: reading.expired,
-    refusals: (reading.verified ? [] : reading.refusals).map(refusal => ({ ...refusal })),
+    refusals: refusals.map(refusal => ({ ...refusal })),
     receipt: { file: `${RECEIPT_DIRECTORY}/${stored.file}`, created: stored.created, repeated, document: stored.receipt },
     record,
     store: resolve(options.store),
@@ -324,7 +325,7 @@ export function main(argv: readonly string[], io: { stdout: (text: string) => vo
     // schema error its own way or through a wrapper around it.
     if (error instanceof UsageError || (typeof error === 'object' && error !== null && Array.isArray((error as { issues?: unknown }).issues))) {
       const issues = (error as { issues?: { path: PropertyKey[], message: string }[] }).issues
-      io.stderr(`verify-announcement: ${issues === undefined ? error.message : issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ')}\n`)
+      io.stderr(`verify-announcement: ${issues === undefined ? (error as Error).message : issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ')}\n`)
       return USAGE
     }
     if (error instanceof ManifestError) {
