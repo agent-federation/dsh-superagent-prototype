@@ -110,6 +110,50 @@ trap cleanup EXIT
 
 say "review-engine runner smoke: engine=$ENGINE image=$IMAGE work=$WORK"
 
+# Every run goes through launcher(): a container under the documented contract, or — where `--engine none` was asked or no
+# container engine exists — the same entrypoint started under the harness.
+if [ "$ENGINE" = none ]; then
+  launcher() { launcher_harness "$@"; }
+else
+  launcher() { launcher_container "$@"; }
+fi
+
+# A harness run: a clean environment that carries only the run's own values and the private /tmp, and the image's
+# entrypoint. This host cannot drop to the runner's uid, so it also carries the launcher's assertion that privilege was
+# dropped (DSH_FORCE_PRIVILEGED=1). The profile's engine path is absolute and cannot exist here, so a review that reaches
+# the engine is refused at its start: the document, the receipt and the entrypoint are proved, not the review.
+launcher_harness() { # <name> <run dir> <work dir> <out dir> [--env NAME=value ...]
+  local run_work="$3" run_out="$4"; shift 4
+  local envs=()
+  while [ "$#" -gt 0 ] && [ "$1" = --env ]; do envs+=("$2"); shift 2; done
+  env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME=/tmp DSH_FORCE_PRIVILEGED=1 DSH_REVIEW_APP="$IMAGE_ROOT/app" \
+    DSH_REVIEW_WORK="$run_work" DSH_REVIEW_OUT="$run_out" ${envs[@]+"${envs[@]}"} sh "$IMAGE_ROOT/entrypoint"
+}
+
+# A container run, exactly as the runbook launches it: the image's own ENTRYPOINT, the runner's uid, a read-only root, a
+# tmpfs /tmp, no capabilities and no new privileges, no network, the fake engine over /opt/pr-agent and, unless the run
+# names another entrypoint, a probe entrypoint over the image's own so a filesystem probe runs inside the contract. The
+# run's own directory follows the image name: a container engine ignores it, and a host that stands in for one with a
+# test double has somewhere to put what the container would have written.
+launcher_container() { # <name> <run dir> <work dir> <out dir> [--env NAME=value ...] [--entrypoint <path>] [<command...>]
+  local run_name="$1" run_dir="$2" run_work="$3" run_out="$4"; shift 4
+  local envs=() command=() entrypoint=/usr/local/bin/review-runner-entrypoint
+  while [ "$#" -gt 0 ] && [ "$1" = --env ]; do envs+=("$2"); shift 2; done
+  if [ "$#" -gt 0 ] && [ "$1" = --entrypoint ]; then entrypoint="$2"; shift 2; fi
+  command=("$@")
+  "$ENGINE" run --rm --name "$run_name" --network none --user "$RUNNER_UID:$RUNNER_GID" --read-only \
+    --tmpfs /tmp:rw,exec,mode=1777 --cap-drop=ALL --security-opt no-new-privileges \
+    --mount "type=bind,source=$IMAGE_ROOT/opt/pr-agent,destination=/opt/pr-agent,readonly" \
+    --mount "type=bind,source=$IMAGE_ROOT/entrypoint,destination=/usr/local/bin/review-runner-entrypoint,readonly" \
+    --mount "type=bind,source=$run_work,destination=/work,readonly" \
+    --mount "type=bind,source=$run_out,destination=/out" \
+    ${envs[@]+"${envs[@]/#/--env }"} --entrypoint "$entrypoint" "$IMAGE" "$run_dir" \
+    ${command[@]+"${command[@]}"}
+}
+
+# The container's own log, for a run whose documents are missing: the sentence the check prints says why.
+container_log() { "$ENGINE" logs "$1" 2>&1 >/dev/null || true; }
+
 # Every Git call here is the caller's, with an identity of the fixture's own and no operator configuration: the fixture
 # and its bundles must be the same on any host.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0
@@ -221,42 +265,6 @@ MODEL="$(node -e 'process.stdout.write(require(process.argv[1]).review.engine.fi
 check "the fixture bundle holds both pinned commits" node -e 'const { execFileSync } = require("node:child_process"); const { readFileSync } = require("node:fs"); const [bundle, invocation] = process.argv.slice(1); const heads = execFileSync("git", ["bundle", "list-heads", bundle], { encoding: "utf8" }); const target = JSON.parse(readFileSync(invocation, "utf8")).target; if (!heads.includes(target.headSha)) process.exit(1)' "$WORK/fixture/repo.bundle" "$WORK/fixture/invocation.json"
 
 # ----------------------------------------------------------------------------------------- the documented container
-# One run container, exactly as the runbook launches it: the image's entrypoint as ENTRYPOINT, --network none, the
-# runner's uid, a read-only root, a tmpfs /tmp, no capabilities, no new privileges, the engine root at /app and
-# /opt/pr-agent read-only, /work read-only and /out writable.
-run_container() { # <name> <work dir> <out dir> [--env NAME=value ...] [run arguments after --]
-  # A subshell of its own: the run's arguments are the container's, never the caller's. Where each value is passed
-  # differs: a container takes the run's values as --env, the harness as its process environment.
-  ( run_name="$1"; run_work="$2"; run_out="$3"; shift 3
-    envs=(); passthrough=()
-    # Each value is one `--env NAME=value` for the container, and the bare NAME=value for the harness's own environment.
-    while [ "$#" -gt 0 ] && [ "$1" = --env ]; do envs+=("$2"); shift 2; done
-    if [ "$#" -gt 0 ] && [ "$1" = -- ]; then shift; passthrough=("$@"); fi
-    case "$ENGINE" in
-      docker|podman)
-        # Exactly as the runbook launches it: the image's ENTRYPOINT, the runner's uid, a read-only root, a tmpfs /tmp,
-        # no capabilities, no new privileges, no network, the engine root at /app and /opt/pr-agent read-only, /work
-        # read-only and /out writable.
-        "$ENGINE" run --rm --name "$run_name" --network none --user "$RUNNER_UID:$RUNNER_GID" --read-only \
-          --tmpfs /tmp:rw,exec,mode=1777 --cap-drop=ALL --security-opt no-new-privileges \
-          --mount "type=bind,source=$IMAGE_ROOT/opt/pr-agent,destination=/opt/pr-agent,readonly" \
-          --mount "type=bind,source=$IMAGE_ROOT/entrypoint,destination=/usr/local/bin/review-runner-entrypoint,readonly" \
-          --mount "type=bind,source=$run_work,destination=/work,readonly" \
-          --mount "type=bind,source=$run_out,destination=/out" \
-          ${envs[@]+"${envs[@]/#/--env }"} --entrypoint /usr/local/bin/review-runner-entrypoint "$IMAGE" \
-          ${passthrough[@]+"${passthrough[@]}"} ;;
-      none)
-        # The harness on a host with no container engine. The run gets a clean environment that carries only its own
-        # values and the private /tmp, and the image's entrypoint; this host cannot drop to the runner's uid, so it also
-        # carries the launcher's assertion that privilege was dropped (DSH_FORCE_PRIVILEGED=1). The profile's engine path
-        # is absolute and cannot exist here, so a review that reaches the engine is refused at its start: the document,
-        # the receipt and the entrypoint are proved, not the review. /work and /out keep the modes a launcher gives them.
-        exec env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME=/tmp DSH_FORCE_PRIVILEGED=1 DSH_REVIEW_APP="$IMAGE_ROOT/app" \
-          DSH_REVIEW_WORK="$run_work" DSH_REVIEW_OUT="$run_out" \
-          ${envs[@]+"${envs[@]}"} sh "$IMAGE_ROOT/entrypoint" ;;
-    esac )
-}
-
 
 say "the image carries no provider key"
 if [ "$ENGINE" = none ]; then
@@ -283,7 +291,7 @@ chmod 0444 "$W1"/*
 if [ "$ENGINE" = none ]; then chmod 0755 "$W1"; fi
 # The same invocation for both paths; what differs is whether the passing review can be proved, asserted below.
 set +e
-run_container review-smoke-pass "$W1" "$O1" \
+launcher review-smoke-pass "$R1" "$W1" "$O1" \
   --env REVIEW_ENGINE_ENV_NAMES=CONFIG__MODEL --env CONFIG__MODEL="$MODEL" --env REVIEW_REMOTE=acme/widgets \
   --env REVIEW_MODEL="$MODEL" --env REVIEW_SMOKE_ENGINE=review --env REVIEW_SMOKE_MARK=run-1 >"$R1/stdout.log" 2>"$R1/stderr.log"
 S1=$?
@@ -295,8 +303,15 @@ if [ "$ENGINE" = none ]; then
   echo "          exercise the entrypoint and the runner."
 else
 check "the review exits 0" test "$S1" -eq 0
-check "review.run.json exists in /out" test -f "$O1/review.run.json"
-check "review.receipt.json exists in /out" test -f "$O1/review.receipt.json"
+if [ -f "$O1/review.run.json" ] && [ -f "$O1/review.receipt.json" ]; then
+  check "review.run.json and review.receipt.json are in /out" true
+else
+  # Missing documents say why: the container's own log, then the run's stderr, then its stdout.
+  check "review.run.json and review.receipt.json are in /out" false
+  container_log review-smoke-pass | sed 's/^/          log: /' >&2
+  sed 's/^/          stderr: /' "$R1/stderr.log" >&2
+  sed 's/^/          stdout: /' "$R1/stdout.log" >&2
+fi
 check "the artifact is review.run/1 with a result and no refusal" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!(a.kind === "review.run/1" && a.result && !a.refusal)) process.exit(1)' "$O1/review.run.json"
 check "the result names the fixture's changed file" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!a.result.findings.some(f => f.file === "src/math.ts")) process.exit(1)' "$O1/review.run.json"
 check "the receipt verdict is pass or unverified" node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!["pass", "unverified"].includes(r.verdict)) process.exit(1)' "$O1/review.receipt.json"
@@ -340,14 +355,21 @@ cp "$WORK/fixture/invocation.json" "$WORK/fixture/repo.bundle" "$WORK/fixture/de
 chmod 0444 "$W2"/*
 if [ "$ENGINE" = none ]; then chmod 0755 "$W2"; fi
 set +e
-run_container review-smoke-refusal "$W2" "$O2" \
+launcher review-smoke-refusal "$R2" "$W2" "$O2" \
   --env REVIEW_ENGINE_ENV_NAMES=CONFIG__MODEL --env CONFIG__MODEL="$MODEL" --env REVIEW_REMOTE=acme/widgets \
   --env REVIEW_MODEL="$MODEL" --env REVIEW_SMOKE_ENGINE=fail --env REVIEW_SMOKE_MARK=run-2 \
   >"$R2/stdout.log" 2>"$R2/stderr.log"
 S2=$?
 set -e
 check "the refusal exits 2" test "$S2" -eq 2
-check "the refusal artifact exists" test -f "$O2/review.run.json"
+if [ -f "$O2/review.run.json" ]; then
+  check "the refusal artifact exists" true
+else
+  check "the refusal artifact exists" false
+  container_log review-smoke-refusal | sed 's/^/          log: /' >&2
+  sed 's/^/          stderr: /' "$R2/stderr.log" >&2
+  sed 's/^/          stdout: /' "$R2/stdout.log" >&2
+fi
 check "the refusal artifact carries refusal and no result" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!(a.refusal && !a.result)) process.exit(1)' "$O2/review.run.json"
 check "the refusal's receipt exists and is unverified" node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (r.verdict !== "unverified") process.exit(1)' "$O2/review.receipt.json"
 if [ "$ENGINE" = none ]; then
@@ -374,13 +396,17 @@ cp "$WORK/fixture/other.bundle" "$W3/repo.bundle"
 chmod 0444 "$W3"/*
 if [ "$ENGINE" = none ]; then chmod 0755 "$W3"; fi
 set +e
-run_container review-smoke-refused-input "$W3" "$O3" \
+launcher review-smoke-refused-input "$R3" "$W3" "$O3" \
   --env REVIEW_ENGINE_ENV_NAMES=CONFIG__MODEL --env CONFIG__MODEL="$MODEL" --env REVIEW_REMOTE=acme/widgets \
   --env REVIEW_MODEL="$MODEL" --env REVIEW_SMOKE_ENGINE=review --env REVIEW_SMOKE_MARK=run-3 \
   >"$R3/stdout.log" 2>"$R3/stderr.log"
 S3=$?
 set -e
 check "the refused input exits 2" test "$S3" -eq 2
+if [ ! -f "$O3/review.run.json" ] || [ ! -f "$O3/review.receipt.json" ]; then
+  container_log review-smoke-refused-input | sed 's/^/          log: /' >&2
+  sed 's/^/          stderr: /' "$R3/stderr.log" >&2
+fi
 check "the refused input leaves a refusal artifact" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!(a.refusal && !a.result)) process.exit(1)' "$O3/review.run.json"
 check "the refusal names the bundle's head, not the pinned head" bash -c 'grep -q "not the pinned head" "$1"' _ "$O3/review.run.json"
 check "the refused input's receipt exists" test -f "$O3/review.receipt.json"
@@ -394,18 +420,29 @@ if [ "$ENGINE" = none ]; then
   check "/work is mode 0755 with the inputs 0444 (no non-owner may write or replace them)" bash -c 'test "$(stat -c %a "$1")" = 755 && test "$(stat -c %a "$1/invocation.json")" = 444 && test "$(stat -c %a "$1/repo.bundle")" = 444' _ "$W1"
   check "the entrypoint refuses a caller command" bash -c 'set +e; sh "$1" unexpected >/dev/null 2>&1; test $? -eq 2' _ "$IMAGE_ROOT/entrypoint"
 else
-  # A container: the probes run inside it, under the documented contract.
-  cat > "$WORK/probe.sh" <<'PROBE_RUN'
-run_container "review-smoke-$1" "$W1" "$O1" --entrypoint "$2" -- -c "$3"
-PROBE_RUN
-  probe_container() { sh "$WORK/probe.sh" "$1" "$2" "$3"; }
-  check "/app is read-only for the runner" bash -c '! sh "$0" app-readonly /bin/sh "touch /app/probe"' "$WORK/probe.sh"
-  check "/work is read-only for the runner" bash -c '! sh "$0" work-readonly /bin/sh "touch /work/probe"' "$WORK/probe.sh"
-  check "/out is writable by the runner UID" probe_container out-writable /bin/sh 'touch /out/probe && rm /out/probe'
-  check "/tmp is writable and executable" probe_container tmp-exec /bin/sh 'printf "#!/bin/sh\nexit 0\n" > /tmp/probe && chmod 0755 /tmp/probe && /tmp/probe'
-  check "the runner is not root" probe_container uid /bin/sh '[ "$(id -u)" = "10001" ]'
-  check "no provider key reaches the container environment" probe_container env /bin/sh '[ -z "$OPENAI__KEY$CONFIG__MODEL" ]'
-  check "the entrypoint refuses a caller command" bash -c '! sh "$0" caller-args /usr/local/bin/review-runner-entrypoint unexpected' "$WORK/probe.sh"
+  # The probes run inside the container, under the documented contract.
+  # probe <name> <expected word> <shell command>: one container whose entrypoint is /bin/sh, whose command answers with
+  # one word and whose exit status is 0 — or a failure that says which, with the container's own log beside it.
+  probe() {
+    local name="$1" expected="$2" command="$3" file status
+    file="$R1/probe-$name.out"
+    ( launcher "review-smoke-$name" "$R1" "$W1" "$O1" --entrypoint /bin/sh /bin/sh -c "$command" "$R1" ) \
+      >"$file" 2>"$R1/probe-$name.err" && status=0 || status=$?
+    if [ "$status" = 0 ] && [ "$(cat "$file")" = "$expected" ]; then
+      ok "the container says $name: $expected"
+    else
+      fail "the container says $name: got '$(cat "$file")' (exit $status), expected '$expected'"
+      container_log "review-smoke-$name" | sed 's/^/          /' >&2
+      sed 's/^/          /' "$R1/probe-$name.err" >&2
+    fi
+  }
+  probe app-read-only read-only 'touch /app/probe 2>/dev/null && echo written || echo read-only'
+  probe work-read-only read-only 'touch /work/probe 2>/dev/null && echo written || echo read-only'
+  probe out-writable writable 'touch /out/probe 2>/dev/null && rm -f /out/probe && echo writable || echo not-writable'
+  probe tmp-executable executable 'printf "#!/bin/sh\nexit 0\n" > /tmp/probe && chmod 0755 /tmp/probe && /tmp/probe && echo executable || echo not-executable'
+  probe runner-uid "$RUNNER_UID" 'id -u'
+  probe no-provider-key absent '[ -n "${OPENAI__KEY:-}${CONFIG__MODEL:-}" ] && echo present || echo absent'
+  probe entrypoint-arguments 2 'set +e; /usr/local/bin/review-runner-entrypoint unexpected >/dev/null 2>&1; echo $?'
 fi
 
 say "result"
