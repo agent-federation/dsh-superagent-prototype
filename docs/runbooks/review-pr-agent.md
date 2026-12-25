@@ -67,13 +67,14 @@ node scripts/review/run.ts \
 A `--repo-bundle repo.bundle` takes the place of `--checkout`: bundle from a clone that holds both pinned commits
 (`git -C /home/me/src/widgets bundle create /tmp/repo.bundle <headSha>`, with no depth limit). The runner clones it into
 a private temporary directory it removes afterwards, refuses a shallow or partial bundle before the engine runs, and —
-because a bundle carries no remote configuration — needs `--remote acme/widgets` for the checkout facts.
+because a bundle carries no remote configuration — needs `--remote acme/widgets` for the checkout facts. The bundle is
+created from `HEAD`: the runner fetches the bundle's `HEAD` ref.
 
 `--profile container` is the review-engine runner profile of [the container design](../design/reviewer-runtime-container.md):
 the image owns the engine command and version, so `--engine-command`, `--engine-version` and `--engine-env-file` are
 refused, the provider key arrives only as the container environment named by `--engine-env-names` (default
-`OPENAI__KEY,CONFIG__MODEL`), and the profile refuses to run as root. It is testable locally with a fake engine and a
-dummy value; no image exists in this repository yet.
+`OPENAI__KEY,CONFIG__MODEL`), and the profile refuses to run as root. Section 5 builds and runs the local image that
+uses this profile with a fake engine; nothing publishes it.
 
 `chain` requires the pinned key, a PR-Agent raw claim, a checkout whose `remote.origin.url` or explicit `--remote`
 names the envelope's repository, and a base that is an ancestor of the head. `attested` is refused until #222. Exit status
@@ -84,8 +85,139 @@ produced no review (an engine refusal, an unreadable bundle, an unwritable `--ou
 still writes `review.run.json` (with `refusal` and no `result`) and `review.receipt.json` with `verdict: unverified`;
 and exits `2`: the review is on disk, but a refused review is not a completed run.
 
-## 5. What is not proven
+## 5. The local review-engine image (fake engine, no credential)
+
+`docker/review-runner/Dockerfile` packages the phase-1 container profile as one local image,
+`review-engine-runner`: Node 26.15.1 and the built `lib/review-runner.js`, Python 3.12 and `pr-agent==0.51.0` in
+`/opt/pr-agent`, an unprivileged `runner` user (uid 10001), and one fixed entrypoint. It publishes nothing: GHCR,
+signing and the digest allowlist belong to phase 2. The image's limits are the ones in
+[the container design](../design/reviewer-runtime-container.md): one review per container, no caller shell, no Git
+token, no provider file, no network for a fake-engine run.
+
+### Build
+
+Build from the repository root after `pnpm build` (the image copies the gitignored `lib/`):
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+docker build -f docker/review-runner/Dockerfile -t review-engine-runner:local .
+docker image inspect --format '{{.Id}}' review-engine-runner:local   # the local image id
+```
+
+`podman build` with the same arguments makes the same image. Three pinned sources, one per thing the image needs:
+
+- `node:26.15.1-bookworm-slim` twice: one `nodebuild` stage whose only job is the Node runtime binary the image copies,
+  and one `cli` stage that installs `lib/` and `zod` into `/app`;
+- `python:3.12-slim-bookworm`, the runtime base, which brings Python 3.12 and its CA bundle.
+
+Python does not come from Debian's package archive: bookworm's own `python3` is 3.11, and bookworm-backports publishes
+3.12 only as the versioned package, so an `apt-get install -t bookworm-backports python3` stays 3.11 (three earlier
+revisions of this image failed exactly there). Neither runtime is installed by a package manager in the final image, so
+no source or pin can silently change it; `apt` installs only `ca-certificates` and `git`, over the base's own https
+sources. The build asserts the copied Node is `v26.15.1`, that `python3` is 3.12 with `ssl` and `venv`,
+`pr-agent --version == 0.51.0` and `/app/lib/review-runner.js`; it fails rather than shipping a different
+runtime. A slim base does not ship every library the copied Node links, so the build installs `libatomic1` and
+`libstdc++6` and then runs `ldd` on the binary: a library it still cannot find fails the build by name.
+
+### Run
+
+The container's contract is three mounts and the documented environment:
+
+| What | Where | Mode |
+| --- | --- | --- |
+| `invocation.json`, `repo.bundle`, `delegation.json`, `issuer.pem` | `/work` | read-only |
+| the two documents | `/out` | writable by the runner uid |
+| the run's scratch space and `HOME` | `/tmp` | tmpfs, writable and executable |
+| the CLI, the engine and the entrypoint | `/app`, `/opt/pr-agent` | read-only |
+
+`/work/invocation.json` may be mounted on its own as a read-only file. The container takes **no command**: its
+`ENTRYPOINT` is the whole command line. A launcher names the reviewed repository and, optionally, the model and the
+provider allowlist in its environment:
+
+```sh
+mkdir -p /tmp/review-run/out
+git -C /home/me/src/widgets bundle create /tmp/review-run/repo.bundle <headSha>   # both pinned commits, no depth
+cp envelope.json delegation.json issuer.pem /tmp/review-run/                  # beside repo.bundle
+chmod -R a-w /tmp/review-run; chown 10001:10001 /tmp/review-run/out           # read-only inputs, the runner's /out
+
+docker run --rm --network none --user 10001:10001 --read-only \
+  --tmpfs /tmp:rw,exec,mode=1777 --cap-drop=ALL --security-opt no-new-privileges \
+  --mount type=bind,source=/tmp/review-run,destination=/work,readonly \
+  --mount type=bind,source=/tmp/review-run/out,destination=/out \
+  --env REVIEW_REMOTE=acme/widgets --env REVIEW_MODEL=gpt-4.1 \
+  review-engine-runner:local
+```
+
+`REVIEW_REMOTE` is required: a bundle carries no remote configuration, and the runner checks the repository it is told
+against the envelope's. `REVIEW_MODEL` is the model name the artifact records. The default provider allowlist is
+`OPENAI__KEY,CONFIG__MODEL`, and the profile refuses a name it receives no value for; a run with no key passes
+`--env REVIEW_ENGINE_ENV_NAMES=CONFIG__MODEL` (and no `--env OPENAI__KEY`) so the allowlist is exactly what the
+launcher supplies. A key, when there is one, is a launcher `--env` only: never a file, never a mount, never in the
+image. Exit status is `0` for a pass or an unverified review, `1` for a failing receipt and `2` for a refusal; a refused
+envelope still leaves both documents in `/out`.
+
+### Inspect
+
+```sh
+docker run --rm --network none --user 10001:10001 --read-only --entrypoint /bin/sh \
+  --tmpfs /tmp:rw,exec,mode=1777 review-engine-runner:local -c 'pr-agent --version; node --version; id; ls -l /app/lib/review-runner.js'
+cat /tmp/review-run/out/review.run.json | head -c 2000        # the review or its refusal
+node -e 'console.log(require("/tmp/review-run/out/review.receipt.json").verdict)'   # pass, unverified or fail
+```
+
+The receipt proves the artifact's internal binding, not that the image or the host was isolated; the image is unsigned
+and unpublished.
+
+### Smoke
+
+`scripts/review/container-smoke.sh` is the opt-in check of this section. It builds the image, stages a two-commit
+fixture bundle with a signed envelope (`scripts/review/prepare-container-input.mjs`, which takes no path: it makes its
+fixture in `fixture/` under the work directory it runs from), swaps in the fake engine of
+`tests/fixtures/review-container/fake-pr-agent.mjs`
+(no model, no key, no network) and runs the image's own entrypoint three times — a passing review, an engine refusal and
+an input the runner refuses before the engine starts — then probes `/app`, `/work`, `/out`, `/tmp` and the entrypoint from
+inside the container:
+
+```sh
+scripts/review/container-smoke.sh                    # docker if present, then podman, else the harness
+scripts/review/container-smoke.sh --engine docker --keep   # keep the inputs, the outputs and the fake engine's log
+```
+
+A container run mounts only the fake engine over `/opt/pr-agent` and the entrypoint over its own path; `/app` is the
+image's own, so the CLI, `zod` and Node are the ones the build installed.
+
+On a host with neither Docker nor Podman, `--engine none` runs the image's entrypoint from a private root, with the
+CLI tree staged beside it. That path proves the image definition, the entrypoint's fixed command line, the refusal
+documents under `/out`, the runner's bundle refusal and the input modes. It does not prove the passing review — the
+profile pins the engine at the absolute `/opt/pr-agent/bin/pr-agent`, which such a host cannot create — nor the
+runner's uid, the read-only root or the network namespace; its summary says so. A `docker` or `podman` smoke is the
+evidence for the image itself, and its summary prints the local image digest.
+
+Before it builds, the smoke reads the image definition the way the build reads it: the pinned Node stage is the
+only source of the Node runtime, the runtime base is the official `python:3.12-slim-bookworm` image, the build refuses any
+interpreter but 3.12 (or a 3.12 without `ssl` or `venv`), and no package source or apt pin installs an interpreter. A
+base that cannot give the pinned runtimes therefore fails on a host without Docker too.
+
+The smoke keeps its scratch space in the gitignored `.tmp-exec` because this repository records that some sandboxes mount
+`/tmp` noexec, and the engine it starts is an executable; `REVIEW_SMOKE_TMP` names another directory. The build stays out
+of `pnpm check`: the smoke is the check.
+
+### Clean up
+
+```sh
+rm -rf /tmp/review-run /tmp/review-run/out
+docker image rm review-engine-runner:local
+```
+
+Nothing leaves the machine: no registry push, no signature, no layer carrying a key.
+
+## 6. What is not proven
 
 No provider-side spend cap, no cancellation, no OS isolation and no egress control: #222 owns those. A `chain` receipt
 proves the artifact's internal binding, not that the review is correct or isolated. Publication is a separate,
 opt-in stage with its own write credential; this runbook publishes nothing.
+
+The local image of section 5 is unsigned, unpublished and not digest-pinned by any policy: it proves the filesystem and
+artifact boundary of the container profile with a fake engine, and nothing about a model-backed review. Phase 2 (GHCR,
+cosign, the digest allowlist) and phase 4a (a trusted runner with a provider key) are separate work.

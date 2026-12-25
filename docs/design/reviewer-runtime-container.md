@@ -357,6 +357,17 @@ engine profile, `--profile host` (the default, the operator's own runner) or `--
   accepted still writes nothing.
 - **Not built here:** the image, GHCR, cosign, the `runner` block and its expected-digest argument, FER, and the
   endpoint refusal (`*_BASE_URL`-style names remain allowlistable). The network stays best-effort until phase 4b.
+- **As built locally (#255):** `docker/review-runner/Dockerfile` packages this profile as `review-engine-runner` — Node
+  26.15.1 and `lib/review-runner.js` (from the `node:26.15.1-bookworm-slim` CLI stage), Python 3.12 (bookworm-backports,
+  because bookworm's own `python3` is 3.11) and `pr-agent==0.51.0` in `/opt/pr-agent`, an unprivileged `runner`
+  (uid 10001), `/app` and `/work` read-only, `/out` writable by the runner, `/tmp` a writable and executable tmpfs, and
+  the fixed entrypoint `docker/review-runner/review-runner-entrypoint` that runs `dsh-review --profile container` with no
+  caller argument. The entrypoint takes three values from the launcher's environment: `REVIEW_REMOTE` (required, the
+  repository a bundle cannot assert itself), `REVIEW_MODEL` and `REVIEW_ENGINE_ENV_NAMES` (the provider allowlist,
+  narrowed to the names the launcher actually supplies — the CLI refuses an allowlisted name with no value, so a
+  credential-free run passes `CONFIG__MODEL` alone). `scripts/review/container-smoke.sh` builds the image and runs a
+  fake engine through it; `docs/runbooks/review-pr-agent.md` section 5 has the commands. Still not built: GHCR, cosign,
+  the `runner` block and its expected-digest argument, FER, the endpoint refusal, and any provider key.
 
 ## Non-goals
 
