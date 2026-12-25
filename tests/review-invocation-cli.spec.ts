@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { canonicalJson } from '../src/packs/jcs.ts'
 import { createDelegationKeys, signDelegation, type ReviewDelegationPayload } from '../src/review/delegation.ts'
 import { strictDiffPaths } from '../src/review/diff.ts'
+import { runReviewInvocation } from '../src/review/runner.ts'
+import type { ReviewArtifact } from '../src/review/invocation.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 const FILE = 'src/math.ts'
@@ -19,7 +21,7 @@ beforeEach(() => { dir = mkdtempSync(join(process.cwd(), '.review-cli-')) })
 afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
 describe('scripts/review/run.ts', () => {
-  it('runs the composed adapter with a deleted path, writes review.run/1 and a passing chain receipt', () => {
+  it('runs the composed adapter with a deleted path, writes review.run/1 and a passing chain receipt', async () => {
     const repo = join(dir, 'repo')
     mkdirSync(join(repo, 'src'), { recursive: true })
     const git = (...args: string[]): string => execFileSync('git', ['-C', repo, ...args], { env: gitEnv() }).toString().trim()
@@ -72,6 +74,50 @@ describe('scripts/review/run.ts', () => {
     const receipt = JSON.parse(readFileSync(join(out, 'review.receipt.json'), 'utf8')) as { verdict: string; checks: { id: string; ok: boolean }[] }
     expect(receipt.verdict).toBe('pass')
     expect(receipt.checks.every(check => check.ok)).toBe(true)
-    expect(JSON.parse(readFileSync(join(out, 'review.run.json'), 'utf8'))).toMatchObject({ kind: 'review.run/1' })
+    const cliArtifact = JSON.parse(readFileSync(join(out, 'review.run.json'), 'utf8')) as ReviewArtifact
+    expect(cliArtifact).toMatchObject({ kind: 'review.run/1' })
+    // The library path returns exactly the artifact the CLI wrote, given the same engine result.
+    const direct = await runReviewInvocation({ invocation, checkout: repo, delegation: signed, trustedIssuerKey: publicKey,
+      engine: { run: async () => ({ ok: true, raw: cliArtifact.producer.raw!, review: cliArtifact.result! }) } })
+    expect(direct.artifact).toEqual(cliArtifact)
+  })
+
+  it('resolves a dry run without an engine or output directory', () => {
+    const repo = join(dir, 'dry-repo')
+    mkdirSync(join(repo, 'src'), { recursive: true })
+    const git = (...args: string[]): string => execFileSync('git', ['-C', repo, ...args], { env: gitEnv() }).toString().trim()
+    execFileSync('git', ['init', '-q', repo], { env: gitEnv() })
+    git('remote', 'add', 'origin', 'https://github.com/acme/widgets.git')
+    writeFileSync(join(repo, FILE), 'export const add = (a, b) => a + b\n')
+    git('add', '-A'); git('-c', 'user.email=t@example.com', '-c', 'user.name=T', 'commit', '-qm', 'base')
+    const base = git('rev-parse', 'HEAD')
+    writeFileSync(join(repo, FILE), 'export const add = (a, b) => a / b\n')
+    git('add', '-A'); git('-c', 'user.email=t@example.com', '-c', 'user.name=T', 'commit', '-qm', 'head')
+    const head = git('rev-parse', 'HEAD')
+    const engine = { name: 'pr-agent' as const, version: '0.51.0', finderModel: 'gpt-4.1' }
+    const graph = { mode: 'build' as const, sourceRoot: 'src' }
+    const invocation = { schemaVersion: 1, kind: 'review.invocation/0', invocationId: 'dry-1', attempt: 1, source: { adapter: 'cli' },
+      target: { repository: 'acme/widgets', prNumber: 42, baseRef: base, baseSha: base, headSha: head, mergeCommitSha: null, event: 'opened' },
+      review: { engine, graph, configDigest: `sha256:${createHash('sha256').update(canonicalJson({ engine, graph })).digest('hex')}` },
+      budget: { timeoutMs: 600_000, maxTokens: 200_000, toolCalls: 0, onExceed: 'refuse' },
+      delegation: { ref: `sha256:${'0'.repeat(64)}`, authority: { mode: 'advisory', mayPost: false, mayMerge: false, mayApprove: false } },
+      verification: { mode: 'none', trustAnchor: null }, publication: { mode: 'artifact', authority: 'test' } }
+    writeFileSync(join(dir, 'dry-invocation.json'), JSON.stringify(invocation))
+    const output = execFileSync('node', ['scripts/review/run.ts', '--dry-run', '--invocation', join(dir, 'dry-invocation.json'),
+      '--checkout', repo], { cwd: process.cwd(), encoding: 'utf8' })
+    const parsed = JSON.parse(output) as { dryRun: boolean; paths: string[]; remote: string; baseAncestor: boolean }
+    expect(parsed).toMatchObject({ dryRun: true, paths: [FILE], remote: 'acme/widgets', baseAncestor: true })
+
+    const failing = join(dir, 'failing-pr-agent')
+    writeFileSync(failing, '#!/bin/sh\nexit 7\n')
+    execFileSync('chmod', ['0755', failing])
+    const out = join(dir, 'refusal-out')
+    execFileSync('node', ['scripts/review/run.ts', '--invocation', join(dir, 'dry-invocation.json'), '--checkout', repo, '--out', out,
+      '--engine-command', failing], { cwd: process.cwd(), encoding: 'utf8' })
+    const artifact = JSON.parse(readFileSync(join(out, 'review.run.json'), 'utf8')) as { refusal?: { reason: string }; result?: unknown }
+    const receipt = JSON.parse(readFileSync(join(out, 'review.receipt.json'), 'utf8')) as { verdict: string }
+    expect(artifact.refusal).toBeDefined()
+    expect(artifact.result).toBeUndefined()
+    expect(receipt.verdict).toBe('unverified')
   })
 })

@@ -292,7 +292,7 @@ them is repaired by a default.
 | F-9 | A finding anchors outside the changed-value paths of the delegated diff | `fail`: `findings/anchors` |
 | F-10 | The delegation is expired, replayed at another head, scope-widened, or carries authority wider than advisory | `fail`: `delegation/*` |
 | F-11 | A supplied secret value appears anywhere in the artifact | `fail`: `bundle/no-secrets`; and the artifact is not uploaded |
-| F-12 | The engine stops without a normalized result | A typed refusal (`timeout`, `provider_error`, `cancelled`) with a receipt; no review |
+| F-12 | The engine stops without a normalized result | A typed refusal (`timeout`, `provider_error`, `cancelled`) in the artifact, a receipt with `refusal/engine`, verdict `unverified`; no review |
 | F-13 | The revocation lists the verifier needs cannot be read | `fail`: an unreadable fact is not a passing one |
 | F-14 | `verification.mode` is `none` | `unverified`; the artifact may be uploaded as build evidence, never published as a review |
 | F-15 | The checkout's `remote.origin.url` does not name the delegated repository (and no `--remote owner/name` was supplied), or the delegated base is not an ancestor of the head | `fail`: `checkout/remote` or `checkout/ancestry`; no review |
@@ -471,8 +471,10 @@ pull-request-controlled file become the envelope. The envelope is runner data.
 
 ### 7.1 The implemented CLI slice
 
-`scripts/review/run.ts` reads the envelope, checks out the two pinned commits from an existing clone, runs the composed
-PR-Agent engine, and writes `review.run.json` plus `review.receipt.json`. It never clones, fetches, posts or merges.
+`runReviewInvocation()` in `src/review/runner.ts` is the library entry point: it reads the envelope, checks out the two
+pinned commits from an existing clone, runs the supplied engine and returns `{ artifact, receipt }`. The CLI
+`scripts/review/run.ts` (built bin `dsh-review` at `lib/review-runner.js`) writes the two documents. It never clones,
+fetches, posts or merges.
 
 ```sh
 node scripts/review/run.ts \
@@ -491,7 +493,9 @@ node scripts/review/run.ts \
 `--checkout` and `--out` must be absolute paths. The CLI resolves the checkout's `remote.origin.url` (or the explicit
 `--remote owner/name` for an SSH alias or mirror) and the base/head ancestry into `checkout` facts on the artifact;
 `chain` checks them as `checkout/remote` and `checkout/ancestry`. `--git` selects the absolute Git binary; the default
-is `/usr/bin/git`.
+is `/usr/bin/git`. `--dry-run` resolves and prints the remote, ancestry, path set, engine and budget without starting
+the engine. An engine refusal writes a `review.run/1` with a `refusal` and no `result`, and a `review.receipt/1` with
+`verdict: unverified`.
 `--delegation` and `--issuer-key` are required for `verification.mode: chain`; without them the artifact is
 `unverified`. `attested` is refused. The artifact is one canonical JSON document in this slice; the split-file layout
 and the GitHub Actions wrapper remain future work. Exit status is `0` for `pass` or `unverified`, `1` for `fail`, and
@@ -506,13 +510,13 @@ and the GitHub Actions wrapper remain future work. Exit status is `0` for `pass`
 | Head pinning, refusals, delta on re-review, advisory boundary | **Implemented (advisory)** | `src/review/*`, [016](../docs/016-reviewer-workflow.md) |
 | Offline chain verifier over a bundle (signed delegation, job, producer claim, record, anchors, budget, secrets) | **Implemented, spike-only** | `scripts/review-spike/verify.ts` (#221 / #227) |
 | PR-Agent adapter and strict output mapping | **Implemented and wired** (#198 / #232) | `src/review/engines/pr-agent.ts`, `src/review/engines/configure.ts` |
-| `review.invocation/0` envelope, one-document `review.run/1`, `review.receipt/1` with `chain` | **Implemented** (this record) | `src/review/invocation.ts`, `tests/review-invocation.spec.ts` |
+| `review.invocation/0` envelope, one-document `review.run/1`, `review.receipt/1` with `chain`, refusal artifact and dry run | **Implemented** (this record) | `src/review/invocation.ts`, `src/review/runner.ts`, `tests/review-invocation.spec.ts` |
 | GitHub Actions adapter, review and publication workflows | **Design-only** (this record) | — |
-| CLI adapter (`scripts/review/run.ts`) | **Implemented** for the one-document artifact and `chain` receipt | `scripts/review/run.ts`, `tests/review-invocation-cli.spec.ts` |
+| Library and CLI adapter (`runReviewInvocation`, `scripts/review/run.ts`, built `dsh-review`) | **Implemented** for the one-document artifact, `chain`, refusal artifact and dry run | `src/review/runner.ts`, `src/review/runner-cli.ts`, `tests/review-invocation-cli.spec.ts` |
 | Publication authority options | **Open decision**, default A (artifact only) | Section 4 |
 | Runtime wiring of a model-backed engine with budget enforcement and cancellation | **Implemented for configuration and timeout; cancellation remains #222** | #198 / #232 |
 | Typed one-shot execution boundary, isolation and egress evidence, credential allowlist from scratch | **Blocked on #222** | #222 |
-| Pinned issuer key and revocation for `review.delegation/0` | **CLI requires `--issuer-key`; revocation is not implemented** | `scripts/review/run.ts`, `src/review/invocation.ts` |
+| Pinned issuer key and revocation for `review.delegation/0` | **CLI requires `--issuer-key`; revocation is not implemented** | `src/review/runner-cli.ts`, `src/review/invocation.ts` |
 | Independent federation verifier path | **Blocked on #216** | #216 |
 | Builder-side execution attestation (`attested` mode) | **Planned** | — |
 
@@ -552,7 +556,7 @@ The smallest useful next slice, touching no engine code:
 3. Add a CLI that writes `review.run/1` from an envelope, with a fake engine behind the existing `ReviewEngine` seam.
 4. Only then turn the section 6.5 example into a workflow, update `action-pins.json`, and let the pin guard read it.
 
-Steps 1–3 are implemented in `src/review/invocation.ts` and `scripts/review/run.ts`; step 4 remains.
+Steps 1–3 are implemented in `src/review/invocation.ts` and `src/review/runner.ts`; step 4 remains.
 
 ## 11. Limits
 

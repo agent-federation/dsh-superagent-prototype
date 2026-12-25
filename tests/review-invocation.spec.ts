@@ -117,8 +117,8 @@ describe('review.receipt/1', () => {
 
   it('fails when a normalized finding is edited and its digest is recomputed', () => {
     const tampered = artifact()
-    tampered.result.findings[0]!.problem = 'Edited after the fact'
-    tampered.findingsDigest = reviewDigest(tampered.result)
+    tampered.result!.findings[0]!.problem = 'Edited after the fact'
+    tampered.findingsDigest = reviewDigest(tampered.result!)
     const receipt = verifyArtifact(tampered, { now: NOW, trustedIssuerKey: publicKey })
     expect(receipt.verdict).toBe('fail')
     expect(receipt.checks.find(check => check.id === 'producer/mapping')).toMatchObject({ ok: false })
@@ -176,11 +176,51 @@ describe('review.receipt/1', () => {
       .toMatchObject({ ok: false })
   })
 
+  it('keeps an asserted --remote distinct from observed origin evidence', () => {
+    const asserted = artifact()
+    asserted.checkout = { remote: REPOSITORY, remoteSource: 'override', baseAncestor: true }
+    const receipt = verifyArtifact(asserted, { now: NOW, trustedIssuerKey: publicKey })
+    expect(receipt.verdict).toBe('pass')
+    expect(receipt.checks.find(check => check.id === 'checkout/remote-source'))
+      .toMatchObject({ ok: true, detail: expect.stringContaining('asserted --remote') })
+  })
+
   it('returns a failed receipt for a malformed invocation instead of throwing', () => {
     const malformed = artifact()
     delete (malformed as { invocation?: unknown }).invocation
     const receipt = verifyArtifact(malformed, { now: NOW, trustedIssuerKey: publicKey })
     expect(receipt.verdict).toBe('fail')
     expect(receipt.checks.find(check => check.id === 'bundle/invocation')).toMatchObject({ ok: false })
+  })
+
+  it('returns unverified for a refusal artifact with no result', () => {
+    const refused = artifact()
+    delete refused.result
+    delete refused.findingsDigest
+    refused.producer = {}
+    refused.refusal = { reason: 'evidence_unavailable', message: 'the engine timed out' }
+    refused.limitations = ['the engine timed out']
+    const receipt = verifyArtifact(refused, { now: NOW, trustedIssuerKey: publicKey })
+    expect(receipt.verdict).toBe('unverified')
+    expect(receipt.checks.find(check => check.id === 'refusal/engine')).toMatchObject({ ok: true })
+  })
+
+  it('fails a refusal artifact that contains a supplied secret', () => {
+    const refused = artifact()
+    delete refused.result
+    delete refused.findingsDigest
+    refused.producer = {}
+    refused.refusal = { reason: 'evidence_unavailable', message: 'provider rejected sk-live-secret' }
+    refused.limitations = [refused.refusal.message]
+    const receipt = verifyArtifact(refused, { now: NOW, trustedIssuerKey: publicKey, suppliedSecrets: ['sk-live-secret'] })
+    expect(receipt.verdict).toBe('fail')
+    expect(receipt.checks.find(check => check.id === 'bundle/no-secrets')).toMatchObject({ ok: false })
+  })
+
+  it('returns a failed receipt rather than throwing for a missing producer', () => {
+    const malformed = artifact()
+    delete (malformed as { producer?: unknown }).producer
+    expect(() => verifyArtifact(malformed, { now: NOW, trustedIssuerKey: publicKey })).not.toThrow()
+    expect(verifyArtifact(malformed, { now: NOW, trustedIssuerKey: publicKey }).verdict).toBe('fail')
   })
 })
