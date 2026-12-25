@@ -471,10 +471,12 @@ pull-request-controlled file become the envelope. The envelope is runner data.
 
 ### 7.1 The implemented CLI slice
 
-`runReviewInvocation()` in `src/review/runner.ts` is the library entry point: it reads the envelope, checks out the two
-pinned commits from an existing clone, runs the supplied engine and returns `{ artifact, receipt }`. The CLI
-`scripts/review/run.ts` (built bin `dsh-review` at `lib/review-runner.js`) writes the two documents. It never clones,
-fetches, posts or merges.
+`runReviewInvocation()` in `src/review/runner.ts` is the library entry point: it reads the envelope, resolves the two
+pinned commits, runs the supplied engine and returns `{ artifact, receipt }`. The CLI `scripts/review/run.ts` (built bin
+`dsh-review` at `lib/review-runner.js`) writes the two documents. It never fetches from a branch or a pull request,
+posts or merges.
+
+The repository input is exactly one of `--checkout` and `--repo-bundle`; naming both is a usage error.
 
 ```sh
 node scripts/review/run.ts \
@@ -487,19 +489,44 @@ node scripts/review/run.ts \
   --engine-model gpt-4.1 \
   --engine-env-file provider.env \
   --engine-env-names OPENAI__KEY,CONFIG__MODEL \
-  [--remote owner/name] [--git /usr/bin/git]
+  [--profile host|container] [--remote owner/name] [--git /usr/bin/git]
 ```
 
-`--checkout` and `--out` must be absolute paths. The CLI resolves the checkout's `remote.origin.url` (or the explicit
-`--remote owner/name` for an SSH alias or mirror) and the base/head ancestry into `checkout` facts on the artifact;
-`chain` checks them as `checkout/remote` and `checkout/ancestry`. `--git` selects the absolute Git binary; the default
-is `/usr/bin/git`. `--dry-run` resolves and prints the remote, ancestry, path set, engine and budget without starting
-the engine. An engine refusal writes a `review.run/1` with a `refusal` and no `result`, and a `review.receipt/1` with
-`verdict: unverified`.
-`--delegation` and `--issuer-key` are required for `verification.mode: chain`; without them the artifact is
-`unverified`. `attested` is refused. The artifact is one canonical JSON document in this slice; the split-file layout
-and the GitHub Actions wrapper remain future work. Exit status is `0` for `pass` or `unverified`, `1` for `fail`, and
-`2` for a refusal before an artifact exists.
+Both paths must be absolute. The CLI resolves the checkout's `remote.origin.url` (or the explicit `--remote owner/name`
+for an SSH alias or mirror) and the base/head ancestry into `checkout` facts on the artifact; `chain` checks them as
+`checkout/remote` and `checkout/ancestry`. `--git` selects the absolute Git binary; the default is `/usr/bin/git`.
+`--dry-run` resolves and prints the remote, ancestry, path set, engine and budget without starting the engine, and
+prints the bundle digest when the input is a bundle. `--delegation` and `--issuer-key` are required for
+`verification.mode: chain`. `attested` is refused. The artifact is one canonical JSON document in this slice; the
+split-file layout and the GitHub Actions wrapper remain future work.
+
+**A repository bundle.** `--repo-bundle` (and `repoBundle` on the library) takes a full, non-shallow `git bundle`
+made from a clone that holds both pinned commits. The runner hashes it, clones it into a private `0700` temporary
+directory it owns, verifies the clone and removes it when the run ends, whichever way it ends. The bundle must name the
+delegated head, its clone must hold both pinned commits, and it must neither be shallow nor partial (blobless or
+treeless); a bundle that fails any of these is refused before the engine runs. Because a bundle carries commits and not
+a repository's remote configuration, the checkout facts record no remote unless the launcher passes `--remote`.
+
+```sh
+git -C /srv/widgets bundle create /tmp/repo.bundle <headSha>   # both pinned commits reachable, no depth limit
+node scripts/review/run.ts --invocation envelope.json --repo-bundle /tmp/repo.bundle --remote acme/widgets ...
+```
+
+**Profiles.** `--profile host` (the default) is the operator's runner described above: it names the executable, the
+version, the provider file and the allowlist. `--profile container` is the review-engine runner profile of
+[`docs/design/reviewer-runtime-container.md`](../docs/design/reviewer-runtime-container.md): the image owns the engine,
+so `--engine-command`, `--engine-version` and `--engine-env-file` are refused, the engine command
+(`/opt/pr-agent/bin/pr-agent`) and version come from the profile, and the only provider configuration is the named
+environment allowlist (`--engine-env-names`, default `OPENAI__KEY,CONFIG__MODEL`) read from the process environment.
+The profile refuses to run as root. The values it reads are also passed to `verifyArtifact` as `suppliedSecrets`, so a
+provider value that reaches the artifact fails `bundle/no-secrets`; no value is written to a file, printed or copied
+into `/work` or `/out`. No image is built or published in this slice.
+
+**Exit status and refusals.** `0` for a `pass` or `unverified` run that produced a review, `1` for a receipt verdict of
+`fail`, and `2` for a refused command line or for an accepted envelope that produced no review. An engine refusal
+writes a `review.run/1` with a `refusal` and no `result` plus a `review.receipt/1` with `verdict: unverified` and
+exits `2`; so does a repository input the runner refuses and an engine that could not be run. An `--out` the runner
+cannot write is reported by the directory it names. A usage error before the envelope is accepted writes no artifact.
 
 ## 8. What is implemented, what is design-only, what is blocked
 
@@ -512,7 +539,7 @@ and the GitHub Actions wrapper remain future work. Exit status is `0` for `pass`
 | PR-Agent adapter and strict output mapping | **Implemented and wired** (#198 / #232) | `src/review/engines/pr-agent.ts`, `src/review/engines/configure.ts` |
 | `review.invocation/0` envelope, one-document `review.run/1`, `review.receipt/1` with `chain`, refusal artifact and dry run | **Implemented** (this record) | `src/review/invocation.ts`, `src/review/runner.ts`, `tests/review-invocation.spec.ts` |
 | GitHub Actions adapter, review and publication workflows | **Design-only** (this record) | — |
-| Library and CLI adapter (`runReviewInvocation`, `scripts/review/run.ts`, built `dsh-review`) | **Implemented** for the one-document artifact, `chain`, refusal artifact and dry run | `src/review/runner.ts`, `src/review/runner-cli.ts`, `tests/review-invocation-cli.spec.ts` |
+| Library and CLI adapter (`runReviewInvocation`, `scripts/review/run.ts`, built `dsh-review`) | **Implemented** for the one-document artifact, `chain`, refusal artifact, dry run, the `--repo-bundle` input and `--profile container` (the image itself is phase 2) | `src/review/runner.ts`, `src/review/runner-cli.ts`, `src/review/engines/container-profile.ts`, `tests/review-invocation-cli.spec.ts`, `tests/review-invocation-container.spec.ts` |
 | Publication authority options | **Open decision**, default A (artifact only) | Section 4 |
 | Runtime wiring of a model-backed engine with budget enforcement and cancellation | **Implemented for configuration and timeout; cancellation remains #222** | #198 / #232 |
 | Typed one-shot execution boundary, isolation and egress evidence, credential allowlist from scratch | **Blocked on #222** | #222 |

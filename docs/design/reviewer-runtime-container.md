@@ -1,7 +1,8 @@
 # Review-engine runner container
 
-**Status:** Proposed, design-only. No image is published, no orchestrator path launches a container, and this document
-grants no new authority.
+**Status:** Proposed. Phase 1's code boundary is implemented in the CLI and library (the container profile, the
+`--repo-bundle` input, the refusal artifact path and the provider seam); no image is published, no orchestrator path
+launches a container, and this document grants no new authority.
 
 **Scope:** the runtime that executes one review invocation. It does not change the `reviewer` role, the review engine,
 the artifact contract or the federation identity model.
@@ -84,7 +85,8 @@ container image does not replace that field and is not a second invocation sourc
 
 The L1.1 library/CLI, `--dry-run`, the refusal artifact and the review receipt already exist. New contract in this
 record: the `--repo-bundle` input, the `--profile container` argument set, the `runner` block (including the bundle
-digest), the image allowlist and the phase-4 model path. Nothing in this record changes `ops/019` yet.
+digest), the image allowlist and the phase-4 model path. Phase 1 implemented the first two (see "Phase 1 as built"
+below); the `runner` block, the image and every later phase remain design-only.
 
 ## Architecture
 
@@ -325,6 +327,33 @@ use `allow_all`.
 The runner must try to write a refusal artifact before exit, but a killed process cannot be required to do so. The
 launcher's failure record covers that case and must not be presented as a review.
 
+## Phase 1 as built
+
+`dsh-review` (and `runReviewInvocation()`) take exactly one repository input, `--checkout` or `--repo-bundle`, and an
+engine profile, `--profile host` (the default, the operator's own runner) or `--profile container`.
+
+- **The container profile owns the engine.** `--engine-command`, `--engine-version` and `--engine-env-file` are
+  refused; the command (`/opt/pr-agent/bin/pr-agent`) and the PR-Agent version are constants of
+  `src/review/engines/container-profile.ts`. The launcher still chooses `--engine-model`, the timeout from the
+  envelope's budget, and the provider allowlist names.
+- **The provider key crosses as the environment only.** The profile reads the allowlisted names (`--engine-env-names`,
+  default `OPENAI__KEY,CONFIG__MODEL`) from the container process environment into `PrAgentSetting.env`, refuses a name
+  `prAgentEnvNameAllowed` rejects, an empty value and a value over the limit, and gives the same values to
+  `verifyArtifact` as `suppliedSecrets`, so `bundle/no-secrets` can fail. It writes no provider file, and it refuses to
+  run as root; every temporary directory it makes is `0700` and removed with the run.
+- **A repository bundle is refused before the engine runs** when it is not a bundle, when its clone leaves it shallow,
+  when the clone is partial (promisor, blobless or treeless), when its head is not the delegated head, or when a pinned
+  commit is absent from the clone. The runner fetches with the local-clone optimisation disabled
+  (`clone.local=false`), so an object the bundle does not carry cannot appear in the clone through a hardlink to the
+  caller's repository. It clones into a private directory, checks out the head as a worktree of the bare clone, and
+  removes both afterwards on success, on a refusal and on a thrown error.
+- **A refusal always leaves an artifact for an accepted envelope.** The CLI catch path writes a refusal-shaped
+  `review.run/1` (the envelope, a `job` without a diff, no `result`, a `refusal`) and the receipt it verifies into,
+  and exits `2`; an unwritable `--out` is reported by the directory it names. A usage error before the envelope is
+  accepted still writes nothing.
+- **Not built here:** the image, GHCR, cosign, the `runner` block and its expected-digest argument, FER, and the
+  endpoint refusal (`*_BASE_URL`-style names remain allowlistable). The network stays best-effort until phase 4b.
+
 ## Non-goals
 
 - A general-purpose container runtime, scheduler, queue or worker pool.
@@ -346,7 +375,7 @@ launcher's failure record covers that case and must not be presented as a review
 | 4a | trusted host/CI real PR-Agent | provider key only in the trusted runner; review receipt; no FER |
 | 4b | FER + model gateway | mandatory gateway/broker before the first model call; no provider key in the worker; #222 |
 
-Phase 1 and 2 do not need FER. Phase 3 does not need a provider key. Phase 4a starts real reviews without FER; phase 4b
+Phase 1 is code-only in this repository; the image it describes is the phase-2 build. Phase 1 and 2 do not need FER. Phase 3 does not need a provider key. Phase 4a starts real reviews without FER; phase 4b
 is blocked until a gateway/broker exists.
 
 ## Decisions taken from the design review

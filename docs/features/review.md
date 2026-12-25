@@ -51,9 +51,10 @@ The Main Session calls `orchestrator_review` for a pull request the agent author
 - The engine adapter is a deployment choice; with no adapter, every review is refused.
 - A review run inside another runner (a command line, a GitHub Actions job, a later CI adapter) follows the
   [019 Review invocation contract](../../ops/019-review-invocation-contract.md#8-what-is-implemented-what-is-design-only-what-is-blocked).
-  The first CLI slice (`scripts/review/run.ts`, one-document artifact and `chain` receipt) is implemented; the GitHub
-  Actions wrapper and the split-file layout are not, and a published review comment still needs a separate, opt-in
-  publication stage with its own write credential.
+  The first CLI slice (`scripts/review/run.ts`, one-document artifact and `chain` receipt) is implemented, as is the
+  `--repo-bundle` input and the `--profile container` engine profile of the review-engine container's phase 1; its image,
+  the GitHub Actions wrapper and the split-file layout are not, and a published review comment still needs a separate,
+  opt-in publication stage with its own write credential.
 
 ## Evidence
 
