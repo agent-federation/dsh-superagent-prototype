@@ -369,6 +369,36 @@ engine profile, `--profile host` (the default, the operator's own runner) or `--
   fake engine through it; `docs/runbooks/review-pr-agent.md` section 5 has the commands. Still not built: GHCR, cosign,
   the `runner` block and its expected-digest argument, FER, the endpoint refusal, and any provider key.
 
+## Phase 2 as built (#257)
+
+The image of #255 is published, signed and admitted by policy, and by nothing else:
+
+- **Publication.** `.github/workflows/review-image.yml` runs on a push to `main` (and on an operator `workflow_dispatch`
+  of `main`). It builds `docker/review-runner/Dockerfile` from that commit, resolves the two base tags to the digests they
+  name and passes them as build arguments, pushes to `ghcr.io/agent-federation/review-engine-runner` with the one tag
+  `sha-<full commit>` and by digest, and signs the digest with cosign keyless through the job's OIDC token. No `latest` and
+  no moving alias is ever pushed. The signing identity is `…/.github/workflows/review-image.yml@refs/heads/main` and is
+  fixed in the workflow, not taken from the event; a run at another ref fails before signing. The job's permissions are
+  `contents: read`, `packages: write` and `id-token: write`; it reads no repository secret, no provider key and no personal
+  token, and it calls no model.
+- **Evidence.** SLSA v1 build provenance and an SPDX SBOM are attested on the same digest with the same identity and read
+  back with `cosign verify-attestation` before the run ends. Both describe the build inputs; neither is a vulnerability
+  inventory nor a statement about the container's behaviour.
+- **The allowlist.** `ops/reviewer-image.digests.json` is read by `src/ci/reviewer-image.ts` and enforced by
+  `scripts/review/verify-image.ts` (`pnpm verify:review-image`). It names only this repository, only
+  `review-image.yml@refs/heads/main` and only the GitHub OIDC issuer, and refuses a tag, `latest`, an unlisted digest, a
+  retired digest, another repository, another workflow or ref, another issuer, a malformed digest or source revision, a
+  duplicate id and a duplicate digest. The release workflow prints the entry for the digest it just published but never
+  writes the file: an entry becomes active in a reviewed pull request. A launcher verifies the digest with the identity
+  arguments the allowlist names before it runs anything, and runs the verified digest, never a tag.
+- **Rollback** is a reviewed status change — the withdrawn entry becomes `retired`, the earlier image's entry becomes
+  active again — documented in `docs/runbooks/review-pr-agent.md` section 6.
+- **Not built here:** no run has published a digest yet, so the allowlist ships empty and admits nothing; the `runner`
+  block and its expected-digest argument, FER, the endpoint refusal, the provider key and the Sandcovery CI workflow
+  (#258) remain open. `docs/design/reviewer-runtime-container.md` phase 3 therefore has an image to pull and a policy to
+  satisfy, and no admitted digest until a human adds one.
+
+
 ## Non-goals
 
 - A general-purpose container runtime, scheduler, queue or worker pool.
