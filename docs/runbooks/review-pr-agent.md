@@ -58,11 +58,12 @@ node scripts/review/run.ts \
   --engine-command /home/me/.local/venv/pr-agent/bin/pr-agent \
   --engine-model gpt-4.1 \
   --engine-env-file /home/me/.config/dsh/pr-agent.env \
-  --engine-env-names OPENAI__KEY,CONFIG__MODEL
+  --engine-env-names OPENAI__KEY,CONFIG__MODEL \
+  --remote acme/widgets
 ```
 
-`chain` requires the pinned key, a PR-Agent raw claim, a checkout whose `remote.origin.url` names the envelope's
-repository, and a base that is an ancestor of the head. `attested` is refused until #222. Exit status is `0` for
+`chain` requires the pinned key, a PR-Agent raw claim, a checkout whose `remote.origin.url` or explicit `--remote`
+names the envelope's repository, and a base that is an ancestor of the head. `attested` is refused until #222. Exit status is `0` for
 `pass`/`unverified`, `1` for `fail`, and `2` for a refusal before an artifact exists.
 
 ## 5. What is not proven

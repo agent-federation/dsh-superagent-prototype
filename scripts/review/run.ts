@@ -26,8 +26,6 @@ import type { SignedDelegation } from '../../src/review/delegation.ts'
 
 const args = process.argv.slice(2)
 const GIT = '/usr/bin/git'
-const GIT_ENV: NodeJS.ProcessEnv = { HOME: process.env.HOME, PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1',
-  GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
 function flag(name: string): string | undefined {
   const at = args.indexOf(name)
   return at >= 0 ? args[at + 1] : undefined
@@ -38,11 +36,11 @@ function required(name: string): string {
   return value
 }
 function git(cwd: string, argv: string[]): string {
-  return execFileSync(GIT, ['-C', cwd, ...argv], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, env: GIT_ENV }).trim()
+  return execFileSync(GIT, ['-C', cwd, ...argv], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }).trim()
 }
 function remoteRepository(checkout: string): string | undefined {
   let url: string
-  try { url = git(checkout, ['config', '--get', 'remote.origin.url']) } catch { return undefined }
+  try { url = git(checkout, ['remote', 'get-url', 'origin']) } catch { return undefined }
   const https = /^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url)
   const ssh = /^(?:git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+)\/([^/]+?)(?:\.git)?$/.exec(url)
   const match = https ?? ssh
@@ -67,13 +65,19 @@ try {
 
   // Both commits must be present; a missing one is a refusal, not an empty diff.
   for (const sha of [invocation.target.baseSha, invocation.target.headSha]) git(checkout, ['cat-file', '-e', `${sha}^{commit}`])
-  const remote = remoteRepository(checkout)
+  const override = flag('--remote')
+  if (override !== undefined && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(override))
+    throw new Error('--remote must be owner/name')
+  const remote = override ?? remoteRepository(checkout)
+  if (override !== undefined && override.toLowerCase() !== invocation.target.repository.toLowerCase())
+    throw new Error(`--remote is ${override}, not the delegated ${invocation.target.repository}`)
   if (remote !== undefined && remote.toLowerCase() !== invocation.target.repository.toLowerCase())
     throw new Error(`the checkout remote is ${remote}, not the delegated ${invocation.target.repository}`)
   try { git(checkout, ['merge-base', '--is-ancestor', invocation.target.baseSha, invocation.target.headSha]) }
   catch { throw new Error('the delegated base is not an ancestor of the delegated head') }
-  const diff = execFileSync(GIT, ['-C', checkout, 'diff', '--no-color', '--no-ext-diff', '--no-textconv', invocation.target.baseSha, invocation.target.headSha],
-    { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, env: GIT_ENV }).trimEnd()
+  const diff = execFileSync(GIT, ['-C', checkout, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
+    '--src-prefix=a/', '--dst-prefix=b/', invocation.target.baseSha, invocation.target.headSha],
+  { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }).trimEnd()
   if (diff.length === 0) throw new Error('the checkout has no diff for the delegated commit pair')
 
   const job = invocationJob(invocation, { diff })

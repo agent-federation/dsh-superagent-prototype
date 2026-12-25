@@ -156,17 +156,21 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
   suppliedSecrets?: readonly string[]; expected?: { repository: string; prNumber: number; baseSha: string; headSha: string } } = {}): ReviewReceipt {
   const checks: VerificationCheck[] = []
   const check = (id: string, ok: boolean, detail: string): void => { checks.push({ id, ok, detail }) }
-  const mode = artifact.invocation.verification.mode
   check('bundle/schema', artifact.schemaVersion === 1 && artifact.kind === 'review.run/1', 'the artifact is schemaVersion 1 and kind review.run/1')
   const parsedInvocation = ReviewInvocationSchema.safeParse(artifact.invocation)
   check('bundle/invocation', parsedInvocation.success, parsedInvocation.success ? 'the invocation parses against review.invocation/0'
     : `the invocation does not parse: ${parsedInvocation.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`)
+  if (!parsedInvocation.success) {
+    return { schemaVersion: 1, kind: 'review.receipt/1', mode: 'none', verdict: 'fail', artifactDigest: artifactDigest(artifact), checks,
+      authority: { mode: 'artifact', basis: 'none' }, createdAt: (options.now ?? new Date()).toISOString() }
+  }
+  const mode = parsedInvocation.data.verification.mode
   if (mode === 'none') {
     return { schemaVersion: 1, kind: 'review.receipt/1', mode, verdict: 'unverified', artifactDigest: artifactDigest(artifact), checks,
       authority: { mode: 'artifact', basis: 'none' }, createdAt: (options.now ?? new Date()).toISOString() }
   }
   if (mode === 'attested') check('verification/attested', false, 'attested mode has no implementation in this slice')
-  const invocation = parsedInvocation.success ? parsedInvocation.data : artifact.invocation
+  const invocation = parsedInvocation.data
   if (options.expected) {
     check('receipt/target', invocation.target.repository === options.expected.repository
       && invocation.target.prNumber === options.expected.prNumber
@@ -174,9 +178,12 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
       && invocation.target.headSha === options.expected.headSha,
     'the invocation target equals the caller expectation')
   }
-  check('checkout/remote', artifact.checkout?.remote === invocation.target.repository,
-    artifact.checkout?.remote === undefined ? 'the checkout has no GitHub remote to compare with the target' : `the checkout remote is ${artifact.checkout.remote}`)
-  check('checkout/ancestry', artifact.checkout?.baseAncestor === true, 'the delegated base is an ancestor of the head')
+  const remote = artifact.checkout?.remote
+  check('checkout/remote', remote === invocation.target.repository,
+    remote === undefined ? 'the checkout resolved no GitHub remote; pass --remote or use a GitHub clone' : remote === invocation.target.repository
+      ? `the checkout remote is ${remote}` : `the checkout remote is ${remote}, not ${invocation.target.repository}`)
+  check('checkout/ancestry', artifact.checkout?.baseAncestor === true, artifact.checkout?.baseAncestor === true
+    ? 'the delegated base is an ancestor of the head' : 'the delegated base is not an ancestor of the head')
   let job: ReviewJob | undefined
   try { job = parseReviewJob(artifact.job) } catch (error) { check('job/schema', false, `the job does not parse: ${String(error)}`) }
   if (job) {
@@ -240,8 +247,8 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
       ? 'the normalized result is exactly the mapping of the raw claim'
       : `the raw claim cannot be mapped: ${mapped?.ok === false ? mapped.refusal.message : 'only PR-Agent mapping is supported in this slice'}`)
     check('record/findings-digest', artifact.findingsDigest === reviewDigest(result), 'findingsDigest recomputes from the normalized result')
-    check('record/result', artifact.result.status === 'ok' || artifact.result.status === 'findings', 'the result has a publishable status')
-    check('record/parse', artifact.result.parseFailed === false && artifact.result.salvaged !== true, 'the result was parsed cleanly and not salvaged')
+    check('record/result', result.status === 'ok' || result.status === 'findings', 'the result has a publishable status')
+    check('record/parse', result.parseFailed === false && result.salvaged !== true, 'the result was parsed cleanly and not salvaged')
     const usage = artifact.usage
     const consistent = usage !== undefined && result.usage !== undefined
       && usage.promptTokens === result.usage.promptTokens && usage.completionTokens === result.usage.completionTokens

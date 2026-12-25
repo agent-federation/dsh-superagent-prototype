@@ -175,4 +175,12 @@ describe('review.receipt/1', () => {
     expect(verifyArtifact(ancestry, { now: NOW, trustedIssuerKey: publicKey }).checks.find(check => check.id === 'checkout/ancestry'))
       .toMatchObject({ ok: false })
   })
+
+  it('returns a failed receipt for a malformed invocation instead of throwing', () => {
+    const malformed = artifact()
+    delete (malformed as { invocation?: unknown }).invocation
+    const receipt = verifyArtifact(malformed, { now: NOW, trustedIssuerKey: publicKey })
+    expect(receipt.verdict).toBe('fail')
+    expect(receipt.checks.find(check => check.id === 'bundle/invocation')).toMatchObject({ ok: false })
+  })
 })
