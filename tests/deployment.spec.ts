@@ -51,9 +51,15 @@ describe('configuration schema', () => {
         // A configuration that provisions no bootstrap credential has no operator, and says so explicitly.
         bootstrap: { operator: '', scopes: [], credential: '' },
         prAgent: { command: '', commandArgs: [], model: '', engineVersion: '', timeoutMs: 600_000, tempRoot: '',
-          envNames: [], env: {}, providerEnvFiles: [] } })
+          envNames: [], env: {}, providerEnvFiles: [] },
+        review: { checkout: '' } })
     expect(() => Config(minimal({ stateDir: 'relative/dir' }))).toThrow()
     expect(() => Config(minimal({ stateDir: '~/dir' }))).toThrow()
+  })
+  it('reads an explicit review checkout and refuses a relative one', () => {
+    const read = machineOf(Config({ stateDir: join(dir, 'state'), review: { checkout: '/srv/widgets' } }))
+    expect(read.review).toEqual({ checkout: '/srv/widgets' })
+    expect(() => Config({ stateDir: join(dir, 'state'), review: { checkout: 'relative/widgets' } })).toThrow()
   })
   it('names keys the configuration does not define, and where the values of older keys live now', () => {
     const raw = minimal({ repository: 'acme/widgets', repositoryPath: '/srv/widgets', blockedCommands: [], author: { name: 'Alice' }, extra: 1 })

@@ -84,6 +84,7 @@ These files do not need a number, but they are part of the record and are linked
 | [Managed sandbox pilot](experiments/2026-12-23-managed-sandbox-pilot.md) | Experiment | The managed sandbox pilot: what was tested, what worked and what did not. |
 | [microVM B2a](experiments/2026-12-23-microvm-b2a.md) | Experiment | The microVM B2a vsock experiment and its result. |
 | [C-2 demo instance](runbooks/c2-demo-instance.md) | Runbook | Bringing up the C-2 demo instance and checking it. |
+| [PR-Agent review](runbooks/review-pr-agent.md) | Runbook | Installing the pinned PR-Agent, configuring the review checkout, and running one host or CLI review. |
 | [C-2 disposable contour](runbooks/c2-disposable-contour.md) | Runbook | Creating, using and removing a disposable C-2 contour. |
 | [GitHub App manifest flow](runbooks/github-app/README.md) | Runbook | Registering the private org App, its read-only permissions/events, the local manifest flow and the fleet webhook route. |
 | [Visual capture](runbooks/visual-capture.md) | Runbook | Capturing the Source settings page Before/After in CI, and the one local command that reproduces it. |

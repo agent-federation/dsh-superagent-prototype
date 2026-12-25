@@ -100,8 +100,8 @@ it('states the invocation inputs, the output artifact, the verification modes an
   for (const artifact of ['review.run/1', 'review.receipt/1', 'producer.digest', 'result.json', 'findings.digest', 'usage.json', 'verdict.json', 'checks.json']) expect(record).toContain(artifact)
   for (const mode of ['`none`', '`chain`', '`attested`']) expect(record).toContain(mode)
   for (const rule of ['F-1', 'F-5', 'F-7', 'F-8', 'F-10', 'F-11', 'F-14']) expect(record).toContain(`| ${rule} |`)
-  // The record is design-only and says so, with the blockers named.
-  expect(record).toContain('`Documented intent` (design-only)')
+  // The first CLI slice is implemented; the parts that are not say so, with the blockers named.
+  expect(record).toContain('`Partially implemented`')
   for (const issue of ['#227', '#198', '#222', '#216']) expect(record).toContain(issue)
 })
 

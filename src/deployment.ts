@@ -72,6 +72,10 @@ export const Config = s.object({
     providerEnvFiles: s.array(absolute('Operator-owned NAME=value file retaining values for allowlisted names only.')).default([])
       .description('Environment files whose NAME=value lines fill allowlisted names; only allowlisted names are retained, so a file that also holds a Git token hands over only what was allowlisted. Volatile: read on each review.').volatile(),
   }).description('Optional PR-Agent review backend (#198). Absent, reviews run on Guardian and the deployment behaves exactly as before.'),
+  review: s.object({
+    checkout: s.string().pattern(/^$|^\//).default('')
+      .description('Absolute path of the Git clone a reviewed head is read from. Empty keeps the legacy fallback to the Execution settings directory root; set this to the clone when that root is a parent directory.'),
+  }).description('Host review checkout. The reviewed head is read from an existing clone; a review never clones or fetches on its own.'),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
@@ -84,6 +88,12 @@ export interface Machine {
   bootstrap: BootstrapGrant
   /** The optional PR-Agent review backend; only its command is required, and an empty command leaves reviews on Guardian. */
   prAgent: PrAgentSetting
+  /** The Git clone a reviewed head is read from, when it is not the Execution settings directory root. */
+  review: ReviewSetting
+}
+/** The host-side review checkout: an explicit clone path, or empty to keep the legacy Execution-settings fallback. */
+export interface ReviewSetting {
+  checkout: string
 }
 /** What the deployment provisions at startup so a fresh instance has one operator that can issue credentials for itself. */
 export interface BootstrapGrant {
@@ -133,7 +143,8 @@ export function machineOf(config: DeploymentConfig): Machine {
   const problems = validateSandboxConfig(sandbox)
   if (problems.length) throw new Error(`dsh-superagent sandbox configuration is invalid: ${problems.join('; ')}`)
   const bootstrap = bootstrapGrant(config.bootstrap ?? { operator: '', scopes: [], credentialFile: '' })
-  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, sandbox, bootstrap, prAgent: prAgentSetting(config.prAgent) }
+  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, sandbox, bootstrap,
+    prAgent: prAgentSetting(config.prAgent), review: reviewSetting(config.review) }
 }
 
 /** Read a plain or volatile value; an absent block uses the fallback. */
@@ -160,6 +171,13 @@ export function prAgentSetting(block: DeploymentConfig['prAgent'] | undefined): 
   return { command: block?.command ?? '', commandArgs: [...(block?.commandArgs ?? [])], model: block?.model ?? '',
     engineVersion: block?.engineVersion ?? '', timeoutMs: block?.timeoutMs ?? 600_000, tempRoot: block?.tempRoot ?? '',
     envNames: [...envNames], env: { ...env }, providerEnvFiles: [...providerEnvFiles] }
+}
+
+/** Read the optional review checkout block; an absent or empty path keeps the legacy fallback. */
+export function reviewSetting(block: DeploymentConfig['review'] | undefined): ReviewSetting {
+  const checkout = (block?.checkout ?? '').trim()
+  if (checkout !== '' && !isAbsolute(checkout)) throw new Error('dsh-superagent review.checkout must be an absolute path')
+  return { checkout }
 }
 
 export const GithubAccountsSchema = z.object({
@@ -211,8 +229,8 @@ export function workerProbe(subprocess: SubprocessRuntime, stateDir: string, cwd
  * setup, so a deployment with no reviews configured is unchanged. Without it the review refuses with its existing closed
  * reason that no checkout is configured, and the review tool names this setting.
  */
-export function reviewCheckoutOf(directory: string, headSha: string): CheckoutSource | undefined {
-  const path = directory.trim()
+export function reviewCheckoutOf(directory: string, headSha: string, checkout = ''): CheckoutSource | undefined {
+  const path = (checkout.trim() || directory).trim()
   if (!isAbsolute(path) || !/^[0-9a-f]{40}$/.test(headSha)) return undefined
   return { path, headSha }
 }

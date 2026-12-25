@@ -105,6 +105,7 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 | --- | --- | --- |
 | `stateDir` | yes | Absolute path: the database, the lock, the management capability token, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. It must be a private `0700` directory owned by the service user; startup fails if an existing directory has group or other permission bits. Back it up before upgrades |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
+| `review.checkout` | no | Absolute path of the clone a reviewed head is read from; empty falls back to the Execution settings' directory root only when that root is itself the clone |
 | `prAgent` | no | The optional PR-Agent review backend; absent, reviews run on Guardian. See "PR-Agent review backend" below |
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
@@ -147,6 +148,9 @@ pin the release, and add the block to the `dsh-superagent` entry in the profile'
 - id: dsh-superagent
   config:
     stateDir: /home/me/.dsh/state/superagent
+    review:
+      # The clone the reviewed head is read from. It must already hold the base and head commits.
+      checkout: /home/me/src/widgets
     prAgent:
       command: /home/me/.local/bin/pr-agent
       model: gpt-4.1
@@ -155,6 +159,10 @@ pin the release, and add the block to the `dsh-superagent` entry in the profile'
       envNames: [OPENAI__KEY, OPENAI__API_BASE, CONFIG__MODEL]
       providerEnvFiles: [/home/me/.config/dsh/pr-agent.env]
 ```
+
+`review.checkout` is separate from the Execution settings' directory root: the root is the parent a Ticket's own
+checkout lives under, while a review reads a detached worktree from this clone. Without the setting the host keeps the
+legacy fallback to the Execution settings root, which is only correct when that root itself is the clone.
 
 | Key | Required | Meaning |
 | --- | --- | --- |
@@ -185,9 +193,10 @@ At startup the deployment runs `<command> --version` and logs whether it reports
 different release or an executable that cannot run is a warning, not a refusal to start, and every review run against a
 shape the adapter does not parse is refused closed.
 
-**Checkout.** A review reads the reviewed head from a `git checkout` of the watched repository. Clone it on the host and set
-its path as the **Execution settings' directory root** (Settings → Execution); a Ticket's own checkout lives there anyway.
-Without that setting the review tool refuses a request and names the setting.
+**Checkout.** A review reads the reviewed head from a `git checkout` of the watched repository. Clone it on the host
+and set its path as `review.checkout`; `executor.directory` remains the parent root that a Ticket's own checkout lives
+under. The clone must already hold the base and head commits. Without either setting the review tool refuses a request
+and names the setting.
 
 **What this does not give you.** The PR-Agent child runs as the service user with the host's network reach and no
 cancellation path; #222 owns isolation, egress control and cancellation, and this slice claims none of them. Every finding is

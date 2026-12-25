@@ -270,6 +270,12 @@ describe('the reviewed head checkout', () => {
     expect(reviewCheckoutOf('/srv/widgets', '')).toBeUndefined()
     expect(reviewCheckoutOf('/srv/widgets', 'not-a-sha')).toBeUndefined()
   })
+
+  it('prefers the explicit review checkout over the Execution settings root', () => {
+    expect(reviewCheckoutOf('/srv/work', 'a'.repeat(40), '/srv/widgets')).toEqual({ path: '/srv/widgets', headSha: 'a'.repeat(40) })
+    expect(reviewCheckoutOf('/srv/work', 'a'.repeat(40), 'relative')).toBeUndefined()
+    expect(reviewCheckoutOf('/srv/work', 'a'.repeat(40), '/srv/widgets')).toEqual({ path: '/srv/widgets', headSha: 'a'.repeat(40) })
+  })
 })
 
 /** A repository holding one commit that changes `src/app/x.ts`, as the reviewed head. */
@@ -289,16 +295,19 @@ function headRepository(): { repo: string; base: string; head: string } {
 describe('the deployment path: a review through orchestrator_review with PR-Agent configured', () => {
   let h: Awaited<ReturnType<typeof startRuntime>>
   let repo: string, base: string, head: string
-  const prAgentMachine = (): Partial<Machine> => ({ prAgent: { command: join(dir, 'pr-agent'), commandArgs: [], model: 'gpt-4.1',
-    engineVersion: PR_AGENT_ENGINE_VERSION, timeoutMs: 600_000, tempRoot: '', envNames: ['OPENAI__KEY', 'OPENAI__API_BASE', 'CONFIG__MODEL', 'FAKE_RECORD'],
-    env: {}, providerEnvFiles: [providerFile({ FAKE_RECORD: join(dir, 'record') })] } })
+  const prAgentMachine = (checkout = ''): Partial<Machine> => ({
+    prAgent: { command: join(dir, 'pr-agent'), commandArgs: [], model: 'gpt-4.1',
+      engineVersion: PR_AGENT_ENGINE_VERSION, timeoutMs: 600_000, tempRoot: '', envNames: ['OPENAI__KEY', 'OPENAI__API_BASE', 'CONFIG__MODEL', 'FAKE_RECORD'],
+      env: {}, providerEnvFiles: [providerFile({ FAKE_RECORD: join(dir, 'record') })] },
+    review: { checkout },
+  })
   beforeEach(async () => {
     const made = headRepository()
     repo = made.repo; base = made.base; head = made.head
     h = await startRuntime(store => {
-      // The Execution settings name the clone: the reviewed head is read from it, as the deployment guide describes.
-      store.saveSettings({ ...store.settings(), executor: { ...store.settings().executor, directory: repo } })
-    }, undefined, prAgentMachine())
+      // The Execution settings name the parent root; review.checkout names the clone inside it.
+      store.saveSettings({ ...store.settings(), executor: { ...store.settings().executor, directory: dir } })
+    }, undefined, prAgentMachine(repo))
     vi.spyOn(Commands.prototype, 'gh').mockResolvedValue({ default_branch: 'main', permissions: { push: true } })
     vi.spyOn(Commands.prototype, 'at').mockImplementation(function () { return {
       api: async (...args: unknown[]) => typeof args[0] === 'string'
@@ -380,6 +389,7 @@ describe('the deployment path: a review through orchestrator_review with PR-Agen
 
   it('names the Execution settings when no checkout is configured, and never starts the engine', async () => {
     h.runtime.store.saveSettings({ ...h.runtime.store.settings(), executor: { ...h.runtime.store.settings().executor, directory: '' } })
+    h.runtime.machine.review.checkout = ''
     h.runtime.reviewEngine = prAgentEngine({ ...prAgentMachine().prAgent! as PrAgentSetting, command: fakePrAgent({ document: document() }) }).engine
     await expect(h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 }))
       .rejects.toThrow(/no repository checkout is configured/)

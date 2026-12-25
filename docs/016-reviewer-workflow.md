@@ -140,11 +140,11 @@ reach and the reviewed diff in its own copy of the changed files; #222 owns isol
 this wiring claims none of them.
 
 The reviewed head is read from a checkout, and a checkout holds one commit. The review service therefore asks the host for
-the checkout of the head it just read, and the host answers with the directory root the Execution settings name — where a
-Ticket's checkout and the deployment's clone of the watched repository live. Without that setting a review request is
-refused before any evidence is read, naming the setting; a request that names a head the clone does not hold is refused by
-the existing closed reason that the reviewed head could not be checked out. A stored-review read (`head_sha`) needs no
-checkout.
+the checkout of the head it just read. `review.checkout` names the clone; without it the host keeps the legacy fallback to
+the Execution settings' directory root, which is correct only when that root itself is the clone. A review request with
+neither is refused before any evidence is read, naming the setting; a request that names a head the clone does not hold is
+refused by the existing closed reason that the reviewed head could not be checked out. A stored-review read (`head_sha`)
+needs no checkout.
 
 Everything else is unchanged by the backend choice: the request surface carries no engine field, the stored record's shape
 is the contract's, a PR-Agent finding stays `major` (see below), and the adapter's refusals — a missing diff or executable,
@@ -155,6 +155,15 @@ rejection or unreadable output — remain closed refusals with no record stored.
 per finding. The adapter maps every finding to `major`, the conservative contract value, and the record says so through its
 engine identity rather than through an invented severity. A derivation over `issue_header` or `confidence` would be a new
 claim about PR-Agent's judgment, so severity stays `major` in this slice.
+
+## Running outside the host
+
+A runner that is not this host — a command line, a CI job or a later federation adapter — uses
+`ops/019-review-invocation-contract.md` instead of `ReviewService`. The first CLI
+slice (`scripts/review/run.ts`) reads a `review.invocation/0` envelope, checks out the two pinned commits from an
+existing clone, runs the composed PR-Agent engine and writes a one-document `review.run/1` plus a `review.receipt/1`.
+It needs a pinned issuer key for `chain`; it never posts, merges, approves or clones. The GitHub Actions wrapper and the
+split-file layout are still design-only.
 
 ## Advisory, never authoritative
 

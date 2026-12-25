@@ -20,8 +20,10 @@ export const REVIEW_GIT_COMMANDS = ['worktree', 'rev-parse', 'rev-list', 'diff']
 
 /** A git failure with the operation that failed, never the repository's contents. */
 export class ReviewGitError extends Error {
-  constructor(message: string, readonly code?: number) {
+  readonly code?: number
+  constructor(message: string, code?: number) {
     super(message)
+    this.code = code
     this.name = 'ReviewGitError'
   }
 }
@@ -63,7 +65,14 @@ function inside(root: string, target: string): boolean {
  * here can move a ref or push.
  */
 export class ReviewCheckout {
-  constructor(readonly root: string, readonly headSha: string, readonly repository: string) {}
+  readonly root: string
+  readonly headSha: string
+  readonly repository: string
+  constructor(root: string, headSha: string, repository: string) {
+    this.root = root
+    this.headSha = headSha
+    this.repository = repository
+  }
   /** Copies the given repository-relative paths of the reviewed head into `destination`, returning those copied. */
   async copy(paths: readonly string[], destination: string): Promise<string[]> {
     const copied: string[] = []
