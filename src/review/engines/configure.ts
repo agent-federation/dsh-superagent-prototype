@@ -58,7 +58,7 @@ export interface PrAgentComposition {
   /** The engine the host runs a job with. */
   engine: ReviewEngine
   /** Why the configured block could not be used, when it could not: the deployment then refuses PR-Agent requests. */
-  problem: string
+  problem?: string
 }
 
 /**
@@ -71,7 +71,10 @@ const FORBIDDEN = /TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|^(?:GIT|SSH|GH|GITHUB
 const NAME = /^[A-Z][A-Z0-9_]{0,127}$/
 
 /** Whether a name is one the child may be handed: an uppercase variable name the adapter cannot use as a Git credential. */
-export function prAgentEnvNameAllowed(name: string): boolean { return NAME.test(name) && !FORBIDDEN.test(name) }
+export function prAgentEnvNameAllowed(name: string): boolean {
+  // PATH is fixed by the adapter; letting the allowlist replace it would let a deployment choose the child's command lookup.
+  return NAME.test(name) && name !== 'PATH' && !FORBIDDEN.test(name)
+}
 
 /**
  * Reads the `NAME=value` lines of one environment file, keeping only the allowlisted names.

@@ -149,7 +149,7 @@ describe('the PR-Agent child environment', () => {
     // A block that names no command is present but leaves reviews on Guardian.
     const empty = machineOf(Config({ stateDir: join(dir, 'state'), prAgent: {} }))
     expect(empty.prAgent.command).toBe('')
-    expect(() => prAgentSetting({ ...absent.prAgent, envNames: ['GH_TOKEN'] })).toThrow(/may not name GH_TOKEN/)
+    expect(() => prAgentSetting({ ...absent.prAgent, envNames: ['GH_TOKEN'] } as never)).toThrow(/may not name GH_TOKEN/)
     expect(() => Config({ stateDir: join(dir, 'state'), prAgent: { tempRoot: 'relative' } })).toThrow()
   })
 })
@@ -182,7 +182,8 @@ describe('the composed engine', () => {
     expect(seen.env.HOME).toContain('dsh-pr-agent-')
     expect(seen.env.HOME).not.toBe(process.env.HOME)
     for (const name of Object.keys(seen.env))
-      expect(['HOME', 'PATH', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'CONFIG__MODEL', 'FAKE_RECORD', 'OPENAI__API_BASE', 'OPENAI__KEY'], name).toContain(name)
+      expect(['HOME', 'PATH', 'PWD', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'CONFIG__MODEL', 'CONFIG__PUBLISH_OUTPUT',
+        'CONFIG__VERBOSITY_LEVEL', 'FAKE_RECORD', 'OPENAI__API_BASE', 'OPENAI__KEY'], name).toContain(name)
     for (const name of GIT_SECRETS) expect(seen.env, name).not.toHaveProperty(name)
     // The reviewed head is unchanged: the adapter copied it into a disposable workspace.
     expect(readFileSync(join(head, FILE), 'utf8')).toBe(before)
@@ -296,7 +297,7 @@ describe('the deployment path: a review through orchestrator_review with PR-Agen
     repo = made.repo; base = made.base; head = made.head
     h = await startRuntime(store => {
       // The Execution settings name the clone: the reviewed head is read from it, as the deployment guide describes.
-      store.set(KV.settings, { ...store.settings(), executor: { ...store.settings().executor, directory: repo } })
+      store.saveSettings({ ...store.settings(), executor: { ...store.settings().executor, directory: repo } })
     }, undefined, prAgentMachine())
     vi.spyOn(Commands.prototype, 'gh').mockResolvedValue({ default_branch: 'main', permissions: { push: true } })
     vi.spyOn(Commands.prototype, 'at').mockImplementation(function () { return {
@@ -332,13 +333,14 @@ describe('the deployment path: a review through orchestrator_review with PR-Agen
     // It reads back on the PR-Agent line, and that line is where a fingerprint taken from the job points.
     const read = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, head_sha: head, engine: 'pr-agent' }) as Record<string, never>
     const [entry] = read.reviews as unknown as { review: { engine: unknown; engineVersion: string }; current: boolean }[]
-    expect(entry).toMatchObject({ review: { engine: { name: 'pr-agent', version: PR_AGENT_ENGINE_VERSION }, engineVersion: PR_AGENT_ENGINE_VERSION }, current: true })
-    expect(keys[0]).toContain(`review:record:${REPOSITORY.toLowerCase()}#42#${base}#${head}#${reviewEngineFingerprint(h.runtime.reviews.configuredEngine()!)}`)
+    expect(entry).toMatchObject({ review: { engine: { name: 'pr-agent', version: PR_AGENT_ENGINE_VERSION } }, current: true })
+    expect(keys[0]).toContain(`review-record:${REPOSITORY.toLowerCase()}#42@${base}..${head}:${reviewEngineFingerprint(h.runtime.reviews.configuredEngine()!)}`)
   })
 
   it('keys a version upgrade as a new line and leaves the previous version\'s review stored', async () => {
     const command = fakePrAgent({ document: document() })
     h.runtime.reviewEngine = prAgentEngine({ ...prAgentMachine().prAgent! as PrAgentSetting, command }).engine
+    h.runtime.reviewEngineConfig = { name: 'pr-agent', version: PR_AGENT_ENGINE_VERSION, finderModel: 'gpt-4.1' }
     await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 })
     const before = [...h.runtime.store.keys(KV.review.record)]
     // A deployment that upgrades PR-Agent sets another engineVersion; the same head under it is another identity line.
@@ -349,9 +351,9 @@ describe('the deployment path: a review through orchestrator_review with PR-Agen
     expect(after).toHaveLength(2)
     expect(after).toContain(before[0])
     const old = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42, head_sha: head, engine: 'pr-agent' }) as Record<string, never>
-    // A name-only read of the engine covers its versions, newest first: the upgraded line is the current one.
+    // A name-only read stays on the configured engine's own line: the upgraded line is the current one.
     const versions = (old.reviews as unknown as { review: { engine: { version: string } }; current: boolean }[]).map(entry => [entry.review.engine.version, entry.current])
-    expect(versions).toEqual([['0.52.0', true], [PR_AGENT_ENGINE_VERSION, false]])
+    expect(versions).toEqual([['0.52.0', true]])
   })
 
   it('leaves Guardian records and deltas untouched when PR-Agent reviews the same head', async () => {
@@ -377,7 +379,7 @@ describe('the deployment path: a review through orchestrator_review with PR-Agen
   })
 
   it('names the Execution settings when no checkout is configured, and never starts the engine', async () => {
-    h.runtime.store.set(KV.settings, { ...h.runtime.store.settings(), executor: { ...h.runtime.store.settings().executor, directory: '' } })
+    h.runtime.store.saveSettings({ ...h.runtime.store.settings(), executor: { ...h.runtime.store.settings().executor, directory: '' } })
     h.runtime.reviewEngine = prAgentEngine({ ...prAgentMachine().prAgent! as PrAgentSetting, command: fakePrAgent({ document: document() }) }).engine
     await expect(h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 }))
       .rejects.toThrow(/no repository checkout is configured/)

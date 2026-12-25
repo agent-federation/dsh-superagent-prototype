@@ -53,20 +53,21 @@ export const Config = s.object({
   }).description('U16-C Worker execution sandbox configuration. Disabled by default.'),
   // The optional PR-Agent review backend (#198). Absent, reviews stay on Guardian and a deployment is unchanged.
   prAgent: s.object({
-    command: s.string().trim().default('')
+    command: s.string().default('')
       .description('PR-Agent executable the review engine runs: a command name or an absolute path. Required when the block is present; empty leaves reviews on Guardian.'),
     commandArgs: s.array(s.string()).default([])
       .description('Arguments before the adapter\'s own flags, such as -m or a wrapper\'s flags. The adapter owns --diff-file and --json-output.'),
-    model: s.string().trim().default('')
+    model: s.string().default('')
       .description('Model name recorded in the review result for attribution. PR-Agent reads the model it actually uses from its own allowlisted configuration.'),
-    engineVersion: s.string().trim().default('')
+    engineVersion: s.string().default('')
       .description('PR-Agent version recorded in the review identity; empty takes the version this build was written against. It is a label, not a probe of the installed binary.'),
     timeoutMs: s.number().min(60_000).max(1_800_000).step(1).default(600_000)
       .description('Hard ceiling of one PR-Agent run in milliseconds; the review job\'s own budget can still lower it.'),
-    tempRoot: absolute('Parent directory of the disposable PR-Agent run directory; empty takes the system temp directory.').default(''),
+    tempRoot: s.string().pattern(/^$|^\//).default('')
+      .description('Parent directory of the disposable PR-Agent run directory; empty takes the system temp directory.'),
     envNames: s.array(s.string()).default([])
       .description('Explicit allowlist of provider and configuration variable names the PR-Agent child may receive. The child environment starts empty and never inherits the deployment\'s environment; a name that looks like a token, credential or Git/SSH variable is refused.'),
-    env: s.dict(s.string()).default({})
+    env: s.any().default({})
       .description('Values for allowlisted names set directly in the deployment file. Non-secret provider configuration belongs here; a secret is better kept in an operator-owned file. Volatile: read on each review.').volatile(),
     providerEnvFiles: s.array(absolute('Operator-owned NAME=value file retaining values for allowlisted names only.')).default([])
       .description('Environment files whose NAME=value lines fill allowlisted names; only allowlisted names are retained, so a file that also holds a Git token hands over only what was allowlisted. Volatile: read on each review.').volatile(),
@@ -135,17 +136,30 @@ export function machineOf(config: DeploymentConfig): Machine {
   return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, sandbox, bootstrap, prAgent: prAgentSetting(config.prAgent) }
 }
 
+/** Read a plain or volatile value; an absent block uses the fallback. */
+function readable<T>(value: T | { get(): T } | undefined, fallback: T): T {
+  if (value === undefined) return fallback
+  return typeof (value as { get?: unknown }).get === 'function' ? (value as { get(): T }).get() : value as T
+}
+
 /**
  * Reads the optional PR-Agent block, refusing an allowlist that could hand the child a credential or a shell-variable name.
  * An absent block reads as an empty command, which keeps reviews on Guardian and leaves a deployment unchanged.
  */
 export function prAgentSetting(block: DeploymentConfig['prAgent'] | undefined): PrAgentSetting {
-  const setting = block ?? { command: '', commandArgs: [], model: '', engineVersion: '', timeoutMs: 600_000, tempRoot: '', envNames: [],
-    env: {}, providerEnvFiles: [] }
-  const rejected = setting.envNames.filter(name => !prAgentEnvNameAllowed(name))
+  const envNames = readable(block?.envNames, [])
+  const env = readable(block?.env, {})
+  const providerEnvFiles = readable(block?.providerEnvFiles, [])
+  if (!envNames.every(name => typeof name === 'string')) throw new Error('dsh-superagent prAgent.envNames must be a list of variable names')
+  const envValues = env as Record<string, unknown>
+  if (typeof envValues !== 'object' || envValues === null || Array.isArray(envValues)
+    || Object.values(envValues).some(value => typeof value !== 'string'))
+    throw new Error('dsh-superagent prAgent.env must be an object of string values')
+  const rejected = envNames.filter(name => !prAgentEnvNameAllowed(name))
   if (rejected.length) throw new Error(`dsh-superagent prAgent.envNames may not name ${rejected.join(', ')}: a token, credential or Git/SSH variable is never handed to PR-Agent`)
-  return { command: setting.command, commandArgs: [...setting.commandArgs], model: setting.model, engineVersion: setting.engineVersion,
-    timeoutMs: setting.timeoutMs, tempRoot: setting.tempRoot, envNames: [...setting.envNames], env: { ...setting.env }, providerEnvFiles: [...setting.providerEnvFiles] }
+  return { command: block?.command ?? '', commandArgs: [...(block?.commandArgs ?? [])], model: block?.model ?? '',
+    engineVersion: block?.engineVersion ?? '', timeoutMs: block?.timeoutMs ?? 600_000, tempRoot: block?.tempRoot ?? '',
+    envNames: [...envNames], env: { ...env }, providerEnvFiles: [...providerEnvFiles] }
 }
 
 export const GithubAccountsSchema = z.object({

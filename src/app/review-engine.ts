@@ -20,7 +20,8 @@ export interface ReviewEngine {
 /** The host's reviews: the configured engine, checkout and worktree root, and which pull requests are an agent's own. */
 export interface ReviewHost {
   engine(): ReviewEngineConfig | undefined
-  checkout(): CheckoutSource | undefined
+  /** The checkout that holds the reviewed head; the optional head is the one the request captured. */
+  checkout(headSha?: string): CheckoutSource | undefined
   checkoutRoot(): string
   run(job: ReviewJob, head: ReviewedHead): Promise<ReviewOutcome<ReviewResult>>
 }

@@ -241,7 +241,7 @@ export class Runtime extends Service implements SourceHost {
       // asks for a checkout of that head, so the source follows the pull request and never pins the commit the deployment
       // started at; a deployment that injects a checkout source keeps it.
       const reviewHost: ReviewHost = {
-        engine: () => this.reviewEngineConfig ?? prAgent.identity,
+        engine: () => this.reviewEngineConfig ?? (machine.prAgent.command.trim() ? prAgent.identity : undefined),
         checkout: headSha => this.reviewCheckout ?? reviewCheckoutOf(store.settings().executor.directory, headSha ?? ''),
         checkoutRoot: () => join(machine.stateDir, 'review-worktrees'),
         // The service hands the engine the job and the reviewed head; the seam runs it under the runtime's lifetime.

@@ -135,7 +135,9 @@ export class ReviewService {
    * once the pull request is read, so this answers whether one is configured at all, without naming a commit.
    */
   checkoutConfigured(): boolean {
-    return this.host.checkout() !== undefined
+    // The host resolves a checkout from the configured directory and a well-formed head; only whether one exists is used
+    // here, not the source. The real request below passes the head it just read.
+    return this.host.checkout('0'.repeat(40)) !== undefined
   }
   /**
    * The stored reviews of one head, one per comparison the host has reviewed it in: after a retarget the same head is

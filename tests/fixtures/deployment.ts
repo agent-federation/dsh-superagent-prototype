@@ -15,7 +15,9 @@ const testStateDir = mkdtempSync(join(tmpdir(), 'dsh-superagent-test-'))
 const defaultSandbox = resolveSandboxConfig(SandboxConfigSchema.parse({}), join(testStateDir, 'sandbox'))
 export const testMachine = (overrides: Partial<Machine> = {}): Machine => ({
   stateDir: testStateDir, promptMaxChars: reference(100000), admissionContextMaxPages: reference(10),
-  admissionContextTimeoutMs: reference(15000), sandbox: defaultSandbox, bootstrap: { operator: '', scopes: [], credential: '' }, ...overrides,
+  admissionContextTimeoutMs: reference(15000), sandbox: defaultSandbox, bootstrap: { operator: '', scopes: [], credential: '' },
+  prAgent: { command: '', commandArgs: [], model: '', engineVersion: '', timeoutMs: 600_000, tempRoot: '', envNames: [], env: {}, providerEnvFiles: [] },
+  ...overrides,
 })
 export const testDeployment = (overrides: Partial<Deployment> = {}): Deployment => ({
   ...testMachine(), repository: 'acme/widgets',
