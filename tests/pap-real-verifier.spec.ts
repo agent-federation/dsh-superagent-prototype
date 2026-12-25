@@ -74,7 +74,7 @@ function edited(change: (directory: string) => void): VerifyOutcome {
   const copy = `${directory}-edited-${Math.random().toString(36).slice(2, 8)}`
   cpSync(directory, copy, { recursive: true })
   change(copy)
-  const outcome = verifyPackage({ verifierSpec: SPEC, packageDirectory: copy, now: '2026-12-24T12:30:00Z' })
+  const outcome = verifyPackage({ verifierSpec: SPEC, pin: { artifactDigest: `sha256:${EXPECTED_SHA256}` }, packageDirectory: copy, now: '2026-12-24T12:30:00Z' })
   rmSync(copy, { recursive: true, force: true })
   return outcome
 }
