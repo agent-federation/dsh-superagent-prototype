@@ -166,22 +166,32 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
     return { schemaVersion: 1, kind: 'review.receipt/1', mode: 'none', verdict: 'fail', artifactDigest: artifactDigest(artifact), checks,
       authority: { mode: 'artifact', basis: 'none' }, createdAt: (options.now ?? new Date()).toISOString() }
   }
-  const mode = parsedInvocation.data.verification.mode
+  const invocation = parsedInvocation.data
+  const mode = invocation.verification.mode
+  const checkBundle = (): void => {
+    const secrets = options.suppliedSecrets ?? []
+    const leaked = secrets.filter(secret => secret.length > 0 && JSON.stringify(artifact).includes(secret))
+    check('bundle/no-secrets', leaked.length === 0, leaked.length ? `the artifact contains ${leaked.length} supplied secret(s)` : 'no supplied secret appears in the artifact')
+    check('bundle/authority', invocation.publication.mode === 'artifact', 'this slice allows artifact publication only')
+  }
   if (artifact.refusal) {
     check('refusal/engine', true, `${artifact.refusal.reason}: ${artifact.refusal.message}`)
     const raw = artifact.producer?.raw ?? ''
     if (raw.length > 0 || artifact.producer?.digest !== undefined) {
       check('producer/digest', raw.length > 0 && artifact.producer?.digest === digest(raw), 'the refused raw claim hashes to its digest')
     }
-    return { schemaVersion: 1, kind: 'review.receipt/1', mode, verdict: 'unverified', artifactDigest: artifactDigest(artifact), checks,
+    checkBundle()
+    return { schemaVersion: 1, kind: 'review.receipt/1', mode,
+      verdict: checks.every(item => item.ok) ? 'unverified' : 'fail', artifactDigest: artifactDigest(artifact), checks,
       authority: { mode: 'artifact', basis: 'none' }, createdAt: (options.now ?? new Date()).toISOString() }
   }
   if (mode === 'none') {
-    return { schemaVersion: 1, kind: 'review.receipt/1', mode, verdict: 'unverified', artifactDigest: artifactDigest(artifact), checks,
+    checkBundle()
+    return { schemaVersion: 1, kind: 'review.receipt/1', mode,
+      verdict: checks.every(item => item.ok) ? 'unverified' : 'fail', artifactDigest: artifactDigest(artifact), checks,
       authority: { mode: 'artifact', basis: 'none' }, createdAt: (options.now ?? new Date()).toISOString() }
   }
   if (mode === 'attested') check('verification/attested', false, 'attested mode has no implementation in this slice')
-  const invocation = parsedInvocation.data
   if (options.expected) {
     check('receipt/target', invocation.target.repository === options.expected.repository
       && invocation.target.prNumber === options.expected.prNumber
@@ -190,9 +200,13 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
     'the invocation target equals the caller expectation')
   }
   const remote = artifact.checkout?.remote
+  const remoteSource = artifact.checkout?.remoteSource
   check('checkout/remote', remote === invocation.target.repository,
     remote === undefined ? 'the checkout resolved no GitHub remote; pass --remote or use a GitHub clone' : remote === invocation.target.repository
       ? `the checkout remote is ${remote}` : `the checkout remote is ${remote}, not ${invocation.target.repository}`)
+  check('checkout/remote-source', remoteSource === undefined || remoteSource === 'origin' || remoteSource === 'override',
+    remoteSource === 'override' ? 'the remote is an asserted --remote value, not observed origin evidence'
+      : remoteSource === 'origin' ? 'the remote came from remote.origin.url' : 'the artifact predates remoteSource')
   check('checkout/ancestry', artifact.checkout?.baseAncestor === true, artifact.checkout?.baseAncestor === true
     ? 'the delegated base is an ancestor of the head' : 'the delegated base is not an ancestor of the head')
   let job: ReviewJob | undefined
@@ -276,11 +290,7 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
     check('findings/anchors', result.findings.every(finding => finding.file !== undefined && paths.includes(finding.file)),
       'every finding is anchored inside the delegated paths')
   }
-  const secrets = options.suppliedSecrets ?? []
-  const text = JSON.stringify(artifact)
-  const leaked = secrets.filter(secret => secret.length > 0 && text.includes(secret))
-  check('bundle/no-secrets', leaked.length === 0, leaked.length ? `the artifact contains ${leaked.length} supplied secret(s)` : 'no supplied secret appears in the artifact')
-  check('bundle/authority', invocation.publication.mode === 'artifact', 'this slice allows artifact publication only')
+  checkBundle()
   const ok = checks.every(item => item.ok)
   return { schemaVersion: 1, kind: 'review.receipt/1', mode, verdict: ok ? 'pass' : 'fail', artifactDigest: artifactDigest(artifact),
     checks, authority: { mode: 'artifact', basis: ok ? 'chain' : 'none' }, createdAt: (options.now ?? new Date()).toISOString() }

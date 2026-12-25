@@ -196,6 +196,18 @@ describe('review.receipt/1', () => {
     expect(receipt.checks.find(check => check.id === 'refusal/engine')).toMatchObject({ ok: true })
   })
 
+  it('fails a refusal artifact that contains a supplied secret', () => {
+    const refused = artifact()
+    delete refused.result
+    delete refused.findingsDigest
+    refused.producer = {}
+    refused.refusal = { reason: 'evidence_unavailable', message: 'provider rejected sk-live-secret' }
+    refused.limitations = [refused.refusal.message]
+    const receipt = verifyArtifact(refused, { now: NOW, trustedIssuerKey: publicKey, suppliedSecrets: ['sk-live-secret'] })
+    expect(receipt.verdict).toBe('fail')
+    expect(receipt.checks.find(check => check.id === 'bundle/no-secrets')).toMatchObject({ ok: false })
+  })
+
   it('returns a failed receipt rather than throwing for a missing producer', () => {
     const malformed = artifact()
     delete (malformed as { producer?: unknown }).producer

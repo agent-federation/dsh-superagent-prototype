@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { ReviewEngine } from '../app/review-engine.ts'
 import { checkoutHead, releaseHead } from './head.ts'
-import { artifactText, invocationJob, parseReviewInvocation, verifyArtifact,
+import { invocationJob, parseReviewInvocation, verifyArtifact,
   type ReviewArtifact, type ReviewInvocation, type ReviewReceipt } from './invocation.ts'
 import { strictDiffPaths } from './diff.ts'
 import { reviewDigest } from './records.ts'
@@ -43,7 +43,6 @@ export interface ReviewRunFacts {
   invocation: ReviewInvocation
   job: ReturnType<typeof invocationJob>
   paths: string[]
-  diff: string
   remote?: string
   baseAncestor: true
 }
@@ -95,7 +94,7 @@ export async function resolveReviewInvocation(options: Omit<ReviewRunOptions, 'e
     '--src-prefix=a/', '--dst-prefix=b/', invocation.target.baseSha, invocation.target.headSha],
   { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }).trimEnd()
   if (diff.length === 0) throw new Error('the checkout has no diff for the delegated commit pair')
-  return { invocation, job: invocationJob(invocation, { diff }), paths: strictDiffPaths(diff), diff, ...remote === undefined ? {} : { remote }, baseAncestor: true }
+  return { invocation, job: invocationJob(invocation, { diff }), paths: strictDiffPaths(diff), ...remote === undefined ? {} : { remote }, baseAncestor: true }
 }
 
 /** Run one invocation and return its artifact and receipt. It never writes a file. */
@@ -147,6 +146,3 @@ export async function runReviewInvocation(options: ReviewRunOptions): Promise<Re
     rmSync(worktreeRoot, { recursive: true, force: true })
   }
 }
-
-/** The canonical artifact text a caller writes; exported so a runner and a test share one serialization. */
-export const runnerArtifactText = (artifact: ReviewArtifact): string => artifactText(artifact)
