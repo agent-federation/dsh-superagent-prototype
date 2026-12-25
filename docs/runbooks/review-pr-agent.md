@@ -203,6 +203,41 @@ The smoke keeps its scratch space in the gitignored `.tmp-exec` because this rep
 `/tmp` noexec, and the engine it starts is an executable; `REVIEW_SMOKE_TMP` names another directory. The build stays out
 of `pnpm check`: the smoke is the check.
 
+### Early real-key smoke (local, one pull request)
+
+`scripts/review/real-smoke.sh` is the opt-in **early** model-backed smoke of #256. It builds one full bundle from a
+checkout already at the delegated head, creates a signed invocation for one real pull request, and runs the local image
+once with the provider key. It is display-only evidence: the image is unsigned and unpublished, the provenance is the
+local build, and this is not the Sandcovery CI path (#258) or a federation `PASS`.
+
+Preconditions:
+
+- a checkout at the PR head, holding both base and head commits, with an origin naming the same `owner/name` as the
+  invocation;
+- an **internal** pull request only; never a fork PR or an untrusted public PR;
+- a dedicated provider key with a spend limit, in a file outside this repository with mode `0600` or `0400`;
+- the local image built as in "Build" above.
+
+```sh
+# Dummy-key path: no engine, no model call, no artifact.
+scripts/review/real-smoke.sh --checkout /home/me/src/widgets --repository acme/widgets --pr 42 \
+  --base <baseSha> --head <headSha> --dry-run
+
+# One real run. The key is read from the file; it is never echoed, mounted or written.
+scripts/review/real-smoke.sh --checkout /home/me/src/widgets --repository acme/widgets --pr 42 \
+  --base <baseSha> --head <headSha> --key-file /home/me/.config/dsh/review-key
+```
+
+The real run uses `OPENAI__KEY` and `CONFIG__MODEL` as the named environment allowlist, `--profile container`, a
+read-only root filesystem, a writable executable `/tmp`, no capabilities, a read-only `/work` and a writable `/out`.
+It does not pass a GitHub token, does not fetch a branch, does not post and does not merge. It prints the receipt
+verdict and keeps only the artifact directory; inputs are removed unless `--keep` is given. The key is passed as
+`suppliedSecrets`, so `bundle/no-secrets` can actually fail.
+
+Record the PR, head SHA, image id/digest and receipt verdict in the issue. Rotate or remove the key after the smoke. If
+the key is unavailable, complete the dry run and leave the real-run checkbox to the operator; do not substitute a
+published image or a CI run for this evidence.
+
 ### Clean up
 
 ```sh
