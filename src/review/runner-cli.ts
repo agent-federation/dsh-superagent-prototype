@@ -13,8 +13,15 @@ import { prAgentEngine, type PrAgentSetting } from './engines/configure.ts'
 import type { SignedDelegation } from './delegation.ts'
 
 const args = process.argv.slice(2)
-// This CLI deliberately runs outside head.ts's REVIEW_GIT_COMMANDS guard; the runner calls only read-only Git commands
-// (cat-file, remote get-url, merge-base --is-ancestor, diff). The list documents the host path's boundary.
+// The CLI does not route its Git calls through head.ts's `git()`, so the host's REVIEW_GIT_COMMANDS allowlist is not
+// enforced here: on the host path it is a guard, and for this CLI it is an explicit record of the same read-only
+// intent. The runner uses its own `--git` binary (an absolute path, checked) and makes only read-only calls that
+// write no ref, object or worktree: `cat-file -e` checks the two pinned commits exist and prints nothing, `remote
+// get-url origin` reads the clone's own remote URL without reaching the network, `merge-base --is-ancestor` reads the
+// commit graph to confirm the base lies behind the head, and `diff` runs in this process over the two pinned commits
+// with `--no-ext-diff`/`--no-textconv`, so no configured helper runs. `cat-file`, `remote` and `merge-base` are
+// outside the host's list only because the host path never calls them. A caller who needs the allowlist enforced
+// rather than recorded runs the host path, not this CLI; docs/016 states the same rule.
 const GIT = flag('--git') ?? '/usr/bin/git'
 function flag(name: string): string | undefined {
   const at = args.indexOf(name)

@@ -12,9 +12,27 @@ import { REVIEW_LIMITS, isRepositoryPath } from './contracts.ts'
 const run = promisify(execFile)
 
 /**
- * The git program the reviewed head is checked out with: the host's, and read-only subcommands only. `rev-list` counts
- * a range's commits and only ever runs with `--count`, so it prints a number and never a revision a caller could use;
- * `worktree prune` forgets a worktree whose directory is gone and changes no repository content.
+ * The git subcommands a review may run: a closed allowlist, and the only Git the host's review path (`git()` below)
+ * executes. Each entry is read-only, judged by what it writes rather than by its name:
+ *
+ * - `rev-parse` resolves a revision to the object it names and prints it; it writes no ref and no object.
+ * - `rev-list` counts a range's commits and only ever runs with `--count`, so it prints a number, never a revision a
+ *   caller could use.
+ * - `diff` between two pinned commits prints their difference; `--no-ext-diff` and `--no-textconv` stop it running a
+ *   configured helper, so it reads repository content and writes none.
+ * - `worktree` runs as `add --detach`, `remove --force` and `prune`. Add and remove touch only the worktree's
+ *   administrative entries under `.git/worktrees`, never a ref or an object of the reviewed repository, and the
+ *   checkout is detached, so no branch can move. Prune forgets a worktree whose directory is gone and changes no
+ *   repository content.
+ * - `merge-base` computes the merge base of two commits, or with `--is-ancestor` answers from the commit graph
+ *   whether one commit is an ancestor of another. The host calls it only as `merge-base --is-ancestor <base> <head>`,
+ *   so it walks the graph, writes no ref and prints nothing. It belongs in the closed set because that ancestry
+ *   answer is what binds a review to a base its head actually descends from. Its other forms, which print an object
+ *   name, and every ref-writing or fetching subcommand stay outside the set.
+ *
+ * The list is enforcement on the host path only: `git()` checks every call against it. The command-line runner
+ * (`runner-cli.ts`) uses its own Git binary and never routes through `git()`, so there the list records the same
+ * read-only intent instead of guarding it; that file states the boundary.
  */
 export const REVIEW_GIT_COMMANDS = ['worktree', 'rev-parse', 'rev-list', 'diff', 'merge-base'] as const
 
