@@ -41,6 +41,8 @@ export class PreviewInputError extends Error {
 /** A full `PromptConfig` as an operator saved it: the same schema the prompt save path takes, refused rather than defaulted. */
 export function readPromptConfig(path: string): PromptConfig {
   let text: string
+  // NOSONAR(S8707): `--config` is the operator's own local file, read and never written by this read-only surface; the
+  // path reaches no remote input and no model, exactly as the `--registry` directory below.
   try { text = readFileSync(path, 'utf8') } catch (error) {
     throw new PreviewInputError(`--config ${path} cannot be read: ${error instanceof Error ? error.message : 'unreadable'}`)
   }
@@ -59,6 +61,7 @@ export function readRevision(text: string, option: string): number {
 
 /** The answer `preview` prints for a pack and a config, in the shape the contract's output example names. */
 export function previewAnswer(registry: string, entry: string, config: PromptConfig, baseRevision: number, currentRevision: number) {
+  // NOSONAR(S8707): `--registry` is an operator-selected local directory, read through `inspectPack` and never written.
   const inspection = inspectPack(registry, entry)
   // `inspectPack` answers with the validated pack itself once `ok`, so the preview reads the pack, never a wrapper of it.
   if (!inspection.ok) return { ok: false as const, entry, failures: inspection.failures }
