@@ -184,6 +184,10 @@ The provider key arrives only as the launcher's `--env` for the container. It is
 the key as `suppliedSecrets` to `verifyArtifact`; otherwise `bundle/no-secrets` has nothing to compare and can only
 pass.
 
+Today `prAgentChildEnvironment` reads values from the literal `env` map or `--engine-env-file`; it does **not** inherit
+`process.env`. Phase 1's container profile therefore has to read the named key from the process environment and put it
+in `PrAgentSetting.env` before `prAgentEngine`; otherwise the container has the key but PR-Agent never receives it.
+
 ### Network
 
 - fake engine, `--dry-run` and fixture tests: `deny_all`;
