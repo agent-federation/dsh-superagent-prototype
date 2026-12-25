@@ -351,7 +351,7 @@ export interface AnnouncementObservation { observed_at: string }
  * is absent is still named by its type.
  */
 function bodyOf(document: unknown): Record<string, unknown> {
-  const { announcement_id: _id, ...body } = JSON.parse(JSON.stringify(document)) as Record<string, unknown>
+  const { announcement_id: _id, signature: _signature, ...body } = JSON.parse(JSON.stringify(document)) as Record<string, unknown>
   return body
 }
 
@@ -361,7 +361,12 @@ function bodyOf(document: unknown): Record<string, unknown> {
  */
 export const announcementIdBytes = (body: AnnouncementBody): Buffer => canonicalBytes(bodyOf(body))
 
-/** The canonical bytes the signature covers: RFC 8785 canonical JSON of the document with `announcement_id` present and only `signature` omitted. */
+/**
+ * The canonical bytes the signature covers: RFC 8785 canonical JSON of the document with `announcement_id` present and `signature`
+ * omitted. The `signature` member only says where the detached signature and its bundle live; covering it would let a forwarder
+ * re-point the algorithm or the bundle without breaking the signature over the release facts, so it is metadata beside the signed
+ * bytes and the detached signature itself travels in the bundle the evidence names.
+ */
 export function announcementSignedBytes(announcement: RuntimeAnnouncement): Buffer {
   return canonicalBytes({ ...bodyOf(announcement), announcement_id: announcement.announcement_id })
 }
@@ -374,7 +379,7 @@ export function announcementId(body: AnnouncementBody): string {
 
 /** The canonical published text; a release writes it as `dsh-runtime-announcement.json`. */
 export const canonicalAnnouncementText = (announcement: RuntimeAnnouncement): string =>
-  `${JSON.stringify(JSON.parse(announcementSignedBytes(announcement).toString('utf8')), null, 2)}\n`
+  `${JSON.stringify(JSON.parse(canonicalBytes(announcement).toString('utf8')), null, 2)}\n`
 
 // --- Parsing -----------------------------------------------------------------------------------------------------------------
 
@@ -437,24 +442,31 @@ function schemaRefusal(document: unknown, issues: z.ZodIssue[]): AnnouncementErr
 }
 
 /**
- * Whether the document carries the evidence it names: a signature bundle that is the announcement bundle the evidence names, and a
- * signed manifest that is not that same asset. The schema accepts any asset name, so only this comparison can see a document that
- * has a signature naming an asset it does not carry. It runs for every document, refused or not.
+ * Whether the document carries the evidence it names. The contract asset `ANNOUNCEMENT_BUNDLE_ASSET` is the one an announcement's
+ * signature travels as, and the evidence names the same asset: discovery reads the well-known name out of a release, so a document
+ * that names another bundle is not one a receiver can fetch along with it. A signed manifest that is the announcement bundle is no
+ * signed manifest at all.
  */
 function checkEvidence(document: unknown): void {
   const { evidence, signature } = document as RuntimeAnnouncement
   if (evidence.manifest_signed_asset === evidence.announcement_bundle_asset) {
     throw new AnnouncementError('evidence_asset_missing', 'evidence.manifest_signed_asset: a signed manifest is not the announcement bundle', 'evidence.manifest_signed_asset')
   }
+  if (evidence.announcement_bundle_asset !== ANNOUNCEMENT_BUNDLE_ASSET) {
+    throw new AnnouncementError('signature_asset_missing', `evidence.announcement_bundle_asset ${JSON.stringify(evidence.announcement_bundle_asset)} is not the announcement bundle ${ANNOUNCEMENT_BUNDLE_ASSET}`, 'evidence.announcement_bundle_asset')
+  }
   if (signature.bundle_asset !== evidence.announcement_bundle_asset) {
     throw new AnnouncementError('signature_asset_missing', `signature.bundle_asset ${JSON.stringify(signature.bundle_asset)} is not evidence.announcement_bundle_asset ${JSON.stringify(evidence.announcement_bundle_asset)}`, 'signature.bundle_asset')
   }
 }
 
-/** Whether a release-workflow signer identity is a workflow file of the release's own repository, at the release's tag ref. */
+/**
+ * Whether a release-workflow signer identity is a workflow file of the release's own repository, at exactly the release's tag ref. The
+ * comparison is exact on the ref: a tag `v0.0.6-evil` shares a prefix with `v0.0.6` and is not the tag that publishes 0.0.6.
+ */
 const workflowIdentity = (signer: { identity: string }, release: { source_repository: string, version: string }): boolean =>
   signer.identity.startsWith(`https://github.com/${release.source_repository}/.github/workflows/`)
-  && signer.identity.includes(`@refs/tags/v${release.version}`)
+  && signer.identity.endsWith(`@refs/tags/v${release.version}`)
 
 /** The owner of a registry repository: `ghcr.io/<owner>/<name>` is `<owner>`. */
 const imageOwner = (repository: string): string => repository.split('/').at(-2) ?? ''
@@ -512,8 +524,8 @@ export function assertAnnouncementId(announcement: RuntimeAnnouncement): void {
 
 /**
  * Judges one parsed announcement against the caller's observed instant: `expires_at` must follow `issued_at`, `issued_at` must not be
- * later than the observation, and `expires_at` must not be earlier. Expiry is context only, so a caller that keeps an expired
- * announcement records it and never treats it as grounds for adoption.
+ * later than the observation, and `expires_at` must not be earlier than it. The last is `timestamp_expired`, which
+ * {@link readAnnouncementText} reports as context rather than as a refusal.
  */
 export function checkAnnouncementInstants(announcement: RuntimeAnnouncement, observation: AnnouncementObservation): void {
   const observed = Date.parse(observation.observed_at)
@@ -550,15 +562,40 @@ export function parseAnnouncementText(text: string): RuntimeAnnouncement {
   return parseAnnouncement(JSON.parse(text) as unknown)
 }
 
+/** What one read of an announcement established: the document, and whether the observation is past its expiry. */
+export interface AnnouncementReading {
+  /** The validated document, with its id recomputed from its own body. */
+  announcement: RuntimeAnnouncement
+  /**
+   * Whether `expires_at` is earlier than the observed instant. Expiry is context only (`docs/design/runtime-evolution-announcements.md`
+   * §5.2): a receiver records an expired announcement and never treats it as grounds for adoption, so expiry is reported here and is
+   * not a refusal.
+   */
+  expired: boolean
+}
+
 /**
- * The full read of one announcement text: the schema and signer bindings, the id recomputed as a receiver does, and the observed
- * instants. This is the entry point a receiver uses; {@link parseAnnouncement} alone reads a document without judging its id.
+ * The full read of one announcement text: the schema and signer bindings, the bundle, the id recomputed as a receiver does, and the
+ * observed instants. This is the entry point a receiver uses, and it answers an expired announcement with `expired: true` rather than
+ * a refusal, because a receiver must be able to record it as context. `issued_at` in the future and an `expires_at` before
+ * `issued_at` are refusals; {@link parseAnnouncement} alone reads a document without judging its id or its instants.
  */
-export function readAnnouncementText(text: string, observation: AnnouncementObservation): RuntimeAnnouncement {
+export function readAnnouncementText(text: string, observation: AnnouncementObservation): AnnouncementReading {
   const announcement = parseAnnouncementText(text)
   assertAnnouncementId(announcement)
-  checkAnnouncementInstants(announcement, observation)
-  return announcement
+  const observed = Date.parse(observation.observed_at)
+  if (!Number.isFinite(observed) || new Date(observed).toISOString() !== observation.observed_at) {
+    throw new AnnouncementError('invalid_document', `observation.observed_at: ${JSON.stringify(observation.observed_at)} is not an ISO-8601 UTC timestamp with millisecond precision`, 'observation.observed_at')
+  }
+  const issued = Date.parse(announcement.issued_at)
+  const expires = Date.parse(announcement.expires_at)
+  if (expires <= issued) {
+    throw new AnnouncementError('timestamp_order', `expires_at ${JSON.stringify(announcement.expires_at)} is not after issued_at ${JSON.stringify(announcement.issued_at)}`)
+  }
+  if (issued > observed) {
+    throw new AnnouncementError('timestamp_future', `issued_at ${JSON.stringify(announcement.issued_at)} is later than the observed ${JSON.stringify(observation.observed_at)}`)
+  }
+  return { announcement, expired: expires < observed }
 }
 
 // --- Sealing a document ------------------------------------------------------------------------------------------------------

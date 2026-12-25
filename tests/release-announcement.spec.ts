@@ -118,7 +118,8 @@ const text = (document: RuntimeAnnouncement = valid()): string => canonicalAnnou
 describe('announcement schema and round trip', () => {
   it('round-trips a valid v0.0.6-style announcement through its canonical text', () => {
     const sealed = valid()
-    const read = readAnnouncementText(text(sealed), OBSERVED)
+    const { announcement: read, expired } = readAnnouncementText(text(sealed), OBSERVED)
+    expect(expired).toBe(false)
     expect(read).toEqual(sealed)
     expect(Object.keys(read).sort()).toEqual([
       'announcement_id', 'changes', 'design_record', 'evidence', 'expires_at', 'issued_at', 'migration', 'protocol_declarations',
@@ -143,7 +144,7 @@ describe('announcement schema and round trip', () => {
       value.signature = { algorithm: 'ed25519', bundle_asset: ANNOUNCEMENT_BUNDLE_ASSET, key_id: 'example-2026-12' }
     }))
     expect(parseAnnouncement(sealed).signature.algorithm).toBe('ed25519')
-    expect(readAnnouncementText(text(sealed), OBSERVED).signer.kind).toBe('participant-key')
+    expect(readAnnouncementText(text(sealed), OBSERVED).announcement.signer.kind).toBe('participant-key')
   })
   it('writes canonical text: sorted members, two-space indentation and a final newline', () => {
     const published = text()
@@ -167,9 +168,10 @@ describe('announcement schema and round trip', () => {
 describe('canonical bytes and the domain-separated id', () => {
   it('is the domain-tagged digest of the canonical body, computed as the design states', () => {
     const bodyValue = announcementBody()
-    const expected = `sha256:${createHash('sha256').update(ANNOUNCEMENT_SCHEMA, 'utf8').update(Buffer.from([0x00])).update(canonicalBytes(bodyValue)).digest('hex')}`
+    const { signature: _signature, ...body } = bodyValue
+    const expected = `sha256:${createHash('sha256').update(ANNOUNCEMENT_SCHEMA, 'utf8').update(Buffer.from([0x00])).update(canonicalBytes(body)).digest('hex')}`
     expect(announcementId(bodyValue)).toBe(expected)
-    expect(announcementIdBytes(bodyValue)).toEqual(canonicalBytes(bodyValue))
+    expect(announcementIdBytes(bodyValue)).toEqual(canonicalBytes(body))
     expect(valid().announcement_id).toBe(expected)
   })
   it('is deterministic and independent of member order', () => {
@@ -199,26 +201,31 @@ describe('canonical bytes and the domain-separated id', () => {
       value => { value.issued_at = '2026-12-25T20:00:01.000Z' },
       value => { value.expires_at = '2027-02-01T00:00:00.000Z' },
       value => { value.evidence.release_assets_base = 'https://github.com/other/repo/releases/download/v0.0.6/' },
-      value => { value.signature = { algorithm: 'ed25519', bundle_asset: ANNOUNCEMENT_BUNDLE_ASSET, key_id: 'k-1' } },
     ]
     const ids = changes.map(change => announcementId(body(change) as unknown as AnnouncementBody))
     expect(new Set([base, ...ids]).size).toBe(changes.length + 1)
     expect(ids).not.toContain(base)
   })
-  it('is signed but not self-referential: the signed bytes carry the id and leave out only the signature', () => {
+  it('is signed but not self-referential: the signed bytes carry the id and leave out the whole signature member', () => {
     const sealed = valid()
-    const signed = announcementSignedBytes(sealed)
-    const input = JSON.parse(signed.toString('utf8')) as Record<string, unknown>
+    const input = JSON.parse(announcementSignedBytes(sealed).toString('utf8')) as Record<string, unknown>
     expect(input.announcement_id).toBe(sealed.announcement_id)
-    // The signature is part of the document a verifier reads; only its own bytes are left out of the signed input.
-    expect(input.signature).toEqual(sealed.signature)
-    expect(input).toEqual(sealed)
-    expect(announcementIdBytes(sealed)).toEqual(canonicalBytes(announcementBody()))
+    // The bytes boundary of design §3.1: the signature block says where the detached signature and bundle live, and covering it
+    // would let a forwarder re-point either without breaking the signature over the release facts.
+    expect(input).not.toHaveProperty('signature')
+    const { signature: _signature, ...signedBody } = announcementBody()
+    expect(input).toEqual({ ...signedBody, announcement_id: sealed.announcement_id })
+    expect(announcementIdBytes(sealed)).toEqual(canonicalBytes(signedBody))
+  })
+  it('does not cover the signature block: a document that moved only where its signature lives keeps its id', () => {
+    // Both members are outside the id, so an id cannot be repointed with them; a reader still refuses the moved signature itself.
+    const sealed = valid()
+    const moved = { ...sealed, signature: { algorithm: 'sigstore-keyless' as const, bundle_asset: ANNOUNCEMENT_BUNDLE_ASSET } }
+    expect(announcementId(moved)).toBe(sealed.announcement_id)
   })
   it('refuses a document whose id does not cover its body, and a changed covered field is a changed id', () => {
     const sealed = valid()
     const tampered = { ...sealed, release: { ...sealed.release, release_sequence: 7 } }
-    expect(parseAnnouncement(tampered).announcement_id).toBe(sealed.announcement_id)
     expect(() => readAnnouncementText(text().replace('"release_sequence": 6', '"release_sequence": 7'), OBSERVED)).toThrow(/does not cover the canonical body/)
     expect(() => assertAnnouncementId(parseAnnouncement(sealed))).not.toThrow()
     expect(() => assertAnnouncementId(parseAnnouncement(tampered))).toThrow(/does not cover the canonical body/)
@@ -346,6 +353,8 @@ describe('negative vectors: signer and algorithm', () => {
   })
   it('refuses a workflow identity that is not the announced release', () => {
     expect(sealedVariantRefusal(value => { value.signer.identity = WORKFLOW.replace('v0.0.6', 'v0.0.5') })).toBe('workflow_identity_mismatch')
+    // A tag that shares the release's prefix is still another tag: `v0.0.6-evil` does not publish 0.0.6.
+    expect(sealedVariantRefusal(value => { value.signer.identity = WORKFLOW.replace('refs/tags/v0.0.6', 'refs/tags/v0.0.6-evil') })).toBe('workflow_identity_mismatch')
     expect(sealedVariantRefusal(value => { value.signer.identity = WORKFLOW.replace(REPOSITORY, 'other/repo') })).toBe('workflow_identity_mismatch')
     expect(sealedVariantRefusal(value => { value.signer.identity = 'https://github.com/agent-federation/dsh-superagent-prototype/.github/workflows/release.yml@refs/heads/main' })).toBe('invalid_document')
   })
@@ -367,6 +376,16 @@ describe('negative vectors: evidence assets', () => {
     expect(sealedVariantRefusal(value => { delete value.evidence.announcement_bundle_asset })).toBe('invalid_document')
     expect(sealedVariantRefusal(value => { delete value.signature.bundle_asset })).toBe('invalid_document')
   })
+  it('refuses a document that names another bundle than the contract asset', () => {
+    // Discovery reads the well-known asset name out of a release, so an announcement that names another bundle is not fetchable with
+    // it, even when its signature names the same other asset.
+    const other = body(value => {
+      value.evidence.announcement_bundle_asset = 'evil.txt'
+      value.signature.bundle_asset = 'evil.txt'
+    })
+    expect(code({ ...other, announcement_id: PLACEHOLDER_ID })).toBe('signature_asset_missing')
+    expect(refusal({ ...other, announcement_id: PLACEHOLDER_ID }).field).toBe('evidence.announcement_bundle_asset')
+  })
   it('refuses a signed manifest that is the announcement bundle, and a deleted manifest asset', () => {
     expect(sealedVariantRefusal(value => { value.evidence.manifest_signed_asset = ANNOUNCEMENT_BUNDLE_ASSET })).toBe('evidence_asset_missing')
     expect(sealedVariantRefusal(value => { delete value.evidence.manifest_signed_asset })).toBe('invalid_document')
@@ -386,13 +405,16 @@ describe('negative vectors: timestamps', () => {
     expect(() => checkAnnouncementInstants(sealAnnouncement(body(value => { value.expires_at = value.issued_at })), OBSERVED)).toThrow(/not after issued_at/)
     expect(() => checkAnnouncementInstants(sealAnnouncement(body(value => { value.issued_at = value.expires_at })), OBSERVED)).toThrow(AnnouncementError)
   })
-  it('judges one announcement against the observed instant: future, expired and in-window', () => {
+  it('refuses an announcement from the future and reports an expired one as context', () => {
     const sealed = valid()
-    expect(() => checkAnnouncementInstants(sealed, { observed_at: '2026-12-25T19:59:59.999Z' })).toThrow(/later than the observed/)
-    expect(() => checkAnnouncementInstants(sealed, { observed_at: '2027-01-25T00:00:00.001Z' })).toThrow(/earlier than the observed/)
-    expect(() => checkAnnouncementInstants(sealed, OBSERVED)).not.toThrow()
+    // A reader records an expired announcement (§5.2), so the read returns it with `expired: true` rather than discarding it.
     const past = sealAnnouncement(body(value => { value.issued_at = '2026-10-01T00:00:00.000Z'; value.expires_at = '2026-11-01T00:00:00.000Z' }))
-    expect(() => readAnnouncementText(text(past), OBSERVED)).toThrow(/earlier than the observed/)
+    const reading = readAnnouncementText(text(past), OBSERVED)
+    expect(reading.expired).toBe(true)
+    expect(reading.announcement.announcement_id).toBe(past.announcement_id)
+    expect(readAnnouncementText(text(), OBSERVED).expired).toBe(false)
+    expect(() => readAnnouncementText(text(), { observed_at: '2026-12-25T19:59:59.999Z' })).toThrow(/later than the observed/)
+    expect(() => checkAnnouncementInstants(sealed, { observed_at: '2027-01-25T00:00:00.001Z' })).toThrow(/earlier than the observed/)
   })
   it('refuses an observation that is not a timestamp, and reads no clock of its own', () => {
     expect(() => checkAnnouncementInstants(valid(), { observed_at: 'now' })).toThrow(/observation.observed_at/)
