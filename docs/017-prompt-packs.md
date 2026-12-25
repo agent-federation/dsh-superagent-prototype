@@ -122,3 +122,23 @@ opens no path outside it, holds no lock and leaves no state behind.
 Slice B owns preview and apply, the operator-only mutation path, `baseRevision` compare-and-swap and commit revalidation,
 `result_digest`, revision provenance, audit, rollback and remove. Slice C owns OCI/ORAS, TUF/Sigstore, signatures, attestations
 and key rotation. None of them is authorized by this slice.
+
+## Pilot: one worker pack, verified in CI (#242)
+
+`packs/worker/worker-pilot/0.1.0/` is a committed pack a read-only `verify` runs against the repository itself in CI. It is a
+**verification pilot**: it proves the validator on the artifact shape a registry will hold, and nothing else.
+
+- **Parts.** The payload carries exactly the worker allow-list — `runtime/worker`, `runtime/work`, `runtime/handoff/worker` — each
+  set to this installation's built-in text, so the pack is the built-in worker prompt carried as an artifact and changes nothing.
+- **Baseline.** `baseline.plugin_version` is pinned to the plugin version the pack was authored against (`0.1.0`) and
+  `baseline.parts` to the SHA-256 of each of those three built-in texts, computed with the same `builtInParts()` text the validator
+  compares against. The pilot's own `version` (`0.1.0` here) is independent of the plugin version; a bumped `package.json` makes the
+  pack `incompatible_baseline` until it is **re-pinned deliberately**, never restamped by the validator.
+- **CI.** `tests/prompt-pack-pilot.spec.ts` runs `scripts/prompt-packs.ts verify worker/worker-pilot/0.1.0 --registry <repo root>`
+  and requires exit 0, `admission_composition` clean and `unchecked: []`; it then copies the same committed bytes into a scratch
+  registry and requires that one changed payload byte is refused as `content_mismatch`, a baseline hash this installation does not
+  hold as `incompatible_baseline`, and an unknown `plugin_version` as `incompatible_baseline`. It also holds that verifying leaves
+  every pack file byte-identical: no prompt revision, pin, audit record or settings write is produced.
+- **Not an installation.** Nothing installs, applies or pins this pack; no prompt revision, audit record or settings value is
+  written, and the live prompts are unchanged. The pack is not a source of truth: the built-in texts remain the source, and the pack
+  is one artifact validated against them. v1 is unsigned, and this pilot claims no signature or provenance beyond its digests.

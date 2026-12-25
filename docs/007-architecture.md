@@ -625,6 +625,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/prompt-packs.spec.ts` | The Slice A matrix of the prompt-pack contract: fixed RFC 8785 and identity vectors, the role allow-list refusals, tampering, baseline and schema compatibility, malformed and oversized artifacts, and read-only surfaces that leave a registry unchanged |
 | `tests/prompt-packs-cli.spec.ts` | The operator entry point `scripts/prompt-packs.ts`, run as a child process: list, inspect and verify, and the exit codes of a wrong invocation and a missing registry |
 | `tests/prompt-pack-admission.spec.ts` | `runtime/admission` composed by the real `promptParts()` for the orchestrator and never for the worker |
+| `tests/prompt-pack-pilot.spec.ts` | The #242 pilot: the committed `packs/worker/worker-pilot/0.1.0` verified clean by the CLI with `admission_composition` reported and nothing unchecked, a one-byte payload change refused as `content_mismatch`, a baseline hash and an unknown `plugin_version` refused as `incompatible_baseline`, and no pack file written |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
