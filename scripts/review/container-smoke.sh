@@ -28,6 +28,11 @@
 # The engine is an executable, and some sandboxes mount /tmp noexec (see .gitignore): the smoke keeps its scratch space
 # in the checkout's `.tmp-exec` unless REVIEW_SMOKE_TMP names a directory that allows execution.
 #
+# The fake engine is controlled only through names the container profile forwards (`REVIEW_ENGINE_ENV_NAMES` narrows it
+# to the provider's, so a REVIEW_SMOKE_* variable never reaches a container): `CONFIG__SMOKE_ENGINE` picks the answer and
+# `CONFIG__SMOKE_MARK` labels the run. It records what it did under `/out`, the one directory a run leaves behind — the
+# adapter's own output file is written in a workspace the runner deletes.
+#
 # Before it builds, the smoke reads the image definition the way the build reads it — the pinned Node stage, the
 # Python 3.12 runtime base, the interpreter assertions, and no package source or apt pin for a runtime — so a base that
 # cannot give the pinned runtimes fails here, on a host without Docker, before anyone builds.
@@ -130,6 +135,8 @@ launcher_harness() { # <name> <run dir> <work dir> <out dir> [--env NAME=value .
   local run_work="$3" run_out="$4"; shift 4
   local envs=()
   while [[ "$#" -gt 0 ]] && [[ "$1" = --env ]]; do envs+=("$2"); shift 2; done
+  # The smoke's own control names are not provider settings: nothing reaches the engine unless the run names it.
+  unset CONFIG__SMOKE_ENGINE CONFIG__SMOKE_MARK
   env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME=/tmp DSH_FORCE_PRIVILEGED=1 DSH_REVIEW_APP="$IMAGE_ROOT/app" \
     DSH_REVIEW_WORK="$run_work" DSH_REVIEW_OUT="$run_out" ${envs[@]+"${envs[@]}"} sh "$IMAGE_ROOT/entrypoint"
 }
@@ -311,8 +318,8 @@ if [[ "$ENGINE" = none ]]; then chmod 0755 "$W1"; fi
 # The same invocation for both paths; what differs is whether the passing review can be proved, asserted below.
 set +e
 launcher review-smoke-pass "$R1" "$W1" "$O1" \
-  --env REVIEW_ENGINE_ENV_NAMES=CONFIG__MODEL --env CONFIG__MODEL="$MODEL" --env REVIEW_REMOTE=acme/widgets \
-  --env REVIEW_MODEL="$MODEL" --env REVIEW_SMOKE_ENGINE=review --env REVIEW_SMOKE_MARK=run-1 >"$R1/stdout.log" 2>"$R1/stderr.log"
+  --env REVIEW_ENGINE_ENV_NAMES=CONFIG__MODEL,CONFIG__SMOKE_ENGINE,CONFIG__SMOKE_MARK --env CONFIG__MODEL="$MODEL" --env REVIEW_REMOTE=acme/widgets \
+  --env REVIEW_MODEL="$MODEL" --env CONFIG__SMOKE_ENGINE=review --env CONFIG__SMOKE_MARK=run-1 >"$R1/stdout.log" 2>"$R1/stderr.log"
 S1=$?
 set -e
 # What the run's artifacts say is checked on a copy the caller owns; a container's own /out belongs to the runner.
@@ -350,12 +357,16 @@ cat > "$WORK/engine-log.mjs" <<'ENGINE'
 import { readFileSync } from 'fs'
 const [log, fact] = process.argv.slice(2)
 const last = log ? JSON.parse(readFileSync(log, 'utf8').trim().split('\n').pop()) : {}
+const under = (value, prefix) => typeof value === 'string' && value.startsWith(prefix)
+// The container's scratch root is not the harness's: a run there has /tmp, so these are the directories the engine's own
+// line has to sit under, and the same facts hold on both paths.
+const containerScratch = '/tmp/'
 const facts = {
-  cwdUnderScratch: () => String(last.cwd).startsWith(process.env.REVIEW_SMOKE_SCRATCH + '/'),
-  homePrivate: () => String(last.home).startsWith(process.env.REVIEW_SMOKE_SCRATCH + '/dsh-pr-agent-'),
+  cwdUnderScratch: () => under(last.cwd, process.env.REVIEW_SMOKE_SCRATCH + '/') || under(last.cwd, containerScratch),
+  homePrivate: () => under(last.home, process.env.REVIEW_SMOKE_SCRATCH + '/dsh-pr-agent-') || under(last.home, containerScratch + 'dsh-pr-agent-'),
   notRoot: () => last.uid !== 0 && last.uid !== undefined,
   onlyModelAndHome: () => JSON.stringify(last.envNames) === JSON.stringify(['CONFIG__MODEL', 'HOME']),
-  sawDiff: () => typeof last.diffFile === 'string' && last.diffFile.startsWith(process.env.REVIEW_SMOKE_SCRATCH + '/'),
+  sawDiff: () => under(last.diffFile, process.env.REVIEW_SMOKE_SCRATCH + '/') || under(last.diffFile, containerScratch),
 }
 if (!Object.hasOwn(facts, fact) || !facts[fact]()) { console.error(`${fact}: ${JSON.stringify(last)}`); process.exit(1) }
 ENGINE
@@ -385,8 +396,8 @@ chmod 0444 "$W2"/*
 if [[ "$ENGINE" = none ]]; then chmod 0755 "$W2"; fi
 set +e
 launcher review-smoke-refusal "$R2" "$W2" "$O2" \
-  --env REVIEW_ENGINE_ENV_NAMES=CONFIG__MODEL --env CONFIG__MODEL="$MODEL" --env REVIEW_REMOTE=acme/widgets \
-  --env REVIEW_MODEL="$MODEL" --env REVIEW_SMOKE_ENGINE=fail --env REVIEW_SMOKE_MARK=run-2 \
+  --env REVIEW_ENGINE_ENV_NAMES=CONFIG__MODEL,CONFIG__SMOKE_ENGINE,CONFIG__SMOKE_MARK --env CONFIG__MODEL="$MODEL" --env REVIEW_REMOTE=acme/widgets \
+  --env REVIEW_MODEL="$MODEL" --env CONFIG__SMOKE_ENGINE=fail --env CONFIG__SMOKE_MARK=run-2 \
   >"$R2/stdout.log" 2>"$R2/stderr.log"
 S2=$?
 set -e
@@ -430,8 +441,8 @@ chmod 0444 "$W3"/*
 if [[ "$ENGINE" = none ]]; then chmod 0755 "$W3"; fi
 set +e
 launcher review-smoke-refused-input "$R3" "$W3" "$O3" \
-  --env REVIEW_ENGINE_ENV_NAMES=CONFIG__MODEL --env CONFIG__MODEL="$MODEL" --env REVIEW_REMOTE=acme/widgets \
-  --env REVIEW_MODEL="$MODEL" --env REVIEW_SMOKE_ENGINE=review --env REVIEW_SMOKE_MARK=run-3 \
+  --env REVIEW_ENGINE_ENV_NAMES=CONFIG__MODEL,CONFIG__SMOKE_ENGINE,CONFIG__SMOKE_MARK --env CONFIG__MODEL="$MODEL" --env REVIEW_REMOTE=acme/widgets \
+  --env REVIEW_MODEL="$MODEL" --env CONFIG__SMOKE_ENGINE=review --env CONFIG__SMOKE_MARK=run-3 \
   >"$R3/stdout.log" 2>"$R3/stderr.log"
 S3=$?
 set -e
