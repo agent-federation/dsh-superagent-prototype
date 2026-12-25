@@ -178,6 +178,31 @@ Rules:
 - Absence from a bounded list is not revocation and not withdrawal. Only a signed revocation statement (§5.4) withdraws a prior announcement.
 - Caching is allowed. Expiry is context only (see §5.2).
 
+### 4.1 Release-adjacent layout and asset names (slice B, #270)
+
+One release publishes the whole set under its tag, `…/releases/download/<tag>/`:
+
+| Asset | Role |
+| --- | --- |
+| `dsh-runtime-release.json` | The signed release manifest; the release's unit, and the file discovery reads to confirm the release publishes a manifest. |
+| `dsh-runtime-release.signed.json` | The canonical signed manifest bytes. |
+| `dsh-runtime-release.sigstore.json` | The manifest's Sigstore bundle. |
+| `dsh-runtime-announcement.json` | The announcement of §3, at the well-known name `ANNOUNCEMENT_ASSET`. |
+| `dsh-runtime-announcement.sigstore.json` | The announcement's detached Sigstore bundle, at `ANNOUNCEMENT_BUNDLE_ASSET`. |
+
+`src/release/announcement-discovery.ts` resolves these names from a repository and tag (or the release page URL an operator copied) and reads
+the pair with **one bounded request per asset**: a `GET` on `https://github.com/<owner>/<name>/releases/download/<tag>/` with no credential,
+no redirect followed, one deadline over the whole read and a body cap. Nothing else is asked: no GitHub API list, no well-known path, no
+registry and no panel route.
+
+The refusals are closed (`DiscoveryRefusalCode`): `invalid_release`, `missing_asset`, `mismatched_asset_pair`, `asset_url_refused`,
+`http_error`, `timeout`, `network_error`, `oversized_asset`, `malformed_document`. A document the #269 schema refuses is
+`malformed_document` with the schema's own code on `cause`. Expiry is `reading.expired`, context only.
+
+Discovery verifies nothing. The cache holds raw bytes and their source metadata, never a parsed document or an acceptance, so a cached read
+goes through the same schema as a fetched one and a stale refetch cannot become an implicit acceptance. Signature, certificate, digest and
+manifest checks, the records and the receipt are §5 and slice C.
+
 ## 5. Receiver records and verification
 
 A receiver maintains two records per `(publisher.participant_id, release.component)`.
@@ -299,7 +324,7 @@ A receipt is written once, de-duplicated by `(announcement_id, publisher, signer
 ## 9. Implementation split (after this design is accepted)
 
 - **A. Schema and test vectors**: JSON Schema, canonicalization, domain-separated digests, signatures, negative cases; no network. Include expired, revoked, backport/lower sequence, digest mismatch, duplicate keys, unknown required member, and an announcement signed by the wrong anchor.
-- **B. Release-asset discovery**: fetch the announcement and bundle from the release, bounded and cache-aware; no adoption.
+- **B. Release-asset discovery**: fetch the announcement and bundle from the release, bounded and cache-aware; no adoption. Implemented in `src/release/announcement-discovery.ts` (#270), with the layout of §4.1.
 - **C. Verifier and receipt**: reuse `scripts/verify-release.ts` and the existing admission policy; produce the split receipt; write/read the two local records.
 - **D. Revocation/equivocation**: signed revocation statement and conflict record; no auto-uninstall.
 - **E. Host updater (Slice 2)**: separate issue; explicit operator approval, compatibility test and rollback; never driven by an announcement alone.
