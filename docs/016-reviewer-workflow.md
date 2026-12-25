@@ -164,7 +164,8 @@ A runner that is not this host — a command line, a CI job or a later federatio
 returns a one-document `review.run/1` plus `review.receipt/1`. The CLI (`scripts/review/run.ts`, built bin `dsh-review`)
 writes them; `--dry-run` resolves the checkout without an engine, and a refusal produces an `unverified` artifact rather
 than an empty directory. It needs a pinned issuer key for `chain`; it never posts, merges, approves or clones. The
-GitHub Actions wrapper and the split-file layout are still design-only.
+GitHub Actions wrapper and the split-file layout are still design-only. The proposed one-shot reviewer container for
+this boundary is recorded in `docs/design/reviewer-runtime-container.md`.
 
 ## Advisory, never authoritative
 
