@@ -41,11 +41,11 @@ const USAGE_TEXT = `usage: node scripts/compile-policy.ts --input <policy.md> --
   --current  the current Settings.policy.rules to diff against: {"rules": [...]} or a settings file with "policy": {"rules": [...]}
   --disable  propose every rule with "enabled": false (the default proposes every rule enabled)`
 
-/** The json shapes `--current` accepts: a rules list, or a settings object whose `policy.rules` block is that list. */
+/** The json shapes `--current` accepts: a rules list, or a settings object whose `policy.rules` block is that list. Each shape is written out here so the parsed value is typed, not cast. */
 const CurrentSchema = z.union([
   z.object({ rules: z.array(RuleSchema) }).strict(),
   // A whole settings file is accepted without strictness: only its policy.rules block is read.
-  z.object({ policy: z.object({ rules: z.array(RuleSchema) }) }).loose(),
+  z.object({ policy: z.object({ rules: z.array(RuleSchema) }).loose() }).loose(),
 ])
 
 /** The rules a `--current` file holds, in the shape the compiler expects. */
