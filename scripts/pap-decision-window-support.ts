@@ -25,9 +25,9 @@ const PYTHON = '/usr/bin/python3' as const
 export function profilePort(profile: string): string {
   if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(profile)) throw new Error(`invalid profile name: ${profile}`)
   try {
+    const args = [join(import.meta.dirname, 'dsh-superagent'), 'profile-port', '--profile', profile]
     // NOSONAR(S8705): fixed repository script and action, with an argv-array profile validated above.
-    return execFileSync(PYTHON, [join(import.meta.dirname, 'dsh-superagent'), 'profile-port', '--profile', profile],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim() // NOSONAR(S8705)
+    return execFileSync(PYTHON, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim() // NOSONAR(S8705)
   } catch (error) {
     const stderr = error && typeof error === 'object' && 'stderr' in error ? String((error as { stderr?: unknown }).stderr).trim() : ''
     throw new Error(`cannot resolve the webserver port for profile ${profile}: ${stderr || (error instanceof Error ? error.message : String(error))}`)
