@@ -14,24 +14,37 @@
 # section of docs/runbooks/review-pr-agent.md.
 #
 # Three pinned sources, one per thing the image needs, and no package manager decides a runtime:
-#   * node:26.15.1-bookworm-slim asks Node 26.15.1 and builds nothing: the final image copies the runtime binary from it;
-#   * the same tag again is the CLI stage, which installs the built lib/ and zod into /app;
-#   * python:3.12-slim-bookworm is the runtime base and brings Python 3.12 and a CA bundle.
+#   * the NODE_IMAGE base asks Node 26.15.1 and builds nothing: the final image copies the runtime binary from it;
+#   * the same base again is the CLI stage, which installs the built lib/ and zod into /app;
+#   * the PYTHON_IMAGE base is the runtime and brings Python 3.12 and a CA bundle.
+# Each defaults to the tag named in the base's own assertion; a release passes a digest instead, so the tag can move
+# without moving the image a release built.
+
+# The build inputs, as build arguments so a release can pin them by digest (#257). The defaults are the tags this local
+# build has always used; .github/workflows/review-image.yml resolves those tags to digests right before it builds and
+# passes `--build-arg NODE_IMAGE=node@sha256:...`, so the published image records the exact bases it was built from.
+# A global ARG is the only form a FROM can read, so these sit before the first stage.
+ARG NODE_IMAGE=node:26.15.1-bookworm-slim
+ARG PYTHON_IMAGE=python:3.12-slim-bookworm
+# The one module lib/ does not bundle (dependencies.neverBundle in tsdown.config.ts). A release passes the version the
+# lockfile resolves, and the install below fails rather than quietly installing another.
+ARG ZOD_VERSION=4.4.3
 
 # The pinned Node runtime. Node is the image's runtime, not the plugin's compatibility gate.
-FROM node:26.15.1-bookworm-slim AS nodebuild
+FROM ${NODE_IMAGE} AS nodebuild
 
 # The CLI stage: `pnpm build` writes lib/; this stage installs the built CLI and the one module it does not bundle,
 # `zod` (dependencies.neverBundle in tsdown.config.ts). This COPY is what the "never hand-edit lib/" rule of AGENTS.md
 # means for the image.
-FROM node:26.15.1-bookworm-slim AS cli
+FROM ${NODE_IMAGE} AS cli
+ARG ZOD_VERSION
 WORKDIR /app
 COPY lib/ /app/lib/
 RUN set -eux; \
     [ "$(node --version)" = "v26.15.1" ] || { echo "the CLI stage is Node $(node --version), not v26.15.1"; exit 1; }; \
     mkdir -p /app/node_modules; \
     cd /app/node_modules; \
-    npm install --omit=dev --ignore-scripts --no-audit --no-fund --package-lock=false --no-save zod@4.4.3; \
+    npm install --omit=dev --ignore-scripts --no-audit --no-fund --package-lock=false --no-save "zod@${ZOD_VERSION}"; \
     npm cache clean --force; \
     [ -f /app/lib/review-runner.js ] || { echo "/app/lib/review-runner.js is missing: run pnpm build before building the image"; exit 1; }; \
     [ -d /app/node_modules/zod ] || { echo "zod is not installed beside lib/: the built CLI would not start"; exit 1; }; \
@@ -42,7 +55,8 @@ RUN set -eux; \
 # exactly there. The base is the same Debian release and libc as the Node stages above. Git and CA certificates are the
 # tools the engine needs for a diff and for TLS; the base's own CA bundle is what https needs, so nothing bootstraps it.
 # `gh`, a credential helper and every Git token stay out.
-FROM python:3.12-slim-bookworm
+# The runtime base, by the pinned Python digest a release passes (or the tag this file defaults to).
+FROM ${PYTHON_IMAGE}
 
 ARG PR_AGENT_VERSION=0.51.0
 ARG REVIEW_RUNNER_UID=10001

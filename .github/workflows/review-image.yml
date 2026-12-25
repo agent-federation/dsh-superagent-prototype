@@ -69,6 +69,15 @@ jobs:
       - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
         with:
           cosign-release: v2.4.3
+      - name: Refuse every run that is not a push-shaped run on main
+        # Before anything is built or pushed: a `workflow_dispatch` can be started on a branch, and an image pushed from
+        # that branch would be a `sha-<commit>` tag in ghcr.io that no allowlist entry could ever describe. The signing
+        # step checks the same fact again against this run's ref, as defence in depth.
+        run: |
+          set -euo pipefail
+          expected="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/review-image.yml@refs/heads/main"
+          actual="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/review-image.yml@${GITHUB_REF}"
+          [ "$actual" = "$expected" ] || { echo "::error::this run is at $actual, not the allowlisted identity $expected: no image is built or pushed"; exit 1; }
       - name: Install and build
         # The image copies lib/ (AGENTS.md: lib/ is generated, never hand-edited), so the same build CI checks is the one
         # the image packages.
@@ -149,9 +158,8 @@ jobs:
         env:
           IMAGE: ${{ steps.build.outputs.image }}
         # The identity the allowlist names is this workflow file at refs/heads/main, and that is exactly the certificate a
-        # push to main obtains. The check below compares this run's ref with that identity before signing, so a dispatch of
-        # any other ref fails here rather than producing a signature the policy would have to reject later; `cosign verify`
-        # then asks the certificate itself, which is the fact that matters.
+        # push to main obtains. The ref was checked before the build; it is checked again here, and `cosign verify` then asks
+        # the certificate itself, which is the fact that matters.
         run: |
           set -euo pipefail
           expected="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/review-image.yml@refs/heads/main"
