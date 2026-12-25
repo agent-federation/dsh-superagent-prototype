@@ -256,7 +256,7 @@ else
 fi
 
 RAW='{"review":{"key_issues_to_review":[{"relevant_file":"src/math.ts","issue_header":"Division instead of addition","issue_content":"The head divides where the base added; the stub engine reports the changed line.","start_line":1,"end_line":1,"existing_code":"a / b","improved_code":"a + b","confidence":9}],"security_concerns":"No","risk_level":"medium","relevant_tests":"No"},"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120},"coverage":{"total_chunks":1,"failed_chunks":0,"files_not_reviewed":[],"files_partially_reviewed":[]}}'
-node -e 'const fs = require("node:fs"); const [raw, source, target] = process.argv.slice(1); fs.writeFileSync(target, fs.readFileSync(source, "utf8").replace("`__REVIEW_SMOKE_RAW__`", JSON.stringify(raw)))' \
+node -e 'const fs = require("node:fs"); const [raw, source, target] = process.argv.slice(1); fs.writeFileSync(target, fs.readFileSync(source, "utf8").replace("const RAW = `__REVIEW_SMOKE_RAW__`", `const RAW = ${JSON.stringify(raw)}`))' \
   "$RAW" tests/fixtures/review-container/fake-pr-agent.mjs "$IMAGE_ROOT/opt/pr-agent/bin/pr-agent"
 # The stamped engine keeps the fixture's absolute shebang (#!/usr/local/bin/node): the container profile hands the
 # engine only the environment names it allows, PATH among the missing, so `env node` would not resolve in the image.

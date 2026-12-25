@@ -3,7 +3,7 @@
  * The fake PR-Agent a container-profile run uses instead of the real engine (#255).
  *
  * It is never run from this file in a container: scripts/review/container-smoke.sh stamps it, which replaces the
- * `__REVIEW_SMOKE_RAW__` slot with the claim it answers, copies it over `<image root>/opt/pr-agent/bin/pr-agent`, and
+ * slot with the claim it answers, copies it over `<image root>/opt/pr-agent/bin/pr-agent`, and
  * makes it executable. It answers the flag surface the adapter calls (`--diff-file <path> --json-output <path> review`):
  * it records the flags, the working directory and the environment names it was handed in a log beside the output, and it
  * writes a deterministic PR-Agent-shaped raw claim for the fixture's one changed file.
