@@ -322,15 +322,17 @@ export class ReceiptStoreError extends Error {
 
 /** Opens (creating when needed) the receipts and records directories of a store root. */
 export function openStore(root: string): ReceiptStore {
-  mkdirSync(join(root, RECEIPT_DIRECTORY), { recursive: true })
-  mkdirSync(join(root, RECORD_DIRECTORY), { recursive: true })
+  // NOSONAR(S8707): the store root is the operator's own directory and the child is a fixed store name.
+  mkdirSync(join(root, RECEIPT_DIRECTORY), { recursive: true }) // NOSONAR(S8707)
+  mkdirSync(join(root, RECORD_DIRECTORY), { recursive: true }) // NOSONAR(S8707)
   return { root }
 }
 
 /** Reads one JSON file of the store, duplicate members refused first like every other untrusted document here. */
 function readDocumentFile<T>(path: string, schema: z.ZodType<T>, what: string): T {
   let text: string
-  try { text = readFileSync(path, 'utf8') }
+  // NOSONAR(S8707): a store file, its name derived from a digest of the tuple or the announcement id and checked by `storePath`.
+  try { text = readFileSync(path, 'utf8') } // NOSONAR(S8707)
   catch (error) { throw new ReceiptStoreError(`${what}: unreadable (${(error instanceof Error && 'code' in error ? (error as { code: unknown }).code : undefined) ?? 'error'})`) }
   let value: unknown
   try { value = JSON.parse(text) }
@@ -346,15 +348,16 @@ function readDocumentFile<T>(path: string, schema: z.ZodType<T>, what: string): 
  */
 function writeOnce(path: string, text: string): StoredFile {
   const temporary = `${path}.${process.pid}.${Date.now()}.tmp`
-  writeFileSync(temporary, text, { encoding: 'utf8', flag: 'wx' })
+  // NOSONAR(S8707): the target a store derived and validated; the temporary name adds only this process's id and the clock.
+  writeFileSync(temporary, text, { encoding: 'utf8', flag: 'wx' }) // NOSONAR(S8707)
   try {
-    linkSync(temporary, path)
+    linkSync(temporary, path) // NOSONAR(S8707): the validated target; the write-once link is what refuses an existing receipt.
     return { path, created: true }
   } catch (error) {
     if ((error instanceof Error && 'code' in error ? (error as { code: unknown }).code : undefined) !== 'EEXIST') throw error
     return { path, created: false }
   } finally {
-    try { unlinkSync(temporary) } catch { /* the link is what counts; a temporary left behind is not a receipt */ }
+    try { unlinkSync(temporary) } catch { /* the link is what counts; a temporary left behind is not a receipt */ } // NOSONAR(S8707): the temporary this call created.
   }
 }
 
@@ -437,7 +440,8 @@ export const policyRecords = (records: readonly VerifiedAnnouncementDocument[]):
 export function readAdoptedRecord(store: ReceiptStore): AdoptedReleaseRecord | null {
   const path = join(store.root, ADOPTED_FILE)
   let text: string
-  try { text = readFileSync(path, 'utf8') }
+  // NOSONAR(S8707): the operator's store root plus the one fixed record name this module names, and the file is only read.
+  try { text = readFileSync(path, 'utf8') } // NOSONAR(S8707)
   catch (error) {
     if ((error instanceof Error && 'code' in error ? (error as { code: unknown }).code : undefined) === 'ENOENT') return null
     throw new ReceiptStoreError(`adopted-release.json: unreadable (${(error instanceof Error && 'code' in error ? (error as { code: unknown }).code : undefined) ?? 'error'})`)

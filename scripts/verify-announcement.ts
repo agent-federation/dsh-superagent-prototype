@@ -126,11 +126,11 @@ export interface Report {
   limitation: typeof LOCAL_STORE_LIMITATION
 }
 
-/** Reads one JSON input; a syntax or schema error is a usage error, never a decision. */
-/** The three files this tool reads by an operator's own path: an input file, named for its refusals. */
+/** One input file, read by the operator's own command-line path and named in its refusals. */
 export function readText(path: string, name: string): string {
-  // Every path here is the operator's own command-line argument, and this tool reads nothing else on the host.
-  try { return readFileSync(path, 'utf8') }
+  // NOSONAR(S8707): the path is the operator's own command-line argument to this local read-only CLI, never remote or model-supplied
+  // content; this function reads that file and decides nothing by the path itself.
+  try { return readFileSync(path, 'utf8') } // NOSONAR(S8707)
   catch (error) { throw new UsageError(`${name}: unreadable (${error instanceof Error ? error.message : String(error)})`) }
 }
 
@@ -380,11 +380,17 @@ export function formatReport(report: Report, receipt: AnnouncementReceipt | null
   return `${lines.join('\n')}\n`
 }
 
-/** Runs the CLI and answers its exit status. */
-export function main(argv: readonly string[], io: { stdout: (text: string) => void, stderr: (text: string) => void } = {
+/** The two output streams a run writes to; a test supplies its own to capture them. */
+export interface Output { stdout: (text: string) => void, stderr: (text: string) => void }
+
+/** The process's own streams: the default a real run writes to. */
+const PROCESS_OUTPUT: Output = {
   stdout: text => { process.stdout.write(text) },
   stderr: text => { process.stderr.write(text) },
-}): number {
+}
+
+/** Runs the CLI and answers its exit status. */
+export function main(argv: readonly string[], io: Output = PROCESS_OUTPUT): number {
   let values: { announcement?: string, evidence?: string, anchor?: string, store?: string, now?: string, json?: boolean }
   try {
     const parsed = parseArgs({
