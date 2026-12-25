@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/local/bin/node
 /**
  * The fake PR-Agent a container-profile run uses instead of the real engine (#255).
  *
@@ -10,6 +10,9 @@
  *
  * `REVIEW_SMOKE_ENGINE` selects the answer: `review` (the default) writes the claim, and `fail` exits 7 with a
  * diagnostic, which is how the smoke reaches the CLI's refusal path. No model, no key and no network are involved.
+ *
+ * The shebang names the image's Node by its absolute path: the container profile gives the engine only the environment
+ * names it allows (no PATH), so `#!/usr/bin/env node` cannot resolve anything inside the container.
  *
  * Nothing here is PR-Agent: it is the seam that proves the image reaches an engine, hands it a checkout and the captured
  * shape, and leaves an artifact. A real model call is phase 4a, not this fixture.

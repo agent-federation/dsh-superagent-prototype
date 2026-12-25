@@ -146,7 +146,9 @@ launcher_container() { # <name> <run dir> <work dir> <out dir> [--env NAME=value
   command=("$@")
   # The second argument names the run's own directory. It is bookkeeping for the harness launcher, never an argument to
   # the engine: the image's ENTRYPOINT takes no command, and one would be refused before any document was written.
-  # The container is not removed with `--rm`: harvest() copies its output out and then removes it.
+  # The container is not removed with `--rm`: harvest() copies its output out and then removes it. A container a
+  # previous, interrupted smoke left behind holds its name, so it is removed first.
+  "$ENGINE" rm -f "$run_name" >/dev/null 2>&1 || true
   "$ENGINE" run --name "$run_name" --network none --user "$RUNNER_UID:$RUNNER_GID" --read-only \
     --tmpfs /tmp:rw,exec,mode=1777 --cap-drop=ALL --security-opt no-new-privileges \
     --mount "type=bind,source=$IMAGE_ROOT/opt/pr-agent,destination=/opt/pr-agent,readonly" \
@@ -256,6 +258,8 @@ fi
 RAW='{"review":{"key_issues_to_review":[{"relevant_file":"src/math.ts","issue_header":"Division instead of addition","issue_content":"The head divides where the base added; the stub engine reports the changed line.","start_line":1,"end_line":1,"existing_code":"a / b","improved_code":"a + b","confidence":9}],"security_concerns":"No","risk_level":"medium","relevant_tests":"No"},"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120},"coverage":{"total_chunks":1,"failed_chunks":0,"files_not_reviewed":[],"files_partially_reviewed":[]}}'
 node -e 'const fs = require("node:fs"); const [raw, source, target] = process.argv.slice(1); fs.writeFileSync(target, fs.readFileSync(source, "utf8").replace("`__REVIEW_SMOKE_RAW__`", JSON.stringify(raw)))' \
   "$RAW" tests/fixtures/review-container/fake-pr-agent.mjs "$IMAGE_ROOT/opt/pr-agent/bin/pr-agent"
+# The stamped engine keeps the fixture's absolute shebang (#!/usr/local/bin/node): the container profile hands the
+# engine only the environment names it allows, PATH among the missing, so `env node` would not resolve in the image.
 chmod 0755 "$IMAGE_ROOT/opt/pr-agent/bin/pr-agent"
 
 # The harness runs the image's entrypoint from this root; a container gets it bind-mounted at its own path instead.
