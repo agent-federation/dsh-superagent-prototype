@@ -1,0 +1,71 @@
+#!/bin/sh
+# The review-engine runner's one entrypoint (docs/design/reviewer-runtime-container.md, "Entrypoint"; #255).
+#
+# The image profile owns the command line: this script takes no arguments and gives the caller no shell. Every flag it
+# passes is a constant of the image, and every path it names is a fixed mount point of the documented contract:
+#
+#   /work/invocation.json   the review.invocation/0 envelope          (read-only)
+#   /work/repo.bundle       the full, non-shallow git bundle          (read-only)
+#   /work/delegation.json   the signed delegation                     (read-only)
+#   /work/issuer.pem        the pinned issuer public key              (read-only)
+#   /out                    the writable output directory             (owned by this user)
+#
+# `--profile container` is what makes the image, not the launcher, own the engine command and the PR-Agent version; the
+# CLI refuses `--engine-command`, `--engine-version` and `--engine-env-file` under it. A bundle carries no remote
+# configuration, so the reviewed repository is the launcher's `REVIEW_REMOTE`, which the runner checks against the
+# envelope; the reviewed model name is `REVIEW_MODEL`, and `REVIEW_ENGINE_ENV_NAMES` narrows the default provider
+# allowlist (`OPENAI__KEY,CONFIG__MODEL`) to the subset a launcher actually passes, because the profile refuses an
+# allowlisted name it receives no value for. The smoke uses that to run with no key at all.
+#
+# The provider key never touches this script's logic: no line here reads, writes or echoes a key, or the contents of
+# any environment variable, so the only way a key reaches PR-Agent is the container's named environment allowlist inside
+# dsh-review itself. The two values copied into flags are a model name and an allowlist of names, both the launcher's.
+#
+# The CLI names the image's fixed paths: /app for the built CLI, /work for the inputs and /out for the documents. When
+# DSH_REVIEW_APP, DSH_REVIEW_WORK and DSH_REVIEW_OUT are set they replace those three roots instead. They exist for
+# scripts/review/container-smoke.sh, which runs this same script outside a container against a private root to prove the
+# entrypoint and the filesystem contract on a host with no Docker or Podman; a launcher never sets them.
+#
+# Exit status is dsh-review's: 0 for a pass or unverified review, 1 for a receipt verdict of fail, 2 for a refusal or a
+# usage error. A refused envelope still leaves review.run.json and review.receipt.json under the output directory.
+set -eu
+
+if [ "$#" -ne 0 ]; then
+  echo "review-engine-runner: this image runs one fixed entrypoint and takes no command (it received $# argument(s))" >&2
+  echo "review-engine-runner: put the inputs in /work as described in docs/runbooks/review-pr-agent.md" >&2
+  exit 2
+fi
+
+WORK_DIR="${DSH_REVIEW_WORK:-/work}"
+OUT_DIR="${DSH_REVIEW_OUT:-/out}"
+
+for required in "$WORK_DIR/invocation.json" "$WORK_DIR/repo.bundle" "$WORK_DIR/delegation.json" "$WORK_DIR/issuer.pem"; do
+  if [ ! -r "$required" ]; then
+    echo "review-engine-runner: $required is missing or unreadable; the launcher mounts it read-only at that path" >&2
+    exit 2
+  fi
+done
+
+if [ ! -d "$OUT_DIR" ] || [ ! -w "$OUT_DIR" ]; then
+  echo "review-engine-runner: $OUT_DIR is not a writable directory for this user (uid $(id -u)); the launcher creates it" >&2
+  echo "review-engine-runner: owned by the runner UID and writable by it" >&2
+  exit 2
+fi
+
+# The reviewed repository. A bundle has no remote configuration, and the runner refuses a review whose remote it cannot
+# check against the envelope, so an unset value is a usage sentence rather than a review that fails later.
+if [ -z "${REVIEW_REMOTE:-}" ]; then
+  echo "review-engine-runner: REVIEW_REMOTE is not set. Set REVIEW_REMOTE=<owner/name> to assert the reviewed repository: a bundle carries no origin URL" >&2
+  exit 2
+fi
+
+exec node "${DSH_REVIEW_APP:-/app}/lib/review-runner.js" \
+  --profile container \
+  --invocation "$WORK_DIR/invocation.json" \
+  --repo-bundle "$WORK_DIR/repo.bundle" \
+  --delegation "$WORK_DIR/delegation.json" \
+  --issuer-key "$WORK_DIR/issuer.pem" \
+  --out "$OUT_DIR" \
+  --remote "$REVIEW_REMOTE" \
+  --engine-model "${REVIEW_MODEL:-gpt-4.1}" \
+  --engine-env-names "${REVIEW_ENGINE_ENV_NAMES:-OPENAI__KEY,CONFIG__MODEL}"
