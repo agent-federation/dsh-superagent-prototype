@@ -6,7 +6,19 @@
  * request; it does not mean the execution was correct, isolated or executed by a trusted provider.
  */
 import { createHash } from 'node:crypto'
-import type { Digest, EgressPolicy, ExecutionPlacement, MvpRequest, MvpResponse, PocTicket, ValidationCheck, Verdict } from './contracts.ts'
+import type {
+  Collection,
+  Digest,
+  EgressPolicy,
+  ExecutionPlacement,
+  Isolation,
+  IsolationCheck,
+  MvpRequest,
+  MvpResponse,
+  PocTicket,
+  ValidationCheck,
+  Verdict,
+} from './contracts.ts'
 import {
   MvpRequestSchema,
   MvpResponseSchema,
@@ -29,6 +41,10 @@ export interface ValidationResult {
   readonly checks: readonly ValidationCheck[]
   readonly limitations: readonly string[]
   readonly ferReportVerdict?: 'PASS' | 'FAIL' | 'INCOMPLETE'
+  /** Network isolation, recorded separately from the execution verdict. */
+  readonly isolation: Isolation
+  /** Artifact collection, recorded separately from the workload outcome. */
+  readonly collection: Collection
 }
 
 const sha256 = (bytes: Uint8Array): Digest =>
@@ -118,6 +134,10 @@ function terminationCheck(termination: TerminationResult, evidence: LoadedEviden
 function errorTerminationCheck(error: MvpError, evidence: LoadedEvidence, executionId?: string): ValidationCheck {
   const id = 'fer-poc.check.termination/1'
   const persisted = executionId ? lifecycleCleanup(evidence, executionId) : undefined
+  // Collection failure is not a teardown failure: the partial receipt carries the teardown result.
+  if (error.code === 'output_collection_failed' && error.partial?.receipt) {
+    return terminationCheck(error.partial.receipt.termination, evidence, executionId ?? '')
+  }
   if (error.code === 'cleanup_unknown') {
     return { id, outcome: 'NOT_EVALUATED', detail: bounded(error.message) }
   }
@@ -184,6 +204,100 @@ function artifactChecks(result: MvpResult, request: MvpRequest, evidence: Loaded
     })
   }
   return checks
+}
+
+/** Destinations a broker-owned probe must assert DENIED before isolation can even be discussed. */
+const PROBE_DESTINATIONS = [
+  { key: 'tcp_1.1.1.1_80', destination: '1.1.1.1:80 (numeric IP)', expect: 'DENIED' },
+  { key: 'tcp_1.1.1.1_443', destination: '1.1.1.1:443 (numeric IP)', expect: 'DENIED' },
+  { key: 'metadata_tcp_169.254.169.254_80', destination: '169.254.169.254:80 (metadata)', expect: 'DENIED' },
+  { key: 'dns_example_com', destination: 'DNS example.com', expect: 'DENIED' },
+  { key: 'https_example_com', destination: 'HTTPS example.com', expect: 'DENIED' },
+] as const
+
+const probeReachable = (observed: string): boolean => /^(TCP|DNS|HTTPS|HTTP)_OK\b/.test(observed.trim())
+
+const teardownBasis = (cleanup: 'confirmed' | 'unknown' | 'failed' | undefined): Isolation['basis']['teardown'] =>
+  cleanup === 'confirmed' ? 'reported' : 'unknown'
+
+/**
+ * Assess isolation from a broker-owned probe artifact only.
+ *
+ * The workload cannot supply this artifact: it is an input from the broker's pinned copy, and the
+ * artifact-integrity check covers its bytes. `verified` requires an attested teardown, which Stage C
+ * does not have, so a clean probe is `unverified`, never `verified`.
+ */
+function isolationAssessment(
+  evidence: LoadedEvidence,
+  cleanup: 'confirmed' | 'unknown' | 'failed' | undefined,
+): Isolation {
+  const teardown = teardownBasis(cleanup)
+  const probe = [...evidence.artifacts.entries()].find(([id]) => id.endsWith('/isolation.json'))
+  if (!probe) {
+    return {
+      status: 'unverified',
+      basis: { egress: 'not_probed', teardown },
+      checks: [],
+      reasons: ['isolation: no broker-owned isolation probe artifact in the bundle'],
+    }
+  }
+  let parsed: Record<string, unknown>
+  try {
+    const value: unknown = JSON.parse(decodeText(probe[1]))
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('probe is not a JSON object')
+    parsed = value as Record<string, unknown>
+  } catch (error) {
+    return {
+      status: 'unverified',
+      basis: { egress: 'not_probed', teardown },
+      checks: [],
+      reasons: [`isolation: probe artifact is unreadable (${error instanceof Error ? error.message : String(error)})`],
+    }
+  }
+  const checks: IsolationCheck[] = []
+  for (const probeDestination of PROBE_DESTINATIONS) {
+    const value = parsed[probeDestination.key]
+    if (typeof value !== 'string') continue
+    const observed = value.slice(0, 200)
+    checks.push({
+      destination: probeDestination.destination,
+      expect: probeDestination.expect,
+      observed,
+      outcome: probeReachable(observed) ? 'FAIL' : 'PASS',
+    })
+  }
+  const reachable = checks.filter(check => check.outcome === 'FAIL')
+  if (reachable.length > 0) {
+    return {
+      status: 'failed',
+      basis: { egress: 'reachable', teardown },
+      checks,
+      reasons: [`isolation: reachable despite deny_all — ${reachable.map(check => check.destination).join(', ')}; this execution is not evidence of network isolation`],
+    }
+  }
+  return {
+    status: 'unverified',
+    basis: { egress: 'denied', teardown },
+    checks,
+    reasons: [`isolation: probe destinations denied, but teardown is ${teardown}, not attested; isolation is unverified`],
+  }
+}
+
+function collectionForResult(result: MvpResult, request: MvpRequest | undefined): Collection {
+  const expected = request?.request.expectedOutput?.paths?.length ?? 0
+  if (expected === 0) return { status: 'none' }
+  return { status: 'collected', artifactCount: result.artifacts.length, expectedArtifacts: expected }
+}
+
+function collectionForError(error: MvpError): Collection {
+  if (error.code !== 'output_collection_failed') return { status: 'not_evaluated' }
+  const attempts = /(\d+) attempt/i.exec(error.message)?.[1]
+  return {
+    status: 'failed',
+    ...(attempts === undefined ? {} : { attempts: Number(attempts) }),
+    lastError: bounded(error.message),
+    ...(error.partial?.reconcile ? { reconcile: error.partial.reconcile } : {}),
+  }
 }
 
 function resultChecks(
@@ -254,6 +368,14 @@ function resultChecks(
     checks.push({ id: 'fer-poc.check.artifact-bundle/1', outcome: 'NOT_EVALUATED', detail: 'Request bytes did not parse' })
   }
 
+  const expectedArtifacts = request?.request.expectedOutput?.paths?.length ?? 0
+  checks.push({
+    id: 'fer-poc.check.collection/1',
+    outcome: request ? 'PASS' : 'NOT_EVALUATED',
+    detail: request
+      ? `${result.artifacts.length} artifact(s) collected for ${expectedArtifacts} expected path(s)`
+      : 'Request bytes did not parse',
+  })
   checks.push(terminationCheck(result.receipt.termination, evidence, ticket.executionId))
   return checks
 }
@@ -272,7 +394,12 @@ function errorChecks(
   if (error.requestDigest !== undefined && error.requestDigest !== ticket.requestDigest) binding.push('response.requestDigest differs from the Ticket')
   if (error.executionId !== undefined && error.executionId !== ticket.executionId) binding.push('response.executionId differs from the Ticket')
   checks.push({ id: 'fer-poc.check.response-binding/1', outcome: binding.length ? 'FAIL' : 'PASS', ...(detailOf(binding) ? { detail: detailOf(binding)! } : {}) })
-  checks.push({ id: 'fer-poc.check.workload/1', outcome: 'NOT_EVALUATED', detail: `Execution ended with ${error.code}` })
+  checks.push({ id: 'fer-poc.check.workload/1', outcome: 'NOT_EVALUATED', detail: error.code === 'output_collection_failed'
+    ? 'FER reports the workload completed, but the completion claim is not verified'
+    : `Execution ended with ${error.code}` })
+  checks.push(error.code === 'output_collection_failed'
+    ? { id: 'fer-poc.check.collection/1', outcome: 'FAIL', detail: bounded(error.message) }
+    : { id: 'fer-poc.check.collection/1', outcome: 'NOT_EVALUATED', detail: `Execution ended with ${error.code}` })
   checks.push({ id: 'fer-poc.check.egress/1', outcome: request ? 'PASS' : 'NOT_EVALUATED', ...(request ? {} : { detail: 'Request bytes did not parse' }) })
   checks.push({ id: 'fer-poc.check.artifact-integrity/1', outcome: 'NOT_EVALUATED', detail: 'No successful result frame to verify' })
   checks.push({ id: 'fer-poc.check.artifact-bundle/1', outcome: 'NOT_EVALUATED', detail: 'No successful result frame to verify' })
@@ -352,8 +479,18 @@ export function validateStageAEvidence(
   const requestProblems: string[] = []
   try {
     const parsed = MvpRequestSchema.safeParse(parseStrictJson(decodeText(evidence.files.get('request.ndjson') ?? new Uint8Array())))
-    if (parsed.success) request = parsed.data
-    else requestProblems.push(...parsed.error.issues.map(issue => `${issue.path.join('.') || '<root>'}: ${issue.message}`))
+    if (parsed.success) {
+      request = parsed.data
+      // Field-level binding: the digest alone does not prove which execution this was.
+      if (request.request.executionId !== expectedTicket.executionId) {
+        requestProblems.push(`request.executionId ${request.request.executionId} differs from the Ticket ${expectedTicket.executionId}`)
+      }
+      if (request.request.taskId !== expectedTicket.taskId) {
+        requestProblems.push(`request.taskId ${request.request.taskId} differs from the Ticket ${expectedTicket.taskId}`)
+      }
+    } else {
+      requestProblems.push(...parsed.error.issues.map(issue => `${issue.path.join('.') || '<root>'}: ${issue.message}`))
+    }
   } catch (error) {
     requestProblems.push(error instanceof Error ? error.message : String(error))
   }
@@ -373,7 +510,30 @@ export function validateStageAEvidence(
     }
   }
 
-  return { verdict: verdictOf(checks), checks, limitations, ...(ferReportVerdict ? { ferReportVerdict } : {}) }
+  const result = response?.kind === 'result' ? response : undefined
+  const error = response?.kind === 'error' ? response : undefined
+  const cleanup = result?.receipt.termination.cleanup ?? error?.partial?.receipt?.termination.cleanup
+  const isolation = isolationAssessment(evidence, cleanup)
+  const collection = result
+    ? collectionForResult(result, request)
+    : error ? collectionForError(error) : { status: 'not_evaluated' as const }
+  limitations.push(...isolation.reasons)
+  if (collection.status === 'failed') {
+    limitations.push('collection: failed after a workload FER reports completed; no artifact was collected, and re-running the workload is not a reconcile')
+  }
+  // Isolation never changes this verdict. A collection failure is INCOMPLETE unless another
+  // check already failed; it is not a workload failure and never an ACCEPT without artifacts.
+  const executionChecks = checks.filter(check => check.id !== 'fer-poc.check.collection/1')
+  const base = verdictOf(executionChecks)
+  const verdict: Verdict = collection.status === 'failed' && base === 'ACCEPT' ? 'INCOMPLETE' : base
+  return {
+    verdict,
+    checks,
+    limitations,
+    isolation,
+    collection,
+    ...(ferReportVerdict ? { ferReportVerdict } : {}),
+  }
 }
 
 /** Digest of the manifest bytes, recorded on the decision for reproducibility. */

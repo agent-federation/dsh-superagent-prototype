@@ -148,3 +148,15 @@ The committed fixture is a real response from the fake provider. Timestamps and 
 - A stronger separation of the validator (separate process or host) if a later claim requires it.
 - A real-model validator run, if the PoC grows into a claim about agent judgement rather than deterministic checks.
 - Signatures or an external witness only if the evidence must survive a party other than the producer.
+
+## 10. Stage B continuation: execution and isolation are separate outcomes
+
+The live Stage B integration (PR #189) keeps the Stage A protocol and adds three explicit separations:
+
+- **Request field binding.** The validator checks `request.executionId` and `request.taskId` against the host-owned Ticket in addition to the request digest. A rebound digest cannot make another execution identity pass.
+- **Isolation is its own record.** `decision.isolation` carries `status` (`verified` | `unverified` | `failed`), the basis (`egress`, `teardown`) and per-destination checks. The workload's result is not an input. A broker-owned probe artifact is the only source; a workload-supplied probe is refused by the broker. Stage C cannot report `verified` because teardown is FER-reported, not attested. A reachable numeric-IP or metadata destination is a failed isolation check: the run is not evidence of network isolation, even when execution evidence is otherwise consistent.
+- **Collection is its own record.** `decision.collection` carries `collected` / `none` / `failed` / `not_evaluated`. A completed workload whose artifact collection failed (`output_collection_failed` from FER) is INCOMPLETE with a failed collection stage and `claimed_completed` wording — never REJECT for the workload and never ACCEPT without the artifact. Re-running the workload is not a reconcile.
+
+`decision.signedBy` is a required member with the Stage C value `null`; the decision carries the corresponding limitation, including that digests bind content, not authority.
+
+The live E2B run of 2026-12-24 is recorded as execution evidence with `isolation: failed` (raw TCP to numeric IPs and the metadata endpoint observed); it is not a Stage B isolation acceptance.

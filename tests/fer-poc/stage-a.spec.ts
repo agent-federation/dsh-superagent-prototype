@@ -14,11 +14,12 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, test } from 'vitest'
 import { PocTicketSchema, type PocTicket } from '../../src/fer-poc/contracts.ts'
 import { openStageASessions } from '../../src/fer-poc/contexts.ts'
+import { buildDecision } from '../../src/fer-poc/decision.ts'
 import { EVIDENCE_LIMITS, loadEvidenceBundle, readBoundedFile, writeEvidenceBundle, type LoadedEvidence } from '../../src/fer-poc/evidence.ts'
 import { FerM2aBackend } from '../../src/fer-poc/fer-backend.ts'
-import { encodeStageARequest, sha256Digest } from '../../src/fer-poc/request.ts'
+import { encodeStageARequest, requestDigestOf, sha256Digest } from '../../src/fer-poc/request.ts'
 import { parseStrictJson } from '../../src/fer-poc/strict-json.ts'
-import { validateStageAEvidence, type ValidationResult } from '../../src/fer-poc/validator.ts'
+import { manifestDigest, validateStageAEvidence, type ValidationResult } from '../../src/fer-poc/validator.ts'
 import { runStageA } from '../../scripts/fer-poc/stage-a.ts'
 
 const FIXTURES = fileURLToPath(new URL('../../fixtures/fer-poc/stage-a/', import.meta.url))
@@ -342,6 +343,7 @@ describe('Stage A tamper matrix', () => {
     delete manifest.artifacts[Object.keys(evidence.manifest.artifacts)[0]!]
     writeFileSync(join(dir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
     const result = await validate(dir)
+    expect(result.checks.filter(c => c.outcome === 'FAIL')).toEqual([])
     expect(result.verdict).toBe('INCOMPLETE')
   })
 
@@ -498,4 +500,104 @@ describe('Stage A end to end', () => {
     expect(result.decision.ferReportVerdict).toBe('PASS')
     expect(createHash('sha256').update('gate').digest('hex')).toHaveLength(64)
   }, 180_000)
+})
+
+describe('Stage A request-field binding', () => {
+  test('request.executionId mismatch fails the request check even when the digest is rebound', async () => {
+    const mutated = encoder.encode(decoder.decode(requestFixture()).replace('"fer-poc-exec-1"', '"other-exec"'))
+    const ticket = { ...expectedTicket(), requestDigest: requestDigestOf(mutated) }
+    const result = await validate(await writeBundle(tempDir(), { request: mutated }), ticket)
+    expect(outcome(result, 'fer-poc.check.request/1')).toBe('FAIL')
+    expect(result.checks.find(check => check.id === 'fer-poc.check.request/1')?.detail).toContain('executionId')
+  })
+
+  test('request.taskId mismatch fails the request check even when the digest is rebound', async () => {
+    const mutated = encoder.encode(decoder.decode(requestFixture()).replace('"fer-poc-task-1"', '"other-task"'))
+    const ticket = { ...expectedTicket(), requestDigest: requestDigestOf(mutated) }
+    const result = await validate(await writeBundle(tempDir(), { request: mutated }), ticket)
+    expect(outcome(result, 'fer-poc.check.request/1')).toBe('FAIL')
+    expect(result.checks.find(check => check.id === 'fer-poc.check.request/1')?.detail).toContain('taskId')
+  })
+})
+
+describe('Stage A separate isolation and collection outcomes', () => {
+  test('no probe artifact means isolation is unverified, not implied by execution success', async () => {
+    const result = await validate(await writeBundle(tempDir()))
+    expect(result.verdict).toBe('ACCEPT')
+    expect(result.isolation.status).toBe('unverified')
+    expect(result.isolation.basis.egress).toBe('not_probed')
+    expect(result.isolation.reasons.join(' ')).toContain('probe')
+  })
+
+  test('a reachable numeric-IP destination is a failed isolation check, separate from the execution verdict', async () => {
+    const probe = encoder.encode(JSON.stringify({
+      'tcp_1.1.1.1_80': 'TCP_OK',
+      'tcp_1.1.1.1_443': 'TCP_OK',
+      'metadata_tcp_169.254.169.254_80': 'TCP_OK',
+      'dns_example_com': 'DNS_DENIED gaierror',
+      'https_example_com': 'HTTPS_DENIED URLError',
+    }))
+    const response = JSON.parse(decoder.decode(responseFixture()))
+    response.artifacts = [...response.artifacts, {
+      id: 'output:/sandbox/out/isolation.json',
+      path: '/sandbox/out/isolation.json',
+      digest: sha256Digest(probe),
+      bytes: probe.length,
+      mediaType: 'application/json',
+      encoding: 'base64',
+      data: Buffer.from(probe).toString('base64'),
+    }]
+    const result = await validate(await writeBundle(tempDir(), { response: encoder.encode(JSON.stringify(response)) }))
+    expect(result.isolation.status).toBe('failed')
+    expect(result.isolation.basis.egress).toBe('reachable')
+    expect(result.isolation.checks.filter(check => check.outcome === 'FAIL').length).toBeGreaterThanOrEqual(3)
+    expect(result.isolation.reasons.join(' ')).toContain('not evidence of network isolation')
+  })
+
+  test('a completed-but-uncollected execution is INCOMPLETE with a failed collection stage', async () => {
+    const control = JSON.parse(decoder.decode(responseFixture()))
+    const error = {
+      mvpVersion: 'fer.mvp/0',
+      kind: 'error',
+      executionId: control.executionId,
+      requestDigest: control.requestDigest,
+      code: 'output_collection_failed',
+      message: 'Output collection failed: output /sandbox/fer/out.txt could not be collected after 2 attempt(s): timeout',
+      partial: {
+        receipt: control.receipt,
+        reconcile: { supported: false, reason: 'teardown completed before the collection error was returned' },
+      },
+    }
+    const result = await validate(await writeBundle(tempDir(), { response: encoder.encode(JSON.stringify(error)) }))
+    expect(result.verdict).toBe('INCOMPLETE')
+    expect(result.collection.status).toBe('failed')
+    expect(result.collection.attempts).toBe(2)
+    expect(result.collection.reconcile?.supported).toBe(false)
+    expect(outcome(result, 'fer-poc.check.workload/1')).toBe('NOT_EVALUATED')
+    expect(outcome(result, 'fer-poc.check.collection/1')).toBe('FAIL')
+  })
+
+  test('the decision records signedBy null, isolation and collection separately', async () => {
+    const dir = await writeBundle(tempDir())
+    const evidence = await load(dir)
+    const result = await validate(dir)
+    const decision = buildDecision({
+      runId: 'stage-a-run',
+      ticketId: expectedTicket().ticketId,
+      executionId: expectedTicket().executionId,
+      requestDigest: expectedTicket().requestDigest,
+      validator: { sessionId: 'validator', contextId: 'test' },
+      evidence: {
+        manifestDigest: manifestDigest(evidence),
+        requestDigest: sha256Digest(evidence.files.get('request.ndjson')!),
+        responseDigest: sha256Digest(evidence.files.get('response.ndjson')!),
+      },
+      result,
+      now: '2026-01-01T00:00:00.000Z',
+    })
+    expect(decision.signedBy).toBeNull()
+    expect(decision.isolation.status).toBe('unverified')
+    expect(decision.collection.status).toBe('collected')
+    expect(decision.limitations.join(' ')).toContain('decision: unsigned')
+  })
 })
