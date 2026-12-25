@@ -133,26 +133,25 @@ launcher_harness() { # <name> <run dir> <work dir> <out dir> [--env NAME=value .
 # A container run, exactly as the runbook launches it: the image's own ENTRYPOINT, the runner's uid, a read-only root, a
 # tmpfs /tmp, no capabilities and no new privileges, no network, the fake engine over /opt/pr-agent and, unless the run
 # names another entrypoint, a probe entrypoint over the image's own so a filesystem probe runs inside the contract. The
-# run's own directory follows the image name: a container engine ignores it, and a host that stands in for one with a
-# test double has somewhere to put what the container would have written.
+# container is given no command: the image's ENTRYPOINT takes none, and a failed run is read back from its own stderr.
 launcher_container() { # <name> <run dir> <work dir> <out dir> [--env NAME=value ...] [--entrypoint <path>] [<command...>]
-  local run_name="$1" run_dir="$2" run_work="$3" run_out="$4"; shift 4
+  local run_name="$1" run_work="$3" run_out="$4"; shift 4
   local envs=() command=() entrypoint=/usr/local/bin/review-runner-entrypoint
   while [ "$#" -gt 0 ] && [ "$1" = --env ]; do envs+=("$2"); shift 2; done
   if [ "$#" -gt 0 ] && [ "$1" = --entrypoint ]; then entrypoint="$2"; shift 2; fi
   command=("$@")
+  # The second argument names the run's own directory. It is bookkeeping for the harness launcher, never an argument to
+  # the engine: the image's ENTRYPOINT takes no command, and one would be refused before any document was written.
   "$ENGINE" run --rm --name "$run_name" --network none --user "$RUNNER_UID:$RUNNER_GID" --read-only \
     --tmpfs /tmp:rw,exec,mode=1777 --cap-drop=ALL --security-opt no-new-privileges \
     --mount "type=bind,source=$IMAGE_ROOT/opt/pr-agent,destination=/opt/pr-agent,readonly" \
     --mount "type=bind,source=$IMAGE_ROOT/entrypoint,destination=/usr/local/bin/review-runner-entrypoint,readonly" \
     --mount "type=bind,source=$run_work,destination=/work,readonly" \
     --mount "type=bind,source=$run_out,destination=/out" \
-    ${envs[@]+"${envs[@]/#/--env }"} --entrypoint "$entrypoint" "$IMAGE" "$run_dir" \
+    ${envs[@]+"${envs[@]/#/--env }"} --entrypoint "$entrypoint" "$IMAGE" \
     ${command[@]+"${command[@]}"}
 }
 
-# The container's own log, for a run whose documents are missing: the sentence the check prints says why.
-container_log() { "$ENGINE" logs "$1" 2>&1 >/dev/null || true; }
 
 # Every Git call here is the caller's, with an identity of the fixture's own and no operator configuration: the fixture
 # and its bundles must be the same on any host.
@@ -306,9 +305,8 @@ check "the review exits 0" test "$S1" -eq 0
 if [ -f "$O1/review.run.json" ] && [ -f "$O1/review.receipt.json" ]; then
   check "review.run.json and review.receipt.json are in /out" true
 else
-  # Missing documents say why: the container's own log, then the run's stderr, then its stdout.
+  # Missing documents say why: the run's stderr, then its stdout, both kept after the container is removed.
   check "review.run.json and review.receipt.json are in /out" false
-  container_log review-smoke-pass | sed 's/^/          log: /' >&2
   sed 's/^/          stderr: /' "$R1/stderr.log" >&2
   sed 's/^/          stdout: /' "$R1/stdout.log" >&2
 fi
@@ -366,7 +364,6 @@ if [ -f "$O2/review.run.json" ]; then
   check "the refusal artifact exists" true
 else
   check "the refusal artifact exists" false
-  container_log review-smoke-refusal | sed 's/^/          log: /' >&2
   sed 's/^/          stderr: /' "$R2/stderr.log" >&2
   sed 's/^/          stdout: /' "$R2/stdout.log" >&2
 fi
@@ -404,7 +401,6 @@ S3=$?
 set -e
 check "the refused input exits 2" test "$S3" -eq 2
 if [ ! -f "$O3/review.run.json" ] || [ ! -f "$O3/review.receipt.json" ]; then
-  container_log review-smoke-refused-input | sed 's/^/          log: /' >&2
   sed 's/^/          stderr: /' "$R3/stderr.log" >&2
 fi
 check "the refused input leaves a refusal artifact" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!(a.refusal && !a.result)) process.exit(1)' "$O3/review.run.json"
@@ -420,19 +416,16 @@ if [ "$ENGINE" = none ]; then
   check "/work is mode 0755 with the inputs 0444 (no non-owner may write or replace them)" bash -c 'test "$(stat -c %a "$1")" = 755 && test "$(stat -c %a "$1/invocation.json")" = 444 && test "$(stat -c %a "$1/repo.bundle")" = 444' _ "$W1"
   check "the entrypoint refuses a caller command" bash -c 'set +e; sh "$1" unexpected >/dev/null 2>&1; test $? -eq 2' _ "$IMAGE_ROOT/entrypoint"
 else
-  # The probes run inside the container, under the documented contract.
-  # probe <name> <expected word> <shell command>: one container whose entrypoint is /bin/sh, whose command answers with
-  # one word and whose exit status is 0 — or a failure that says which, with the container's own log beside it.
+  # The probes run inside the container, under the documented contract: one container each, whose entrypoint is /bin/sh,
+  # whose command answers with one word and whose exit status is 0 — or a failing check that prints what it said.
   probe() {
-    local name="$1" expected="$2" command="$3" file status
-    file="$R1/probe-$name.out"
-    ( launcher "review-smoke-$name" "$R1" "$W1" "$O1" --entrypoint /bin/sh /bin/sh -c "$command" "$R1" ) \
-      >"$file" 2>"$R1/probe-$name.err" && status=0 || status=$?
-    if [ "$status" = 0 ] && [ "$(cat "$file")" = "$expected" ]; then
+    local name="$1" expected="$2" command="$3" status
+    ( launcher "review-smoke-$name" "$R1" "$W1" "$O1" --entrypoint /bin/sh /bin/sh -c "$command" ) \
+      >"$R1/probe-$name.out" 2>"$R1/probe-$name.err" && status=0 || status=$?
+    if [ "$status" = 0 ] && [ "$(cat "$R1/probe-$name.out")" = "$expected" ]; then
       ok "the container says $name: $expected"
     else
-      fail "the container says $name: got '$(cat "$file")' (exit $status), expected '$expected'"
-      container_log "review-smoke-$name" | sed 's/^/          /' >&2
+      fail "the container says $name: got '$(cat "$R1/probe-$name.out")' (exit $status), expected '$expected'"
       sed 's/^/          /' "$R1/probe-$name.err" >&2
     fi
   }
