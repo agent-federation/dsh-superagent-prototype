@@ -191,6 +191,7 @@ review.run/1            the artifact, by the review engine (untrusted)
   usage.json            promptTokens, completionTokens, totalTokens, durationMs, optional costUsd
   engine.json           engine, engineVersion, engineName, configDigest, model
   limitations.json      what the engine could not read or check
+  checkout.json         the resolved remote owner/name and whether the base is an ancestor of the head
   record.json           the stored ReviewRecord, when the runner persists one
   delegation.json       the signed envelope the invocation referenced
 review.receipt/1        the verification receipt, by the verifier (trusted for what it checked)
@@ -294,6 +295,7 @@ them is repaired by a default.
 | F-12 | The engine stops without a normalized result | A typed refusal (`timeout`, `provider_error`, `cancelled`) with a receipt; no review |
 | F-13 | The revocation lists the verifier needs cannot be read | `fail`: an unreadable fact is not a passing one |
 | F-14 | `verification.mode` is `none` | `unverified`; the artifact may be uploaded as build evidence, never published as a review |
+| F-15 | The checkout's `remote.origin.url` does not name the delegated repository, or the delegated base is not an ancestor of the head | `fail`: `checkout/remote` or `checkout/ancestry`; no review |
 
 A producer (a runner, an engine wrapper or a fork workflow) can always write a receipt saying `pass`. What it cannot do
 without the trust anchor's key is produce a receipt a consumer accepts: consumer-side re-verification of the artifact
@@ -485,7 +487,9 @@ node scripts/review/run.ts \
   --engine-env-names OPENAI__KEY,CONFIG__MODEL
 ```
 
-`--checkout` and `--out` must be absolute paths. `--delegation` and `--issuer-key` are required for `verification.mode: chain`; without them the artifact is
+`--checkout` and `--out` must be absolute paths. The CLI resolves the checkout's `remote.origin.url` and the base/head
+ancestry into `checkout` facts on the artifact; `chain` checks them as `checkout/remote` and `checkout/ancestry`.
+`--delegation` and `--issuer-key` are required for `verification.mode: chain`; without them the artifact is
 `unverified`. `attested` is refused. The artifact is one canonical JSON document in this slice; the split-file layout
 and the GitHub Actions wrapper remain future work. Exit status is `0` for `pass` or `unverified`, `1` for `fail`, and
 `2` for a refusal before an artifact exists.

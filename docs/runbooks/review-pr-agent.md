@@ -61,7 +61,8 @@ node scripts/review/run.ts \
   --engine-env-names OPENAI__KEY,CONFIG__MODEL
 ```
 
-`chain` requires the pinned key and a PR-Agent raw claim. `attested` is refused until #222. Exit status is `0` for
+`chain` requires the pinned key, a PR-Agent raw claim, a checkout whose `remote.origin.url` names the envelope's
+repository, and a base that is an ancestor of the head. `attested` is refused until #222. Exit status is `0` for
 `pass`/`unverified`, `1` for `fail`, and `2` for a refusal before an artifact exists.
 
 ## 5. What is not proven
