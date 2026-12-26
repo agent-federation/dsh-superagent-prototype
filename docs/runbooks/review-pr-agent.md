@@ -386,12 +386,13 @@ nothing, approves nothing and merges nothing. It produces no FER receipt (see "W
 
 ### What the workflow does
 
-Two lanes, both on the same `pull_request` event and both scoped to pull request **#258** by `ISSUE_NUMBER`:
+Two lanes, both on the same `pull_request` event and both scoped by `REVIEW_PULL_REQUEST` to the one pull request that
+delivers the file (the owner's #284; the issue it answers is not a pull request):
 
 | Lane | Runs when | Reads a secret | Container | What it proves |
 | --- | --- | --- | --- | --- |
-| `check` | an internal pull request, #258 only | no | no | the file, the allowlist refusals, and the generated input contract |
-| `review` | an internal pull request, #258 only, `review-poc` approved | yes, `OPENAI__KEY` | one | the review, its artifacts and the receipt's verdict |
+| `check` | internal pull request #284 only | no | no | the file, the allowlist refusals, and the generated input contract |
+| `review` | internal pull request #284 only, `review-poc` approved | one step, `OPENAI__KEY` | one | the review, its artifacts and the receipt's verdict |
 
 Both declare `permissions: contents: read` and `packages: read` and `timeout-minutes: 20`; the workflow itself declares
 `permissions: {}`. Neither lane is reachable from a fork: the job condition requires
@@ -428,13 +429,18 @@ The keyed lane, in order:
 
    The image runs as its own non-root `runner` user, which its build asserts; the launch does not override it. `-e OPENAI__KEY`
    with no value passes the step's environment variable, so the key never appears on a command line, in a file, in `/work`,
-   in `/out` or in an artifact. `--add-host both:host-gateway` and `--network bridge` are the two departures from the
+   in `/out` or in an artifact. The key is declared on **this step only**, never at job level: `actions/checkout`, the
+   toolchain actions, cosign and the uploader never receive it. The one other step that reads the value is the document
+   check, which needs it to refuse to publish a document that holds it; every other step sees at most
+   `secrets.OPENAI__KEY != ''`. `--add-host both:host-gateway` and `--network bridge` are the two departures from the
    local smoke's `--network none`: a GitHub-hosted runner gives the container the sandbox network namespace, and that
    namespace's own loopback `hosts` and `resolv.conf` are what a provider call needs. The container receives no
    `DOCKER_CONFIG`, so `docker login` cannot reach into it;
 8. reads both documents: a missing `review.run.json` or `review.receipt.json`, the key's value in either, and a receipt
    verdict other than `pass`/`unverified` all fail the job;
-9. uploads `review.run.json` and `review.receipt.json` as `review-poc-<pr>-<run id>`, with `if: always()`;
+9. uploads `review.run.json` and `review.receipt.json` as `review-poc-<pr>-<run id>` only when every step before the
+   upload succeeded, including the document check: a run that found the key in a document, a missing document or a refused
+   receipt uploads nothing;
 10. removes `$RUNNER_TEMP/review-poc` and the checkout, with `if: always()`.
 
 `check` typechecks the repository, runs `bash -n` on the review scripts, reads every workflow as a document, refuses
@@ -462,8 +468,10 @@ lane a pull request that changes this file, the helper or this runbook runs.
 
 ### The first real run
 
-A real-key run needs the pull request that touches this workflow (the issue's own pull request) and an allowlisted digest.
-From that pull request's **Actions → Review smoke → review** run, approve the `review-poc` deployment. The run's summary
+A real-key run needs the one pull request this file is bound to (`REVIEW_PULL_REQUEST`, the owner's #284) and an allowlisted
+digest in `REVIEW_IMAGE_REFERENCE`. From that pull request's **Actions → Review smoke → review** run, approve the
+`review-poc` deployment. Until both the environment and the digest exist, the keyed lane stops at its first step and says
+which is missing. The run's summary
 names the verified image, and the artifacts carry the documents. Report, in the issue that asked for the run:
 
 - the run URL, the image digest (`repository@sha256:...` from the verified step's summary), and the artifact name;
@@ -484,7 +492,7 @@ One real run on one internal pull request is the evidence; it is not a review-qu
 
 | What you see | What it means | What to do |
 | --- | --- | --- |
-| `REVIEW_IMAGE_REFERENCE is empty` | no digest is allowlisted yet | section 6, add the digest, then set it in the workflow |
+| `REVIEW_IMAGE_REFERENCE is empty` | no digest is allowlisted yet, or the workflow was not given it | section 6, add the digest, then set it in the workflow |
 | a `verify-image.ts` exit 1 | the reference is a tag, `latest`, unlisted or retired | run `node scripts/review/verify-image.ts --image <ref>` locally; it prints the reason |
 | a `verify-image.ts` exit 3 | cosign refused the signature or an attestation | the digest or its signature changed; re-release from `main` (section 6) |
 | `cosign … is …, not the pinned digest` | the pinned cosign release moved or no longer carries the pinned checksum | pin a release you verified and update `COSIGN_VERSION`/`COSIGN_DIGEST` in a pull request |
@@ -499,10 +507,11 @@ container or provider problem, not a policy decision, and re-running needs a new
 
 ### Retiring the workflow
 
-The workflow is bound to pull request #258: both lanes run only for it, and `workflow_dispatch` can start only a run that
-refuses. Merging the workflow therefore does not make it review later pull requests. Making it a standing path — a per-pull
+The workflow is bound to one pull request (`REVIEW_PULL_REQUEST`, #284): both lanes run only for it, and a
+`workflow_dispatch` run cannot satisfy that condition. Merging the workflow therefore does not make it review later pull
+requests. Making it a standing path — a per-pull
 request run, a label gate, or a review path for every internal pull request — is the owner's decision, and the change is to
-replace the `ISSUE_NUMBER` condition with the policy the owner accepts, in a reviewed pull request. Until then the default
+replace the `REVIEW_PULL_REQUEST` condition with the policy the owner accepts, in a reviewed pull request. Until then the default
 review path of this deployment is unchanged.
 
 ### What this lane is not

@@ -84,21 +84,21 @@ if (positionals.length === 1 && positionals[0] === 'fixture') {
   // The fixture's Git identity and dates are pinned, so two runs make the same commits on the same paths.
   const identity = ['-c', 'user.name=review-poc', '-c', 'user.email=review-poc@example.invalid',
     '-c', 'commit.gpgsign=false', '-c', 'gpg.format=openpgp']
-  rmSync(dir, { recursive: true, force: true })
-  mkdirSync(join(dir, 'src'), { recursive: true })
-  mkdirSync(join(dir, 'docs'), { recursive: true })
+  rmSync(dir, { recursive: true, force: true }) // NOSONAR(S8707): the fixture directory is this run's own absolute --dir, under which every name is a constant.
+  mkdirSync(join(dir, 'src'), { recursive: true }) // NOSONAR(S8707): the fixture directory is this run's own absolute --dir, under which every name is a constant.
+  mkdirSync(join(dir, 'docs'), { recursive: true }) // NOSONAR(S8707): the fixture directory is this run's own absolute --dir, under which every name is a constant.
   git(dir, 'init', '-q', '--initial-branch=main')
-  writeFileSync(join(dir, 'src/math.ts'), 'export const add = (a, b) => a + b\nexport const sub = (a, b) => a - b\n')
-  writeFileSync(join(dir, 'src/legacy.ts'), 'export const old = () => 0\n')
-  writeFileSync(join(dir, 'src/legacy-v2.ts'), 'export const older = () => 0\n')
-  writeFileSync(join(dir, 'docs/README.md'), '# fixture\n')
+  writeFileSync(join(dir, 'src/math.ts'), 'export const add = (a, b) => a + b\nexport const sub = (a, b) => a - b\n') // NOSONAR(S8707): the fixture directory is this run's own absolute --dir, under which every name is a constant.
+  writeFileSync(join(dir, 'src/legacy.ts'), 'export const old = () => 0\n') // NOSONAR(S8707): the fixture directory is this run's own absolute --dir, under which every name is a constant.
+  writeFileSync(join(dir, 'src/legacy-v2.ts'), 'export const older = () => 0\n') // NOSONAR(S8707): the fixture directory is this run's own absolute --dir, under which every name is a constant.
+  writeFileSync(join(dir, 'docs/README.md'), '# fixture\n') // NOSONAR(S8707): the fixture directory is this run's own absolute --dir, under which every name is a constant.
   git(dir, ...identity, 'add', '-A')
   git(dir, ...identity, 'commit', '-qm', 'base', '--date', '2026-01-01T00:00:00Z')
   const base = git(dir, 'rev-parse', 'HEAD')
-  writeFileSync(join(dir, 'src/math.ts'), 'export const add = (a, b) => a + b\nexport const sub = (a, b) => a / b\n')
-  rmSync(join(dir, 'src/legacy.ts'))
-  writeFileSync(join(dir, 'src/legacy-v2.ts'), 'export const older = () => 1\n')
-  writeFileSync(join(dir, 'docs/README.md'), '# fixture, reviewed\n')
+  writeFileSync(join(dir, 'src/math.ts'), 'export const add = (a, b) => a + b\nexport const sub = (a, b) => a / b\n') // NOSONAR(S8707): the fixture directory is this run's own absolute --dir, under which every name is a constant.
+  rmSync(join(dir, 'src/legacy.ts')) // NOSONAR(S8707): the fixture directory is this run's own absolute --dir, under which every name is a constant.
+  writeFileSync(join(dir, 'src/legacy-v2.ts'), 'export const older = () => 1\n') // NOSONAR(S8707): the fixture directory is this run's own absolute --dir, under which every name is a constant.
+  writeFileSync(join(dir, 'docs/README.md'), '# fixture, reviewed\n') // NOSONAR(S8707): the fixture directory is this run's own absolute --dir, under which every name is a constant.
   git(dir, ...identity, 'add', '-A')
   git(dir, ...identity, 'commit', '-qm', 'head', '--date', '2026-01-02T00:00:00Z')
   const head = git(dir, 'rev-parse', 'HEAD')

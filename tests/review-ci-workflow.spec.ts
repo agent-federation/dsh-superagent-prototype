@@ -109,9 +109,12 @@ describe('an internal pull request only', () => {
     expect(REVIEW.steps[0]!.env!.HAS_KEY).toBe("${{ secrets.OPENAI__KEY != '' }}")
   })
 
-  it('scopes both lanes to pull request 258, so merging the workflow cannot review a later pull request', () => {
+  it('binds both lanes to one pull request — the pull request that delivers this file — not to the issue', () => {
+    // The issue this work answers is not a pull request: the one-shot target is the pull request that carries the file.
+    expect((document.env as Record<string, unknown>).REVIEW_PULL_REQUEST).toBe('284')
     expect((document.env as Record<string, unknown>).ISSUE_NUMBER).toBe('258')
-    for (const job of Object.values(jobs)) expect(job.if).toContain('github.event.pull_request.number == fromJSON(env.ISSUE_NUMBER)')
+    for (const job of Object.values(jobs)) expect(job.if).toContain('github.event.pull_request.number == fromJSON(env.REVIEW_PULL_REQUEST)')
+    for (const job of Object.values(jobs)) expect(job.if).not.toContain('fromJSON(env.ISSUE_NUMBER)')
   })
 })
 
@@ -157,18 +160,38 @@ describe('the image is verified by digest and the verified digest is what runs',
     expect(checksum.env!.COSIGN_DIGEST_PIN).toBe('${{ env.COSIGN_DIGEST }}')
   })
 
-  it('leaves the reference empty until the owner admits a digest, and refuses the empty state', () => {
+  it('is explicitly not runnable until the owner admits a digest, and refuses the empty state at its guard', () => {
     expect((document.env as Record<string, unknown>).REVIEW_IMAGE_REFERENCE).toBe('')
     expect(verify.run).toContain('[ -n "$IMAGE_REFERENCE" ]')
+    // The first step names the missing piece, so a run of an unset lane says why rather than failing at the pull.
+    const guard = REVIEW.steps[0]!
+    expect(guard.env!.IMAGE_REFERENCE_SET).toBe("${{ env.REVIEW_IMAGE_REFERENCE != '' }}")
+    expect(guard.run).toContain('[ -n "$IMAGE_REFERENCE_SET" ]')
+    expect(guard.run).toContain('not runnable')
   })
 })
 
 describe('the provider key has one route: the step environment and the container environment', () => {
-  it('the keyed lane reads the secret once, as the job environment\'s OPENAI__KEY', () => {
-    expect(REVIEW.env).toEqual({ OPENAI__KEY: '${{ secrets.OPENAI__KEY }}' })
-    // The only other expression naming the key is the presence check, which reads a boolean.
-    const mentions = [...code.matchAll(/secrets\.OPENAI__KEY/g)]
-    expect(mentions.length).toBe(2)
+  it("the keyed lane reads the secret in exactly one place: the container step's environment", () => {
+    // A job-level key would be exported to the checkout, the toolchain actions and the uploader; it must not be.
+    expect(REVIEW.env).toBeUndefined()
+    const withKey = REVIEW.steps.filter(step => JSON.stringify(step.env ?? {}).includes('secrets.OPENAI__KEY'))
+    // The container run is the only action-bearing step with the key; the document check has it so that it can refuse to
+    // publish it; and no other step has it at all.
+    expect(withKey.map(step => step.name)).toEqual(['Refuse anything that is not this internal pull request',
+      'Run one review in the verified container',
+      "Check both documents, the safe-to-upload mark and the receipt's verdict"])
+    expect(withKey[2]!.uses).toBeUndefined()
+    // The first step names the key only in its presence check, which is a boolean expression.
+    expect(withKey[0]!.env!.HAS_KEY).toBe("${{ secrets.OPENAI__KEY != '' }}")
+    expect(withKey[1]!.env).toMatchObject({ OPENAI__KEY: '${{ secrets.OPENAI__KEY }}' })
+    // The early check reads only a boolean; the document check reads the value so that it can refuse to publish it.
+    const expressions = [...code.matchAll(/secrets\.OPENAI__KEY\s*(!=[^}]*)?/g)].map(match => (match[1] === undefined ? 'value' : 'boolean'))
+    expect(expressions).toEqual(['boolean', 'value', 'value'])
+  })
+
+  it('no action step receives the key', () => {
+    for (const step of REVIEW.steps.filter(entry => entry.uses !== undefined)) expect(JSON.stringify(step), step.uses).not.toContain('OPENAI__KEY')
   })
 
   it('docker run passes it as -e OPENAI__KEY with no value, so it never appears on a command line', () => {
@@ -194,21 +217,28 @@ describe('the provider key has one route: the step environment and the container
   })
 
   it('checks the key is absent from both documents before they are uploaded', () => {
-    const check = stepsRunning(REVIEW, 'review.receipt.json').find(step => step.run!.includes('documents.includes'))!
+    const check = stepsRunning(REVIEW, 'review.receipt.json').find(step => step.run!.includes('documents.some'))!
     expect(check.if).toBe('always()')
-    expect(check.run).toContain('process.env.OPENAI__KEY')
-    expect(check.run).toContain('refusing the run')
+    // The step holds the value so that it can look for it, and it looks for the real value, not for a variable name.
+    expect(check.env).toMatchObject({ OPENAI__KEY: '${{ secrets.OPENAI__KEY }}' })
+    expect(check.run).toContain('documents.some(text => text.includes(key))')
+    expect(check.run).toContain('no artifact is uploaded')
   })
 })
 
 describe('artifacts, the receipt verdict and the cleanup', () => {
-  it('uploads review.run.json and review.receipt.json with if: always()', () => {
+  it('uploads review.run.json and review.receipt.json only from a run that passed every check', () => {
     const upload = REVIEW.steps.find(step => (step.uses ?? '').startsWith('actions/upload-artifact@'))!
     expect(upload.uses).toMatch(/@[0-9a-f]{40}$/)
-    expect(upload.if).toBe('always()')
+    // Not `always()`: a run whose document check failed — a missing document, or the key in one — must not publish them.
+    expect(upload.if).toBe('${{ success() }}')
     expect(String(upload.with!.path)).toContain('review.run.json')
     expect(String(upload.with!.path)).toContain('review.receipt.json')
-    expect(upload.with!['if-no-files-found']).toBe('warn')
+    expect(String(upload.with!.path)).toContain('.upload-safe')
+    expect(upload.with!['if-no-files-found']).toBe('error')
+    // The mark the uploader requires is written only after every refusal in the document check.
+    const check = REVIEW.steps.find(step => (step.run ?? '').includes('upload-safe'))!
+    expect(check.run!.indexOf('writeFileSync(markFile')).toBeGreaterThan(check.run!.lastIndexOf('no artifact is uploaded'))
   })
 
   it('fails on a missing document or a refused receipt', () => {
@@ -312,5 +342,8 @@ describe('the workflow YAML reader', () => {
     expect(parseWorkflowYaml('on:\n  push:\n    branches: [main]\n  pull_request:\n')).toEqual({ on: { push: { branches: ['main'] }, pull_request: null } })
     expect(parseWorkflowYaml('steps:\n  - name: one\n    run: |\n      set -e\n      echo hi\n  - uses: a/b@c\n')).toEqual({ steps: [{ name: 'one', run: 'set -e\necho hi\n' }, { uses: 'a/b@c' }] })
     expect(parseWorkflowYaml('permissions: {}\nid: 2\nyes: true\nquoted: "a: b"\n')).toEqual({ permissions: {}, id: 2, yes: true, quoted: 'a: b' })
+    // An escaped quote inside a double-quoted scalar neither ends it nor starts a comment.
+    expect(parseWorkflowYaml('a: "x \\"# y" # tail\nb: ["p \\"q", 2]\n'))
+      .toEqual({ a: 'x "# y', b: ['p "q', 2] })
   })
 })

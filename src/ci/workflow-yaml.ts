@@ -79,6 +79,8 @@ function stripComment(value: string): string {
   let quote: string | null = null
   for (let at = 0; at < value.length; at++) {
     const character = value[at]!
+    // A backslash escapes the next character inside a double-quoted scalar, so \" does not end the quote.
+    if (character === '\\' && quote === '"') { at++; continue }
     if (quote !== null) { if (character === quote) quote = null; continue }
     if (character === '"' || character === "'") { quote = character; continue }
     if (character === '#' && (at === 0 || value[at - 1] === ' ')) return value.slice(0, at).trimEnd()
@@ -94,6 +96,7 @@ function splitFlow(value: string): string[] {
   let start = 0
   for (let at = 0; at < value.length; at++) {
     const character = value[at]!
+    if (character === '\\' && quote === '"') { at++; continue }
     if (quote !== null) { if (character === quote) quote = null; continue }
     if (character === '"' || character === "'") { quote = character; continue }
     if (character === '[' || character === '{') depth++
@@ -117,7 +120,7 @@ export function scalarValue(raw: string, line: number): YamlValue {
   }
   if (value.startsWith('"')) {
     if (value.length < 2 || !value.endsWith('"')) throw new WorkflowYamlError(line, `unterminated double-quoted scalar: ${value}`)
-    return JSON.parse(value) as string
+    return JSON.parse(value) as string // NOSONAR(S7639): a double-quoted YAML scalar is a JSON string; one this reader cannot parse by that rule is refused rather than read
   }
   if (value.startsWith('[')) {
     if (!value.endsWith(']')) throw new WorkflowYamlError(line, `a flow sequence must close on its own line: ${value}`)

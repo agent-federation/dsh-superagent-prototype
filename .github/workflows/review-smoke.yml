@@ -7,6 +7,11 @@
 # merges nothing. What it leaves is two artifacts (`review.run.json`, `review.receipt.json`) and a job summary of the
 # receipt's verdict.
 #
+# The keyed lane is delivered ready and **not runnable** until the owner does the runbook's setup (section 7): the
+# `review-poc` environment with its secret, an active digest in the allowlist, and that digest in `REVIEW_IMAGE_REFERENCE`.
+# Until then it stops at its own guard and says which piece is missing; nothing here fills it in with a placeholder that
+# looks like a real value.
+#
 # What it verifies before anything is spent:
 #   1. the pull request is internal (`head.repo.full_name == github.repository`), in the job's `if:` and again as the keyed
 #      lane's first step, so a fork's ref never reaches the key and never reaches a container;
@@ -42,8 +47,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The pull request this workflow was written for (#258). Both lanes run only for it, so the merge that retires the ticket
-  # also retires the workflow.
+  # The one pull request the keyed lane may review: the pull request that delivers this file (#284). Both lanes check it, so
+  # merging this file cannot make it review a later pull request.
+  REVIEW_PULL_REQUEST: '284'
+  # The issue this work answers, for the run's own output only.
   ISSUE_NUMBER: '258'
   # The image a real run launches: one active entry of ops/reviewer-image.digests.json, named by digest. It starts empty;
   # the owner sets it after the image is allowlisted (runbook, section 6, "Add a digest to the allowlist"). A tag, `latest`
@@ -68,7 +75,7 @@ jobs:
     name: Validate the review workflow (no provider call)
     if: >-
       github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.number == fromJSON(env.ISSUE_NUMBER)
+      github.event.pull_request.number == fromJSON(env.REVIEW_PULL_REQUEST)
     runs-on: ${{ env.RUNS_ON }}
     timeout-minutes: 20
     permissions:
@@ -93,13 +100,13 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          ISSUE: ${{ env.ISSUE_NUMBER }}
+          REVIEW_PULL_REQUEST: ${{ env.REVIEW_PULL_REQUEST }}
         run: |
           set -euo pipefail
           [ "$EVENT_NAME" = pull_request ] || { echo "::error::this workflow runs only on pull_request; it was ${EVENT_NAME:-nothing}"; exit 1; }
           [ "$HEAD_REPOSITORY" = "$REPOSITORY" ] || { echo "::error::${PR_NUMBER} comes from ${HEAD_REPOSITORY:-a deleted fork}, not ${REPOSITORY}: a fork pull request gets no review"; exit 1; }
-          [ "$PR_NUMBER" = "$ISSUE" ] || { echo "::error::this workflow is bound to pull request ${ISSUE}; it was ${PR_NUMBER:-nothing}"; exit 1; }
-          echo "Pull request ${PR_NUMBER} in ${REPOSITORY} is internal; this lane reads no key."
+          [ "$PR_NUMBER" = "$REVIEW_PULL_REQUEST" ] || { echo "::error::this workflow is bound to pull request ${REVIEW_PULL_REQUEST}; it was ${PR_NUMBER:-nothing}"; exit 1; }
+          echo "Pull request ${PR_NUMBER} in ${REPOSITORY} is internal and is the one this workflow is bound to; this lane reads no key."
       - name: Install and build
         # The input contract runs the built CLI; the build is what CI's own gate produces.
         run: |
@@ -149,7 +156,7 @@ jobs:
     name: One real review of an internal pull request
     if: >-
       github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.number == fromJSON(env.ISSUE_NUMBER)
+      github.event.pull_request.number == fromJSON(env.REVIEW_PULL_REQUEST)
     runs-on: ${{ env.RUNS_ON }}
     timeout-minutes: 20
     # Required reviewers, a wait timer and the spend limit live on this environment, not in this file: they are the
@@ -158,28 +165,26 @@ jobs:
     permissions:
       contents: read # the checkout only; nothing is written back to the repository
       packages: read # pulling the verified image from ghcr.io, anonymously, with the job's own token when needed
-    env:
-      # The provider key, read by this job and by no other. No expression names it: it enters this job's environment, every
-      # use below is `$OPENAI__KEY` (which the runner masks), and the container receives it as `docker run -e OPENAI__KEY`
-      # from the launcher's exported environment — never on a command line, in a file, in /work, in /out or in an artifact.
-      OPENAI__KEY: ${{ secrets.OPENAI__KEY }}
     steps:
       - name: Refuse anything that is not this internal pull request
-        # First, before the checkout: a fork-derived pull request is refused here, so even a fork run that inherited this
-        # workflow's environment cannot reach a container. The secret's presence is checked as a boolean, never printed.
+        # First, before the checkout: a fork-derived pull request is refused here, so a fork run never reaches a container.
+        # The secret's presence is checked as a boolean, never printed; this step, like every step before the container run,
+        # has no access to the key itself.
         env:
           EVENT_NAME: ${{ github.event_name }}
           REPOSITORY: ${{ github.repository }}
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          ISSUE: ${{ env.ISSUE_NUMBER }}
+          REVIEW_PULL_REQUEST: ${{ env.REVIEW_PULL_REQUEST }}
           HAS_KEY: ${{ secrets.OPENAI__KEY != '' }}
+          IMAGE_REFERENCE_SET: ${{ env.REVIEW_IMAGE_REFERENCE != '' }}
         run: |
           set -euo pipefail
           [ "$EVENT_NAME" = pull_request ] || { echo "::error::this workflow runs only on pull_request; it was ${EVENT_NAME:-nothing}"; exit 1; }
           [ "$HEAD_REPOSITORY" = "$REPOSITORY" ] || { echo "::error::${PR_NUMBER} comes from ${HEAD_REPOSITORY:-a deleted fork}, not ${REPOSITORY}: a fork pull request gets no review"; exit 1; }
-          [ "$PR_NUMBER" = "$ISSUE" ] || { echo "::error::this workflow is bound to pull request ${ISSUE}; it was ${PR_NUMBER:-nothing}"; exit 1; }
+          [ "$PR_NUMBER" = "$REVIEW_PULL_REQUEST" ] || { echo "::error::this workflow is bound to pull request ${REVIEW_PULL_REQUEST}; it was ${PR_NUMBER:-nothing}"; exit 1; }
           [ "$HAS_KEY" = true ] || { echo "::error::review-poc has no OPENAI__KEY secret: the runbook's setup step was not done, and this workflow never substitutes one"; exit 1; }
+          [ -n "$IMAGE_REFERENCE_SET" ] || { echo "::error::REVIEW_IMAGE_REFERENCE is empty: no digest has been admitted to ops/reviewer-image.digests.json yet (runbook, section 7, setup step 4), so the keyed lane is not runnable"; exit 1; }
           echo "Pull request ${PR_NUMBER} in ${REPOSITORY} is internal and review-poc holds the key."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -204,6 +209,7 @@ jobs:
           COSIGN_DIGEST_PIN: ${{ env.COSIGN_DIGEST }}
         run: |
           set -euo pipefail
+          [[ "$COSIGN_DIGEST_PIN" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::COSIGN_DIGEST is ${COSIGN_DIGEST_PIN:-empty}, not a pinned sha256 digest"; exit 1; }
           cosign_version="$(cosign version 2>/dev/null | sed -n 's/^GitVersion:[[:space:]]*//p')"
           [ "$cosign_version" = "$COSIGN_VERSION_PIN" ] || { echo "::error::cosign is ${cosign_version:-missing}, not ${COSIGN_VERSION_PIN}"; exit 1; }
           curl --fail --silent --show-error --location --retry 3 \
@@ -279,7 +285,13 @@ jobs:
         # The runbook's container contract: a read-only root, an executable tmpfs /tmp, no capabilities, no privilege
         # escalation, the input read-only at /work, /out writable by the runner, and the key only as named environment. The
         # image runs as its own non-root `runner` user, which its build asserts, so the launch does not override the user.
+        #
+        # This is the one step that sees the provider key: no other step and no job-level environment names it, so
+        # `actions/checkout`, the toolchain actions and the uploader never receive it. Inside the step it is
+        # `$OPENAI__KEY` (which the runner masks) and the container receives it as `docker run -e OPENAI__KEY` with no
+        # value — never on a command line, in a file, in /work, in /out or in an artifact.
         env:
+          OPENAI__KEY: ${{ secrets.OPENAI__KEY }}
           IMAGE: ${{ steps.image.outputs.reference }}
           REMOTE: ${{ github.repository }}
           MODEL: ${{ env.REVIEW_MODEL }}
@@ -313,49 +325,69 @@ jobs:
           status=$?
           set -e
           echo "The container exited with ${status}."
-      - name: Check both documents and the receipt's verdict
-        # Both documents are read before anything is uploaded. The job fails when either is missing, when the key appears in
-        # either, or when the receipt refused or failed: a refused review is on disk, but it is not a completed run.
+      - name: Check both documents, the safe-to-upload mark and the receipt's verdict
+        # The documents are read before anything is uploaded. The job fails when either is missing, when the receipt
+        # refused or failed, or when the key is found in either — and in that last case it also writes the mark file the
+        # uploader requires, so a leaked key is never published as an artifact on the failing run.
         if: always()
         env:
-          STATUS: ${{ job.status }}
+          # The value itself, read here so that this step can refuse to publish it; no other step but the container run
+          OPENAI__KEY: ${{ secrets.OPENAI__KEY }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/review-poc/out"
-          node --input-type=module - "$out" <<'NODE'
-          import { appendFileSync, existsSync, readFileSync } from 'node:fs'
-          const out = process.argv[2]
-          const missing = ['review.run.json', 'review.receipt.json'].filter(name => !existsSync(`${out}/${name}`))
+          key_file="$RUNNER_TEMP/review-poc/out/.upload-safe"
+          rm -f "$key_file"
+          node --input-type=module - "$out" "$key_file" "$RUNNER_TEMP/review-poc/prepare.json" <<'NODE'
+          import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+          import { spawnSync } from 'node:child_process'
+          const [out, markFile, prepareFile] = process.argv.slice(2)
+          const names = ['review.run.json', 'review.receipt.json']
+          const missing = names.filter(name => !existsSync(`${out}/${name}`))
           if (missing.length > 0) {
             console.error(`::error::the run left no ${missing.join(' and ')} under the output directory; a usage error writes no document`)
             process.exit(1)
           }
-          const documents = ['review.run.json', 'review.receipt.json'].map(name => readFileSync(`${out}/${name}`, 'utf8')).join('\n')
+          // The secret itself, read from this step's environment: the document check must look for the real value, not for
+          // the name of a variable. This step has the key so that it can refuse to publish it.
           const key = process.env.OPENAI__KEY ?? ''
-          if (key.length > 0 && documents.includes(key)) {
-            console.error('::error::the provider key appears in a review document: refusing the run, and the artifact upload is a warning')
+          const documents = names.map(name => readFileSync(`${out}/${name}`, 'utf8'))
+          if (key.length > 0 && documents.some(text => text.includes(key))) {
+            console.error('::error::the provider key appears in a review document: no artifact is uploaded')
             process.exit(1)
           }
-          const receipt = JSON.parse(readFileSync(`${out}/review.receipt.json`, 'utf8'))
+          if (key.length > 0 && existsSync(markFile)) {
+            // Any file the run wrote, besides the two documents, that holds the key is as much a leak as the documents are.
+            const scan = spawnSync('grep', ['-RlF', '-e', key, out], { encoding: 'utf8' })
+            const leaked = (scan.stdout ?? '').split('\n').filter(Boolean).filter(file => !names.some(name => file === `${out}/${name}`))
+            if (leaked.length > 0) {
+              console.error(`::error::the provider key appears in ${leaked.join(', ')}: no artifact is uploaded`)
+              process.exit(1)
+            }
+          }
+          const receipt = JSON.parse(documents[1])
           const failed = receipt.checks.filter(check => !check.ok).map(check => check.id)
           appendFileSync(process.env.GITHUB_STEP_SUMMARY,
-            `Receipt: verdict ${receipt.verdict}, mode ${receipt.mode}, ${receipt.checks.length} checks, failed: ${failed.length === 0 ? 'none' : failed.join(', ')}\n`)
+            `Receipt: verdict ${receipt.verdict}, mode ${receipt.mode}, ${receipt.checks.length} checks, failed: ${failed.length === 0 ? 'none' : failed.join(', ')}` + '\n')
           if (receipt.verdict !== 'pass' && receipt.verdict !== 'unverified') {
             console.error(`::error::the receipt verdict is ${receipt.verdict}, not pass or unverified`)
             process.exit(1)
           }
+          writeFileSync(markFile, 'the documents hold no key\n', { mode: 0o600 })
           NODE
       - name: Upload the review artifacts
-        # Every attempt uploads whatever was written, so a failing lane still shows its documents; a run that failed to
-        # write them has already failed the step above.
-        if: always()
+        # Only a run that wrote both documents and proved they carry no key uploads them, and only when everything before
+        # this step succeeded: a step that only runs on status() == 'success' is skipped when the review refused, so the
+        # mark file and the status together are the gate. A refused or failing run's documents stay on the runner.
+        if: ${{ success() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: review-poc-${{ github.event.pull_request.number }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/review-poc/out/review.run.json
             ${{ runner.temp }}/review-poc/out/review.receipt.json
-          if-no-files-found: warn
+            ${{ runner.temp }}/review-poc/out/.upload-safe
+          if-no-files-found: error
           retention-days: 5
       - name: Clean the temporary inputs and the checkout
         # The inputs are this run's bundle and delegation, and the checkout is the pull request's own tree: neither is used
