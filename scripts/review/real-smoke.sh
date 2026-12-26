@@ -15,7 +15,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE=review-engine-runner:local
-MODEL=gpt-4.1
+MODEL=openai/deepseek-v4.1-flash-1017
 API_BASE="${OPENAI__API_BASE:-}"
 KEEP=0
 DRY_RUN=0
@@ -63,17 +63,12 @@ done
 [[ "$HEAD" =~ ^[0-9a-f]{40}$ ]] || die "--head must be a full 40-character commit id"
 [[ "$MODEL" =~ ^[A-Za-z0-9._:/-]{1,128}$ ]] || die "--model is not an identifier"
 [[ -n "$API_BASE" ]] || die "--api-base or OPENAI__API_BASE is required (the provider's OpenAI-compatible /v1 URL)"
-if [[ -z "$OUT" ]]; then OUT="$ROOT/.artifacts/review-real-smoke/$(date -u +%Y%m%dT%H%M%SZ)-$PR"; fi
-[[ "$OUT" = /* ]] || die "--out must be an absolute path"
-mkdir -p "$OUT"
-[[ -z "$(ls -A "$OUT" 2>/dev/null)" ]] || die "--out must be an empty directory: $OUT"
-chmod 700 "$OUT"
-
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/review-real-smoke.XXXXXX")"
+WORK_CREATED=1
 chmod 700 "$WORK"
 cleanup() {
   if [[ "$KEEP" -eq 1 ]]; then echo "real-smoke: --keep: inputs stay in $WORK" >&2
-  else rm -rf "$WORK"; fi
+  elif [[ "${WORK_CREATED:-0}" -eq 1 ]]; then rm -rf "$WORK"; fi
 }
 trap cleanup EXIT
 
@@ -95,6 +90,19 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   printf '%s\n' "$output"
   echo "real-smoke: dry run only; no engine started, no artifact written" >&2
   exit 0
+fi
+
+if [[ -z "$OUT" ]]; then OUT="$ROOT/.artifacts/review-real-smoke/$(date -u +%Y%m%dT%H%M%SZ)-$PR"; fi
+[[ "$OUT" = /* ]] || die "--out must be an absolute path"
+if [[ -e "$OUT" ]]; then
+  [[ -d "$OUT" ]] || die "--out exists and is not a directory: $OUT"
+  [[ -z "$(ls -A "$OUT")" ]] || die "--out must be empty or absent: $OUT"
+else
+  mkdir -p "$OUT"
+fi
+chmod 700 "$OUT"
+if [[ "$(stat -c '%u' "$OUT")" != 10001 ]]; then
+  chown 10001:10001 "$OUT" 2>/dev/null || die "the runner uid 10001 must own --out; run as root, or pre-create $OUT with uid 10001"
 fi
 
 KEY=
@@ -119,10 +127,11 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE is missing; b
 
 echo "real-smoke: one real review of $REPOSITORY#$PR at $HEAD" >&2
 set +e
-docker run --rm \
+timeout --signal=TERM 900 docker run --rm \
   --read-only --tmpfs /tmp:rw,exec,mode=1777 \
   --cap-drop=ALL --security-opt no-new-privileges \
-  --user "$(id -u):$(id -g)" \
+  --network bridge \
+  --user 10001:10001 \
   -e OPENAI__KEY -e OPENAI__API_BASE -e CONFIG__MODEL -e CONFIG__CUSTOM_MODEL_MAX_TOKENS \
   -e REVIEW_REMOTE="$REPOSITORY" \
   -e REVIEW_ENGINE_ENV_NAMES=OPENAI__KEY,OPENAI__API_BASE,CONFIG__MODEL,CONFIG__CUSTOM_MODEL_MAX_TOKENS \

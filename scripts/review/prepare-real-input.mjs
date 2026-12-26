@@ -14,7 +14,7 @@
  */
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { parseArgs } from 'node:util'
 import { canonicalJson } from '../../src/packs/jcs.ts'
@@ -63,6 +63,10 @@ const git = (cwd, ...args) => {
 }
 
 if (!statSync(checkout).isDirectory()) throw new Error(`--checkout is not a directory: ${checkout}`) // NOSONAR(S8707): the checkout is the operator's own absolute path, not remote or model input.
+if (git(checkout, 'rev-parse', '--is-inside-work-tree') !== 'true')
+  throw new Error(`--checkout must be a Git worktree, not a bare repository: ${checkout}`)
+if (out === checkout || out.startsWith(`${checkout}${sep}`))
+  throw new Error(`--out must not be inside --checkout: ${out}`)
 if (git(checkout, 'rev-parse', 'HEAD') !== head)
   throw new Error(`the checkout is not at the delegated head ${head}; check it out before preparing the smoke (git -C ${checkout} checkout ${head})`)
 for (const sha of [base, head]) {
