@@ -131,7 +131,8 @@ function refusalArtifact(options: Pick<ReviewRunOptions, 'invocation' | 'delegat
 export function failureReceipt(artifact: ReviewArtifact, error: unknown, options: Pick<ReviewRunOptions, 'trustedIssuerKey'>,
   now = new Date()): ReviewReceipt {
   let passed = new Set<string>()
-  let mode: ReviewReceipt['mode'] = artifact.invocation.verification.mode
+  const invocation = (artifact as Partial<ReviewArtifact> | undefined)?.invocation
+  let mode: ReviewReceipt['mode'] = invocation?.verification?.mode ?? 'none'
   try {
     // The artifact without its delegation: a copy with the key removed, never one set to `undefined`, which the canonical
     // form the verifier digests has no way to represent.
@@ -141,12 +142,19 @@ export function failureReceipt(artifact: ReviewArtifact, error: unknown, options
     if (partial.mode === 'chain') mode = 'chain'
   } catch { /* the invocation itself does not parse: nothing in front of the throw can be checked here */ }
   const reason = (error instanceof Error ? error.message : String(error)).slice(0, 500)
+  let digest: string
+  try {
+    digest = artifactDigest(artifact)
+  } catch {
+    // A malformed artifact may have no canonical form; the failure receipt still has to exist and say so.
+    digest = 'unavailable'
+  }
   const checks: VerificationCheck[] = VERIFIER_GATES.map(id => passed.has(id)
     ? { id, ok: true, detail: 'checked before the failure named in receipt/failure' }
     : { id, ok: false, detail: 'not checked: the verifier threw before this check ran' })
   checks.push({ id: 'receipt/failure', ok: false, detail: `the verifier threw instead of returning a verdict: ${reason}` })
   return { schemaVersion: 1, kind: 'review.receipt/1', mode, verdict: 'fail',
-    artifactDigest: artifactDigest(artifact), checks, authority: { mode: 'artifact', basis: 'none' }, createdAt: now.toISOString() }
+    artifactDigest: digest, checks, authority: { mode: 'artifact', basis: 'none' }, createdAt: now.toISOString() }
 }
 
 /**

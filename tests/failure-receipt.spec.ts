@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { canonicalJson } from '../src/packs/jcs.ts'
-import { createDelegationKeys, signDelegation } from '../src/review/delegation.ts'
+import { createDelegationKeys, signDelegation, verifyDelegation } from '../src/review/delegation.ts'
 import { artifactDigest, invocationJob, parseReviewInvocation, VERIFIER_GATES, type ReviewArtifact } from '../src/review/invocation.ts'
 import { failureReceipt, runDocuments } from '../src/review/runner-cli.ts'
 
@@ -81,6 +81,25 @@ describe('the failure receipt of a run whose verification threw (#283)', () => {
     expect(failureReceipt(artifact, 'the verifier returned nothing', {}, NOW).checks.at(-1)!.detail)
       .toContain('the verifier returned nothing')
     expect(failureReceipt(artifact, new Error('x'.repeat(5_000)), {}, NOW).checks.at(-1)!.detail.length).toBeLessThan(600)
+  })
+
+  it('turns a null scope and a non-string nonce into failed checks instead of a throw', () => {
+    const signed = structuredClone(refusalArtifact().delegation!) as unknown as {
+      payload: { scope: unknown; nonce: unknown }
+    }
+    signed.payload.scope = null
+    signed.payload.nonce = 42
+    const result = verifyDelegation(signed as never)
+    expect(result.checks.find(check => check.id === 'delegation/scope')).toMatchObject({ ok: false })
+    expect(result.checks.find(check => check.id === 'delegation/nonce')).toMatchObject({ ok: false })
+  })
+
+  it('writes a failure receipt when the artifact has no invocation, instead of crashing', () => {
+    const broken = { ...refusalArtifact(), invocation: undefined } as unknown as ReviewArtifact
+    const receipt = failureReceipt(broken, new TypeError('x'), {}, NOW)
+    expect(receipt.mode).toBe('none')
+    expect(receipt.artifactDigest).toBe('unavailable')
+    expect(lastCheck(receipt.checks)).toBe('receipt/failure')
   })
 
   it('writes the failure receipt beside the refusal artifact when the verifier throws, and never a stack', () => {

@@ -126,7 +126,7 @@ export function verifyDelegation(signed: SignedDelegation, now: Date = new Date(
     && spawn.child === (payload.subject as Partial<ReviewDelegationPayload['subject']>)?.id
     && Number.isFinite(Date.parse(spawn.createdAt ?? '')),
   'the seed names the child reviewer identity it spawns for this delegation')
-  check('delegation/nonce', (payload.nonce ?? '').trim().length > 0, 'the delegation carries a nonce')
+  check('delegation/nonce', typeof payload.nonce === 'string' && payload.nonce.trim().length > 0, 'the delegation carries a nonce')
   let recomputed: string | undefined
   try { recomputed = delegationDigest(payload) } catch { /* a payload with no canonical form has no digest to compare */ }
   check('delegation/digest', recomputed !== undefined && record.digest === recomputed, 'the digest recomputes from the canonical payload')
@@ -149,8 +149,8 @@ export function verifyDelegation(signed: SignedDelegation, now: Date = new Date(
     && authority.mayMerge === false && authority.mayApprove === false,
   'authority is advisory and forbids post, merge and approve')
   // A payload without a scope is a failed check, not an exception: the receipt beside the artifact is the attribution.
-  const scope = payload.scope as Partial<DelegationScope> | undefined
-  const scopeOk = scope !== undefined && scope.repository !== '' && (scope.prNumber ?? 0) > 0
+  const scope = payload.scope as Partial<DelegationScope> | null | undefined
+  const scopeOk = scope !== undefined && scope !== null && scope.repository !== '' && (scope.prNumber ?? 0) > 0
     && /^[0-9a-f]{40}$/.test(scope.baseSha ?? '') && /^[0-9a-f]{40}$/.test(scope.headSha ?? '')
     && (scope.paths?.length ?? 0) > 0 && new Set(scope.paths).size === scope.paths!.length
     && scope.paths!.every(path => isRepositoryPath(path))
