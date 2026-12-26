@@ -147,11 +147,29 @@ export interface ReviewReceipt {
   createdAt: string
 }
 
+/**
+ * The receipt's checks in the order `verifyArtifact` pushes them: the envelope gates come first and end the receipt when
+ * they fail; every later group (checkout, job, diff, delegation, producer, record, secrets) runs after a chain delegation
+ * verifies. A failure receipt names each of these, so a check the verifier never reached is a failed check, never an
+ * omission. `review-invocation.spec.ts` holds this list to the verifier.
+ */
+export const VERIFIER_GATES: readonly string[] = [
+  'bundle/schema', 'bundle/invocation', 'refusal/engine', 'bundle/no-secrets', 'bundle/authority',
+  'verification/attested', 'receipt/target', 'checkout/remote', 'checkout/remote-source', 'checkout/ancestry',
+  'job/schema', 'job/scope', 'job/engine', 'job/budget', 'diff/integrity', 'job/paths', 'delegation/present',
+  'delegation/schema', 'delegation/prototype', 'delegation/spawn', 'delegation/nonce', 'delegation/digest',
+  'delegation/signature', 'delegation/time', 'delegation/authority', 'delegation/scope', 'delegation/pin', 'delegation/ref',
+  'producer/digest', 'result/contract', 'producer/mapping', 'record/findings-digest', 'record/result', 'record/parse',
+  'budget/usage-consistency', 'budget/usage', 'budget/timeout', 'findings/anchors',
+]
+
 /** The canonical bytes of the artifact, and their digest. */
 export const artifactText = (artifact: ReviewArtifact): string => canonicalJson(artifact)
 export const artifactDigest = (artifact: ReviewArtifact): string => digest(artifactText(artifact))
 
-const same = (left: unknown, right: unknown): boolean => canonicalJson(left) === canonicalJson(right)
+// A value with no canonical form (undefined, a function) equals nothing: a comparison, never an exception.
+const canon = (value: unknown): string | undefined => { try { return canonicalJson(value) } catch { return undefined } }
+const same = (left: unknown, right: unknown): boolean => { const a = canon(left); return a !== undefined && a === canon(right) }
 
 /** Verify one artifact offline. Nothing is repaired into a pass. */
 export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; trustedIssuerKey?: string;
@@ -243,11 +261,16 @@ export function verifyArtifact(artifact: ReviewArtifact, options: { now?: Date; 
       } catch { /* an unreadable pin is a failed check, not an exception */ }
       check('delegation/pin', pinned, 'the delegation public key equals the pinned issuer key')
     }
-    const scope = artifact.delegation.payload.scope
-    check('delegation/scope', scope.repository === invocation.target.repository && scope.prNumber === invocation.target.prNumber
-      && scope.baseSha === invocation.target.baseSha && scope.headSha === invocation.target.headSha
-      && same(scope.paths, paths), 'the signed scope names this comparison and these diff paths')
-    check('delegation/authority', same(invocation.delegation.authority, artifact.delegation.payload.authority),
+    // An unreadable payload — no scope, or no object at all — is a failed check here, as it is in `verifyDelegation`,
+    // never a thrown verifier: the receipt beside the artifact is the attribution.
+    const payload = artifact.delegation.payload as Partial<SignedDelegation['payload']> | null | undefined
+    const scope = payload?.scope
+    const scopeOk = scope !== undefined && scope.repository === invocation.target.repository
+      && scope.prNumber === invocation.target.prNumber && scope.baseSha === invocation.target.baseSha
+      && scope.headSha === invocation.target.headSha && same(scope.paths, paths)
+    check('delegation/scope', scopeOk, scopeOk ? 'the signed scope names this comparison and these diff paths'
+      : 'the signed delegation carries no readable payload scope for this comparison')
+    check('delegation/authority', same(invocation.delegation.authority, payload?.authority),
       'the invocation authority equals the signed authority')
     check('delegation/ref', invocation.delegation.ref === artifact.delegation.digest,
       'the invocation delegation ref equals the signed delegation digest')

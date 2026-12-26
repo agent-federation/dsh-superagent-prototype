@@ -19,11 +19,12 @@
 import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
-import { artifactText, invocationJob, parseReviewInvocation, verifyArtifact, type ReviewArtifact } from './invocation.ts'
+import { artifactDigest, artifactText, invocationJob, parseReviewInvocation, verifyArtifact, VERIFIER_GATES,
+  type ReviewArtifact, type ReviewReceipt } from './invocation.ts'
 import { resolveReviewInvocation, runReviewInvocation, type ReviewRunOptions } from './runner.ts'
 import { prAgentEngine, type PrAgentSetting } from './engines/configure.ts'
 import { CONTAINER_PROVIDER_ENV_NAMES, resolveContainerProfile } from './engines/container-profile.ts'
-import type { SignedDelegation } from './delegation.ts'
+import type { SignedDelegation, VerificationCheck } from './delegation.ts'
 
 /** Every flag the CLI knows, and whether it takes a value. */
 const FLAGS: Readonly<Record<string, 'value' | 'switch'>> = {
@@ -120,18 +121,70 @@ function refusalArtifact(options: Pick<ReviewRunOptions, 'invocation' | 'delegat
 }
 
 /**
- * Writes the two documents under `out`. The receipt is the one the run verified, or — on the catch path, with no
- * receipt text — the one the refusal artifact verifies into. An unwritable `out` is reported by the directory it names.
+ * The receipt of an artifact the verifier threw on. A thrown verifier is neither a pass nor a refusal with evidence, so
+ * the run still leaves a receipt, and that receipt says exactly that: every check is named — the ones the verifier
+ * reached and passed are marked checked, and the ones it never reached are failed (a check a receipt omits would read as
+ * one the artifact did not need) — the verdict is `fail`, and `receipt/failure` names the verifier's own error. The
+ * message is the `Error`'s bounded text, never a stack, so a reader can tell an adapter crash from a refusal without a
+ * provider key or a raw reason reaching the file.
+ */
+export function failureReceipt(artifact: ReviewArtifact, error: unknown, options: Pick<ReviewRunOptions, 'trustedIssuerKey'>,
+  now = new Date()): ReviewReceipt {
+  let passed = new Set<string>()
+  let mode: ReviewReceipt['mode'] = artifact.invocation.verification.mode
+  try {
+    // The artifact without its delegation: a copy with the key removed, never one set to `undefined`, which the canonical
+    // form the verifier digests has no way to represent.
+    const { delegation: _delegation, ...withoutDelegation } = artifact
+    const partial = verifyArtifact(withoutDelegation as ReviewArtifact, { trustedIssuerKey: options.trustedIssuerKey, now })
+    passed = new Set(partial.checks.filter(check => check.ok).map(check => check.id))
+    if (partial.mode === 'chain') mode = 'chain'
+  } catch { /* the invocation itself does not parse: nothing in front of the throw can be checked here */ }
+  const reason = (error instanceof Error ? error.message : String(error)).slice(0, 500)
+  const checks: VerificationCheck[] = VERIFIER_GATES.map(id => passed.has(id)
+    ? { id, ok: true, detail: 'checked before the failure named in receipt/failure' }
+    : { id, ok: false, detail: 'not checked: the verifier threw before this check ran' })
+  checks.push({ id: 'receipt/failure', ok: false, detail: `the verifier threw instead of returning a verdict: ${reason}` })
+  return { schemaVersion: 1, kind: 'review.receipt/1', mode, verdict: 'fail',
+    artifactDigest: artifactDigest(artifact), checks, authority: { mode: 'artifact', basis: 'none' }, createdAt: now.toISOString() }
+}
+
+/**
+ * The two documents of one run, as the CLI leaves them on disk: the artifact as the run shaped it, and the receipt —
+ * the one the run verified, or the one the artifact verifies into. When `verifyArtifact` throws instead of returning a
+ * verdict, the receipt is the failure receipt that names the throw, because a run that got this far still owes its
+ * reader a receipt. `verify` defaults to `verifyArtifact` and is the module's own test seam: no flag names it, so the
+ * command line cannot choose a verifier.
+ */
+export function runDocuments(artifact: ReviewArtifact, receiptText: string | undefined,
+  options: Pick<ReviewRunOptions, 'trustedIssuerKey' | 'suppliedSecrets'>, verify: typeof verifyArtifact = verifyArtifact,
+): { artifact: string; receipt: string } {
+  const text = artifactText(artifact)
+  if (receiptText !== undefined) return { artifact: text, receipt: receiptText }
+  try {
+    const verified = verify(artifact, {
+      ...options.trustedIssuerKey === undefined ? {} : { trustedIssuerKey: options.trustedIssuerKey },
+      ...options.suppliedSecrets === undefined ? {} : { suppliedSecrets: options.suppliedSecrets } })
+    return { artifact: text, receipt: JSON.stringify(verified, null, 2) + '\n' }
+  } catch (error) {
+    const failure = failureReceipt(artifact, error, options)
+    console.error(`the receipt verifier failed: ${failure.checks.at(-1)!.detail}`)
+    return { artifact: text, receipt: JSON.stringify(failure, null, 2) + '\n' }
+  }
+}
+
+/**
+ * Writes the two documents of {@link runDocuments} under `out`. An unwritable `out` is reported by the directory it
+ * names.
  */
 function writeOutputs(out: string, artifact: ReviewArtifact, receiptText: string | undefined,
   options: Pick<ReviewRunOptions, 'trustedIssuerKey' | 'suppliedSecrets'>): { receipt: string } {
-  const receipt = receiptText ?? JSON.stringify(verifyArtifact(artifact, {
-    ...options.trustedIssuerKey === undefined ? {} : { trustedIssuerKey: options.trustedIssuerKey },
-    ...options.suppliedSecrets === undefined ? {} : { suppliedSecrets: options.suppliedSecrets } }), null, 2) + '\n'
+  const documents = runDocuments(artifact, receiptText, options)
+  const receipt = documents.receipt
   try {
     mkdirSync(out, { recursive: true })
     if (!statSync(out).isDirectory()) throw new Error('not a directory')
-    writeFileSync(join(out, 'review.run.json'), artifactText(artifact), { mode: 0o600 })
+    writeFileSync(join(out, 'review.run.json'), documents.artifact, { mode: 0o600 })
     writeFileSync(join(out, 'review.receipt.json'), receipt, { mode: 0o600 })
   } catch (error) {
     throw new Error(`the output directory ${out} is not writable by this runner: ${error instanceof Error ? error.message : String(error)}`)
