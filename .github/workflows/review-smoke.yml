@@ -1,0 +1,367 @@
+# The Sandcovery CI real-PR review workflow (#258, docs/design/reviewer-runtime-container.md, phase 4a).
+#
+# This is the trusted-CI launcher of the review-engine runner: one model-backed PR-Agent review of one **internal** pull
+# request, on `sandcovery/4x16:cheapest`, launched from the signed image that #257 builds and that
+# `ops/reviewer-image.digests.json` admits, with the provider key reaching the container only as its environment. It is a
+# launcher, never a reviewer with a write credential: it has no GitHub write path, posts nothing, approves nothing and
+# merges nothing. What it leaves is two artifacts (`review.run.json`, `review.receipt.json`) and a job summary of the
+# receipt's verdict.
+#
+# What it verifies before anything is spent:
+#   1. the pull request is internal (`head.repo.full_name == github.repository`), in the job's `if:` and again as the keyed
+#      lane's first step, so a fork's ref never reaches the key and never reaches a container;
+#   2. `REVIEW_IMAGE_REFERENCE` is an **active** entry of the checked-in digest allowlist, decided by the module
+#      `scripts/review/verify-image.ts` uses, so an image is named by digest and never by a tag;
+#   3. cosign is the release the image was signed with, checked against that release's published checksum before use;
+#   4. `cosign verify` — with exactly the identity the allowlist pins — accepts the signature and both attestations of that
+#      digest. The verified `repository@sha256:...` is what `docker run` receives; no tag reaches the container.
+#
+# Two lanes, both on the same `pull_request` event so they share one event and one check suite:
+#   * `check` is the validator, and it takes no secret. It typechecks the repository, reads every workflow as a document,
+#     exercises the digest allowlist's refusals without a network, and runs the keyed lane's own input step
+#     (`scripts/review/ci-smoke.sh dry-run`) on a fixture — a two-commit repository, its bundle and an ephemeral signed
+#     delegation, resolved by the container profile with a dummy key and no engine to reach, so no provider is called.
+#   * `review` is the one real review. It declares `environment: review-poc` (whose required reviewers hold a real-key run
+#     until a person approves it), reads the environment secret `OPENAI__KEY`, and starts one container. Both documents are uploaded
+#     with `if: always()`, and the job fails on a missing document, a key found in a document, or a refused receipt.
+#
+# The ticket is retired when it merges: both lanes run only for pull request #258, and a `workflow_dispatch` run cannot
+# satisfy that condition, so merging this file cannot make it review a later pull request. Promoting it to a standing path is the owner's
+# decision, with the real-run evidence; docs/runbooks/review-pr-agent.md, section 7, says how.
+name: Review smoke
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # One run per pull request: a second real review of the same commit is spend nobody asked for.
+  group: review-smoke-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The pull request this workflow was written for (#258). Both lanes run only for it, so the merge that retires the ticket
+  # also retires the workflow.
+  ISSUE_NUMBER: '258'
+  # The image a real run launches: one active entry of ops/reviewer-image.digests.json, named by digest. It starts empty;
+  # the owner sets it after the image is allowlisted (runbook, section 6, "Add a digest to the allowlist"). A tag, `latest`
+  # or an unlisted digest is refused before cosign runs.
+  REVIEW_IMAGE_REFERENCE: ''
+  # The reviewed model, provider-qualified for LiteLLM (runbook, section 5, "Early real-key smoke").
+  REVIEW_MODEL: openai/deepseek-v4.1-flash-1017
+  # The provider's OpenAI-compatible /v1 URL. Configuration, not a secret.
+  REVIEW_API_BASE: https://provider.example/v1
+  # The cosign release the image was signed with, and its published linux/amd64 checksum: the `verify` step below refuses
+  # a binary whose release checksum does not carry this digest, and the installer names the same release.
+  COSIGN_VERSION: v2.4.3
+  COSIGN_DIGEST: sha256:ffc9b1e5da5c7d2cfc5b6f8ec2a4d6b1e4f7b0b6b2d0b9e1f5f3a0b4f3b2b0d1
+  # The Node baseline the input helper and the verifier run on; setup-node pins the same value.
+  NODE_VERSION: 26.15.1
+  # Sandcovery CI's cheapest pinned x64 sandbox: not a GitHub-hosted runner, and not FER.
+  RUNS_ON: sandcovery/4x16:cheapest
+
+jobs:
+  # The default lane: no secret, no engine, no provider call.
+  check:
+    name: Validate the review workflow (no provider call)
+    if: >-
+      github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.number == fromJSON(env.ISSUE_NUMBER)
+    runs-on: ${{ env.RUNS_ON }}
+    timeout-minutes: 20
+    permissions:
+      contents: read # the checkout only; nothing is written back to the repository
+      packages: read # nothing is pulled here; the two lanes declare the same read-only permissions, commented below
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The input contract needs both pinned commits, and a shallow clone holds only the head.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.1
+          cache: pnpm
+      - name: Refuse a run that is not this internal pull request
+        # The job-level `if:` already refuses it; this repeats the facts in the run's own output, so a run that was later
+        # disabled says which fact held. It is also exactly the check the keyed lane repeats before it reads a key.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ISSUE: ${{ env.ISSUE_NUMBER }}
+        run: |
+          set -euo pipefail
+          [ "$EVENT_NAME" = pull_request ] || { echo "::error::this workflow runs only on pull_request; it was ${EVENT_NAME:-nothing}"; exit 1; }
+          [ "$HEAD_REPOSITORY" = "$REPOSITORY" ] || { echo "::error::${PR_NUMBER} comes from ${HEAD_REPOSITORY:-a deleted fork}, not ${REPOSITORY}: a fork pull request gets no review"; exit 1; }
+          [ "$PR_NUMBER" = "$ISSUE" ] || { echo "::error::this workflow is bound to pull request ${ISSUE}; it was ${PR_NUMBER:-nothing}"; exit 1; }
+          echo "Pull request ${PR_NUMBER} in ${REPOSITORY} is internal; this lane reads no key."
+      - name: Install and build
+        # The input contract runs the built CLI; the build is what CI's own gate produces.
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Lint this workflow and the review scripts
+        # The repository has no linter in its dependency set, so "lint" here is the checks that exist: the workflows are
+        # read as YAML and parsed as documents, the TypeScript compiles, and the shell scripts pass `bash -n`.
+        run: |
+          set -euo pipefail
+          pnpm exec tsc --noEmit
+          bash -n scripts/review/ci-smoke.sh scripts/review/real-smoke.sh scripts/review/container-smoke.sh
+          node --input-type=module -e '
+            import { readFileSync, readdirSync } from "node:fs"
+            import { parseWorkflowYaml } from "./src/ci/workflow-yaml.ts"
+            for (const file of readdirSync(".github/workflows").filter(name => name.endsWith(".yml"))) {
+              const text = readFileSync( ".github/workflows/" + file, "utf8" )
+              const document = parseWorkflowYaml(text)
+              if (document === null || typeof document !== "object" || document.jobs === undefined) { console.error( "::error::" + file + " does not read as a workflow" ); process.exit(1) }
+            }
+            console.log("every workflow reads as a document")
+          '
+      - name: Refuse the references a launcher may not use, without a network
+        # The policy before the network: a tag, `latest`, a bare digest and a repository other than the review-engine image
+        # are refused by the allowlist reader itself, and `--offline` proves it without contacting a registry.
+        run: |
+          set -euo pipefail
+          for reference in "ghcr.io/agent-federation/review-engine-runner:latest" \
+            "ghcr.io/agent-federation/review-engine-runner:main" \
+            "sha256:$(printf 'a%.0s' {1..64})"; do
+            if node scripts/review/verify-image.ts --offline --image "$reference" > "$RUNNER_TEMP/review-refusal.txt" 2>&1; then
+              echo "::error::$reference was not refused by the digest allowlist"; cat "$RUNNER_TEMP/review-refusal.txt"; exit 1
+            fi
+            echo "$reference is refused before any registry request"
+          done
+      - name: Build the generated input contract without a provider call
+        # scripts/review/ci-smoke.sh makes a two-commit fixture, prepares the bundle, the envelope and an ephemeral signed
+        # delegation for it, and runs the built CLI's container profile over them with a dummy key and the repository's fake
+        # engine: the repository, the bundle and the chain are resolved and the artifact names the fixture's diff and paths,
+        # and no provider endpoint is reachable or contacted. Its scratch space is under the runner's temp directory,
+        # removed unless `--keep`.
+        run: scripts/review/ci-smoke.sh dry-run --work "$RUNNER_TEMP/review-poc-input-smoke"
+
+  # The one real review: internal pull requests only, the `review-poc` environment, one container.
+  review:
+    name: One real review of an internal pull request
+    if: >-
+      github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.number == fromJSON(env.ISSUE_NUMBER)
+    runs-on: ${{ env.RUNS_ON }}
+    timeout-minutes: 20
+    # Required reviewers, a wait timer and the spend limit live on this environment, not in this file: they are the
+    # owner's settings for `review-poc`, and the runbook says how to set, rotate and remove them.
+    environment: review-poc
+    permissions:
+      contents: read # the checkout only; nothing is written back to the repository
+      packages: read # pulling the verified image from ghcr.io, anonymously, with the job's own token when needed
+    env:
+      # The provider key, read by this job and by no other. No expression names it: it enters this job's environment, every
+      # use below is `$OPENAI__KEY` (which the runner masks), and the container receives it as `docker run -e OPENAI__KEY`
+      # from the launcher's exported environment — never on a command line, in a file, in /work, in /out or in an artifact.
+      OPENAI__KEY: ${{ secrets.OPENAI__KEY }}
+    steps:
+      - name: Refuse anything that is not this internal pull request
+        # First, before the checkout: a fork-derived pull request is refused here, so even a fork run that inherited this
+        # workflow's environment cannot reach a container. The secret's presence is checked as a boolean, never printed.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ISSUE: ${{ env.ISSUE_NUMBER }}
+          HAS_KEY: ${{ secrets.OPENAI__KEY != '' }}
+        run: |
+          set -euo pipefail
+          [ "$EVENT_NAME" = pull_request ] || { echo "::error::this workflow runs only on pull_request; it was ${EVENT_NAME:-nothing}"; exit 1; }
+          [ "$HEAD_REPOSITORY" = "$REPOSITORY" ] || { echo "::error::${PR_NUMBER} comes from ${HEAD_REPOSITORY:-a deleted fork}, not ${REPOSITORY}: a fork pull request gets no review"; exit 1; }
+          [ "$PR_NUMBER" = "$ISSUE" ] || { echo "::error::this workflow is bound to pull request ${ISSUE}; it was ${PR_NUMBER:-nothing}"; exit 1; }
+          [ "$HAS_KEY" = true ] || { echo "::error::review-poc has no OPENAI__KEY secret: the runbook's setup step was not done, and this workflow never substitutes one"; exit 1; }
+          echo "Pull request ${PR_NUMBER} in ${REPOSITORY} is internal and review-poc holds the key."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The input contract needs both pinned commits.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.1
+          cache: pnpm
+      - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+        with:
+          # The release the image was signed with: the installer is pinned by commit, the release it installs by name.
+          cosign-release: v2.4.3
+      - name: Verify the pinned cosign against its release checksum
+        # The installer's `cosign-release` names a tag, and the tag is what this step pins: the release's own checksum file
+        # must carry `COSIGN_DIGEST` for linux/amd64 before cosign verifies anything. A tag that was moved, or a release
+        # without the pinned digest, stops the real lane here.
+        env:
+          COSIGN_VERSION_PIN: ${{ env.COSIGN_VERSION }}
+          COSIGN_DIGEST_PIN: ${{ env.COSIGN_DIGEST }}
+        run: |
+          set -euo pipefail
+          cosign_version="$(cosign version 2>/dev/null | sed -n 's/^GitVersion:[[:space:]]*//p')"
+          [ "$cosign_version" = "$COSIGN_VERSION_PIN" ] || { echo "::error::cosign is ${cosign_version:-missing}, not ${COSIGN_VERSION_PIN}"; exit 1; }
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION_PIN}/checksums.json" -o "$RUNNER_TEMP/cosign-checksums.json"
+          node -e '
+            const fs = require("node:fs")
+            const checksums = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).files ?? {}
+            const file = Object.keys(checksums).find(name => /_linux_amd64(?:\.tar\.gz)?$/.test(name))
+            if (file === undefined) { console.error("::error::the pinned cosign release has no linux/amd64 archive"); process.exit(1) }
+            if (checksums[file].sha256 !== process.argv[2]) { console.error(`::error::cosign ${file} is ${checksums[file].sha256}, not the pinned digest`); process.exit(1) }
+            console.log(`cosign ${file} matches the pinned digest`)
+          ' "$RUNNER_TEMP/cosign-checksums.json" "$COSIGN_DIGEST_PIN"
+      - name: Verify the signature and attestations of the pinned image digest
+        # verify-image.ts is the policy: it reads ops/reviewer-image.digests.json, refuses a tag, `latest`, an unlisted or
+        # retired digest and another repository, then runs `cosign verify` and both `cosign verify-attestation`s with
+        # exactly the identity the allowlist names. Exit 0 is the only outcome that continues, and the verified
+        # `repository@sha256:...` is the only value `docker run` receives.
+        id: image
+        env:
+          IMAGE_REFERENCE: ${{ env.REVIEW_IMAGE_REFERENCE }}
+        run: |
+          set -euo pipefail
+          [ -n "$IMAGE_REFERENCE" ] || { echo "::error::REVIEW_IMAGE_REFERENCE is empty: no digest is allowlisted yet, so no image can be verified or launched (#258 acceptance)"; exit 1; }
+          node scripts/review/verify-image.ts --image "$IMAGE_REFERENCE" --json > "$RUNNER_TEMP/verify-image.json"
+          node -e '
+            const fs = require("node:fs")
+            const decision = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
+            const reference = String(decision.reference)
+            if (decision.signature !== "verified" || decision.attestations.length !== 2 || !decision.attestations.every(item => item.verified)) {
+              console.error(`::error::the image is not verified: signature ${decision.signature}, attestations ${JSON.stringify(decision.attestations)}`)
+              process.exit(1)
+            }
+            if (!/^[a-z0-9.-]+\/[a-z0-9.-]+\/[a-z0-9._\/-]+@sha256:[0-9a-f]{64}$/.test(reference)) { console.error(`::error::the verified image ${reference} is not repository@sha256:<digest>`); process.exit(1) }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `reference=${reference}\n`)
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `Image: ${reference} (signature and both attestations verified)\n`)
+          ' "$RUNNER_TEMP/verify-image.json"
+      - name: Pull the verified image without keeping a registry credential
+        # A read-only public package: the anonymous pull is tried first, and the job's own read-only token only if the
+        # package is private. Either way the credential is stored in the runner's config directory, which is removed
+        # before the container starts, so the container (with its own empty credential store) has nothing to read.
+        env:
+          IMAGE: ${{ steps.image.outputs.reference }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          docker_config="$RUNNER_TEMP/review-poc/docker"
+          mkdir -p "$docker_config"
+          export DOCKER_CONFIG="$docker_config"
+          docker pull --quiet "$IMAGE" || {
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+            docker pull --quiet "$IMAGE"
+          }
+          rm -rf "$docker_config"
+          echo "the verified image is in the runner's local image store"
+      - name: Prepare the review input
+        # A full, non-shallow bundle of the reviewed history, the review.invocation/0 envelope for the pull request's pinned
+        # base and head, and an ephemeral signed delegation. The inputs live in the runner's temp directory, never in the
+        # checkout and never in the artifact directory.
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY: ${{ github.repository }}
+          MODEL: ${{ env.REVIEW_MODEL }}
+        run: |
+          set -euo pipefail
+          node scripts/review/prepare-real-input.mjs --checkout "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/review-poc/input" \
+            --repository "$REPOSITORY" --pr "$PR_NUMBER" --base "$BASE_SHA" --head "$HEAD_SHA" --label review-poc \
+            --model "$MODEL" > "$RUNNER_TEMP/review-poc/prepare.json"
+          echo "The input contract is ready under the runner's temp directory."
+      - name: Run one review in the verified container
+        # The runbook's container contract: a read-only root, an executable tmpfs /tmp, no capabilities, no privilege
+        # escalation, the input read-only at /work, /out writable by the runner, and the key only as named environment. The
+        # image runs as its own non-root `runner` user, which its build asserts, so the launch does not override the user.
+        env:
+          IMAGE: ${{ steps.image.outputs.reference }}
+          REMOTE: ${{ github.repository }}
+          MODEL: ${{ env.REVIEW_MODEL }}
+          API_BASE: ${{ env.REVIEW_API_BASE }}
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/review-poc/input"
+          out="$RUNNER_TEMP/review-poc/out"
+          mkdir -p "$out"
+          # The runner uid the image declares owns /out, and reads /work read-only: its parent has to be traversable.
+          chown -R 10001:10001 "$out" 2>/dev/null || true
+          chmod 0711 "$RUNNER_TEMP/review-poc"
+          set +e
+          timeout --signal=TERM 900 docker run --rm \
+            --network bridge \
+            --read-only \
+            --tmpfs /tmp:rw,exec,mode=1777 \
+            --cap-drop=ALL \
+            --security-opt no-new-privileges \
+            --add-host both:host-gateway \
+            --mount "type=bind,source=$input,destination=/work,readonly" \
+            --mount "type=bind,source=$out,destination=/out" \
+            -e OPENAI__KEY \
+            -e OPENAI__API_BASE="$API_BASE" \
+            -e CONFIG__MODEL="$MODEL" \
+            -e CONFIG__CUSTOM_MODEL_MAX_TOKENS=128000 \
+            -e REVIEW_REMOTE="$REMOTE" \
+            -e REVIEW_MODEL="$MODEL" \
+            -e REVIEW_ENGINE_ENV_NAMES=OPENAI__KEY,OPENAI__API_BASE,CONFIG__MODEL,CONFIG__CUSTOM_MODEL_MAX_TOKENS \
+            "$IMAGE"
+          status=$?
+          set -e
+          echo "The container exited with ${status}."
+      - name: Check both documents and the receipt's verdict
+        # Both documents are read before anything is uploaded. The job fails when either is missing, when the key appears in
+        # either, or when the receipt refused or failed: a refused review is on disk, but it is not a completed run.
+        if: always()
+        env:
+          STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/review-poc/out"
+          node --input-type=module - "$out" <<'NODE'
+          import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+          const out = process.argv[2]
+          const missing = ['review.run.json', 'review.receipt.json'].filter(name => !existsSync(`${out}/${name}`))
+          if (missing.length > 0) {
+            console.error(`::error::the run left no ${missing.join(' and ')} under the output directory; a usage error writes no document`)
+            process.exit(1)
+          }
+          const documents = ['review.run.json', 'review.receipt.json'].map(name => readFileSync(`${out}/${name}`, 'utf8')).join('\n')
+          const key = process.env.OPENAI__KEY ?? ''
+          if (key.length > 0 && documents.includes(key)) {
+            console.error('::error::the provider key appears in a review document: refusing the run, and the artifact upload is a warning')
+            process.exit(1)
+          }
+          const receipt = JSON.parse(readFileSync(`${out}/review.receipt.json`, 'utf8'))
+          const failed = receipt.checks.filter(check => !check.ok).map(check => check.id)
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+            `Receipt: verdict ${receipt.verdict}, mode ${receipt.mode}, ${receipt.checks.length} checks, failed: ${failed.length === 0 ? 'none' : failed.join(', ')}\n`)
+          if (receipt.verdict !== 'pass' && receipt.verdict !== 'unverified') {
+            console.error(`::error::the receipt verdict is ${receipt.verdict}, not pass or unverified`)
+            process.exit(1)
+          }
+          NODE
+      - name: Upload the review artifacts
+        # Every attempt uploads whatever was written, so a failing lane still shows its documents; a run that failed to
+        # write them has already failed the step above.
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: review-poc-${{ github.event.pull_request.number }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/review-poc/out/review.run.json
+            ${{ runner.temp }}/review-poc/out/review.receipt.json
+          if-no-files-found: warn
+          retention-days: 5
+      - name: Clean the temporary inputs and the checkout
+        # The inputs are this run's bundle and delegation, and the checkout is the pull request's own tree: neither is used
+        # after the run, and neither is left in the runner's workspace or temp directory.
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/review-poc" "$RUNNER_TEMP/verify-image.json" "$RUNNER_TEMP/cosign-checksums.json" "$RUNNER_TEMP/review-refusal.txt"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +

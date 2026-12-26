@@ -376,3 +376,144 @@ opt-in stage with its own write credential; this runbook publishes nothing.
 The local image of section 5 is unsigned, unpublished and not digest-pinned by any policy: it proves the filesystem and
 artifact boundary of the container profile with a fake engine, and nothing about a model-backed review. Section 6 adds the
 signed, digest-allowlisted copy of it, and its own limits; phase 4a (a trusted runner with a provider key) is separate work.
+
+## 7. The Sandcovery CI review workflow (trusted runner, real pull request)
+
+Phase 4a (#258) is the trusted runner. `.github/workflows/review-smoke.yml` launches the signed image of section 6 on
+`sandcovery/4x16:cheapest` and runs **one** model-backed review of **one internal pull request**, then leaves the two
+documents as artifacts. It is a launcher, not a reviewer with a write credential: it has no GitHub write path, posts
+nothing, approves nothing and merges nothing. It produces no FER receipt (see "What this lane is not", below).
+
+### What the workflow does
+
+Two lanes, both on the same `pull_request` event and both scoped to pull request **#258** by `ISSUE_NUMBER`:
+
+| Lane | Runs when | Reads a secret | Container | What it proves |
+| --- | --- | --- | --- | --- |
+| `check` | an internal pull request, #258 only | no | no | the file, the allowlist refusals, and the generated input contract |
+| `review` | an internal pull request, #258 only, `review-poc` approved | yes, `OPENAI__KEY` | one | the review, its artifacts and the receipt's verdict |
+
+Both declare `permissions: contents: read` and `packages: read` and `timeout-minutes: 20`; the workflow itself declares
+`permissions: {}`. Neither lane is reachable from a fork: the job condition requires
+`github.event.pull_request.head.repo.full_name == github.repository`, and each lane's own first shell step refuses a
+fork-derived ref (and, in the keyed lane, a missing key) before the checkout runs. There is no `pull_request_target`, so a
+fork's code never runs beside a secret.
+
+The keyed lane, in order:
+
+1. refuses anything that is not this internal pull request, and stops if `review-poc` holds no key;
+2. checks out with `fetch-depth: 0`, so both pinned commits are present;
+3. installs the pinned `sigstore/cosign-installer` release (`cosign-release: v2.4.3`) and checks it against that release's
+   own `checksums.json` for `linux/amd64`, which must carry the `COSIGN_DIGEST` this file pins;
+4. runs `scripts/review/verify-image.ts --image "$REVIEW_IMAGE_REFERENCE" --json`, which reads
+   `ops/reviewer-image.digests.json`, refuses a tag, `latest`, an unlisted or retired digest or another repository, and then
+   runs `cosign verify` and both `cosign verify-attestation`s with exactly the identity the allowlist names. Only exit 0
+   continues, and the **verified** `repository@sha256:...` it prints is the only image `docker run` receives;
+5. pulls that digest, with the registry credential in a temporary `DOCKER_CONFIG` that is removed before the container
+   starts (the comment, `/work` and `/out` are not mounted, so the container has no token to reach);
+6. prepares the input with `scripts/review/prepare-ci-input.mjs`: a full, non-shallow `git bundle`, the
+   `review.invocation/0` envelope for the pull request's base and head, and an ephemeral signed delegation — all under
+   `$RUNNER_TEMP/review-poc`, never in the checkout;
+7. runs one container:
+
+   ```sh
+   docker run --rm --network bridge --read-only --tmpfs /tmp:rw,exec,mode=1777 \
+     --cap-drop=ALL --security-opt no-new-privileges --add-host both:host-gateway \
+     --mount type=bind,source=$input,destination=/work,readonly \
+     --mount type=bind,source=$out,destination=/out \
+     -e OPENAI__KEY -e OPENAI__API_BASE=... -e CONFIG__MODEL=... -e CONFIG__CUSTOM_MODEL_MAX_TOKENS=128000 \
+     -e REVIEW_REMOTE=<owner/name> -e REVIEW_MODEL=... -e REVIEW_ENGINE_ENV_NAMES=... \
+     <verified repository@sha256:...>
+   ```
+
+   The image runs as its own non-root `runner` user, which its build asserts; the launch does not override it. `-e OPENAI__KEY`
+   with no value passes the step's environment variable, so the key never appears on a command line, in a file, in `/work`,
+   in `/out` or in an artifact. `--add-host both:host-gateway` and `--network bridge` are the two departures from the
+   local smoke's `--network none`: a GitHub-hosted runner gives the container the sandbox network namespace, and that
+   namespace's own loopback `hosts` and `resolv.conf` are what a provider call needs. The container receives no
+   `DOCKER_CONFIG`, so `docker login` cannot reach into it;
+8. reads both documents: a missing `review.run.json` or `review.receipt.json`, the key's value in either, and a receipt
+   verdict other than `pass`/`unverified` all fail the job;
+9. uploads `review.run.json` and `review.receipt.json` as `review-poc-<pr>-<run id>`, with `if: always()`;
+10. removes `$RUNNER_TEMP/review-poc` and the checkout, with `if: always()`.
+
+`check` typechecks the repository, runs `bash -n` on the review scripts, reads every workflow as a document, refuses
+`latest`/a branch tag/a bare digest through `verify-image.ts --offline`, and runs `scripts/review/ci-smoke.sh dry-run`: a
+two-commit fixture and its input contract, resolved by the built CLI's container profile with a dummy key. On the runner,
+as here, the profile's engine path `/opt/pr-agent/bin/pr-agent` does not exist, so the check ends at the profile's engine
+start and its recorded refusal — the contract is what it proves, and the real engine run is the `review` lane's. It is the
+lane a pull request that changes this file, the helper or this runbook runs.
+
+### Setup (operator)
+
+1. **The `review-poc` environment.** Repository settings → Environments → `review-poc`. Add the reviewers who may spend the
+   key as **required reviewers**, and set a wait timer if you want the run to pause even for them.
+2. **The key.** Add `OPENAI__KEY` as a secret **on `review-poc`** (Environment secrets), not as a repository secret: an
+   environment secret is readable only by a run whose environment was approved. Use a dedicated key for this purpose, never
+   a personal one.
+3. **The spend limit.** Set the cap on the provider's dashboard for that key — the workflow cannot enforce it. A run is one
+   review of one pull request with `maxTokens: 200_000` and a 600 s engine budget inside a 900 s container timeout inside a
+   20-minute job; a cap of a few runs is enough for a smoke, and ten commits pushed to the pull request are ten runs.
+4. **The image.** `REVIEW_IMAGE_REFERENCE` in the workflow is empty until `ops/reviewer-image.digests.json` has an active
+   entry (section 6, "Add a digest to the allowlist"); set it there to that entry's `repository@sha256:<digest>` in a pull
+   request. Until then the keyed lane refuses before it pulls anything, by design.
+5. **The provider endpoint and model.** `REVIEW_API_BASE` and `REVIEW_MODEL` are workflow-level values, not secrets. The
+   model must be provider-qualified for LiteLLM (section 5).
+
+### The first real run
+
+A real-key run needs the pull request that touches this workflow (the issue's own pull request) and an allowlisted digest.
+From that pull request's **Actions → Review smoke → review** run, approve the `review-poc` deployment. The run's summary
+names the verified image, and the artifacts carry the documents. Report, in the issue that asked for the run:
+
+- the run URL, the image digest (`repository@sha256:...` from the verified step's summary), and the artifact name;
+- the receipt's verdict, its mode (`chain`) and its failed checks, if any.
+
+One real run on one internal pull request is the evidence; it is not a review-quality claim and not a general review path.
+
+### The key's lifecycle: rotation and removal
+
+- **Rotate** by adding the new key to `review-poc` (environment secret `OPENAI__KEY`) and revoking the old one at the
+  provider. The next approved run reads the new value; no code changes.
+- **Remove** by deleting the `OPENAI__KEY` environment secret. The keyed lane then stops at its first step with
+  "review-poc has no OPENAI__KEY secret" and never starts a container.
+- **Review** the environment's deployment history (Settings → Environments → `review-poc` → Deployment history) — it names
+  who approved which run, which is the record of every real-key run.
+
+### Failure handling
+
+| What you see | What it means | What to do |
+| --- | --- | --- |
+| `REVIEW_IMAGE_REFERENCE is empty` | no digest is allowlisted yet | section 6, add the digest, then set it in the workflow |
+| a `verify-image.ts` exit 1 | the reference is a tag, `latest`, unlisted or retired | run `node scripts/review/verify-image.ts --image <ref>` locally; it prints the reason |
+| a `verify-image.ts` exit 3 | cosign refused the signature or an attestation | the digest or its signature changed; re-release from `main` (section 6) |
+| `cosign … is …, not the pinned digest` | the pinned cosign release moved or no longer carries the pinned checksum | pin a release you verified and update `COSIGN_VERSION`/`COSIGN_DIGEST` in a pull request |
+| the container exited 2, `review.run.json` names a refusal | the envelope, the bundle or the chain was refused | read `refusal.message`; the document is the diagnosis |
+| `the receipt verdict is fail` | the container ran and its own checks failed | read `review.receipt.json`; `failed` names the checks |
+| `the run left no review.run.json` | the CLI refused before writing (a usage error) | the container's output above the step is the sentence |
+| `the provider key appears in a review document` | `bundle/no-secrets` should have caught it first | treat the run as failed, rotate the key, and open an issue |
+| `review-poc` holds no key | the environment secret is missing | add it (setup step 2) |
+
+A cancelled run leaves the artifacts of an earlier attempt untouched and spends nothing further; a timed-out job is a
+container or provider problem, not a policy decision, and re-running needs a new approval.
+
+### Retiring the workflow
+
+The workflow is bound to pull request #258: both lanes run only for it, and `workflow_dispatch` can start only a run that
+refuses. Merging the workflow therefore does not make it review later pull requests. Making it a standing path — a per-pull
+request run, a label gate, or a review path for every internal pull request — is the owner's decision, and the change is to
+replace the `ISSUE_NUMBER` condition with the policy the owner accepts, in a reviewed pull request. Until then the default
+review path of this deployment is unchanged.
+
+### What this lane is not
+
+- **No FER.** A Sandcovery CI job produces no FER receipt and no `ExecutionRequest`. The evidence is the two documents and
+  the run; the signature, the review receipt and (someday) a FER receipt are separate layers.
+- **No publication.** The workflow does not comment, approve, merge or push anything, and it holds no GitHub write token.
+- **No isolation promise.** The container has a read-only root, no capabilities and no privilege escalation, and it reaches
+  the network for its provider call. Provider-side spend cap, cancellation, OS isolation and egress control belong to #222.
+- **No review-quality claim.** One real run is one real-run smoke.
+
+The local image of section 5 is unsigned, unpublished and not digest-pinned by any policy: it proves the filesystem and
+artifact boundary of the container profile with a fake engine, and nothing about a model-backed review. Section 6 adds the
+signed, digest-allowlisted copy of it, and its own limits; section 7 is phase 4a, the trusted CI runner that launches it.
