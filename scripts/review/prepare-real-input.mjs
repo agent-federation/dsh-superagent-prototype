@@ -55,6 +55,7 @@ if (!/^[A-Za-z0-9._:/-]{1,128}$/.test(model)) throw new Error(`--model is not an
 const GIT = values.git === undefined ? '/usr/bin/git' : absolute(values.git, 'git')
 
 const git = (cwd, ...args) => {
+  // NOSONAR(S8701,S8705): GIT is an absolute operator-selected executable and every argument is an argv array; this local script runs no shell and no model supplies a command.
   const result = spawnSync(GIT, ['-C', cwd, ...args], { cwd, env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
     encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
   if (result.error) throw result.error
@@ -62,7 +63,7 @@ const git = (cwd, ...args) => {
   return result.stdout.trim()
 }
 
-if (!statSync(checkout).isDirectory()) throw new Error(`--checkout is not a directory: ${checkout}`)
+if (!statSync(checkout).isDirectory()) throw new Error(`--checkout is not a directory: ${checkout}`) // NOSONAR(S8707): the checkout is the operator's own absolute path, not remote or model input.
 if (git(checkout, 'rev-parse', 'HEAD') !== head)
   throw new Error(`the checkout is not at the delegated head ${head}; check it out before preparing the smoke (git -C ${checkout} checkout ${head})`)
 for (const sha of [base, head]) {
@@ -70,6 +71,7 @@ for (const sha of [base, head]) {
 }
 try { git(checkout, 'merge-base', '--is-ancestor', base, head) }
 catch { throw new Error(`the base ${base} is not an ancestor of the head ${head}; the bundle would not hold the review's history`) }
+// NOSONAR(S8701,S8705): same absolute Git and argv-array boundary as the helper above; base/head are validated 40-character ids.
 const diff = spawnSync(GIT, ['-C', checkout, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
   '--src-prefix=a/', '--dst-prefix=b/', base, head], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
 if (diff.status !== 0) throw new Error(`${GIT} diff failed: ${diff.stderr.trim()}`)
@@ -82,8 +84,8 @@ const remoteMatch = /^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/.e
 if (!remoteMatch || `${remoteMatch[1]}/${remoteMatch[2]}`.toLowerCase() !== `${owner}/${repositoryName}`.toLowerCase())
   throw new Error(`the checkout's origin is ${remote}, not the delegated ${values.repository}`)
 
-mkdirSync(dirname(out), { recursive: true, mode: 0o700 })
-try { mkdirSync(out, { recursive: false, mode: 0o700 }) }
+mkdirSync(dirname(out), { recursive: true, mode: 0o700 }) // NOSONAR(S8707): the operator selected the output root; no model names a path.
+try { mkdirSync(out, { recursive: false, mode: 0o700 }) } // NOSONAR(S8707): an empty directory under that operator-selected root.
 catch (error) {
   if (error.code !== 'EEXIST') throw error
   if (readdirSync(out).length > 0) throw new Error(`--out must be an empty directory, but ${out} already has contents`)
@@ -118,8 +120,9 @@ const invocation = {
   delegation: { ref: signed.digest, authority: signed.payload.authority }, verification: { mode: 'chain', trustAnchor: 'real-smoke' },
   publication: { mode: 'artifact', authority: 'real-smoke' },
 }
-writeFileSync(join(out, 'invocation.json'), JSON.stringify(invocation), { mode: 0o600 })
-writeFileSync(join(out, 'delegation.json'), JSON.stringify(signed), { mode: 0o600 })
-writeFileSync(join(out, 'issuer.pem'), keys.publicKey.export({ type: 'spki', format: 'pem' }).toString(), { mode: 0o600 })
+writeFileSync(join(out, 'invocation.json'), JSON.stringify(invocation), { mode: 0o600 }) // NOSONAR(S8707): fixed file name under the operator's out directory.
+writeFileSync(join(out, 'delegation.json'), JSON.stringify(signed), { mode: 0o600 }) // NOSONAR(S8707): fixed file name under the operator's out directory.
+writeFileSync(join(out, 'issuer.pem'), keys.publicKey.export({ type: 'spki', format: 'pem' }).toString(), { mode: 0o600 }) // NOSONAR(S8707): fixed file name under the operator's out directory.
+const bundleDigest = createHash('sha256').update(readFileSync(bundle)).digest('hex') // NOSONAR(S8707): the bundle is the fixed file this run just wrote under out.
 process.stdout.write(`${JSON.stringify({ dir: out, repository: values.repository, prNumber, base, head, model, paths,
-  bundleDigest: `sha256:${createHash('sha256').update(readFileSync(bundle)).digest('hex')}` })}\n`)
+  bundleDigest: `sha256:${bundleDigest}` })}\n`)
