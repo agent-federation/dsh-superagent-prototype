@@ -94,7 +94,7 @@ function hostProfile(timeoutMs: number, envNames: string[]): Profile {
       env: Object.fromEntries(envNames.filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]!])),
       providerEnvFiles: flag('--engine-env-file') === undefined ? [] : [flag('--engine-env-file')!],
     },
-    suppliedSecrets: [],
+    suppliedSecrets: envNames.includes('OPENAI__KEY') && process.env.OPENAI__KEY !== undefined ? [process.env.OPENAI__KEY] : [],
   }
 }
 

@@ -203,6 +203,58 @@ The smoke keeps its scratch space in the gitignored `.tmp-exec` because this rep
 `/tmp` noexec, and the engine it starts is an executable; `REVIEW_SMOKE_TMP` names another directory. The build stays out
 of `pnpm check`: the smoke is the check.
 
+### Early real-key smoke (local, one pull request)
+
+`scripts/review/real-smoke.sh` is the opt-in **early** model-backed smoke of #256. It builds one full bundle from a
+checkout already at the delegated head, creates a signed invocation for one real pull request, and runs the local image
+once with the provider key. It is display-only evidence: the image is unsigned and unpublished, the provenance is the
+local build, and this is not the Sandcovery CI path (#258) or a federation `PASS`.
+
+Preconditions:
+
+- a checkout at the PR head, holding both base and head commits, with an origin naming the same `owner/name` as the
+  invocation;
+- an **internal** pull request only; never a fork PR or an untrusted public PR;
+- a dedicated provider key with a spend limit, in a file outside this repository with mode `0600` or `0400`;
+- the local image built as in "Build" above.
+
+```sh
+# Dummy-key path: no engine, no model call, no artifact.
+scripts/review/real-smoke.sh --checkout /home/me/src/widgets --repository acme/widgets --pr 42 \
+  --base <baseSha> --head <headSha> --api-base https://provider.example/v1 --dry-run
+
+# One real run. The key is read from the file; it is never echoed, mounted or written.
+scripts/review/real-smoke.sh --checkout /home/me/src/widgets --repository acme/widgets --pr 42 \
+  --base <baseSha> --head <headSha> --api-base https://provider.example/v1 \
+  --model openai/deepseek-v4.1-flash-1017 --key-file /home/me/.config/dsh/review-key
+```
+
+The script pins the image's runner uid `10001:10001`; it creates the output directory and, when run as root, gives it
+that owner. On a host where the operator is not root, pre-create `--out` with uid `10001` before the run; the script
+refuses a directory the runner cannot write.
+
+The real run uses `OPENAI__KEY` and `CONFIG__MODEL` as the named environment allowlist, `--profile container`, a
+read-only root filesystem, a writable executable `/tmp`, no capabilities, a read-only `/work` and a writable `/out`.
+It uses `--network bridge` because the provider call needs the network; this is a trusted-runner boundary, not FER's
+explicit egress allowlist.
+It does not pass a GitHub token, does not fetch a branch, does not post and does not merge. It prints the receipt
+verdict and keeps only the artifact directory; inputs are removed unless `--keep` is given. The key is passed as
+`suppliedSecrets`, so `bundle/no-secrets` can actually fail.
+
+Prefer `--key-file`: the `OPENAI__KEY` environment fallback is not checked for origin or shell-history exposure, and a
+process environment is visible to the launching user and, where applicable, `docker inspect`. The evidence recorded
+above used `--key-file` with mode `0600`.
+
+PR-Agent's model name must be **provider-qualified for LiteLLM** — for an OpenAI-compatible endpoint, use
+`openai/deepseek-v4.1-flash-1017` or `openai/glm-5.3`, not the bare model id. When the model is absent from LiteLLM's
+metadata, the script passes `CONFIG__CUSTOM_MODEL_MAX_TOKENS=128000` to supply a verified input limit; `CONFIG__MODEL`
+carries the same qualified name. The custom limit is a configuration value, not a secret, and is the one exception to
+the adapter's `TOKEN` name filter.
+
+Record the PR, head SHA, image id/digest and receipt verdict in the issue. Rotate or remove the key after the smoke. If
+the key is unavailable, complete the dry run and leave the real-run checkbox to the operator; do not substitute a
+published image or a CI run for this evidence.
+
 ### Clean up
 
 ```sh
