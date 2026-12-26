@@ -22,7 +22,7 @@ import {
   STATE_REFUSAL_DETAILS, STATE_STORE_LIMITATION, announcementState, assessAnnouncement, canonicalRevocationText, conflictCodes, conflictFileName,
   keepAssessment, observeRevocation, readRevocation, readRevocationSet, readRevocationText, readState, recordConflict, releaseAttestation,
   revocationFileName, revocationId, revocationSignedBytes, revocationSignedText, sealRevocation, sideOf, sideOfRecord, stateRefusalCodes,
-  stateDirectories, type AnnouncementSide, type AnnouncementState, type ConflictRecord, type RevocationRecord, type RevocationSource, type StateRefusalCode,
+  boundToTarget, stateDirectories, type AnnouncementSide, type AnnouncementState, type ConflictRecord, type RevocationRecord, type RevocationSource, type StateRefusalCode,
 } from '../src/release/announcement-state.ts'
 import { buildVerifiedRecord } from '../src/release/announcement-receipt.ts'
 import { MANIFEST_BUNDLE_ASSET, MANIFEST_SIGNED_ASSET, canonicalManifestText, manifestBytesDigest, manifestSignatureBytes, parseManifest, type ReleaseManifest } from '../src/release/manifest.ts'
@@ -219,9 +219,8 @@ describe('reading a revocation against this receiver', () => {
       evidence: releaseAttestation({ bundle_verified: true, tools: ['cosign/2.4.3'], image_signature: { verified: true, identity: `${RELEASE_IDENTITY}-other`, issuer: 'https://token.actions.githubusercontent.com' } }),
     })
     expect(codesOf(otherImage)).toEqual(['revocation_signature_invalid'])
-    // A revocation signed at another release's tag is not a revocation of this release.
-    const otherTag = readRevocation({ text: canonicalRevocationText(revocation()), evidence: ATTESTATION, anchor: ANCHOR, target_version: '0.2.0', source: RELEASE_ASSETS, observed_at: NOW })
-    expect(codesOf(otherTag)).toEqual(['revocation_unpinned'])
+    // A reading that knows no target version binds no tag; the binding itself is the check named below.
+    expect(readRevocation({ text: canonicalRevocationText(revocation()), evidence: ATTESTATION, anchor: ANCHOR, target_version: null, source: RELEASE_ASSETS, observed_at: NOW }).accepted).toBe(true)
   })
   it('admits the same revocation from a second source outside the publisher origin and keeps both', () => {
     const read = readRevocationSet({ anchor: ANCHOR, observed_at: NOW, targetVersion: () => VERSION, observations: [
@@ -253,12 +252,18 @@ describe('storing a revocation', () => {
     expect(first.record.match).toMatchObject({ announcement_id: announcement().announcement_id, version: VERSION, outcome: 'verified' })
     expect(first.record.alert).toBeNull()
     expect(readdirSync(join(store.root, REVOCATION_DIRECTORY))).toEqual([revocationFileName(revocation().revocation_id)])
-    // The replay is the same revocation from the same source: nothing is written again and the record reads back unchanged.
+    // The replay is the same revocation from the same source: nothing is written, and the answer is the stored record unchanged —
+    // a replay is not a new sighting and the store never claims one.
+    const before = readFileSync(join(store.root, REVOCATION_DIRECTORY, revocationFileName(revocation().revocation_id)), 'utf8')
     const replay = observeRevocation(announcementState(store), { accepted, observed_at: LATER })
     expect(replay.created).toBe(false)
+    expect(replay.repeated).toBe(true)
+    expect(replay.record).toEqual(first.record)
     expect(replay.record.first_seen_at).toBe(NOW)
-    expect(replay.record.sources).toHaveLength(1)
-    expect(replay.record.sources[0]?.last_seen_at).toBe(LATER)
+    expect(replay.record.last_seen_at).toBe(NOW)
+    expect(replay.record.sources[0]?.last_seen_at).toBe(NOW)
+    // Nothing was written: the file is byte-identical after the replay.
+    expect(readFileSync(join(store.root, REVOCATION_DIRECTORY, revocationFileName(revocation().revocation_id)), 'utf8')).toBe(before)
     expect(readdirSync(join(store.root, REVOCATION_DIRECTORY))).toEqual([revocationFileName(revocation().revocation_id)])
     // A second source is added beside the first, with its own first sighting: neither source is dropped.
     const second = observeRevocation(announcementState(store), { accepted: { ...accepted, sources: [MIRROR] }, observed_at: LATER })
@@ -430,6 +435,50 @@ describe('an expired announcement', () => {
     expect(assessAnnouncement(announcementState(store), { side: expired }).refusals).toEqual([])
     expect(readState(store).revocations).toEqual([])
   }))
+})
+
+
+describe('the store record a write replaces', () => {
+  it('is never absent: a record extends in place and a failure leaves the previous record readable', () => withState((store) => {
+    const accepted = { revocation: revocation(), sources: [RELEASE_ASSETS], tools: ['cosign/2.4.3'] }
+    const first = observeRevocation(announcementState(store), { accepted, observed_at: NOW })
+    const file = join(store.root, REVOCATION_DIRECTORY, revocationFileName(revocation().revocation_id))
+    const before = readFileSync(file, 'utf8')
+    // A second source extends the record: the same path holds the new document, written by a rename over the old one.
+    const extended = observeRevocation(announcementState(store), { accepted: { ...accepted, sources: [MIRROR] }, observed_at: LATER })
+    expect(extended.created).toBe(true)
+    expect(extended.record.sources.map(source => source.kind).sort()).toEqual(['mirror', 'release'])
+    expect(readState(store).revocations).toHaveLength(1)
+    // A replacement that cannot be written leaves the old record where it was: the store is read as it was before the attempt.
+    const broken = join(store.root, REVOCATION_DIRECTORY, revocationFileName(revocation().revocation_id))
+    const kept = readFileSync(broken, 'utf8')
+    // A source the record's schema refuses cannot be written: the store keeps the record it had, byte for byte.
+    const unwritable = { ...accepted, sources: [{ kind: 'operator' as const, origin: 'x'.repeat(5000) }] }
+    expect(() => observeRevocation(announcementState(store), { accepted: unwritable, observed_at: LATER })).toThrow(/origin/)
+    expect(readFileSync(broken, 'utf8')).toBe(kept)
+    expect(readState(store).revocations[0]?.sources.map(source => source.kind).sort()).toEqual(['mirror', 'release'])
+    expect(readState(store).invalid).toEqual([])
+    expect(first.record.sources).toHaveLength(1)
+    expect(kept).toBe(documentText(extended.record))
+  }))
+})
+
+describe('the tag a revocation is signed at', () => {
+  it('is bound to the version of the target once the target is known, by one check over the document already read', () => {
+    const document = revocation()
+    const unpinned = boundToTarget(document, UNPINNED_ANCHOR, VERSION)
+    expect(unpinned).toBeNull()
+    expect(boundToTarget(document, ANCHOR, VERSION)).toBeNull()
+    const other = boundToTarget(document, ANCHOR, '0.2.0')
+    expect(other?.code).toBe('revocation_unpinned')
+    expect(other?.detail).toContain('refs/tags/v0.2.0')
+    // The set reader applies the same check, once per observation, to the document it accepted.
+    const read = readRevocationSet({ anchor: ANCHOR, observed_at: NOW, targetVersion: () => '0.2.0', observations: [
+      { text: canonicalRevocationText(document), evidence: ATTESTATION, source: RELEASE_ASSETS },
+    ] })
+    expect(read.accepted).toEqual([])
+    expect(read.refused.map(entry => entry.refusals.map(refusal => refusal.code))).toEqual([['revocation_unpinned']])
+  })
 })
 
 describe('the revocation and equivocation vocabularies', () => {

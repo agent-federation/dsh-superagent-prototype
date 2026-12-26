@@ -26,7 +26,7 @@
  * and its own tools' observations in. Every write goes through the store the #271 receipt keeps, under its own two directories.
  */
 import { createHash } from 'node:crypto'
-import { linkSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { z } from 'zod'
 import { canonicalBytes } from '../packs/jcs.ts'
@@ -570,6 +570,18 @@ export type RevocationReading =
   | { accepted: true, revocation: RuntimeRevocation, source: RevocationSource, tools: string[] }
   | { accepted: false, revocation: RuntimeRevocation | null, refusals: StateRefusal[] }
 
+/**
+ * Whether a revocation's signer is at the tag of the release it withdraws: a release-workflow revocation is signed by the workflow file of
+ * the pinned repository at exactly `refs/tags/v<version>`, as an announcement of that release is, so the two bindings agree. A reading
+ * that knows its target applies this one check to the document it already accepted; nothing is parsed or signature-checked twice.
+ */
+export function boundToTarget(revocation: RuntimeRevocation, anchor: RevocationAnchor, targetVersion: string): StateRefusal | null {
+  if (revocation.signer.kind !== 'release-workflow' || anchor.release_workflow === null) return null
+  const { repository } = anchor.release_workflow
+  if (workflowAtTag(revocation.signer.identity, repository, targetVersion)) return null
+  return { code: 'revocation_unpinned', detail: `signer.identity ${JSON.stringify(revocation.signer.identity)} is not a workflow of ${repository} at refs/tags/v${targetVersion}` }
+}
+
 /** Whether a release-workflow identity is a workflow file of a repository at exactly the tag of a version. */
 const workflowAtTag = (identity: string, repository: string, version: string): boolean =>
   identity.startsWith(`https://github.com/${repository}/.github/workflows/`) && identity.endsWith(`@refs/tags/v${version}`)
@@ -611,10 +623,7 @@ export function readRevocation(input: {
       if (!signer.identity.startsWith(expected)) {
         refusals.push({ code: 'revocation_unpinned', detail: `signer.identity ${JSON.stringify(signer.identity)} is not ${JSON.stringify(expected)}<tag>` })
       }
-      // A revocation is signed at the tag of the release it withdraws, as an announcement of that release is: the two bindings agree.
-      if (input.target_version !== null && !workflowAtTag(signer.identity, repository, input.target_version)) {
-        refusals.push({ code: 'revocation_unpinned', detail: `signer.identity ${JSON.stringify(signer.identity)} is not a workflow of ${repository} at refs/tags/v${input.target_version}` })
-      }
+      // The tag the signer is anchored at is bound to the target's version by `boundToTarget` once the target is known.
       const image = input.evidence.image_signature
       if (image !== undefined && (!image.verified || image.identity !== signer.identity || image.issuer !== signer.issuer)) {
         refusals.push({ code: 'revocation_signature_invalid', detail: `the revoked release's image signature did not verify under ${JSON.stringify(signer.identity)}` })
@@ -671,16 +680,16 @@ export function readRevocationSet(input: {
   const accepted: AcceptedRevocation[] = []
   const refused: RevocationSetReading['refused'] = []
   for (const observation of input.observations) {
+    // One read per observation: the schema, the id and the signature are checked once, and the tag binding is asked of the document that
+    // read accepted. A set reader cannot let the two answers drift apart, because there is only one answer to drift from.
     const reading = readRevocation({
       text: observation.text, evidence: observation.evidence, anchor: input.anchor, observed_at: input.observed_at, target_version: null, source: observation.source,
     })
     if (!reading.accepted) { refused.push({ source: observation.source, refusals: reading.refusals }); continue }
-    const version = input.targetVersion(reading.revocation.target.announcement_id)
     // The version is read from a document whose id has been recomputed, so a workflow tag is only bound to a document this reader accepted.
-    const bound = version === null
-      ? reading
-      : readRevocation({ text: observation.text, evidence: observation.evidence, anchor: input.anchor, observed_at: input.observed_at, target_version: version, source: observation.source })
-    if (!bound.accepted) { refused.push({ source: observation.source, refusals: bound.refusals }); continue }
+    const version = input.targetVersion(reading.revocation.target.announcement_id)
+    const unbound = version === null ? null : boundToTarget(reading.revocation, input.anchor, version)
+    if (unbound !== null) { refused.push({ source: observation.source, refusals: [unbound] }); continue }
     const known = byId.get(reading.revocation.revocation_id)
     if (known === undefined) {
       const entry: AcceptedRevocation = { revocation: reading.revocation, sources: [reading.source], tools: [...reading.tools] }
@@ -746,8 +755,9 @@ function receiptFileOf(receipt: AnnouncementReceipt): string {
 
 /**
  * Stores one accepted revocation: the document, every source it was read from, the announcement it matched here and the alert it raised.
- * A second call for the same revocation extends its source list and moves its last sighting; it never introduces a second file, never
- * drops a source, and never lowers an alert that was already raised. That is what makes a revocation fetched through a second source
+ * A second call for the same revocation from a new source extends its source list with that source's own sighting; it never introduces a
+ * second file and never drops a source. A replay from a source the record already holds writes nothing and answers the stored record
+ * unchanged, since it says nothing the record does not already say. That is what makes a revocation fetched through a second source
  * visible as evidence rather than silently absorbed, and what makes a replay of it harmless without losing the history.
  *
  * When the revoked release is the one this receiver adopted, the record carries a local alert naming the adopted release and the
@@ -794,16 +804,16 @@ export function observeRevocation(state: AnnouncementState, input: {
     alert,
     limitation: STATE_STORE_LIMITATION,
   }
-  // A revocation this store already holds, from every source this read names, is a replay: the stored record is the answer and nothing
-  // is written. A read that names a source the record does not hold yet extends it, which is how a second source becomes evidence.
+  // A revocation this store already holds, from every source this read names, is a replay: it carries nothing the record does not already
+  // say, so the stored record is the answer unchanged and nothing is written. A replay is not a new sighting — the record never claims
+  // the store was read again — and a read that names a source the record does not hold yet extends it, which is how a second source
+  // becomes evidence.
   const known = existing !== null && input.accepted.sources.every(source => existing.sources.some(held => held.kind === source.kind && held.origin === source.origin))
-  if (known) {
-    const repeated: RevocationRecord = { ...existing, last_seen_at: later(existing.last_seen_at, input.observed_at), sources: existing.sources.map(held => ({ ...held, last_seen_at: later(held.last_seen_at, input.observed_at) })) }
-    return { record: repeated, created: false, repeated: true }
-  }
-  // A record that already exists is extended with the same write-once rule: the replacement is written under a temporary name and the old
-  // one is removed only once the new one is in place, so a reader sees one record or the other and never half of each.
-  const created = writeReplacement(path, documentText(record))
+  if (known) return { record: existing, created: false, repeated: true }
+  // The document is read back through its own schema before anything touches the disk: a record the schema refuses must never become the
+  // file the next read answers, so a failed store is a failed write and the previous record stays exactly where it was.
+  const published = RevocationRecordSchema.parse(record)
+  const created = writeState(path, documentText(published))
   const stored = readStateFile(path, RevocationRecordSchema, `revocation ${file}`)
   if (stored === null) throw new ReceiptStoreError(`revocation ${file} was written but cannot be read back`)
   return { record: stored, created, repeated: false }
@@ -824,27 +834,26 @@ function alertOf(revocation: RuntimeRevocation, adopted: AdoptedReleaseRecord | 
 }
 
 /**
- * Writes `text` to `path`, replacing a document that is already there behind a temporary name: the new file is written and linked beside
- * the old one and the old one is unlinked afterwards, so a reader sees a complete old document or a complete new one.
+ * Writes `text` to `path` atomically: the document goes to a temporary file in the same directory and is renamed over the target, and
+ * `rename` replaces an existing directory entry in one step. The path therefore always names one complete document — the old one or the
+ * new one — and never an absent file, not even between two system calls: a process that stops mid-write leaves the old document. Unlike a
+ * link that has to wait for an unlink, this is the one replacement a store of records may use.
  */
-function writeReplacement(path: string, text: string): boolean {
+function writeState(path: string, text: string): boolean {
   const temporary = `${path}.${process.pid}.${Date.now()}.tmp`
   writeFileSync(temporary, text, { encoding: 'utf8', flag: 'wx' })
   try {
-    linkSync(temporary, path)
+    renameSync(temporary, path)
   } catch (error) {
-    if ((error instanceof Error && 'code' in error ? (error as { code: unknown }).code : undefined) !== 'EEXIST') throw error
-    unlinkSync(path)
-    linkSync(temporary, path)
-  } finally {
-    try { unlinkSync(temporary) } catch { /* the link is what counts */ }
+    try { unlinkSync(temporary) } catch { /* the rename is what counts; a temporary left behind is not a record */ }
+    throw error
   }
   return true
 }
 
 /**
- * Stores one conflict once. A second sighting of the same conflict moves its `last_seen_at` and adds any source it arrived from; it never
- * writes a second record, so a conflict is one history however often either side is read again.
+ * Stores one conflict once. A second sighting of the same conflict adds the source it arrived from and moves its `last_seen_at`, which is
+ * written atomically; it never writes a second record, so a conflict is one history however often either side is read again.
  */
 export function recordConflict(state: AnnouncementState, conflict: ConflictInput): { record: ConflictRecord, created: boolean } {
   const directory = join(state.store.root, CONFLICT_DIRECTORY)
@@ -879,8 +888,10 @@ export function recordConflict(state: AnnouncementState, conflict: ConflictInput
   }
   const updated: ConflictRecord = { ...existing, last_seen_at: later(existing.last_seen_at, conflict.observed_at) }
   if (documentText(existing) === documentText(updated)) return { record: existing, created: false }
-  writeReplacement(path, documentText(updated))
-  return { record: updated, created: false }
+  // As with a revocation, a document the schema refuses is never written: the conflict record already there stays as it is.
+  writeState(path, documentText(ConflictRecordSchema.parse(updated)))
+  // The record the store answers, read back through its schema, so a caller never receives a document the store does not hold.
+  return { record: readStateFile(path, ConflictRecordSchema, `conflict ${file}`) ?? updated, created: false }
 }
 
 // --- Sides: every announcement this receiver read, as a conflict reads it ------------------------------------------------------
