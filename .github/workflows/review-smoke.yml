@@ -351,14 +351,14 @@ jobs:
           // The secret itself, read from this step's environment: the document check must look for the real value, not for
           // the name of a variable. This step has the key so that it can refuse to publish it.
           const key = process.env.OPENAI__KEY ?? ''
-          const documents = names.map(name => readFileSync(`${out}/${name}`, 'utf8'))
+          const documents = names.map(name => readFileSync(`${out}/${name}`, 'utf8')) // NOSONAR(S8707): the output directory is this job's own $RUNNER_TEMP/review-poc/out, and the file names are two constants.
           if (key.length > 0 && documents.some(text => text.includes(key))) {
             console.error('::error::the provider key appears in a review document: no artifact is uploaded')
             process.exit(1)
           }
           if (key.length > 0 && existsSync(markFile)) {
             // Any file the run wrote, besides the two documents, that holds the key is as much a leak as the documents are.
-            const scan = spawnSync('grep', ['-RlF', '-e', key, out], { encoding: 'utf8' })
+            const scan = spawnSync('grep', ['-RlF', '-e', key, out], { encoding: 'utf8' }) // NOSONAR(S8703,S8701): a fixed grep with a literal argument list and no shell; the key is an argument value, never shell text.
             const leaked = (scan.stdout ?? '').split('\n').filter(Boolean).filter(file => !names.some(name => file === `${out}/${name}`))
             if (leaked.length > 0) {
               console.error(`::error::the provider key appears in ${leaked.join(', ')}: no artifact is uploaded`)
@@ -373,7 +373,7 @@ jobs:
             console.error(`::error::the receipt verdict is ${receipt.verdict}, not pass or unverified`)
             process.exit(1)
           }
-          writeFileSync(markFile, 'the documents hold no key\n', { mode: 0o600 })
+          writeFileSync(markFile, 'the documents hold no key\n', { mode: 0o600 }) // NOSONAR(S8707): a constant file name in the same job-owned directory.
           NODE
       - name: Upload the review artifacts
         # Only a run that wrote both documents and proved they carry no key uploads them, and only when everything before
