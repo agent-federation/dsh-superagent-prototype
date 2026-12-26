@@ -988,9 +988,10 @@ const revokes = (record: RevocationRecord, side: AnnouncementSide): boolean =>
 /** The conflict that records one equivocation between two sides, or null when the pair is the same announcement. */
 function equivocationOf(left: AnnouncementSide, right: AnnouncementSide): { conflict_id: string, detail: string } | null {
   if (!sameSlot(left, right) || sameAnnouncement(left, right)) return null
-  const ids = [left.announcement_id, right.announcement_id].sort()
-  const detail = `${ids[0]} and ${ids[1]} both claim ${left.version} at release_sequence ${left.release_sequence} in scope ${JSON.stringify(left.sequence_scope)} with different digests; the receiver records both sides, adopts neither and reports the conflict until a person resolves it`
-  return { conflict_id: conflictId('equivocation', 'sequence_scope_conflict', ids[0] as string, ids[1] as string), detail }
+  const first = left.announcement_id < right.announcement_id ? left.announcement_id : right.announcement_id
+  const second = first === left.announcement_id ? right.announcement_id : left.announcement_id
+  const detail = `${first} and ${second} both claim ${left.version} at release_sequence ${left.release_sequence} in scope ${JSON.stringify(left.sequence_scope)} with different digests; the receiver records both sides, adopts neither and reports the conflict until a person resolves it`
+  return { conflict_id: conflictId('equivocation', 'sequence_scope_conflict', first, second), detail }
 }
 
 // --- Deciding one announcement against what the store keeps --------------------------------------------------------------------
