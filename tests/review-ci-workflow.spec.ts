@@ -216,13 +216,19 @@ describe('the provider key has one route: the step environment and the container
     expect(run).not.toContain('$GITHUB_WORKSPACE')
   })
 
-  it('checks the key is absent from both documents before they are uploaded', () => {
+  it('checks the key is absent from both documents and every output file, without passing it to a child process', () => {
     const check = stepsRunning(REVIEW, 'review.receipt.json').find(step => step.run!.includes('documents.some'))!
     expect(check.if).toBe('always()')
     // The step holds the value so that it can look for it, and it looks for the real value, not for a variable name.
-    expect(check.env).toMatchObject({ OPENAI__KEY: '${{ secrets.OPENAI__KEY }}' })
+    expect(check.env!.OPENAI__KEY).toBe("${{ secrets.OPENAI__KEY }}")
     expect(check.run).toContain('documents.some(text => text.includes(key))')
     expect(check.run).toContain('no artifact is uploaded')
+    // The whole output directory is scanned too, in this process: the key is not a child process's argument, and a scan
+    // that cannot complete is a refusal, not a pass.
+    expect(check.run).toContain('filesHolding(out, key)')
+    expect(check.run).toContain('readdirSync(directory, { withFileTypes: true })')
+    expect(check.run).not.toMatch(/spawn|exec|child_process|grep/)
+    expect(check.run).toContain('could not be scanned for the key')
   })
 })
 

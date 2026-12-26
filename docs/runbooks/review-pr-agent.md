@@ -429,15 +429,17 @@ The keyed lane, in order:
 
    The image runs as its own non-root `runner` user, which its build asserts; the launch does not override it. `-e OPENAI__KEY`
    with no value passes the step's environment variable, so the key never appears on a command line, in a file, in `/work`,
-   in `/out` or in an artifact. The key is declared on **this step only**, never at job level: `actions/checkout`, the
-   toolchain actions, cosign and the uploader never receive it. The one other step that reads the value is the document
-   check, which needs it to refuse to publish a document that holds it; every other step sees at most
+   in `/out` or in an artifact. Two first-party steps see the value: the container run and the document check, which needs
+   it to refuse to publish a document that holds it (it scans both documents and every other file the run wrote for the
+   key, in its own process, and fails closed if it cannot). No third-party action — `actions/checkout`, the toolchain
+   actions, cosign, the uploader — receives it, no job-level environment names it, and every other step sees at most
    `secrets.OPENAI__KEY != ''`. `--add-host both:host-gateway` and `--network bridge` are the two departures from the
    local smoke's `--network none`: a GitHub-hosted runner gives the container the sandbox network namespace, and that
    namespace's own loopback `hosts` and `resolv.conf` are what a provider call needs. The container receives no
    `DOCKER_CONFIG`, so `docker login` cannot reach into it;
-8. reads both documents: a missing `review.run.json` or `review.receipt.json`, the key's value in either, and a receipt
-   verdict other than `pass`/`unverified` all fail the job;
+8. reads both documents: a missing `review.run.json` or `review.receipt.json`, the key's value in either — or in any
+   other file the run wrote, found by an in-process scan that fails closed — and a receipt verdict other than
+   `pass`/`unverified` all fail the job;
 9. uploads `review.run.json` and `review.receipt.json` as `review-poc-<pr>-<run id>` only when every step before the
    upload succeeded, including the document check: a run that found the key in a document, a missing document or a refused
    receipt uploads nothing;

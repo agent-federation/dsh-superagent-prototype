@@ -286,10 +286,11 @@ jobs:
         # escalation, the input read-only at /work, /out writable by the runner, and the key only as named environment. The
         # image runs as its own non-root `runner` user, which its build asserts, so the launch does not override the user.
         #
-        # This is the one step that sees the provider key: no other step and no job-level environment names it, so
-        # `actions/checkout`, the toolchain actions and the uploader never receive it. Inside the step it is
-        # `$OPENAI__KEY` (which the runner masks) and the container receives it as `docker run -e OPENAI__KEY` with no
-        # value — never on a command line, in a file, in /work, in /out or in an artifact.
+        # Two first-party steps see the provider key: this one and the document check, which needs it to refuse to
+        # publish a document that holds it. No third-party action and no job-level environment names it, and every other
+        # step sees at most `secrets.OPENAI__KEY != ''`. Inside the step it is `$OPENAI__KEY` (which the runner masks)
+        # and the container receives it as `docker run -e OPENAI__KEY` with no value — never on a command line, in a
+        # file, in /work, in /out or in an artifact, and never as a child process argument here.
         env:
           OPENAI__KEY: ${{ secrets.OPENAI__KEY }}
           IMAGE: ${{ steps.image.outputs.reference }}
@@ -327,39 +328,67 @@ jobs:
           echo "The container exited with ${status}."
       - name: Check both documents, the safe-to-upload mark and the receipt's verdict
         # The documents are read before anything is uploaded. The job fails when either is missing, when the receipt
-        # refused or failed, or when the key is found in either — and in that last case it also writes the mark file the
-        # uploader requires, so a leaked key is never published as an artifact on the failing run.
+        # refused or failed, or when the key is found in either or in any other file the run wrote — and in that last case
+        # no mark is written, so a leaked key is never published as an artifact on the failing run.
+        # The scan is in this process: the key never becomes a child process's argument, and a scan that cannot complete
+        # fails closed rather than reading as "no other leak".
         if: always()
         env:
-          # The value itself, read here so that this step can refuse to publish it; no other step but the container run
+          # The value itself, read here so that this step can refuse to publish it. Two first-party steps see the key — this
+          # check and the container run — and no third-party action does.
           OPENAI__KEY: ${{ secrets.OPENAI__KEY }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/review-poc/out"
           key_file="$RUNNER_TEMP/review-poc/out/.upload-safe"
           rm -f "$key_file"
-          node --input-type=module - "$out" "$key_file" "$RUNNER_TEMP/review-poc/prepare.json" <<'NODE'
-          import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
-          import { spawnSync } from 'node:child_process'
-          const [out, markFile, prepareFile] = process.argv.slice(2)
+          node --input-type=module - "$out" "$key_file" <<'NODE'
+          import { appendFileSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+          const [out, markFile] = process.argv.slice(2)
           const names = ['review.run.json', 'review.receipt.json']
           const missing = names.filter(name => !existsSync(`${out}/${name}`))
           if (missing.length > 0) {
             console.error(`::error::the run left no ${missing.join(' and ')} under the output directory; a usage error writes no document`)
             process.exit(1)
           }
-          // The secret itself, read from this step's environment: the document check must look for the real value, not for
-          // the name of a variable. This step has the key so that it can refuse to publish it.
+          /**
+           * Every regular file under the output directory that holds `needle`, read here and never handed to a child
+           * process. A name it cannot read is a refusal: an unread file cannot be shown to be free of the key.
+           */
+          function filesHolding(root, needle) {
+            const found = []
+            const pending = [root]
+            while (pending.length > 0) {
+              const directory = pending.pop()
+              for (const entry of readdirSync(directory, { withFileTypes: true })) {
+                const path = `${directory}/${entry.name}`
+                if (entry.isDirectory()) { pending.push(path); continue }
+                if (entry.isSymbolicLink()) {
+                  // A link is followed only when it is a file, and it is scanned where it points; a broken one is a refusal.
+                  if (!existsSync(path)) throw new Error(`${path} is a broken symbolic link`)
+                  if (statSync(path).isDirectory()) continue
+                } else if (!entry.isFile()) continue
+                if (readFileSync(path, 'utf8').includes(needle)) found.push(path)
+              }
+            }
+            return found
+          }
+          // The secret itself, read from this step's environment: the check must look for the real value, not for the name
+          // of a variable. This step has the key so that it can refuse to publish it.
           const key = process.env.OPENAI__KEY ?? ''
           const documents = names.map(name => readFileSync(`${out}/${name}`, 'utf8')) // NOSONAR(S8707): the output directory is this job's own $RUNNER_TEMP/review-poc/out, and the file names are two constants.
           if (key.length > 0 && documents.some(text => text.includes(key))) {
             console.error('::error::the provider key appears in a review document: no artifact is uploaded')
             process.exit(1)
           }
-          if (key.length > 0 && existsSync(markFile)) {
-            // Any file the run wrote, besides the two documents, that holds the key is as much a leak as the documents are.
-            const scan = spawnSync('grep', ['-RlF', '-e', key, out], { encoding: 'utf8' }) // NOSONAR(S8703,S8701): a fixed grep with a literal argument list and no shell; the key is an argument value, never shell text.
-            const leaked = (scan.stdout ?? '').split('\n').filter(Boolean).filter(file => !names.some(name => file === `${out}/${name}`))
+          if (key.length > 0) {
+            // Any other file the run wrote that holds the key is as much a leak as the documents are.
+            let leaked
+            try { leaked = filesHolding(out, key).filter(file => !names.some(name => file === `${out}/${name}`)) }
+            catch (error) {
+              console.error(`::error::the output directory could not be scanned for the key: ${error instanceof Error ? error.message : String(error)}`)
+              process.exit(1)
+            }
             if (leaked.length > 0) {
               console.error(`::error::the provider key appears in ${leaked.join(', ')}: no artifact is uploaded`)
               process.exit(1)
@@ -373,7 +402,7 @@ jobs:
             console.error(`::error::the receipt verdict is ${receipt.verdict}, not pass or unverified`)
             process.exit(1)
           }
-          writeFileSync(markFile, 'the documents hold no key\n', { mode: 0o600 }) // NOSONAR(S8707): a constant file name in the same job-owned directory.
+          writeFileSync(markFile, 'the documents and the output directory hold no key\n', { mode: 0o600 }) // NOSONAR(S8707): a constant file name in the same job-owned directory.
           NODE
       - name: Upload the review artifacts
         # Only a run that wrote both documents and proved they carry no key uploads them, and only when everything before
