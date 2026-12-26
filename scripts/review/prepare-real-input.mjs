@@ -6,15 +6,15 @@
  *   node scripts/review/prepare-real-input.mjs \
  *     --checkout /home/me/src/widgets --out /home/me/.cache/review-real-smoke/run-1 \
  *     --repository acme/widgets --pr 42 --base <baseSha> --head <headSha> \
- *     [--model gpt-4.1] [--label real-smoke]
+ *     [--model openai/deepseek-v4.1-flash-1017] [--label real-smoke]
  *
  * The checkout must be at `--head` and hold both commits; the helper refuses otherwise. The bundle is created from
  * `HEAD`, so the runner's `refs/bundle/head` check names the delegated head. The provider key is not part of these
  * inputs: the launcher passes it only as the container environment.
  */
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { parseArgs } from 'node:util'
 import { canonicalJson } from '../../src/packs/jcs.ts'
@@ -25,7 +25,7 @@ import { strictDiffPaths } from '../../src/review/diff.ts'
 const USAGE = 'usage: prepare-real-input.mjs --checkout <abs> --out <abs> --repository <owner/name> --pr <n> --base <sha> --head <sha> [--model <name>] [--label <name>] [--git <abs>]'
 const { values } = parseArgs({ args: process.argv.slice(2), allowPositionals: false, options: {
   checkout: { type: 'string' }, out: { type: 'string' }, repository: { type: 'string' }, pr: { type: 'string' },
-  base: { type: 'string' }, head: { type: 'string' }, model: { type: 'string', default: 'gpt-4.1' },
+  base: { type: 'string' }, head: { type: 'string' }, model: { type: 'string', default: 'openai/deepseek-v4.1-flash-1017' },
   label: { type: 'string', default: 'real-smoke' }, git: { type: 'string' }, help: { type: 'boolean', default: false } } })
 if (values.help === true) { process.stdout.write(`${USAGE}\n`); process.exit(0) }
 for (const name of ['checkout', 'out', 'repository', 'pr', 'base', 'head']) {
@@ -51,7 +51,7 @@ if (!/^[0-9a-f]{40}$/.test(base) || !/^[0-9a-f]{40}$/.test(head))
 const label = String(values.label)
 if (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$/.test(label)) throw new Error(`--label is not an identifier: ${label}`)
 const model = String(values.model)
-if (!/^[A-Za-z0-9._:/-]{1,128}$/.test(model)) throw new Error(`--model is not an identifier: ${model}`)
+if (!/^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/.test(model)) throw new Error(`--model is not the contract's model identifier: ${model}`)
 const GIT = values.git === undefined ? '/usr/bin/git' : absolute(values.git, 'git')
 
 const git = (cwd, ...args) => {
@@ -65,7 +65,20 @@ const git = (cwd, ...args) => {
 if (!statSync(checkout).isDirectory()) throw new Error(`--checkout is not a directory: ${checkout}`) // NOSONAR(S8707): the checkout is the operator's own absolute path, not remote or model input.
 if (git(checkout, 'rev-parse', '--is-inside-work-tree') !== 'true')
   throw new Error(`--checkout must be a Git worktree, not a bare repository: ${checkout}`)
-if (out === checkout || out.startsWith(`${checkout}${sep}`))
+// Resolve the nearest existing ancestor so a symlinked checkout or output path cannot hide a lexical containment.
+function realPathOf(path) {
+  if (existsSync(path)) return realpathSync(path)
+  const rest = [basename(path)]
+  let parent = dirname(path)
+  while (!existsSync(parent) && parent !== dirname(parent)) {
+    rest.unshift(basename(parent))
+    parent = dirname(parent)
+  }
+  return join(realpathSync(parent), ...rest)
+}
+const checkoutReal = realpathSync(checkout)
+const outReal = realPathOf(out)
+if (outReal === checkoutReal || outReal.startsWith(`${checkoutReal}${sep}`))
   throw new Error(`--out must not be inside --checkout: ${out}`)
 if (git(checkout, 'rev-parse', 'HEAD') !== head)
   throw new Error(`the checkout is not at the delegated head ${head}; check it out before preparing the smoke (git -C ${checkout} checkout ${head})`)

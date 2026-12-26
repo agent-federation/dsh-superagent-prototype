@@ -61,7 +61,7 @@ done
 [[ "$PR" =~ ^[1-9][0-9]*$ ]] || die "--pr must be a positive integer"
 [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || die "--base must be a full 40-character commit id"
 [[ "$HEAD" =~ ^[0-9a-f]{40}$ ]] || die "--head must be a full 40-character commit id"
-[[ "$MODEL" =~ ^[A-Za-z0-9._:/-]{1,128}$ ]] || die "--model is not an identifier"
+[[ "$MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$ ]] || die "--model is not the contract's model identifier"
 [[ -n "$API_BASE" ]] || die "--api-base or OPENAI__API_BASE is required (the provider's OpenAI-compatible /v1 URL)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/review-real-smoke.XXXXXX")"
 WORK_CREATED=1
@@ -72,9 +72,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ ! -f "$ROOT/lib/review-runner.js" ]]; then
-  echo "real-smoke: build lib/ first (node_modules/.bin/tsdown)" >&2
-fi
+[[ -f "$ROOT/lib/review-runner.js" ]] || die "lib/review-runner.js is missing; build it with node_modules/.bin/tsdown"
 
 node "$ROOT/scripts/review/prepare-real-input.mjs" \
   --checkout "$CHECKOUT" --out "$WORK" --repository "$REPOSITORY" --pr "$PR" \
@@ -99,8 +97,8 @@ if [[ -e "$OUT" ]]; then
   [[ -z "$(ls -A "$OUT")" ]] || die "--out must be empty or absent: $OUT"
 else
   mkdir -p "$OUT"
+  chmod 700 "$OUT"
 fi
-chmod 700 "$OUT"
 if [[ "$(stat -c '%u' "$OUT")" != 10001 ]]; then
   chown 10001:10001 "$OUT" 2>/dev/null || die "the runner uid 10001 must own --out; run as root, or pre-create $OUT with uid 10001"
 fi
