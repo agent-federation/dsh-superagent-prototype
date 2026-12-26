@@ -4,8 +4,8 @@
 # (#258) exist; it is not the production path and it never posts, comments, approves or merges.
 #
 #   scripts/review/real-smoke.sh --checkout /abs/repo --repository owner/name --pr 42 \
-#     --base <baseSha> --head <headSha> [--out <abs-dir>] [--image review-engine-runner:local] \
-#     [--key-file /abs/key] [--dry-run] [--keep]
+#     --base <baseSha> --head <headSha> --api-base https://provider.example/v1 \
+#     [--out <abs-dir>] [--image review-engine-runner:local] [--key-file /abs/key] [--dry-run] [--keep]
 #
 # The checkout must be at the delegated head and hold both commits. The bundle is made from HEAD. The key is read from
 # `--key-file` (mode 0600 or 0400, outside this repository) or from OPENAI__KEY in the caller's environment; it is never
@@ -16,6 +16,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE=review-engine-runner:local
 MODEL=gpt-4.1
+API_BASE="${OPENAI__API_BASE:-}"
 KEEP=0
 DRY_RUN=0
 CHECKOUT=
@@ -42,6 +43,7 @@ while [[ "$#" -gt 0 ]]; do
     --out) need_value "$@"; OUT="$2"; shift 2 ;;
     --image) need_value "$@"; IMAGE="$2"; shift 2 ;;
     --model) need_value "$@"; MODEL="$2"; shift 2 ;;
+    --api-base) need_value "$@"; API_BASE="$2"; shift 2 ;;
     --key-file) need_value "$@"; KEY_FILE="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --keep) KEEP=1; shift ;;
@@ -59,7 +61,8 @@ done
 [[ "$PR" =~ ^[1-9][0-9]*$ ]] || die "--pr must be a positive integer"
 [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || die "--base must be a full 40-character commit id"
 [[ "$HEAD" =~ ^[0-9a-f]{40}$ ]] || die "--head must be a full 40-character commit id"
-[[ "$MODEL" =~ ^[A-Za-z0-9._:-]{1,128}$ ]] || die "--model is not an identifier"
+[[ "$MODEL" =~ ^[A-Za-z0-9._:/-]{1,128}$ ]] || die "--model is not an identifier"
+[[ -n "$API_BASE" ]] || die "--api-base or OPENAI__API_BASE is required (the provider's OpenAI-compatible /v1 URL)"
 if [[ -z "$OUT" ]]; then OUT="$ROOT/.artifacts/review-real-smoke/$(date -u +%Y%m%dT%H%M%SZ)-$PR"; fi
 [[ "$OUT" = /* ]] || die "--out must be an absolute path"
 mkdir -p "$OUT"
@@ -84,10 +87,10 @@ node "$ROOT/scripts/review/prepare-real-input.mjs" \
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   dummy="sk-dry-run-not-a-real-key"
-  output="$(OPENAI__KEY="$dummy" node "$ROOT/lib/review-runner.js" --profile container --dry-run \
+  output="$(OPENAI__KEY="$dummy" OPENAI__API_BASE="$API_BASE" CONFIG__CUSTOM_MODEL_MAX_TOKENS=128000 node "$ROOT/lib/review-runner.js" --profile container --dry-run \
     --invocation "$WORK/invocation.json" --repo-bundle "$WORK/repo.bundle" \
     --delegation "$WORK/delegation.json" --issuer-key "$WORK/issuer.pem" \
-    --remote "$REPOSITORY" --engine-model "$MODEL" --engine-env-names OPENAI__KEY 2>&1)"
+    --remote "$REPOSITORY" --engine-model "$MODEL" --engine-env-names OPENAI__KEY,OPENAI__API_BASE,CONFIG__CUSTOM_MODEL_MAX_TOKENS 2>&1)"
   if grep -Fq "$dummy" <<<"$output"; then die "the dry run echoed the dummy key"; fi
   printf '%s\n' "$output"
   echo "real-smoke: dry run only; no engine started, no artifact written" >&2
@@ -107,7 +110,9 @@ else
 fi
 [[ -n "$KEY" ]] || die "no provider key: set OPENAI__KEY or pass --key-file with mode 0600/0400"
 export OPENAI__KEY="$KEY"
+export OPENAI__API_BASE="$API_BASE"
 export CONFIG__MODEL="$MODEL"
+export CONFIG__CUSTOM_MODEL_MAX_TOKENS=128000
 
 command -v docker >/dev/null 2>&1 || die "docker is required for the real run"
 docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE is missing; build it with: docker build -f docker/review-runner/Dockerfile -t $IMAGE ."
@@ -118,9 +123,9 @@ docker run --rm \
   --read-only --tmpfs /tmp:rw,exec,mode=1777 \
   --cap-drop=ALL --security-opt no-new-privileges \
   --user "$(id -u):$(id -g)" \
-  -e OPENAI__KEY -e CONFIG__MODEL \
+  -e OPENAI__KEY -e OPENAI__API_BASE -e CONFIG__MODEL -e CONFIG__CUSTOM_MODEL_MAX_TOKENS \
   -e REVIEW_REMOTE="$REPOSITORY" \
-  -e REVIEW_ENGINE_ENV_NAMES=OPENAI__KEY,CONFIG__MODEL \
+  -e REVIEW_ENGINE_ENV_NAMES=OPENAI__KEY,OPENAI__API_BASE,CONFIG__MODEL,CONFIG__CUSTOM_MODEL_MAX_TOKENS \
   -e REVIEW_MODEL="$MODEL" \
   --mount "type=bind,source=$WORK,destination=/work,readonly" \
   --mount "type=bind,source=$OUT,destination=/out" \

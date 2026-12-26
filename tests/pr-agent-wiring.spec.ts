@@ -120,7 +120,7 @@ describe('the PR-Agent child environment', () => {
   it('refuses an allowlist that could hand the child a credential or a shell-variable name', () => {
     for (const name of ['GH_TOKEN', 'GITHUB_TOKEN', 'GIT_ASKPASS', 'GIT_CONFIG_GLOBAL', 'SSH_AUTH_SOCK', 'OPENAI__KEY_FILE_SECRET', 'SOME_SECRET', 'MY_PASSWORD', 'PATH'])
       expect(prAgentEnvNameAllowed(name), name).toBe(false)
-    for (const name of ['OPENAI__KEY', 'OPENAI__API_BASE', 'CONFIG__MODEL', 'DEEPSEEK_API_KEY', 'TOGETHER_API_KEY']) expect(prAgentEnvNameAllowed(name), name).toBe(true)
+    for (const name of ['OPENAI__KEY', 'OPENAI__API_BASE', 'CONFIG__MODEL', 'CONFIG__CUSTOM_MODEL_MAX_TOKENS', 'DEEPSEEK_API_KEY', 'TOGETHER_API_KEY']) expect(prAgentEnvNameAllowed(name), name).toBe(true)
     const refused = prAgentChildEnvironment({ envNames: ['OPENAI__KEY', 'GH_TOKEN'], env: { OPENAI__KEY: 'k' }, providerEnvFiles: [] })
     expect(refused.env).toEqual({})
     expect(refused.error).toMatch(/GH_TOKEN/)

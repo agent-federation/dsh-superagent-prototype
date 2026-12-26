@@ -221,11 +221,12 @@ Preconditions:
 ```sh
 # Dummy-key path: no engine, no model call, no artifact.
 scripts/review/real-smoke.sh --checkout /home/me/src/widgets --repository acme/widgets --pr 42 \
-  --base <baseSha> --head <headSha> --dry-run
+  --base <baseSha> --head <headSha> --api-base https://provider.example/v1 --dry-run
 
 # One real run. The key is read from the file; it is never echoed, mounted or written.
 scripts/review/real-smoke.sh --checkout /home/me/src/widgets --repository acme/widgets --pr 42 \
-  --base <baseSha> --head <headSha> --key-file /home/me/.config/dsh/review-key
+  --base <baseSha> --head <headSha> --api-base https://provider.example/v1 \
+  --model deepseek-v4.1-flash-1017 --key-file /home/me/.config/dsh/review-key
 ```
 
 The real run uses `OPENAI__KEY` and `CONFIG__MODEL` as the named environment allowlist, `--profile container`, a
@@ -233,6 +234,12 @@ read-only root filesystem, a writable executable `/tmp`, no capabilities, a read
 It does not pass a GitHub token, does not fetch a branch, does not post and does not merge. It prints the receipt
 verdict and keeps only the artifact directory; inputs are removed unless `--keep` is given. The key is passed as
 `suppliedSecrets`, so `bundle/no-secrets` can actually fail.
+
+PR-Agent's model name must be **provider-qualified for LiteLLM** — for an OpenAI-compatible endpoint, use
+`openai/deepseek-v4.1-flash-1017` or `openai/glm-5.3`, not the bare model id. When the model is absent from LiteLLM's
+metadata, the script passes `CONFIG__CUSTOM_MODEL_MAX_TOKENS=128000` to supply a verified input limit; `CONFIG__MODEL`
+carries the same qualified name. The custom limit is a configuration value, not a secret, and is the one exception to
+the adapter's `TOKEN` name filter.
 
 Record the PR, head SHA, image id/digest and receipt verdict in the issue. Rotate or remove the key after the smoke. If
 the key is unavailable, complete the dry run and leave the real-run checkbox to the operator; do not substitute a

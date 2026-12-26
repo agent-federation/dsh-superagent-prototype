@@ -67,13 +67,15 @@ export interface PrAgentComposition {
  * configuration list, never a way to hand PR-Agent access to the host it runs on.
  */
 const FORBIDDEN = /TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|^(?:GIT|SSH|GH|GITHUB)_/i
+/** Non-secret configuration names the secret-shaped filter would otherwise reject. */
+const NON_SECRET_CONFIG = new Set(['CONFIG__CUSTOM_MODEL_MAX_TOKENS'])
 /** The names a value may be given under: an uppercase shell-variable name. */
 const NAME = /^[A-Z][A-Z0-9_]{0,127}$/
 
 /** Whether a name is one the child may be handed: an uppercase variable name the adapter cannot use as a Git credential. */
 export function prAgentEnvNameAllowed(name: string): boolean {
   // PATH is fixed by the adapter; letting the allowlist replace it would let a deployment choose the child's command lookup.
-  return NAME.test(name) && name !== 'PATH' && !FORBIDDEN.test(name)
+  return NAME.test(name) && name !== 'PATH' && (!FORBIDDEN.test(name) || NON_SECRET_CONFIG.has(name))
 }
 
 /**

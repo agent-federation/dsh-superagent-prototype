@@ -51,7 +51,7 @@ if (!/^[0-9a-f]{40}$/.test(base) || !/^[0-9a-f]{40}$/.test(head))
 const label = String(values.label)
 if (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$/.test(label)) throw new Error(`--label is not an identifier: ${label}`)
 const model = String(values.model)
-if (!/^[A-Za-z0-9._:-]{1,128}$/.test(model)) throw new Error(`--model is not an identifier: ${model}`)
+if (!/^[A-Za-z0-9._:/-]{1,128}$/.test(model)) throw new Error(`--model is not an identifier: ${model}`)
 const GIT = values.git === undefined ? '/usr/bin/git' : absolute(values.git, 'git')
 
 const git = (cwd, ...args) => {
