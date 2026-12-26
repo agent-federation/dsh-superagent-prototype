@@ -38,6 +38,8 @@ export const ANNOUNCEMENT_DESIGN_RECORD = '024' as const
 export const ANNOUNCEMENT_ASSET = 'dsh-runtime-announcement.json' as const
 /** The release asset an announcement's signature bundle travels as. */
 export const ANNOUNCEMENT_BUNDLE_ASSET = 'dsh-runtime-announcement.sigstore.json' as const
+/** The release asset a revocation's detached signature bundle travels as, beside the announcement's. */
+export const REVOCATION_BUNDLE_ASSET = 'dsh-runtime-revocation.sigstore.json' as const
 /** The OIDC issuer a GitHub Actions keyless signature carries. */
 export const ANNOUNCEMENT_GITHUB_ISSUER = 'https://token.actions.githubusercontent.com' as const
 /** The only two signature anchors this version supports. */
