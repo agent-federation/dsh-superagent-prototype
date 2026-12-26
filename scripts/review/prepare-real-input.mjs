@@ -55,8 +55,7 @@ if (!/^[A-Za-z0-9._:/-]{1,128}$/.test(model)) throw new Error(`--model is not an
 const GIT = values.git === undefined ? '/usr/bin/git' : absolute(values.git, 'git')
 
 const git = (cwd, ...args) => {
-  // NOSONAR(S8701,S8705): GIT is an absolute operator-selected executable and every argument is an argv array; this local script runs no shell and no model supplies a command.
-  const result = spawnSync(GIT, ['-C', cwd, ...args], { cwd, env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+  const result = spawnSync(GIT, ['-C', cwd, ...args], { cwd, env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' }, // NOSONAR(S8701,S8705): absolute operator Git, argv array, no shell, no model input.
     encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
   if (result.error) throw result.error
   if (result.status !== 0) throw new Error(`${GIT} ${args.join(' ')} failed: ${result.stderr.trim()}`)
@@ -71,8 +70,7 @@ for (const sha of [base, head]) {
 }
 try { git(checkout, 'merge-base', '--is-ancestor', base, head) }
 catch { throw new Error(`the base ${base} is not an ancestor of the head ${head}; the bundle would not hold the review's history`) }
-// NOSONAR(S8701,S8705): same absolute Git and argv-array boundary as the helper above; base/head are validated 40-character ids.
-const diff = spawnSync(GIT, ['-C', checkout, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
+const diff = spawnSync(GIT, ['-C', checkout, 'diff', '--no-color', '--no-ext-diff', '--no-textconv', // NOSONAR(S8701,S8705): same absolute Git/argv boundary; base/head are validated ids.
   '--src-prefix=a/', '--dst-prefix=b/', base, head], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
 if (diff.status !== 0) throw new Error(`${GIT} diff failed: ${diff.stderr.trim()}`)
 const paths = strictDiffPaths(diff.stdout)
