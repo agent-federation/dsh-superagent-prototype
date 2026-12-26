@@ -1,7 +1,7 @@
 /**
  * The container-profile slice of #254 (`docs/design/reviewer-runtime-container.md`, phase 1): the runner image's
- * engine profile, a `git bundle` as the repository input, the refusal artifact on the CLI catch path, and the provider
- * value seam.
+ * engine profile, a `git bundle` as the repository input, the refusal artifact and the receipt beside it on the CLI catch
+ * path (#283), and the provider value seam.
  *
  * The engine is a fake executable behind the real PR-Agent adapter, as in `review-invocation-cli.spec.ts`; the bundle
  * and clone are real repositories in the test's own temporary directory, and no provider key exists.
@@ -17,7 +17,7 @@ import { createDelegationKeys, signDelegation, type ReviewDelegationPayload } fr
 import { strictDiffPaths } from '../src/review/diff.ts'
 import { runReviewInvocation } from '../src/review/runner.ts'
 import { CONTAINER_ENGINE_COMMAND, CONTAINER_ENGINE_VERSION, resolveContainerProfile } from '../src/review/engines/container-profile.ts'
-import type { ReviewArtifact } from '../src/review/invocation.ts'
+import { artifactDigest, type ReviewArtifact } from '../src/review/invocation.ts'
 import { bundlesV3, privilegedCli } from './fixtures/container-identity.ts'
 import { gitEnv } from './fixtures/git.ts'
 
@@ -328,6 +328,34 @@ describe('the CLI catch path and its refusal artifact', () => {
     expect(receipt.verdict).toBe('unverified')
     expect(receipt.checks.find(check => check.id === 'bundle/no-secrets')?.ok).toBe(true)
     // The engine's own refusal is a refusal artifact with exit 0 in the L1 contract; this is the runtime one: exit 2.
+    expect(leftovers()).toEqual([])
+  })
+
+  it('leaves the receipt beside the artifact when a run fails after the envelope (#283)', () => {
+    const target = repository('receipt-on-refusal')
+    const { invocation } = envelopeOf(target)
+    writeFileSync(join(dir, 'receipt-invocation.json'), JSON.stringify(invocation))
+    const out = join(dir, 'receipt-out')
+    // The run supplies a provider value as a secret and the engine's refusal quotes it, as a real engine's message may.
+    const secret = 'sk-receipt-on-refusal-0001'
+    // The engine's executable does not exist, so the run throws after the envelope was accepted and the catch path writes
+    // the refusal artifact with no receipt text: that write is the one #283 left without a receipt.
+    const run = spawnSync('node', ['scripts/review/run.ts', '--invocation', join(dir, 'receipt-invocation.json'),
+      '--repo-bundle', target.bundle, '--out', out, '--delegation', join(dir, 'delegation.json'), '--issuer-key', join(dir, 'issuer.pem'),
+      '--engine-command', join(dir, 'missing pr-agent')], { cwd: process.cwd(), encoding: 'utf8',
+      env: { ...withoutProvider(process.env), OPENAI__KEY: secret } })
+    expect(run.signal).toBeNull()
+    expect(run.status).toBe(2)
+    // Both documents are written: the refusal artifact, and a receipt beside it that verifies into `unverified`.
+    const artifact = JSON.parse(readFileSync(join(out, 'review.run.json'), 'utf8')) as ReviewArtifact
+    expect(artifact).toMatchObject({ kind: 'review.run/1', schemaVersion: 1, refusal: { reason: 'evidence_unavailable' } })
+    expect(artifact.result).toBeUndefined()
+    const receipt = JSON.parse(readFileSync(join(out, 'review.receipt.json'), 'utf8')) as
+      { kind: string; verdict: string; artifactDigest: string; checks: { id: string; ok: boolean }[] }
+    expect(receipt).toMatchObject({ kind: 'review.receipt/1', verdict: 'unverified', artifactDigest: artifactDigest(artifact) })
+    expect(receipt.checks.find(check => check.id === 'bundle/no-secrets')).toMatchObject({ ok: true })
+    // The provider value never travels: not in either document, not on the console.
+    expect(`${JSON.stringify(artifact)}${JSON.stringify(receipt)}${run.stdout}${run.stderr}`).not.toContain(secret)
     expect(leftovers()).toEqual([])
   })
 

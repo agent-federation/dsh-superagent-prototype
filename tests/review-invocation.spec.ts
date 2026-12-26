@@ -4,13 +4,14 @@
  * The PR-Agent raw claim is mapped by the same function the live adapter uses, so the positive case and every tamper
  * class exercise the real binding rather than a fixture that only this test understands.
  */
-import { createHash, createPublicKey } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { canonicalJson } from '../src/packs/jcs.ts'
-import { artifactDigest, invocationJob, parseReviewInvocation, verifyArtifact,
-  type ReviewArtifact, type ReviewInvocation } from '../src/review/invocation.ts'
+import { artifactDigest, invocationJob, parseReviewInvocation, verifyArtifact, VERIFIER_GATES, type ReviewArtifact,
+  type ReviewInvocation } from '../src/review/invocation.ts'
 import { mapPrAgentOutput } from '../src/review/engines/pr-agent.ts'
-import { createDelegationKeys, signDelegation, type ReviewDelegationPayload, type SignedDelegation } from '../src/review/delegation.ts'
+import { createDelegationKeys, signDelegation, verifyDelegation, type ReviewDelegationPayload,
+  type SignedDelegation } from '../src/review/delegation.ts'
 import { strictDiffPaths } from '../src/review/diff.ts'
 import { reviewDigest } from '../src/review/records.ts'
 
@@ -89,7 +90,7 @@ function artifact(overrides: Partial<ReviewArtifact> = {}): ReviewArtifact {
     producer: { raw: RAW, digest: digest(RAW) }, result, findingsDigest: reviewDigest(result),
     usage: { ...result.usage!, durationMs: 10 },
     engine: { name: 'pr-agent', version: '0.51.0', engineName: result.engine, finderModel: 'gpt-4.1', configDigest: invocation.review.configDigest },
-    checkout: { remote: REPOSITORY, baseAncestor: true },
+    checkout: { remote: REPOSITORY, remoteSource: 'origin', baseAncestor: true },
     limitations: [], delegation: signed, ...overrides,
   }
 }
@@ -102,6 +103,63 @@ describe('review.invocation/0', () => {
     expect(() => parseReviewInvocation({ ...invocation, review: { ...invocation.review, configDigest: 'sha256:' + '0'.repeat(64) } }))
       .toThrow()
     expect(() => parseReviewInvocation({ ...invocation, target: { ...invocation.target, baseRef: 'c'.repeat(40) } })).toThrow()
+  })
+})
+
+describe('verifyDelegation on a delegation that is JSON but not this shape (#283)', () => {
+  // #283 reported a delegation whose payload was not an object: the verifier dereferenced it and threw, and the run
+  // left its artifact with no receipt. These values must come back as failed checks, with a receipt still to be written.
+  for (const payload of [{}, null, 'delegation', [], 42])
+    it(`returns failed checks rather than throwing for a payload of ${JSON.stringify(payload)}`, () => {
+      const broken = { ...delegationFor(envelope()), payload } as unknown as SignedDelegation
+      let result: ReturnType<typeof verifyDelegation> | undefined
+      expect(() => { result = verifyDelegation(broken, NOW) }).not.toThrow()
+      expect(result!.ok).toBe(false)
+      expect(result!.checks.map(check => check.id)).toEqual(['delegation/schema', 'delegation/prototype', 'delegation/spawn',
+        'delegation/nonce', 'delegation/digest', 'delegation/signature', 'delegation/time', 'delegation/authority', 'delegation/scope'])
+    })
+
+  it('returns failed checks for a payload with no scope, and keeps a well-formed scope passing', () => {
+    const signed = delegationFor(envelope())
+    const withoutScope = { ...signed, payload: { ...signed.payload, scope: undefined } } as unknown as SignedDelegation
+    expect(() => verifyDelegation(withoutScope, NOW)).not.toThrow()
+    expect(verifyDelegation(withoutScope, NOW).checks.find(check => check.id === 'delegation/scope')).toMatchObject({ ok: false })
+    expect(verifyDelegation(signed, NOW).checks.find(check => check.id === 'delegation/scope')).toMatchObject({ ok: true })
+  })
+})
+
+describe('the verifier gate list', () => {
+  it('names a check the verifier returns and the list lacks', () => {
+    const invoice = artifact()
+    delete invoice.result
+    delete invoice.findingsDigest
+    invoice.producer = {}
+    invoice.refusal = { reason: 'evidence_unavailable', message: 'the engine timed out' }
+    expect(VERIFIER_GATES)
+      .toEqual(expect.arrayContaining(verifyArtifact(invoice, { now: NOW, trustedIssuerKey: publicKey }).checks.map(check => check.id)))
+  })
+
+  it('names every check a passing chain receipt holds, in the order the verifier runs them', () => {
+    const receipt = verifyArtifact(artifact(), { now: NOW, trustedIssuerKey: publicKey })
+    expect(receipt.verdict).toBe('pass')
+    // The list is the verifier's whole set of checks: a passing receipt holds no check outside it, and the checks the
+    // verifier runs before it reaches the pin are in the list's order.
+    const ids = receipt.checks.map(check => check.id)
+    expect(ids.filter(id => !VERIFIER_GATES.includes(id))).toEqual([])
+    const positions = ids.map(id => VERIFIER_GATES.indexOf(id))
+    expect(positions.slice(0, positions.indexOf(VERIFIER_GATES.indexOf('delegation/pin'))))
+      .toEqual([...positions.slice(0, positions.indexOf(VERIFIER_GATES.indexOf('delegation/pin')))].sort((a, b) => a - b))
+  })
+
+  it('gives a receipt from an artifact whose delegation has no readable payload scope, rather than throwing', () => {
+    const broken = artifact({ delegation: { ...artifact().delegation! } as SignedDelegation })
+    delete (broken.delegation!.payload as { scope?: unknown }).scope
+    const receipt = verifyArtifact(broken, { now: NOW, trustedIssuerKey: publicKey })
+    expect(receipt.verdict).toBe('fail')
+    // The delegation checks still report, as failed checks rather than as a thrown verifier: the payload no longer
+    // hashes to its digest, its signature no longer covers it, and neither scope check finds a scope.
+    expect(receipt.checks.filter(check => !check.ok).map(check => check.id))
+      .toEqual(['delegation/digest', 'delegation/signature', 'delegation/scope', 'delegation/scope'])
   })
 })
 

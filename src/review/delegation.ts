@@ -111,37 +111,51 @@ export function signDelegation(payload: ReviewDelegationPayload,
 export function verifyDelegation(signed: SignedDelegation, now: Date = new Date()): DelegationVerification {
   const checks: VerificationCheck[] = []
   const check = (id: string, ok: boolean, detail: string): void => { checks.push({ id, ok, detail }) }
-  const { payload } = signed
+  // `signed` is the caller's JSON: every field below is read defensively, because a delegation that is JSON but not
+  // this shape is a failed check the receipt records, never an exception that costs the run its receipt (#283).
+  const payload = (typeof signed?.payload === 'object' && signed.payload !== null ? signed.payload : {}) as ReviewDelegationPayload
+  const record = (signed ?? {}) as Partial<SignedDelegation>
   check('delegation/schema', payload.schemaVersion === 1 && payload.kind === 'review.delegation/0', 'schemaVersion 1 and kind review.delegation/0')
-  check('delegation/prototype', payload.prototype.name === 'review-micro-agent-g-spike'
-    && payload.prototype.contract === 'review.delegation/0' && payload.prototype.status === 'draft'
-    && payload.prototype.note.includes('not a federation authority'),
+  const prototype = payload.prototype as Partial<ReviewDelegationPayload['prototype']> | undefined
+  check('delegation/prototype', prototype?.name === 'review-micro-agent-g-spike'
+    && prototype.contract === 'review.delegation/0' && prototype.status === 'draft'
+    && prototype.note?.includes('not a federation authority') === true,
   'the envelope labels itself a draft around the review contract, not a federation authority format')
-  check('delegation/spawn', payload.spawn.kind === 'review.spawn/0' && payload.spawn.parent === payload.issuer.id
-    && payload.spawn.child === payload.subject.id && Number.isFinite(Date.parse(payload.spawn.createdAt)),
+  const spawn = payload.spawn as Partial<ReviewDelegationPayload['spawn']> | undefined
+  check('delegation/spawn', spawn?.kind === 'review.spawn/0' && spawn.parent === (payload.issuer as Partial<ReviewDelegationPayload['issuer']>)?.id
+    && spawn.child === (payload.subject as Partial<ReviewDelegationPayload['subject']>)?.id
+    && Number.isFinite(Date.parse(spawn.createdAt ?? '')),
   'the seed names the child reviewer identity it spawns for this delegation')
-  check('delegation/nonce', payload.nonce.trim().length > 0, 'the delegation carries a nonce')
-  check('delegation/digest', signed.digest === delegationDigest(payload), 'the digest recomputes from the canonical payload')
+  check('delegation/nonce', typeof payload.nonce === 'string' && payload.nonce.trim().length > 0, 'the delegation carries a nonce')
+  let recomputed: string | undefined
+  try { recomputed = delegationDigest(payload) } catch { /* a payload with no canonical form has no digest to compare */ }
+  check('delegation/digest', recomputed !== undefined && record.digest === recomputed, 'the digest recomputes from the canonical payload')
   let signatureOk = false
   let signatureDetail = 'the signature could not be checked'
   try {
-    signatureOk = verify(null, Buffer.from(canonicalJson(payload)), createPublicKey(signed.publicKey), Buffer.from(signed.signature, 'base64'))
+    signatureOk = verify(null, Buffer.from(canonicalJson(payload)),
+      createPublicKey(record.publicKey ?? ''), Buffer.from(record.signature ?? '', 'base64'))
     signatureDetail = signatureOk ? 'the payload is signed by the key in the envelope' : 'the signature does not match the payload'
   } catch (error) {
     signatureDetail = `the public key or signature is unreadable: ${String(error)}`
   }
   check('delegation/signature', signatureOk, signatureDetail)
-  const issued = Date.parse(payload.issuedAt)
-  const expires = Date.parse(payload.expiresAt)
+  const issued = Date.parse(payload.issuedAt ?? '')
+  const expires = Date.parse(payload.expiresAt ?? '')
   check('delegation/time', Number.isFinite(issued) && Number.isFinite(expires) && issued <= now.getTime() && expires > now.getTime(),
     Number.isFinite(expires) ? `issued ${payload.issuedAt}; expires ${payload.expiresAt}; now ${now.toISOString()}` : 'issuedAt or expiresAt is not a parseable timestamp')
-  check('delegation/authority', payload.authority.mode === 'advisory' && payload.authority.mayPost === false
-    && payload.authority.mayMerge === false && payload.authority.mayApprove === false,
+  const authority = payload.authority as Partial<ReviewDelegationPayload['authority']> | undefined
+  check('delegation/authority', authority?.mode === 'advisory' && authority.mayPost === false
+    && authority.mayMerge === false && authority.mayApprove === false,
   'authority is advisory and forbids post, merge and approve')
-  check('delegation/scope', payload.scope.repository !== '' && payload.scope.prNumber > 0
-    && /^[0-9a-f]{40}$/.test(payload.scope.baseSha) && /^[0-9a-f]{40}$/.test(payload.scope.headSha)
-    && payload.scope.paths.length > 0 && new Set(payload.scope.paths).size === payload.scope.paths.length
-    && payload.scope.paths.every(path => isRepositoryPath(path)),
-  'scope names one repository, pull request, commit pair and repository-relative paths')
+  // A payload without a scope is a failed check, not an exception: the receipt beside the artifact is the attribution.
+  const scope = payload.scope as Partial<DelegationScope> | null | undefined
+  const paths = Array.isArray(scope?.paths) ? scope.paths : []
+  const scopeOk = scope !== undefined && scope !== null && scope.repository !== '' && (scope.prNumber ?? 0) > 0
+    && /^[0-9a-f]{40}$/.test(scope.baseSha ?? '') && /^[0-9a-f]{40}$/.test(scope.headSha ?? '')
+    && paths.length > 0 && new Set(paths).size === paths.length && paths.every(path => isRepositoryPath(path))
+  check('delegation/scope', scopeOk, scopeOk
+    ? 'scope names one repository, pull request, commit pair and repository-relative paths'
+    : 'the delegation carries no usable scope: one repository, pull request, commit pair and repository-relative paths are required')
   return { ok: checks.every(item => item.ok), checks }
 }
