@@ -94,6 +94,15 @@ describe('the failure receipt of a run whose verification threw (#283)', () => {
     expect(result.checks.find(check => check.id === 'delegation/nonce')).toMatchObject({ ok: false })
   })
 
+  it('turns a non-array scope path list into a failed scope check instead of a throw', () => {
+    const signed = structuredClone(refusalArtifact().delegation!) as unknown as {
+      payload: { scope: { paths: unknown } }
+    }
+    signed.payload.scope.paths = {}
+    const result = verifyDelegation(signed as never)
+    expect(result.checks.find(check => check.id === 'delegation/scope')).toMatchObject({ ok: false })
+  })
+
   it('writes a failure receipt when the artifact has no invocation, instead of crashing', () => {
     const broken = { ...refusalArtifact(), invocation: undefined } as unknown as ReviewArtifact
     const receipt = failureReceipt(broken, new TypeError('x'), {}, NOW)

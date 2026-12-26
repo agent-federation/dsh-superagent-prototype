@@ -150,10 +150,10 @@ export function verifyDelegation(signed: SignedDelegation, now: Date = new Date(
   'authority is advisory and forbids post, merge and approve')
   // A payload without a scope is a failed check, not an exception: the receipt beside the artifact is the attribution.
   const scope = payload.scope as Partial<DelegationScope> | null | undefined
+  const paths = Array.isArray(scope?.paths) ? scope.paths : []
   const scopeOk = scope !== undefined && scope !== null && scope.repository !== '' && (scope.prNumber ?? 0) > 0
     && /^[0-9a-f]{40}$/.test(scope.baseSha ?? '') && /^[0-9a-f]{40}$/.test(scope.headSha ?? '')
-    && (scope.paths?.length ?? 0) > 0 && new Set(scope.paths).size === scope.paths!.length
-    && scope.paths!.every(path => isRepositoryPath(path))
+    && paths.length > 0 && new Set(paths).size === paths.length && paths.every(path => isRepositoryPath(path))
   check('delegation/scope', scopeOk, scopeOk
     ? 'scope names one repository, pull request, commit pair and repository-relative paths'
     : 'the delegation carries no usable scope: one repository, pull request, commit pair and repository-relative paths are required')
