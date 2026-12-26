@@ -212,7 +212,7 @@ jobs:
           [[ "$COSIGN_DIGEST_PIN" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::COSIGN_DIGEST is ${COSIGN_DIGEST_PIN:-empty}, not a pinned sha256 digest"; exit 1; }
           cosign_version="$(cosign version 2>/dev/null | sed -n 's/^GitVersion:[[:space:]]*//p')"
           [ "$cosign_version" = "$COSIGN_VERSION_PIN" ] || { echo "::error::cosign is ${cosign_version:-missing}, not ${COSIGN_VERSION_PIN}"; exit 1; }
-          curl --fail --silent --show-error --location --retry 3 \
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --tlsv1.2 \
             "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION_PIN}/checksums.json" -o "$RUNNER_TEMP/cosign-checksums.json"
           node -e '
             const fs = require("node:fs")

@@ -21,7 +21,7 @@
  * paths, and each is validated before it is used.
  */
 import { createHash } from 'node:crypto'
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { parseArgs } from 'node:util'
@@ -30,12 +30,12 @@ import { createDelegationKeys, signDelegation } from '../../src/review/delegatio
 import { CONTAINER_ENGINE_VERSION } from '../../src/review/engines/container-profile.ts'
 import { strictDiffPaths } from '../../src/review/diff.ts'
 
-const USAGE = 'usage: prepare-ci-input.mjs --checkout <abs> --out <abs> --repository <owner/name> --pr <n> --base <sha> --head <sha> [--model <name>] [--label <name>] [--git <abs>]\n'
+const USAGE = 'usage: prepare-ci-input.mjs --checkout <abs> --out <abs> --repository <owner/name> --pr <n> --base <sha> --head <sha> [--model <name>] [--label <name>]\n'
   + '       prepare-ci-input.mjs fixture --dir <abs>'
 const { values, positionals } = parseArgs({ args: process.argv.slice(2), allowPositionals: true, options: {
   checkout: { type: 'string' }, out: { type: 'string' }, repository: { type: 'string' }, pr: { type: 'string' },
   base: { type: 'string' }, head: { type: 'string' }, model: { type: 'string', default: 'openai/deepseek-v4.1-flash-1017' },
-  label: { type: 'string', default: 'review-poc' }, git: { type: 'string' }, dir: { type: 'string' },
+  label: { type: 'string', default: 'review-poc' }, dir: { type: 'string' },
   help: { type: 'boolean', default: false } } })
 if (values.help === true) { process.stdout.write(`${USAGE}\n`); process.exit(0) }
 
@@ -47,16 +47,10 @@ function absolutePath(value, name) {
 }
 
 /**
- * The Git this script runs: `/usr/bin/git` unless `--git` names another absolute executable. Never a name `PATH` would
- * resolve, so a fixture or a checkout cannot put a Git in front of it.
+ * The Git this script runs: the absolute `/usr/bin/git`, and nothing else. A launcher of this workflow receives its
+ * arguments from the event, so it takes no executable input at all — a CI job must not run a program its input names.
  */
-function resolveGit(value) {
-  if (value === undefined || value.length === 0) return '/usr/bin/git'
-  if (!isAbsolute(value)) throw new Error(`--git must be an absolute path, not ${value}`)
-  accessSync(resolve(value), constants.X_OK)
-  return resolve(value)
-}
-const GIT = resolveGit(values.git)
+const GIT = '/usr/bin/git'
 
 /** The Git environment: no inherited `GIT_*` variable and no operator configuration, so a run is reproducible. */
 function gitEnvironment(extra = {}) {

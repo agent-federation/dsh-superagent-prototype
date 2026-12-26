@@ -150,6 +150,12 @@ describe('the image is verified by digest and the verified digest is what runs',
     expect(pull.run).not.toMatch(/docker login[^\n]*--password[\s=]/)
   })
 
+  it('fetches the release checksum over HTTPS at TLS 1.2, so a redirect cannot downgrade it', () => {
+    const checksum = REVIEW.steps.find(step => (step.run ?? '').includes('checksums.json'))!
+    expect(checksum.run).toContain("--proto '=https' --tlsv1.2")
+    expect(checksum.run).toContain('https://github.com/sigstore/cosign/releases/download/')
+  })
+
   it('runs cosign from the pinned release, checked against that release\'s own checksum', () => {
     const install = REVIEW.steps.find(step => (step.uses ?? '').startsWith('sigstore/cosign-installer@'))!
     expect(install.uses).toMatch(/@[0-9a-f]{40}$/)
@@ -310,6 +316,12 @@ describe('scripts/review/prepare-ci-input.mjs and the launcher', () => {
       '--base', fixture.base, '--head', fixture.head, '--model', 'not a model', '--out', join(work, 'e')]).stderr)
       .toMatch(/--model is not the contract's model identifier/)
   }, 60_000)
+
+  it('takes no executable input: the helper runs the absolute Git and never one its arguments name', () => {
+    const helperText = readFileSync('scripts/review/prepare-ci-input.mjs', 'utf8')
+    expect(helperText).toContain("const GIT = '/usr/bin/git'")
+    expect(helperText).not.toMatch(/--git|values\.git|accessSync/)
+  })
 
   it('prepares nothing without a signing key, and the documents the local real-key smoke also builds', () => {
     const helperText = readFileSync('scripts/review/prepare-ci-input.mjs', 'utf8')
