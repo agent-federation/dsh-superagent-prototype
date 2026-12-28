@@ -27,7 +27,7 @@ import { BrokerAudit, OperationRecords, sweepOperations } from '../sandbox/recor
 import { readProcessState, ScopeRunner, systemdUserScopeAvailable, type TerminationVerdict } from '../sandbox/gate.ts'
 import { SandboxGit, directoryBytes, fetchRefsOf, pushRefsOf, type SandboxGitGrant } from '../sandbox/git.ts'
 import { SandboxClis } from '../sandbox/commands.ts'
-import { allowlistedWorkerEnvironment, sandboxGeneration, type ShellTarget, type WorkerSandboxShellHost } from '../sandbox/worker.ts'
+import { allowlistedWorkerEnvironment, sandboxGeneration, type LaunchCheck, type ShellTarget, type WorkerSandboxShellHost } from '../sandbox/worker.ts'
 import { randomToken, readCapability } from '../sandbox/protocol.ts'
 import { GrantAuthorityStore, GrantReplayCache, grantRecordFor, type AssignmentGrantPolicy, type GrantRecord } from '../sandbox/grant.ts'
 import { ABSENT, DispatchAuthority, WatermarkFileProbe, type FreshnessProbe } from '../sandbox/dispatch.ts'
@@ -219,6 +219,18 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
   get degradedReason(): string | undefined { return this.capacity.blockedReason }
   /** The configured plugin configuration (for diagnostics and tests). */
   get sandboxConfig(): SandboxConfig { return this.options.machine.sandbox }
+
+  /**
+   * Whether a launch can provision a sandbox for a Ticket's next Assignment (#303). A resume reuses the Ticket's Session, so the
+   * Assignment's commands run in a fresh container or not at all: the sandbox must be enabled, started and not degraded, else the
+   * launch would fail and leave the Worker a Session whose first command fails as unavailable.
+   */
+  launchCheck(): LaunchCheck {
+    if (!this.enabled) return { ok: true, reason: 'The Worker sandbox is disabled: Workers run on the host' }
+    if (this.capacity.blockedReason) return { ok: false, reason: `The Worker sandbox is degraded: ${this.capacity.blockedReason}` }
+    if (!this.started || !this.gate) return { ok: false, reason: 'The Worker sandbox has not started, so it cannot provision a sandbox for this Assignment' }
+    return { ok: true, reason: 'The Worker sandbox can provision a sandbox for this Assignment' }
+  }
 
   private report(message: string): void {
     try { this.options.report ? this.options.report(message) : this.defaultReport(message) } catch { /* never mask */ }

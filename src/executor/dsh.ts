@@ -5,8 +5,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { key, latestAssignment, latestReport, liveTicket, reasonText, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
-import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
-  from '../core/index.ts'
+import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Launchability, Mandate, PolicyEffect, Ticket,
+  TicketInput, Trigger } from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
@@ -16,7 +16,7 @@ import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import { sessionRoute, ticketRoute } from '../app/routing.ts'
 import type { Sessions } from '../app/sessions.ts'
 import type { SandboxGeneration } from '../app/sandbox.ts'
-import { sandboxGeneration } from '../sandbox/worker.ts'
+import { sandboxGeneration, type LaunchCheck } from '../sandbox/worker.ts'
 import { WorkspaceError, prepareSandboxWorkspace, sandboxWorkspaceProbeScript, type SandboxWorkspacePlan, type WorkspaceMode } from '../sandbox/workspace.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
@@ -71,6 +71,8 @@ function errorDetail(error: unknown): string {
   }
   return format(error)
 }
+/** The Executor cannot run this Ticket's next Assignment as its runtime stands, such as a Worker sandbox it cannot provision. */
+class LaunchRefused extends Error {}
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
 /** Host dependencies used by `DshExecutor`. */
@@ -108,6 +110,8 @@ export interface ExecutorHost {
 export interface ExecutorSandbox {
   ensure(generation: SandboxGeneration): Promise<void>
   stop(generation: SandboxGeneration, reason: string): Promise<void>
+  /** Whether a launch could provision a sandbox now, read before a resumed Assignment starts (#303). */
+  launchCheck(): LaunchCheck
   /** How this deployment prepares a workspace: the host path, or the sandbox path inside the Assignment directory. */
   readonly workspaceMode: WorkspaceMode
   /** The paths of a Ticket's sandbox workspace, and the branch its mirror serves. */
@@ -376,6 +380,18 @@ export class DshExecutor implements Executor {
     throw new PrepareFailed(`The sandbox workspace could not be used inside the container: ${detail}`)
   }
 
+  /**
+   * Whether the next Assignment of `ticket` would start the Worker runtime it needs (#303). A Ticket's Assignments share its one
+   * Session, so a Ticket that ended with an Assignment whose sandbox is gone resumes into a Session whose every command would
+   * fail: a resume asks this first and refuses rather than hand a Worker that Session.
+   */
+  launchable(ticket: Ticket): Launchability | undefined {
+    const sandbox = this.host.sandbox
+    if (!sandbox || sandbox.workspaceMode !== 'sandbox') return undefined
+    const check = sandbox.launchCheck()
+    return check.ok ? { ok: true } : { ok: false, code: 'sandbox_not_provisioned', reason: check.reason }
+  }
+
   /** Enqueues a `launch` effect for an accepted or resumed assignment; launches start in queue order as worker slots free up. */
   start(ticket: Ticket, assignment: Assignment): void {
     this.host.effects.enqueue('launch', assignment.id, { ticketId: ticket.id, assignmentId: assignment.id })
@@ -395,6 +411,8 @@ export class DshExecutor implements Executor {
       // would treat whatever a failed prepare command left behind in the directory as a prepared workspace; instead the
       // ticket is marked failed and waits until new human input or an explicit retry arrives.
       if (this.host.closing() || error instanceof Later) throw error
+      // A launch refused for missing runtime state waits for a person, as a failed one does, and is not retried against it.
+      if (error instanceof LaunchRefused) { this.launchFailed(ticketId, assignmentId, error); return }
       if (!(error instanceof PrepareFailed) && this.retries(`launch:${assignmentId}`, error)) throw error
       this.launchFailed(ticketId, assignmentId, error)
     } finally { this.slots.free(ticketId) }
@@ -535,7 +553,7 @@ export class DshExecutor implements Executor {
   private launchFailed(ticketId: string, assignmentId: string, error: unknown): void {
     const ticket = this.host.store.tickets.get(ticketId)
     if (!ticket || !liveTicket(ticket) || latestAssignment(ticket)?.id !== assignmentId) return
-    this.failed(ticketId, String(error))
+    this.failed(ticketId, error instanceof Error ? error.message : String(error))
   }
   /** Records a `failed` report on the ticket and relays the failure to the main Session in one transaction. */
   private failed(ticketId: string, summary: string): void {
@@ -555,6 +573,9 @@ export class DshExecutor implements Executor {
     const source = sourceTrigger(this.host, ticket)
     const workspace = ticket.execution?.directory ?? ''
     if (!current()) return
+    // Fail loudly here, before any work, rather than leaving a Worker a Session whose first command cannot run (#303).
+    const launchable = this.launchable(ticket)
+    if (launchable && !launchable.ok) throw new LaunchRefused(`The launch cannot start: ${launchable.reason}`)
     // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
     if (!await stat(workspace).then(() => true, () => false)) {
       await this.prepareDirectory(ticket)

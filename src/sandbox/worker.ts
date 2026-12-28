@@ -37,6 +37,12 @@ export function allowlistedWorkerEnvironment(variables: readonly { key: string; 
   return env
 }
 
+/** The Worker sandbox runtime state a resumed Assignment is launched under (#303): the sandbox is configured, it can start new ones, and it serves the Assignment's shell calls. */
+export interface LaunchCheck {
+  ok: boolean
+  reason: string
+}
+
 /** Where a Worker shell call runs. */
 export type ShellTarget =
   | { mode: 'local' }
