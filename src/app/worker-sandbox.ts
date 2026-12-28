@@ -21,7 +21,7 @@ import { DockerSandbox, NodeRunner, within, type SandboxRunner, type SandboxSpec
 import { containerExecArgv, shellQuote } from '../sandbox/worker-shell.ts'
 import { verifySandboxWorkspace, type SandboxWorkspacePlan, type WorkspaceMode } from '../sandbox/workspace.ts'
 import { CAPABILITY_PATH, BrokerLayout, MIRROR_DESTINATION, MIRROR_NAME, safeSegment, type AssignmentLayout } from '../sandbox/layout.ts'
-import { DEFAULT_CAPABILITY_TTL_SECONDS, SandboxBroker, type AssignmentServices } from '../sandbox/broker.ts'
+import { DEFAULT_CAPABILITY_TTL_SECONDS, PEER_DIAGNOSTIC_VARIABLE, SandboxBroker, type AssignmentServices } from '../sandbox/broker.ts'
 import { SandboxCapacity, CAPACITY } from '../sandbox/capacity.ts'
 import { BrokerAudit, OperationRecords, sweepOperations } from '../sandbox/records.ts'
 import { readProcessState, ScopeRunner, systemdUserScopeAvailable, type TerminationVerdict } from '../sandbox/gate.ts'
@@ -411,6 +411,8 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
         replay: this.replay,
         dispatch: () => this.dispatch,
         report: message => this.report(message),
+        // Read once, so the broker and the helper it starts agree on whether a refused peer is explained.
+        peerDiagnostic: process.env[PEER_DIAGNOSTIC_VARIABLE] === '1',
       },
     })
     try {

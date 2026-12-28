@@ -96,6 +96,23 @@ describe('helper header and peer identity', () => {
     expect(trace(4242, inside)).toEqual([expect.objectContaining({ verdict: 'ok', cgroupNamesContainer: true })])
   })
 
+  it('gives the helper the peer diagnostic only when the broker was told to run with it', async () => {
+    // The helper's environment is fixed, not inherited: the diagnostic has to be passed through deliberately, or the
+    // helper's own measurement is unreachable (that is why an earlier run on the deployment host printed nothing).
+    let withDiagnostic: Record<string, string> | undefined
+    const on = await harness({ peerDiagnostic: true, helperEnvironment: environment => { withDiagnostic = environment } })
+    await on.broker.stop()
+    expect(withDiagnostic?.DSH_BROKER_PEER_DIAGNOSTIC).toBe('1')
+    expect(Object.keys(withDiagnostic ?? {}).sort()).toEqual(['DSH_BROKER_PEER_DIAGNOSTIC', 'HOME', 'LANG', 'LC_ALL', 'PATH'].sort())
+    // Off by default: production's helper environment carries only what it needs to run.
+    let withoutDiagnostic: Record<string, string> | undefined
+    const off = await harness({ helperEnvironment: environment => { withoutDiagnostic = environment } })
+    await off.broker.stop()
+    expect(withoutDiagnostic).toBeDefined()
+    expect(withoutDiagnostic!.DSH_BROKER_PEER_DIAGNOSTIC).toBeUndefined()
+    expect(Object.keys(withoutDiagnostic!).sort()).toEqual(['HOME', 'LANG', 'LC_ALL', 'PATH'])
+  })
+
   it('accepts a peer inside the attested container and refuses hosts, zombies, races and uid mismatches', () => {
     const pid = 4242
     const files: Record<string, string> = {
@@ -434,7 +451,8 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
   async function harness(options: { readFile?: (path: string) => string; fakeGit?: Partial<SandboxGit>; containerId?: string; expireInMs?: number
     ticket?: { assignments?: number; ended?: boolean }; revokeBeforeStart?: boolean; repository?: string
     grantRecord?: ReturnType<typeof grantRecordFor>; clock?: () => number; mode?: 'worker' | 'control-plane'
-    helperPid?: number; replay?: GrantReplayCache; watermark?: Buffer; dispatch?: (grants: GrantAuthorityStore) => { authority: DispatchAuthority; ledger: DispatchLedgerEntry[] } } = {}): Promise<Harness> {
+    helperPid?: number; replay?: GrantReplayCache; watermark?: Buffer; dispatch?: (grants: GrantAuthorityStore) => { authority: DispatchAuthority; ledger: DispatchLedgerEntry[] }
+    peerDiagnostic?: boolean; helperEnvironment?: (environment: Record<string, string>) => void } = {}): Promise<Harness> {
     const root = mkdtempSync(join(tmpdir(), 'sandbox-broker-'))
     tempDirs.push(root)
     const brokerFs = join(root, 'broker-fs')
@@ -489,9 +507,13 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
     const broker = new SandboxBroker({ layout, instanceId: 'instance-1', secret: SECRET, helperPath: join(root, 'dsh-peer-helper'),
       host: { assignment: id => id === 'assignment-1' ? assignment : undefined, audit, grants, replay: options.replay ?? new GrantReplayCache(),
         dispatch: () => dispatch.authority,
-        ...options.mode ? { mode: options.mode } : {}, readFile: options.readFile ?? defaultReadFile },
+        ...options.mode ? { mode: options.mode } : {}, readFile: options.readFile ?? defaultReadFile,
+        ...options.peerDiagnostic !== undefined ? { peerDiagnostic: options.peerDiagnostic } : {} },
       // A Node stand-in for the C peer helper: same argv, same header format, forwarding both directions.
-      spawnHelper: (argv) => fakeHelper(argv, SECRET.toString('hex'), options.helperPid ?? process.pid) })
+      spawnHelper: (argv, environment) => {
+        options.helperEnvironment?.(environment)
+        return fakeHelper(argv, SECRET.toString('hex'), options.helperPid ?? process.pid)
+      } })
     await broker.start()
     const capability = broker.issueCapability({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1, containerId,
       expiresAt: Date.now() + (options.expireInMs ?? 3600_000), grant: { grantId: grant.grantId, grantGeneration: grant.grantGeneration } })

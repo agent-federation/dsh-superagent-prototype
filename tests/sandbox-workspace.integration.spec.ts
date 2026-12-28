@@ -233,7 +233,10 @@ describe.skipIf(skipped !== undefined)(`#304 sandbox workspace over the real con
     // The broker starts first: the capability delivered at start is one it issued, and the socket it publishes is the
     // one the container's mount copy holds.
     const serving = new SandboxBroker({ layout, instanceId: 'instance304', secret, helperPath: join(base, 'binaries', 'dsh-peer-helper'),
-      host: { assignment: id => id === generation.assignmentId ? services as never : undefined,
+      // The helper's environment is the broker's, plus the diagnostic when this run asked for it, so a run with
+      // DSH_BROKER_PEER_DIAGNOSTIC=1 prints the helper's own accept-time record and the broker's trace together.
+      host: { peerDiagnostic: process.env.DSH_BROKER_PEER_DIAGNOSTIC === '1',
+        assignment: id => id === generation.assignmentId ? services as never : undefined,
         audit: new BrokerAudit(join(brokerFs, 'operations')), grants, replay: new GrantReplayCache(), dispatch: () => dispatch } })
     await serving.start()
     // The socket directory exists from here on (start creates it before the helper publishes the socket).

@@ -227,6 +227,11 @@ export interface AssignmentServices {
 export interface BrokerHost {
   assignment(assignmentId: string): AssignmentServices | undefined
   audit: BrokerAudit
+  /**
+   * Whether the peer diagnostic is on for this broker. Read once from `PEER_DIAGNOSTIC_VARIABLE` by the runtime and
+   * passed in, so the broker and the helper it starts agree, and the helper's environment stays fixed.
+   */
+  peerDiagnostic?: boolean
   /** The host grant authority (K-11.1): current grant records, Ticket/Assignment state, and the grant each capability was issued for. */
   grants: GrantAuthority & { capabilityGrant?(capabilityNonce: string): { grantId: string; grantGeneration: number } | undefined }
   /** The host-owned replay cache of request nonces. */
@@ -392,8 +397,11 @@ export class SandboxBroker {
     })
     try { chmodSync(this.layout.internalSocket, 0o600) } catch { /* best effort */ }
     const spawner = this.options.spawnHelper ?? defaultSpawnHelper
+    // The helper's environment is fixed, not inherited: only what it needs to run, plus the diagnostic when the
+    // deployment named it, so a diagnostic run can reach the helper's own measurement and production never can.
+    const diagnostic = this.options.host.peerDiagnostic === true
     this.helper = spawner([this.options.helperPath, this.layout.socketPath, this.layout.internalSocket, this.layout.helperSecret],
-      { PATH: HOST_PATH, HOME: this.layout.control, LANG: 'C', LC_ALL: 'C' })
+      { PATH: HOST_PATH, HOME: this.layout.control, LANG: 'C', LC_ALL: 'C', ...diagnostic ? { [PEER_DIAGNOSTIC_VARIABLE]: '1' } : {} })
     // Wait for the helper to publish its socket. The helper binds and listens on a private temporary
     // name and renames it to this path only after listen(), so the path appearing means the socket
     // already accepts connections (no ECONNREFUSED window).
@@ -532,7 +540,7 @@ export class SandboxBroker {
     }
     // With the diagnostic on, the same verification pass records why it refused (never a second read: a trace that
     // disagreed with the decision it explains would be useless). Off by default, and only peers of Worker connections.
-    const diagnose = process.env[PEER_DIAGNOSTIC_VARIABLE] === '1'
+    const diagnose = this.options.host.peerDiagnostic === true
     const { result: peer, steps } = diagnose ? tracePeerVerification(() => verifyPeerIdentity(peerInput)) : { result: verifyPeerIdentity(peerInput), steps: [] }
     if (!peer.ok) {
       if (diagnose)
