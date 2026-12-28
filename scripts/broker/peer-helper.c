@@ -36,6 +36,75 @@
 static volatile sig_atomic_t stopping = 0;
 static int listen_fd = -1;
 
+/*
+ * Measurement only (DSH_BROKER_PEER_DIAGNOSTIC=1): what /proc says about the peer the kernel reported at accept,
+ * read in the same tick and nothing else. It reports the starttime of /proc/<pid>/stat and the cgroup text, or the
+ * errno of the read that failed, so the broker's own peer check can be compared with the one instant at which the
+ * client is provably alive. It changes no decision and is silent unless the variable is set.
+ */
+static const char *errno_name(int number) {
+  switch (number) {
+    case ENOENT: return "ENOENT";
+    case ESRCH: return "ESRCH";
+    case EACCES: return "EACCES";
+    case EINTR: return "EINTR";
+    default: return "EOTHER";
+  }
+}
+
+static void probe_peer(long pid) {
+  if (getenv("DSH_BROKER_PEER_DIAGNOSTIC") == NULL) return;
+  char path[64], text[4096];
+  long starttime = -1;
+  snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    fprintf(stderr, "dsh-peer-helper attest pid=%ld stage=stat errno=%s\n", pid, errno_name(errno));
+    return;
+  }
+  ssize_t used = read(fd, text, sizeof(text) - 1);
+  int read_errno = errno;
+  close(fd);
+  if (used <= 0) {
+    fprintf(stderr, "dsh-peer-helper attest pid=%ld stage=stat errno=%s\n", pid, used < 0 ? errno_name(read_errno) : "EEMPTY");
+    return;
+  }
+  text[used] = '\0';
+  /* The command name may contain spaces and parentheses: the fields after the last ')' are fixed. starttime is
+   * field 22 overall, i.e. the 20th after the state, which is the first of the tail. */
+  char *close_paren = strrchr(text, ')');
+  if (close_paren != NULL) {
+    char *cursor = close_paren + 1;
+    for (int field = 1; field <= 20 && cursor != NULL; field++) {
+      while (*cursor == ' ') cursor++;
+      char *end = cursor;
+      while (*end != '\0' && *end != ' ') end++;
+      char saved = *end;
+      *end = '\0';
+      if (field == 20) starttime = strtol(cursor, NULL, 10);
+      *end = saved;
+      cursor = saved == '\0' ? NULL : end + 1;
+    }
+  }
+  snprintf(path, sizeof(path), "/proc/%ld/cgroup", pid);
+  fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    fprintf(stderr, "dsh-peer-helper attest pid=%ld starttime=%ld stage=cgroup errno=%s\n", pid, starttime, errno_name(errno));
+    return;
+  }
+  ssize_t cgroup_used = read(fd, text, sizeof(text) - 1);
+  read_errno = errno;
+  close(fd);
+  if (cgroup_used <= 0) {
+    fprintf(stderr, "dsh-peer-helper attest pid=%ld starttime=%ld stage=cgroup errno=%s\n", pid, starttime,
+            cgroup_used < 0 ? errno_name(read_errno) : "EEMPTY");
+    return;
+  }
+  text[cgroup_used] = '\0';
+  for (ssize_t index = 0; index < cgroup_used; index++) if (text[index] == '\n') text[index] = ';';
+  fprintf(stderr, "dsh-peer-helper attest pid=%ld starttime=%ld stage=cgroup errno=none cgroup=%s\n", pid, starttime, text);
+}
+
 static void on_signal(int number) {
   (void)number;
   stopping = 1;
@@ -233,6 +302,8 @@ int main(int argc, char **argv) {
       close(client_fd);
       continue;
     }
+    /* Measurement only: what /proc says about this peer in the same tick, before any other work. */
+    if (credentials.pid > 0) probe_peer((long)credentials.pid);
     char header[1024];
     int length = snprintf(header, sizeof(header), "DSHBHELPER1 %s %ld %u %u\n", secret,
                            (long)credentials.pid, (unsigned)credentials.uid, (unsigned)credentials.gid);
