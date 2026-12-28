@@ -432,7 +432,8 @@ the plugin's notices. This is #319.
 
 dsh-superagent installs the one sink that closes that gap, in its plugin entry (`src/index.ts`, `installLogSink` in
 `src/infra/log-sink.ts`): an exporter on the plugin's own logger writes every record of the `dsh-superagent` subsystem to
-the process output, one line each, prefixed with its level (`info`, `warn`, `error`, `debug`). It is the only logging system
+the process output, one line each, prefixed with its level (`info`, `warn`, `error`, `debug`) and ending in the newline
+that makes it one line rather than a continuation of DSH's previous output. It is the only logging system
 in the plugin; everything else keeps calling `ctx.logger`, so the notice functions, Sources and the sandbox share one
 destination. The startup guard notice, the watermark reports and the sandbox `report()` messages all appear with it.
 

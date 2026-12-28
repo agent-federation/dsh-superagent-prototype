@@ -4,7 +4,7 @@
  * startup self-check line and the notices an operator must act on appear in what the process writes.
  */
 import { Context } from '@deepseek-ai/cordis'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { LOG_SINK_SELFTEST, LOG_SINK_UNPROVEN, LOG_SUBSYSTEM, fallbackFormat, installLogSink, logLine } from '../src/infra/log-sink.ts'
 
 /** A root context whose logger is DSH's service, as a DSH profile provides it. */
@@ -15,6 +15,33 @@ const named = ({ logger }: Context) => (logger as unknown as (name: string) => C
 const activate = (ctx: Context) => ctx.plugin as unknown as (plugin: object, config: object) => PromiseLike<{ restart(): Promise<unknown> }>
 const guardNotice = 'dsh-superagent: the stale-base guard is inactive because neither executor.baseClone nor executor.baseCloneTemplate is set.'
 const watermarkFailure = 'dsh-superagent sandbox: could not publish the authorization watermark at 5: boom'
+
+/**
+ * Run `install` with the sink's production writer — no `write` argument, as `src/index.ts` does — and give the test every
+ * string the process itself received. The spy is on `process.stdout.write`, the consumer an operator reads: a collector
+ * passed as `write` would assert the sink's own seam, which is where #321's missing terminator went unseen (#325).
+ */
+async function atStdout(install: (ctx: Context) => Promise<void>): Promise<string[]> {
+  const writes: unknown[][] = []
+  // Writes that are not this sink's — a reporter, an unhandled rejection — still reach the process, and stay out of the
+  // assertion: the sink's records start with their level and the subsystem, as `logLine` writes them. They are listed in
+  // that order on purpose: an edit that reversed it would end a write or start one without the terminator, and the exact
+  // expectations below would catch it.
+  const indent = `${LOG_SUBSYSTEM}`
+  const isSinkRecord = (chunk: string) => /^(info|warn|error|debug) /.test(chunk) && chunk.slice(chunk.indexOf(' ') + 1).startsWith(indent)
+  const original = process.stdout.write
+  const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((...args: unknown[]) => {
+    if (typeof args[0] === 'string' && isSinkRecord(args[0])) {
+      writes.push(args)
+      return true
+    }
+    return original.apply(process.stdout, args as Parameters<typeof process.stdout.write>)
+  }) as typeof process.stdout.write)
+  try { await install(root()) } finally { spy.mockRestore() }
+  // One call, one write: any call carrying more (or less) than the single record would show here.
+  for (const args of writes) expect(args).toHaveLength(1)
+  return writes.flat().map(chunk => String(chunk))
+}
 
 describe('the plugin log sink', () => {
   it('writes plugin records to the process log and proves it with one startup self-check line', async () => {
@@ -135,6 +162,38 @@ describe('the plugin log sink', () => {
     expect(() => named(ctx).warn('%s', guardNotice)).not.toThrow()
     sink.dispose()
     await ctx.fiber.dispose()
+  })
+
+  it('writes each record to process.stdout as one newline-terminated line, even in a row', async () => {
+    const written = await atStdout(async ctx => {
+      const sink = installLogSink(ctx as never)
+      await sink.ready
+      const log = named(ctx)
+      log.warn('%s', guardNotice)
+      log.error('%s', watermarkFailure)
+      await new Promise(resolve => setImmediate(resolve))
+      sink.dispose()
+      await ctx.fiber.dispose()
+    })
+    // Records in a row must not be glued into one line: each write ends in exactly one `\n`.
+    expect(written).toEqual([
+      `info ${LOG_SINK_SELFTEST}\n`,
+      `warn ${guardNotice}\n`,
+      `error ${watermarkFailure}\n`,
+    ])
+    for (const line of written) expect(line.endsWith('\n') && !line.endsWith('\n\n')).toBe(true)
+  })
+
+  it('writes the unproven fallback to process.stdout as one newline-terminated line too', async () => {
+    const written = await atStdout(async ctx => {
+      // A logger without DSH's memory buffer: nothing can prove the self-check, so the sink reports itself unproven.
+      delete (ctx.logger as unknown as { buffer?: unknown }).buffer
+      const sink = installLogSink(ctx as never)
+      await sink.ready
+      sink.dispose()
+      await ctx.fiber.dispose()
+    })
+    expect(written).toEqual([`error ${LOG_SINK_UNPROVEN}\n`])
   })
 
   it('renders the messages the plugin records, with or without DSH\'s facade formatter', () => {
