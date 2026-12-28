@@ -348,16 +348,19 @@ export class SandboxBroker {
     let exited: { code: number | null } | undefined
     void this.helper.done.then(outcome => { exited = outcome })
     while (!existsSync(this.layout.socketPath)) {
+      // The helper's own diagnostics are read before `stop()`: stopping clears it, and the message must say what the
+      // helper printed rather than nothing.
       if (exited !== undefined) {
-        await this.stop()
         const failure = { socketPath: this.layout.socketPath, internalSocket: this.layout.internalSocket,
           socketDirectory: this.layout.socketDirectory, code: exited.code, stderr: this.helper?.stderrText?.() ?? '' }
+        await this.stop()
         throw new Error(helperStartFailure(failure)
           ?? `The peer helper exited before creating its socket (code ${failure.code ?? 'null'}): ${failure.stderr}`)
       }
       if (Date.now() > deadline) {
+        const stderr = this.helper?.stderrText?.() ?? ''
         await this.stop()
-        throw new Error(`The peer helper did not create ${this.layout.socketPath}: ${this.helper?.stderrText?.() ?? ''}`)
+        throw new Error(`The peer helper did not create ${this.layout.socketPath}: ${stderr}`)
       }
       await new Promise(resolve => setTimeout(resolve, 25))
     }
