@@ -421,6 +421,42 @@ downgrade, and a replay of a verified announcement is de-duplicated rather than 
 Every receipt carries its own limitation: it is tamper-evident only relative to this receiver's local anchor, a same-UID process
 that can write the store can replace it, and the store is not remote attestation.
 
+### What dsh-superagent records, and where
+
+DeepSeek Harness's `ctx.logger` is a fan-out with no console sink. Its service (`@deepseek-ai/cordis`, the
+`LoggerService` constructor) registers one exporter that keeps the newest records in memory, the launcher's own exporter
+(`@deepseek-ai/dsh-app-boot`, in `boot()`) keeps this process's warnings and errors only until the startup audit ends, and
+nothing else subscribes. A plugin's `ctx.logger.info()` and `ctx.logger.warn()` calls are therefore recorded and dropped:
+the service log holds DSH's own process output (`dsh web: …`, activation failures, its `console.warn` lines) and none of
+the plugin's notices. This is #319.
+
+dsh-superagent installs the one sink that closes that gap, in its plugin entry (`src/index.ts`, `installLogSink` in
+`src/infra/log-sink.ts`): an exporter on the plugin's own logger writes every record of the `dsh-superagent` subsystem to
+the process output, one line each, prefixed with its level (`info`, `warn`, `error`, `debug`). It is the only logging system
+in the plugin; everything else keeps calling `ctx.logger`, so the notice functions, Sources and the sandbox share one
+destination. The startup guard notice, the watermark reports and the sandbox `report()` messages all appear with it.
+
+At startup the sink writes one self-check line and then proves it arrived. Its presence is how an operator tells
+"nothing to warn about" from "warnings go nowhere":
+
+```sh
+grep "log sink active" ~/.dsh-superagent-federation/logs/runtime.log   # one line per start
+```
+
+It reads `info dsh-superagent: log sink active, ctx.logger output reaches the process log; this line proves it`. If the
+record does not reach the log, the plugin records `dsh-superagent: log sink unproven: …` instead: report that against the
+running DSH, because it means the running DSH's logger differs from the one this sink was written for.
+
+Every notice an operator acts on is one `grep` away, in the same file. For example:
+
+```sh
+grep "stale-base guard" ~/.dsh-superagent-federation/logs/runtime.log   # what the guard covers, or that it is off
+grep "dsh-superagent sandbox:" ~/.dsh-superagent-federation/logs/runtime.log   # watermark and broker reports
+```
+
+No profile row turns this on: it is the plugin's own exporter, so it is reproducible from the repository alone, in every
+profile that loads the bundle.
+
 ## Start and stop
 
 ```sh
@@ -449,7 +485,7 @@ A Source that is still starting counts as normal operation. So does a Feishu bot
 
 Each profile stores logs and control files under `.artifacts/`:
 
-- Startup logs: `dsh-superagent-<profile>-<date>-<time>-<pid>.log`, where the pid belongs to the script. The newest 20 are kept.
+- Startup logs: `dsh-superagent-<profile>-<date>-<time>-<pid>.log`, where the pid belongs to the script. The newest 20 are kept. They hold the process output, so the plugin's lines from its log sink are there too (see [What dsh-superagent records, and where](#what-dsh-superagent-records-and-where)).
 - Control files: `control/profiles/<profile>/`, containing the stop marker, lock and process id.
 
 Open the URL printed in the log, then choose **Superagent** in the sidebar.
@@ -622,6 +658,7 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | `status` exits 3 | Setup waits: `setup` says what is missing, and the overview links to the setting that fixes it |
 | `status` exits 1 | The service does not run, runs twice, does not answer, or its runtime reports an error; the output and the newest log say which |
 | `… timed out after 90 s`, `… was stopped by …`, `… exited with code …` or `… could not run: …` | A CLI failed without printing why; run the named program by hand as the operator's user to see its own message |
+| The service log has no `log sink active` line | The plugin's records reach no log. The user unit appends stdout and stderr to that file, so check that the unit still names the service log, and that the profile loads this version of the bundle; `dsh-superagent: log sink unproven` in the same file means the running DSH dropped the record |
 | The panel says dsh-superagent is not answering | It is restarting, or did not start because of its configuration; the DeepSeek Harness log names the cause |
 | `dsh-superagent configuration has keys it does not use` (log) | Remove the named keys; the message says where each value lives now |
 | `State directory … has insecure permissions` (log) | Make `stateDir` a `0700` directory owned by the service user (`chmod 700 <stateDir>`); the service never trusts or repairs a group- or world-accessible directory |

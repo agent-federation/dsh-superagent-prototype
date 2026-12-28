@@ -18,6 +18,8 @@ const commit = (reference: unknown, value: unknown) => { (reference as Record<sy
 
 function context() {
   const handlers = new Map<string, () => void>()
+  // Every named logger the plugin asks for reports into these, so a test reads the self-check it recorded.
+  const named = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
   const configure = vi.fn(() => () => {})
   const describe = vi.fn(() => [])
   const ctx = {
@@ -26,7 +28,9 @@ function context() {
     effect: vi.fn(),
     fiber: { restart: vi.fn(async () => {}) },
     get: vi.fn((name: string): unknown => name === 'settings' ? { describe } : undefined),
-    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    // DSH's logger service: callable for a named logger, with the exporter registration the log sink makes.
+    logger: Object.assign(vi.fn((_name?: string) => ({ info: named.info, warn: named.warn, error: named.error })),
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn(), exporter: vi.fn(() => vi.fn()), buffer: [] as unknown[] }),
   }
   return { ctx, handlers, configure, describe }
 }
@@ -55,6 +59,20 @@ it('asks DSH to read its settings entry again once a restart it started finished
   expect(describe).not.toHaveBeenCalled()
   finish()
   await vi.waitFor(() => { expect(describe).toHaveBeenCalledTimes(1) })
+})
+
+it('registers the process-log sink before anything else, so every notice of this start is written', async () => {
+  const { ctx } = context()
+  await apply(ctx as never, Config({ stateDir: '/srv/state' }))
+  // One exporter, on the plugin's logger: the only second sink dsh-superagent adds to DSH's logger (#319).
+  const service = ctx.logger as unknown as { exporter: ReturnType<typeof vi.fn> }
+  expect(service.exporter).toHaveBeenCalledTimes(1)
+  // Every severity, on the plugin's own records, measured per export for the production loader path.
+  expect(service.exporter.mock.calls[0]![0]).toMatchObject({ levels: { default: 3 } })
+  // The startup self-check goes through the same logger, so the line and the notices share one destination.
+  const plugin = (ctx.logger as unknown as (name: string) => { info: ReturnType<typeof vi.fn> })('dsh-superagent')
+  expect(plugin.info.mock.calls[0]![0]).toBe('%s')
+  expect(String(plugin.info.mock.calls[0]![1])).toContain('log sink active')
 })
 
 it('refuses keys of the previous configuration before registering anything', async () => {

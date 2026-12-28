@@ -232,6 +232,10 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     return { ok: true, reason: 'The Worker sandbox can provision a sandbox for this Assignment' }
   }
 
+  /**
+   * Reports a degraded sandbox (#319). DSH's `ctx.logger` writes no process log on its own; the plugin's log sink
+   * (`src/infra/log-sink.ts`, installed by the plugin entry) is what puts this line in the log an operator reads.
+   */
   private report(message: string): void {
     try { this.options.report ? this.options.report(message) : this.defaultReport(message) } catch { /* never mask */ }
   }
@@ -323,7 +327,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       instanceId: this.instanceId, brokerPid: process.pid, brokerStarttime: this.brokerStarttime,
       confirmTermination: record => this.confirmRecordTermination(record),
       killUnit: unit => this.gate!.killScope(unit),
-      report: message => this.report(message),
+      report: message => this.ctx.logger.warn('dsh-superagent sandbox: %s', message),
     })
     // 2. Reconcile sandbox containers and remove broker data of retired sandboxes.
     const before = this.ledger.list()
@@ -422,7 +426,8 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
         grants: this.grants,
         replay: this.replay,
         dispatch: () => this.dispatch,
-        report: message => this.report(message),
+        // The container's own findings are warnings an operator acts on, so they name the subsystem they belong to.
+        report: message => this.ctx.logger.warn('dsh-superagent sandbox: %s', message),
         // Read once, so the broker and the helper it starts agree on whether a refused peer is explained.
         peerDiagnostic: process.env[PEER_DIAGNOSTIC_VARIABLE] === '1',
       },
@@ -658,7 +663,8 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       host: this.hostCredentials(),
       // With systemd user scopes configured, the credential probe runs in a scope of its own so the OS reaps it.
       ...this.gate ? { scopeRoot: config.socketRoot } : {},
-      report: message => this.report(message),
+      // Host Git findings of an Assignment's pipeline, reported with the subsystem they belong to, as the broker's are.
+      report: message => this.ctx.logger.warn('dsh-superagent sandbox: %s', message),
     })
   }
 
