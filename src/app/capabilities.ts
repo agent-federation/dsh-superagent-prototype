@@ -70,7 +70,10 @@ const DENIED_TOOLS = new Set(['send_message', 'list_agents', 'interrupt_agent'])
  * implementation already acts only on the Session's Ticket.
  */
 const SELF_TOOLS = new Set(['orchestrator_ack', 'orchestrator_report', 'orchestrator_thread_unrelated',
-  'orchestrator_thread_follow', 'orchestrator_trigger_handback'])
+  'orchestrator_thread_follow', 'orchestrator_trigger_handback',
+  // A review-thread resolve names its own pull request and comment; the broker derives everything else, and this
+  // guard has no path to check (#153).
+  'orchestrator_review_resolve'])
 
 /**
  * Tools with no caller-controlled filesystem path, checked for name only. `web_search` and

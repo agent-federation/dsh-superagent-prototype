@@ -13,11 +13,12 @@ import { cgroupNamesContainer, parseHelperHeader, PEER_DIAGNOSTIC_VARIABLE, Sand
 import { ghRequestScope, parsePullRequestView,
   SandboxClis, validateGhArgv, validateLarkArgv, SandboxCommandError, type HostCommandRunner } from '../src/sandbox/commands.ts'
 import { brokerRequest } from '../src/sandbox/client.ts'
-import { issueCapability, PROTOCOL_VERSION, requestNonce, type BrokerRequestEnvelope, type BrokerRequestHeader, type BrokerResponse } from '../src/sandbox/protocol.ts'
+import { encodeBrokerRequest, issueCapability, PROTOCOL_VERSION, requestNonce, type BrokerRequestEnvelope, type BrokerRequestHeader, type BrokerResponse } from '../src/sandbox/protocol.ts'
 import { GrantAuthorityStore, GrantReplayCache, grantRecordFor, type AssignmentGrantPolicy, type GrantTicketSource } from '../src/sandbox/grant.ts'
 import { DispatchAuthority, DispatchRefusal, WatermarkFileProbe, type DispatchLedgerEntry } from '../src/sandbox/dispatch.ts'
 import type { SandboxGit } from '../src/sandbox/git.ts'
-import { runWorkerGh } from '../src/sandbox/worker-cli.ts'
+import { reviewThreadFromHost, runWorkerGh } from '../src/sandbox/worker-cli.ts'
+import { resolveReviewThread } from '../src/sandbox/review-threads.ts'
 import { helperStartFailure, MAX_SOCKET_PATH_BYTES } from '../src/sandbox/peer-helper-guard.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -332,10 +333,30 @@ describe('GraphQL mutations are withdrawn, while the REST reply path is kept', (
     expect(calls).toHaveLength(2)
   })
 
-  it('removes the host review-thread resolver together with the mutation it served', async () => {
+  it('still admits no GraphQL through the gh allowlist: the review-thread operation is its own op, not an argv', async () => {
+    // #153's replacement does not widen this seam: `gh api graphql` stays refused for every Worker argv, and the
+    // broker's review-thread operation below reaches GitHub only through host code a Worker cannot shape.
     const commands = await import('../src/sandbox/commands.ts') as Record<string, unknown>
-    for (const name of ['hostReviewThreadResolver', 'resolveConversationArguments', 'graphqlReplyOf', 'isReviewThreadMutation',
-      'isResolveReviewThreadMutation', 'readGraphqlDocument', 'graphqlCalledFields']) expect(commands, name).not.toHaveProperty(name)
+    expect(commands).not.toHaveProperty('isResolveReviewThreadMutation')
+    const { calls, run } = recorded()
+    await expect(clis(run).runGh(['api', 'graphql', '-f', 'query=mutation { resolveReviewThread(input: {threadId: "PRRT_x"}) { thread { id } } }']))
+      .rejects.toMatchObject({ code: 'gh_operation_refused' })
+    expect(calls).toEqual([])
+  })
+
+  it('refuses the resolve mutation even through the host seam the review-thread operation uses', async () => {
+    // The operation runs `gh api graphql` on a target built for it, but that target is not a Worker-facing door: a Worker
+    // argv carrying the resolve mutation never reaches it, and the constant document stays inside the host's code.
+    const { calls, run } = recorded()
+    const instance = clis(run)
+    const target = instance.reviewThreadTarget('agent/fix-it')!
+    // The target's own runner is the operation's, not the allowlist's: it sends the fixed documents only, as the
+    // mediator builds them. What a Worker can reach is `runGh`, which still refuses every GraphQL document.
+    await expect(instance.runGh(['api', 'graphql', '-f', `query=${RESOLVE_MUTATION_FOR_TEST}`, '-f', 'threadId=PRRT_bot']))
+      .rejects.toMatchObject({ code: 'gh_operation_refused' })
+    expect(target.head).toBe('agent/fix-it')
+    expect(target.repository).toBe(repo)
+    expect(calls).toEqual([])
   })
 
   it('parses gh pr view output and refuses a missing or malformed one', () => {
@@ -1167,3 +1188,149 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
   })
   })
 
+
+const RESOLVE_MUTATION_FOR_TEST = 'mutation($threadId: ID!) { resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } } }'
+
+describe('the review-thread resolve (#153): real socket, real grant, real audit', () => {
+  const auditRowsOf = (h: { root: string }): Record<string, unknown>[] =>
+    readFileSync(join(h.root, 'broker-fs', 'operations', 'audit.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  const DISCOVERY = (options: { head?: string; number?: number; threads?: unknown[] } = {}) => ({ data: { repository: { pullRequest: {
+    number: options.number ?? 7, headRefName: options.head ?? 'agent/fix-1', reviewThreads: { totalCount: options.threads?.length ?? 0,
+      nodes: options.threads ?? [] } } } } })
+  const botThread = { id: 'PRRT_bot', isResolved: false, comments: { nodes: [{ databaseId: 501, author: { login: 'gemini-code-assist', __typename: 'Bot' } }] } }
+  const humanThread = { id: 'PRRT_human', isResolved: false, comments: { nodes: [{ databaseId: 502, author: { login: 'carol', __typename: 'User' } }] } }
+  /** A `gh` on disk that answers the fixed documents the way GitHub does, and records every argv in a file. */
+  const fakeGh = (root: string, discovery: unknown): { path: string; calls: () => string[][] } => {
+    const path = join(root, 'gh-agent')
+    const log = join(root, 'gh-calls.jsonl')
+    writeFileSync(path, `#!/usr/bin/env node
+const fs = require('node:fs')
+const argv = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(argv) + '\\n')
+const document = argv.find(arg => arg.startsWith('query=')) ?? ''
+if (document.includes('reviewThreads')) { process.stdout.write(${JSON.stringify(JSON.stringify(discovery))}); process.exit(0) }
+const threadId = (argv.find(arg => arg.startsWith('threadId=')) ?? '').slice('threadId='.length)
+process.stdout.write(JSON.stringify({ data: { resolveReviewThread: { thread: { id: threadId, isResolved: true } } } }))
+`, { mode: 0o755 })
+    return { path, calls: () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as string[]) : [] }
+  }
+  /**
+   * A broker whose Assignment resolves review threads through a real `SandboxClis` and that fake `gh`, driven by the real
+   * in-container client over the real socket — the path a Worker actually takes, not a fake `AssignmentServices`.
+   */
+  const started = async (discovery: unknown) => {
+    const h = await harness()
+    const gh = fakeGh(h.root, discovery)
+    const clis = new SandboxClis({ repository: 'owner/name', ghCli: gh.path, hostHome: h.root, cwd: h.root })
+    h.assignment.resolveReviewThread = request => resolveReviewThread(clis.reviewThreadTarget('agent/fix-1')!, request)
+    const run = async (pull: number, comment: number) => {
+      const result = await reviewThreadFromHost({ socketPath: h.socketPath, readCapability: () => h.capability, readBinding: () => bindingText(h) }, pull, comment)
+      return { ...result, outcome: result.outcome as Record<string, unknown> | undefined }
+    }
+    return { h, gh, run }
+  }
+
+  it('resolves an automated thread and audits it as an allowed review.thread with its thread and author', async () => {
+    const { h, gh, run } = await started(DISCOVERY({ threads: [botThread] }))
+    try {
+      const result = await run(7, 501)
+      expect(result.code).toBe(0)
+      expect(result.outcome).toMatchObject({ allowed: true, alreadyResolved: false, threadId: 'PRRT_bot', author: 'gemini-code-assist' })
+      // One discovery read and one mutation, both from the host's own code: the Worker sent neither.
+      expect(gh.calls()).toHaveLength(2)
+      expect(gh.calls()[1]).toEqual(expect.arrayContaining(['api', 'graphql', 'threadId=PRRT_bot']))
+      const row = auditRowsOf(h).at(-1)!
+      expect(row).toMatchObject({ op: 'review.thread', result: 'allow', ticketId: 'ticket-1', assignmentId: 'assignment-1',
+        grantId: h.grant.grantId, exitCode: 0, detail: 'review_thread task=resolve-thread pull=7 comment=501 thread=PRRT_bot author=gemini-code-assist already=false' })
+      expect(row.code).toBeUndefined()
+      // The grant's dispatch ticket was minted and started for it, like every other brokered operation.
+      expect(h.ledger.filter(entry => entry.event === 'started')).toHaveLength(1)
+    } finally { await h.broker.stop() }
+  })
+
+  it('refuses a human-authored thread without ever mutating, and audits the refusal', async () => {
+    const { h, gh, run } = await started(DISCOVERY({ threads: [botThread, humanThread] }))
+    try {
+      const result = await run(7, 502)
+      expect(result.outcome).toMatchObject({ allowed: false, code: 'review_thread_human_author', author: 'carol' })
+      // Only the discovery read ran: no mutation reached the host CLI.
+      expect(gh.calls()).toHaveLength(1)
+      expect(auditRowsOf(h).at(-1)).toMatchObject({ op: 'review.thread', result: 'allow', code: 'review_thread_human_author' })
+    } finally { await h.broker.stop() }
+  })
+
+  it('resolves only on the pull request GitHub reports at this Ticket\'s head, and refuses another head', async () => {
+    const other = await started(DISCOVERY({ head: 'someone/else', threads: [botThread] }))
+    try {
+      const result = await other.run(7, 501)
+      expect(result.outcome).toMatchObject({ allowed: false, code: 'review_thread_not_ticket_head' })
+      // Only the discovery read ran: nothing was mutated on a pull request this Ticket does not own.
+      expect(other.gh.calls()).toHaveLength(1)
+      expect(auditRowsOf(other.h).at(-1)).toMatchObject({ op: 'review.thread', code: 'review_thread_not_ticket_head' })
+    } finally { await other.h.broker.stop() }
+    // A pull request GitHub answers with a different number is refused as well, before its head is even compared.
+    const numbered = await started(DISCOVERY({ number: 8, threads: [botThread] }))
+    try {
+      expect((await numbered.run(7, 501)).outcome).toMatchObject({ allowed: false, code: 'review_thread_mismatch' })
+      expect(numbered.gh.calls()).toHaveLength(1)
+    } finally { await numbered.h.broker.stop() }
+  })
+
+  it('is idempotent across calls: the second one reports alreadyResolved and sends no second mutation', async () => {
+    const resolved = { ...botThread, isResolved: true }
+    const { h, gh, run } = await started(DISCOVERY({ threads: [resolved] }))
+    try {
+      const result = await run(7, 501)
+      expect(result.code).toBe(0)
+      expect(result.outcome).toMatchObject({ allowed: true, alreadyResolved: true })
+      expect(gh.calls()).toHaveLength(1)
+    } finally { await h.broker.stop() }
+  })
+
+  it('reports a started resolve that failed as an unknown outcome, never as a policy refusal, and still audits it', async () => {
+    const h = await harness()
+    try {
+      // The mutation ran but GitHub did not confirm it: a started call whose result is unknown, which is settled and
+      // reported as such rather than dressed up as a policy refusal.
+      h.assignment.resolveReviewThread = async () => { throw new SandboxCommandError('review_thread_unconfirmed', 'GitHub answered the resolve without the resolved thread') }
+      const result = await reviewThreadFromHost({ socketPath: h.socketPath, readCapability: () => h.capability, readBinding: () => bindingText(h) }, 7, 501)
+      expect(result.code).toBe(1)
+      expect(result.stderr).toContain('review_thread_unconfirmed')
+      const row = auditRowsOf(h).at(-1)!
+      expect(row).toMatchObject({ op: 'review.thread', result: 'allow', code: 'review_thread_unconfirmed' })
+    } finally { await h.broker.stop() }
+  })
+
+  it('refuses an operation the host does not configure, and never runs it unbound', async () => {
+    const h = await harness()
+    try {
+      const result = await reviewThreadFromHost({ socketPath: h.socketPath, readCapability: () => h.capability, readBinding: () => bindingText(h) }, 7, 501)
+      expect(result.code).toBe(1)
+      expect(result.stderr).toContain('review_thread_unavailable')
+      // It is recorded as a refused attempt under its own code. Its `result` is `allow` because the broker's dispatch
+      // linearization had already started this operation; the same holds for a torn `gh` send (see the exit code in
+      // docs/007's broker section). The refusal is unmistakable in `code` and in the outcome the caller receives.
+      expect(auditRowsOf(h).at(-1)).toMatchObject({ op: 'review.thread', code: 'review_thread_unavailable' })
+    } finally { await h.broker.stop() }
+  })
+
+  it('refuses a grant that authorizes no gh operation at all, before the host operation is reached', async () => {
+    const withoutGh = grantRecordFor({ ...GRANT_POLICY, ghRefHeads: [] }, Date.now(), { instanceId: 'instance-1' })
+    const h = await harness({ grantRecord: withoutGh })
+    try {
+      const result = await reviewThreadFromHost({ socketPath: h.socketPath, readCapability: () => h.capability, readBinding: () => bindingText(h) }, 7, 501)
+      expect(result.code).toBe(1)
+      expect(result.stderr).toContain('grant_scope')
+      expect(auditRowsOf(h).at(-1)).toMatchObject({ op: 'review.thread', result: 'deny', code: 'grant_scope' })
+    } finally { await h.broker.stop() }
+  })
+
+  it('refuses a malformed request at parse time: a zero, negative or fractional id never reaches the host', async () => {
+    // `brokerRequest` encodes through the same parser, so the refusal is the client's own: nothing is sent at all.
+    for (const bad of [{ commentId: 0 }, { pullNumber: -1 }, { commentId: 1.5 }]) {
+      const header = { ...envelopeOf({ capability: 'unused', grant: { grantId: 'g', grantGeneration: 1 } } as unknown as Parameters<typeof envelopeOf>[0]),
+        op: 'review.thread', task: 'resolve-thread', pullNumber: 7, commentId: 501, ...bad }
+      expect(() => encodeBrokerRequest(header as BrokerRequestHeader)).toThrow(/pullNumber|commentId/)
+    }
+  })
+})

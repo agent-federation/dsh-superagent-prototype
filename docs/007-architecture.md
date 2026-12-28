@@ -363,7 +363,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sandbox/capacity.ts` | `SandboxCapacity`: disk/memory reservation accounting, per-Assignment single-operation admission and the strict admission rule over live `/proc/meminfo` and `statfs(BROKER_FS)` values |
 | `src/sandbox/records.ts` | Durable operation records, JSON-lines audit log, quarantine by rename, startup sweep and crash recovery |
 | `src/sandbox/git.ts` | `SandboxGit`: gated host Git (the gate, `ScopeRunner` in production, always runs the child; `execution: 'direct'` is a test-only opt-out of scopes, never of the gate), per-Assignment mirror with staging/swap, alternates-based bundle import, explicit object counting, ancestry/lease checks and the atomic `--force-with-lease` push; remote commands that cannot read the deployment's GitHub credential are refused as `host_credential_unresolved` rather than a Git result. That refusal asks the configured helper once, outside the gated Git children: in a transient `systemd-run --user --scope` of its own when the deployment runs user scopes, else in its own session/process group. Either way it is bounded: a fixed timeout, bounded output, and its containing process group or scope killed and confirmed gone before anything is reported — `/proc` state counted only for members of that group (a reaped-pending zombie counts as terminated), `systemctl show` state for a scope — so a container that outlives its grace period is reported as unresolved and logged, never as an answer. A push whose bundle names prerequisites the mirror cannot supply first refreshes the mirror inside the push operation and verifies it holds them; a bundle whose shallow boundary or parent nobody holds is still refused |
-| `src/sandbox/commands.ts` | `SandboxClis`: `gh`/`lark-cli` argument allowlists and sanitized host execution with bounded output |
+| `src/sandbox/commands.ts` | `SandboxClis`: `gh`/`lark-cli` argument allowlists and sanitized host execution with bounded output, and `reviewThreadTarget`, the host `gh` target of the review-thread operation (#153) |
+| `src/sandbox/review-threads.ts` | The broker's one review-thread operation (#153): the fixed discovery read, the pull-request/head, root-author and idempotence refusals, the single constant `resolveReviewThread` mutation, and the audit row of one attempt |
 | `src/sandbox/broker.ts` | `SandboxBroker`: the ordered point-of-use validation of ADR section 6.2.1 (helper authentication, the derived caller principal against the claimed one, capability, current Ticket/Assignment generations, the grant with its identity, generation, revocation, expiry, principal, role, operation and scope, the replay cache and the scope derived from the payload), one-request-per-connection dispatch, and an allow/deny audit naming caller, binding and grant (see `docs/design/c3-host-plugin-trust-boundary-adr.md`) |
 | `src/sandbox/grant.ts` | K-11.1 Ticket/Assignment grant: the immutable grant record and its validation, scope evaluation of a payload, the host-owned replay cache, the host grant authority store that re-reads current Ticket state, and the grant policy to record mapping |
 | `src/sandbox/dispatch.ts` | K-11.4 authorization freshness and the dispatch linearization point: the single-use dispatch ticket bound to the authorization revision and the operation digest, its states and ledger, the revocation barrier that serializes a revocation commit and a ticket start, the signed monotonic watermark probe (`WatermarkFileProbe`) with its fail-closed refusals, and the `authorization_stale` / `outcome_unknown` codes (ADR section 6.2.2) |
@@ -583,6 +584,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/sandbox-records.spec.ts` | Atomic operation records, audit log, quarantine and startup-sweep recovery cases |
 | `tests/sandbox-git.spec.ts` | Real-Git pipeline: mirror fetch, thin-bundle import via alternates, push, lease, object-count refusal, grant refusals, mirror cap and refresh; host Git credentials under a broker temp `HOME`, including the `host_credential_unresolved` refusal, plus a shallow prepare clone pushing against an absent or empty mirror and the refusals for a shallow boundary or parent nobody holds (the sandbox workspace itself is a full clone of the mirror, because Git ignores `--depth` for a local clone; #304) |
 | `tests/sandbox-broker.spec.ts` | Peer identity, CLI allowlists, gh payload scope derivation, broker binding (own grant, cross-ticket reuse, revoked and expired grants, unknown callers, replay, out-of-scope payloads, the K-11.2 allowlist under a grant, the host-plane mode, audit rows) and the real peer-identity helper |
+| `tests/review-threads.spec.ts` | The review-thread operation of #153 at the mediator level: an automated thread resolved with one constant mutation, a human-authored, authorless, `User`-typed and already-resolved thread each refused or answered without mutating, a mismatched or wrong-head pull request, an unscanned thread list, and a failed read or unconfirmed mutation reported as an error rather than a refusal |
 | `tests/sandbox-config.spec.ts` | Sandbox configuration defaults, validation and `machineOf` integration |
 | `tests/worker-shell.spec.ts` | Container-backed shell executor: argv/env allowlist, stdin, local fallback, kill and timeout behavior |
 | `tests/worker-sandbox.spec.ts` | `WorkerSandboxes`: disabled mode, startup prerequisites, sandbox lifecycle and target resolution |
@@ -813,12 +815,35 @@ request).
 no matching grant is refused as an unknown grant: this is the confused-deputy case (S-16). A missing
 grant is never replaced by a default for the Assignment.
 
-**Review-thread resolves are withdrawn.** The `gh api graphql` allowlist admits no mutation at
-all, and every `gh api graphql` or `gh graphql` request is refused, so the broker exposes no review-thread
-mutation, reply-bound or otherwise. Slice 0 of #153 withdrew the earlier reply-bound
-`resolveConversationFromComment` admission together with the Worker tool that used it: no reviewed
-replacement resolve service existed, and the path could not establish its target end to end. A GraphQL
-mutation can return only with an approved replacement design and its own tests.
+**Review-thread resolves are one broker operation, never a GraphQL argv.** `gh api graphql` admits
+no document: every `gh api graphql` or `gh graphql` request is still refused. Slice 0 of #153 withdrew
+the earlier reply-bound `resolveConversationFromComment` admission, which named a field GitHub does not
+serve, together with the Worker tool that sent it.
+
+The replacement is the `review.thread` broker operation (`src/sandbox/review-threads.ts`), decided by
+the owner on #153. The Worker names a pull request number and the root review comment id and nothing
+else: no document, endpoint, variable or argv crosses the socket, so the operation cannot become a
+GraphQL proxy. The host then, in this order, refuses with its own code before the next step:
+
+1. reads the grant repository's pull request **with the deployment's own `gh`**, under the broker's
+   sanitized host environment, through one fixed discovery document that selects each thread's root
+   comment `databaseId` and author `login __typename` (first 100 threads, and a `totalCount` above that
+   is refused as unscanned rather than read as absence);
+2. refuses a pull request GitHub answered with a different number, and one whose `headRefName` is not the
+   Ticket's own head — so another pull request, or another Ticket's, is never touched;
+3. refuses a comment that roots no thread (an issue comment, a review summary or a reply are all outside
+   `reviewThreads`);
+4. refuses a thread whose **root** author is not `__typename: Bot`. The login suffix cannot decide this:
+   GitHub reports an App's login without `[bot]`, and a review bot running under a regular user account is
+   a `User` to GitHub and stays open. A bot's root with human replies inside it is still resolvable — that
+   is the shape most automated threads on this repository take;
+5. returns an already resolved thread as an idempotent success with no mutation;
+6. otherwise sends exactly one constant `resolveReviewThread(input: {threadId: $threadId})`, whose only
+   value is the thread id step 1 read, and requires GitHub to confirm it.
+
+It is in the grant's operation set exactly when the grant has an `gh` scope, and it passes the same
+binding, nonce and dispatch checks as every other operation. Its audit row (`op: review.thread`) names the
+pull request, comment, thread, author and refusal code in `detail`, with the refusal as `code`.
 
 The REST reply path is unchanged: a Worker answers a review thread on its root comment with
 `gh api repos/<owner>/<name>/pulls/<number>/comments/<comment>/replies`, which the allowlist still admits and,

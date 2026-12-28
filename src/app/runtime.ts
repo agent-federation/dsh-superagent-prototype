@@ -54,6 +54,7 @@ import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
 import { WorkerSandboxes } from './worker-sandbox.ts'
+import { reviewThreadFromHost } from '../sandbox/worker-cli.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import { processInstanceId } from './views/capacity.ts'
@@ -272,6 +273,13 @@ export class Runtime extends Service implements SourceHost {
         reviews: this.reviews, pullAuthors: { get: prNumber => pullAuthorTicket(store, prNumber) },
         repository: () => setup.configured() ? setup.deployment.repository : undefined,
         requestPass: () => { this.passes.request() }, sendReplies: () => outbox.sent(),
+        // #153: the review-thread resolve runs over the Ticket's own sandbox broker, with the credential its container
+        // holds, so the broker decides and audits it exactly as a container's request. Nothing here reaches GitHub.
+        reviewThreads: {
+          brokerConnection: ticketId => this.sandboxes.brokerConnection(ticketId),
+          resolve: (connection, args) => reviewThreadFromHost({ socketPath: connection.socketPath, capabilityPath: connection.capabilityPath },
+            args.pullNumber, args.commentId),
+        },
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine, sources,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,

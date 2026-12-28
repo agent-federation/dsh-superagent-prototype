@@ -12,6 +12,18 @@ import { reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
+/**
+ * What the review-thread tool may do: ask the broker of the Session's own Assignment to resolve one automated review
+ * thread. The tool has no GitHub client of its own, and this seam exposes no argv, document or token, so the tool cannot
+ * become a general GitHub call (#153).
+ */
+export interface ReviewThreadResolveHost {
+  /** The live broker connection of the Ticket's running Assignment; `undefined` when it has none. */
+  brokerConnection(ticketId: string): { socketPath: string; capabilityPath: string } | undefined
+  /** Runs the resolve over that connection; it answers the broker's own decision. */
+  resolve(connection: { socketPath: string; capabilityPath: string }, args: { pullNumber: number; commentId: number }): Promise<{ code: number; outcome: unknown; stdout: string; stderr: string }>
+}
+
 export interface ExecutorToolsHost {
   readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
   readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic' | 'triggers'>
@@ -20,6 +32,8 @@ export interface ExecutorToolsHost {
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
   readonly github: SourceContext
   sendReplies(): Promise<void>
+  /** The broker's review-thread resolve (#153); absent where no sandbox broker exists. */
+  readonly reviewThreads?: ReviewThreadResolveHost
 }
 
 /** The qualified repository a PR report targets, from authoritative context only: the GitHub-origin trigger's thread, or
@@ -71,6 +85,24 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         return { followed, thread: args.thread }
       }),
     }),
+    ...host.reviewThreads === undefined ? [] : [tool({
+      name: 'orchestrator_review_resolve',
+      description: 'Resolve one automated review thread. Pass the root comment id (the first comment, not a reply). A human-authored thread is refused and an already resolved one is a no-op.',
+      schema: z.object({
+        pr_number: z.number().int().positive().describe('The Ticket\'s own pull request number.'),
+        comment_id: z.number().int().positive().describe('The thread\'s root review comment id.'),
+      }).strict(),
+      execute: async args => {
+        const connection = host.reviewThreads!.brokerConnection(ticketId)
+        if (!connection)
+          return { resolved: false, code: 'no_sandbox', message: 'This Ticket has no running sandbox broker, so no review thread can be resolved through it' }
+        const result = await host.reviewThreads!.resolve(connection, { pullNumber: args.pr_number, commentId: args.comment_id })
+        const outcome = result.outcome as { allowed?: boolean; code?: string; threadId?: string; author?: string; alreadyResolved?: boolean } | undefined
+        if (!outcome)
+          return { resolved: false, code: 'review_thread_unavailable', message: result.stderr.trim() || 'The broker answered without a review-thread decision' }
+        return { resolved: outcome.allowed === true && result.code === 0, ...outcome }
+      },
+    })],
     tool({
       name: 'orchestrator_trigger_handback',
       description: 'Hand back a message that asks for work beyond this ticket or for another one, for a fresh assessment; once per message. queued is false while another ticket still decides it, and for a message that was never this ticket\'s to decide, such as a bot\'s, which is assessed without it.',

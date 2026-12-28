@@ -7,6 +7,7 @@
  * host env or argv.
  */
 import { join } from 'node:path'
+import { homedir } from 'node:os'
 
 /** Git configuration arguments pinned for every host Git child (never read from a repository). */
 export const HOST_GIT_CONFIG_ARGS: readonly string[] = [
@@ -68,6 +69,29 @@ export function hostGhConfigDir(options: Partial<HostCredentials>): string | und
   if (options.ghConfigDir) return options.ghConfigDir
   if (options.hostHome) return join(options.hostHome, '.config', AGENT_CLI_CONFIG_DIRECTORY)
   return undefined
+}
+
+/**
+ * The credential directory a host `gh` child must read on the host plane: the configured one, else the agent CLI's
+ * directory under the deployment's host home. Unlike {@link hostGhConfigDir} it never answers nothing for a deployment
+ * that names no host home: falling back to `gh`'s default `~/.config/gh` would run the call as the operator, so the
+ * value is still recorded (`~/.config/gh-agent` under the process's own home) and `undefined` only where no directory
+ * can be derived at all.
+ */
+export function hostAgentGhConfigDir(options: Partial<HostCredentials>): string | undefined {
+  if (options.ghConfigDir) return options.ghConfigDir
+  const home = options.hostHome ?? (() => { try { return homedir() } catch { return undefined } })()
+  return home ? join(home, '.config', AGENT_CLI_CONFIG_DIRECTORY) : undefined
+}
+
+/**
+ * The one place the runtime derives the deployment's host GitHub credentials (#153). The broker's `gh` children and
+ * the host-plane review-thread resolver both read it, so the account that resolves a review thread is the account the
+ * grant names, whichever plane runs the call — and never the operator's own `~/.config/gh`.
+ */
+export function deploymentHostCredentials(options: { hostHome?: string }): HostCredentials {
+  return { hostHome: options.hostHome ?? homedir(),
+    ghConfigDir: hostAgentGhConfigDir({ hostHome: options.hostHome, ...process.env.GH_CONFIG_DIR ? { ghConfigDir: process.env.GH_CONFIG_DIR } : {} }) }
 }
 
 export interface HostEnvironmentOptions extends Partial<HostCredentials> {

@@ -350,7 +350,7 @@ function failures(): Map<string, string> {
 
 it('collects both roles\' tools, prompts, skills and inputs', () => {
   expect([...toolsOf('worker').keys()].sort()).toEqual(['orchestrator_ack', 'orchestrator_read', 'orchestrator_report',
-    'orchestrator_thread_follow',
+    'orchestrator_review_resolve', 'orchestrator_thread_follow',
     'orchestrator_thread_unrelated', 'orchestrator_trigger_handback'])
   expect([...toolsOf('orchestrator').keys()]).toEqual(expect.arrayContaining(['orchestrator_route', 'orchestrator_eval_decide', 'orchestrator_reply']))
   // The one routing tool takes the place of four.
@@ -367,14 +367,15 @@ it('collects both roles\' tools, prompts, skills and inputs', () => {
   expect(sessions.refusal).not.toBe('')
 })
 
-it('withdraws the review-thread resolve from every surface a Worker or Executor reads', () => {
-  // #153 Slice 0 withdrew the capability: the Worker catalog, its capability list and every prompt, skill and
-  // model-visible text a Worker reads must not name it until a reviewed replacement exists.
-  for (const [role, sessionId] of [['orchestrator', host.runtime.masterId], ['worker', sessions.workerA], ['worker', sessions.workerB]] as const) {
-    expect(host.tools.get(sessionId)!.has('orchestrator_review_resolve'), role).toBe(false)
+it('advertises the review-thread resolve only where a broker can decide it (#153)', () => {
+  // The broker operation replaced Slice 0's withdrawn tool. It is registered for Executor Sessions that hold a live
+  // sandbox broker, and the main Session never has one: it must not be advertised there.
+  expect(host.tools.get(host.runtime.masterId)!.has('orchestrator_review_resolve')).toBe(false)
+  for (const role of ['orchestrator'] as const)
     expect(promptParts(host.runtime.prompts.current().config, role).map(part => part.text).join('\n')).not.toContain('orchestrator_review_resolve')
-  }
-  expect(surfaces.filter(surface => surface.text.includes('orchestrator_review_resolve')).map(surface => surface.where)).toEqual([])
+  // No surface a Worker or the orchestrator reads hands anyone a GraphQL document to send: the operation is a tool, and
+  // the document is a constant in the host.
+  expect(surfaces.filter(surface => /resolveReviewThread\(/.test(surface.text)).map(surface => surface.where)).toEqual([])
 })
 
 it('names only registered tools, schema options, environment variables and glossary words, with the enforced word limits', () => {

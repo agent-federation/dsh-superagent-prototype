@@ -34,9 +34,10 @@ import { CapabilityError, encodeBrokerResponse, issueCapability, readBrokerReque
   randomToken, verifyCapability, type BrokerRequestHeader, type BrokerResponse, type CapabilityClaims } from './protocol.ts'
 import { bindGrant, grantScopeRefusal, principalRefusal, type CallerPrincipal, type GrantAcceptance, type GrantAuthority,
   type GrantReplayCache, type GrantScopeInput } from './grant.ts'
-import { ghRequestScope, type HostCommandResult } from './commands.ts'
+import { ghRequestScope, SandboxCommandError, type HostCommandResult } from './commands.ts'
 import type { AssignmentLayout } from './layout.ts'
 import { BrokerAudit, ensurePrivateDirectory } from './records.ts'
+import { auditDetailOf, reviewThreadRefusal, type ReviewThreadOutcome, type ReviewThreadRequest } from './review-threads.ts'
 import type { SandboxGit } from './git.ts'
 import { HOST_PATH } from './environment.ts'
 import { operationDigestOf, type DispatchAuthority, type DispatchTicketRecord } from './dispatch.ts'
@@ -269,6 +270,12 @@ export interface AssignmentServices {
   /** Runs one allowlisted gh command; `scope` carries the head the request declared. */
   runGh(argv: readonly string[], stdin: string, scope?: { head?: string }): Promise<HostCommandResult>
   runLark(argv: readonly string[], stdin: string): Promise<HostCommandResult>
+  /**
+   * Resolves the automated review thread the request names (#153), deriving everything else from GitHub
+   * under the grant's repository and the Ticket's head. Absent on a host that does not configure it, which
+   * refuses every `review.thread` request rather than running one unbound.
+   */
+  resolveReviewThread?(request: ReviewThreadRequest): Promise<ReviewThreadOutcome>
 }
 
 export interface BrokerHost {
@@ -543,6 +550,12 @@ export class SandboxBroker {
           return { scope: {}, refusal: 'the declared scope repository differs from the repository the payload names' }
         return { scope: derived.scope }
       }
+      case 'review.thread': {
+        // Nothing in the request is an argv, ref, head or destination to derive: the operation names a pull request and
+        // a comment, and the host binds both to the grant's repository and the Ticket's head when it reads them back
+        // from GitHub (`resolveReviewThread`), refusing a pull request whose head is not the Ticket's own.
+        return { scope: {} }
+      }
       case 'lark': {
         const destination = header.argv[0]
         if (destination === undefined || header.scope.destination !== destination)
@@ -609,7 +622,7 @@ export class SandboxBroker {
    * caller settles and never retries under the same ticket.
    */
   private async act(header: BrokerRequestHeader, assignment: AssignmentServices, opId: string | undefined, chunks: Buffer[],
-    onPushInvoked: () => void): Promise<HostCommandResult> {
+    onPushInvoked: () => void, record: (outcome: ReviewThreadOutcome) => void = () => undefined): Promise<HostCommandResult> {
     switch (header.op) {
       case 'git.push': {
         // The bundle is complete and the ticket started: from here the push is an already-started call.
@@ -622,6 +635,13 @@ export class SandboxBroker {
           header.scope.head !== undefined ? { head: header.scope.head } : undefined)
       }
       case 'lark': return assignment.runLark(header.argv, Buffer.concat(chunks).toString('utf8'))
+      case 'review.thread': {
+        if (!assignment.resolveReviewThread)
+          throw new SandboxCommandError('review_thread_unavailable', 'This deployment does not configure the review-thread operation')
+        const outcome = await assignment.resolveReviewThread({ task: header.task, pullNumber: header.pullNumber, commentId: header.commentId })
+        record(outcome)
+        return { code: outcome.allowed ? 0 : 1, stdout: JSON.stringify(outcome), stderr: '' }
+      }
     }
   }
 
@@ -649,6 +669,9 @@ export class SandboxBroker {
     let writtenBytes = 0
     let audited = false
     let authenticated = false
+    /** What a `review.thread` attempt decided, for its audit row: set by `act` whichever way the operation ended. */
+    let auditDetail: string | undefined
+    let auditCode: string | undefined
 
     const audit = async (result: 'allow' | 'deny', code: string | undefined, exitCode?: number | null): Promise<void> => {
       if (audited) return
@@ -668,6 +691,7 @@ export class SandboxBroker {
           ...settledAt !== undefined ? { settledAt: new Date(settledAt).toISOString() } : {},
           ...fencedBy !== undefined ? { fencedBy } : {},
           ...code !== undefined ? { code } : {}, ...exitCode !== undefined ? { exitCode } : {}, bytes: writtenBytes,
+          ...auditDetail !== undefined ? { detail: auditDetail } : {},
         })
       } catch { /* audit failure never changes the decision */ }
     }
@@ -802,8 +826,14 @@ export class SandboxBroker {
       started = { authority: dispatch, ticketId: start.ticket.ticketId }
       linearizedAt = start.linearizedAt
       fencedBy = start.ticket.fencedBy
-      const outcome = await this.act(header!, assignment!, opId, chunks, () => { pushInvoked = true })
+      let reviewOutcome: ReviewThreadOutcome | undefined
+      const outcome = await this.act(header!, assignment!, opId, chunks, () => { pushInvoked = true }, value => { reviewOutcome = value })
         .then(result => ({ ok: true as const, result }), (error: unknown) => ({ ok: false as const, error }))
+      // A review-thread attempt carries its own decision in the audit row, whichever way the operation ended.
+      if (reviewOutcome !== undefined) {
+        auditDetail = auditDetailOf(reviewOutcome)
+        if (!reviewOutcome.allowed) auditCode = reviewThreadRefusal(reviewOutcome)
+      }
       settledAt = this.now()
       const settled = started.authority.settle(started.ticketId, outcome.ok
         ? { ok: true }
@@ -816,7 +846,7 @@ export class SandboxBroker {
         outcomeUnknown = errorCodeOf(outcome.error) !== 'gh_operation_refused'
         throw outcome.error
       }
-      await audit('allow', undefined, outcome.result.code)
+      await audit('allow', auditCode, outcome.result.code)
       response = { ok: true, exitCode: outcome.result.code, stdout: outcome.result.stdout, stderr: outcome.result.stderr }
     } catch (error) {
       if (bundleStream) {
@@ -832,7 +862,7 @@ export class SandboxBroker {
       try { this.options.host.report?.(`broker refused ${header?.op ?? 'request'}: ${errorCode}: ${message}`) } catch { /* never mask */ }
       // A refused payload never ran, so it is a plain policy denial; a started call that threw is reported
       // with its own code and flagged as an unknown outcome, and one that ran is settled as allow.
-      await audit(outcomeUnknown ? 'allow' : 'deny', errorCode)
+      await audit(outcomeUnknown ? 'allow' : 'deny', auditCode ?? errorCode)
     }
     if (bundleStream) {
       try { bundleStream.destroy() } catch { /* closed */ }

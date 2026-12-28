@@ -8,6 +8,7 @@
  */
 import { spawn } from 'node:child_process'
 import { hostCliEnvironment, HOST_PATH } from './environment.ts'
+import type { ReviewThreadTarget } from './review-threads.ts'
 
 export interface HostCommandResult { code: number; stdout: string; stderr: string }
 
@@ -303,6 +304,21 @@ export class SandboxClis {
         ...this.options.ghConfigDir ? { ghConfigDir: this.options.ghConfigDir } : {}, path: HOST_PATH }),
       stdin,
     })
+  }
+
+  /**
+   * The target of the broker's one review-thread operation (#153): the deployment's own `gh`, the grant's repository and
+   * the Ticket's head, with every child under the host CLI's sanitized environment. `undefined` when that environment
+   * cannot be built, which disables the operation rather than running it with an inherited one.
+   */
+  reviewThreadTarget(head: string): ReviewThreadTarget | undefined {
+    let env: Record<string, string>
+    try {
+      env = hostCliEnvironment({ home: this.options.hostHome, repository: this.options.repository,
+        ...this.options.ghConfigDir ? { ghConfigDir: this.options.ghConfigDir } : {}, path: HOST_PATH })
+    } catch { return undefined }
+    return { ghCli: this.options.ghCli, repository: this.options.repository, head,
+      run: argv => this.run([this.options.ghCli, ...argv], { cwd: this.options.cwd, env }) }
   }
 
   async runLark(argv: readonly string[], stdin = ''): Promise<HostCommandResult> {

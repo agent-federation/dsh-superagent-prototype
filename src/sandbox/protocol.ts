@@ -72,6 +72,25 @@ export type BrokerRequestHeader =
   | (BrokerRequestEnvelope & { op: 'git.push'; refspecs: GitPushRefspec[]; lease?: GitPushLease; bundleBytes: number })
   | (BrokerRequestEnvelope & { op: 'gh'; argv: string[]; stdinBytes?: number })
   | (BrokerRequestEnvelope & { op: 'lark'; argv: string[]; stdinBytes?: number })
+  | (BrokerRequestEnvelope & ReviewThreadOperation)
+
+/**
+ * The review-thread operation (#153): the Worker names only the root review comment of the thread it wants
+ * resolved. There is no document, endpoint, variable or argv in the request, so a Worker cannot turn it into
+ * another GraphQL operation; the pull request, the thread id and the mutation come from the host's own read.
+ */
+export interface ReviewThreadOperation {
+  op: 'review.thread'
+  task: string
+  pullNumber: number
+  commentId: number
+}
+
+/** The header of a `review.thread` request, narrowed from a parsed header. */
+export interface ReviewThreadRequestHeader extends BrokerRequestEnvelope, ReviewThreadOperation {}
+
+const REVIEW_TASK = /^[a-z][a-z0-9-]{0,63}$/
+const POSITIVE_ID = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value > 0
 
 /** The binding fields of a parsed header, in the form the grant check consumes. */
 export function requestBindingOf(header: BrokerRequestHeader): RequestBinding {
@@ -198,6 +217,14 @@ export function parseBrokerRequestHeader(value: unknown): { header: BrokerReques
       if (stdinBytes !== undefined && (typeof stdinBytes !== 'number' || !Number.isInteger(stdinBytes) || stdinBytes < 0 || stdinBytes > MAX_STDIN_BYTES))
         throw new ProtocolError('invalid_request', 'stdinBytes is invalid')
       return { header: { ...envelope, op: value.op, argv, ...stdinBytes !== undefined ? { stdinBytes } : {} }, payloadBytes: stdinBytes ?? 0 }
+    }
+    case 'review.thread': {
+      if (typeof value.task !== 'string' || !REVIEW_TASK.test(value.task))
+        throw new ProtocolError('invalid_request', 'The review-thread task is missing or invalid')
+      // Comment ids are GitHub's numeric ids; a zero or negative one can name no thread, so it is refused here.
+      if (!POSITIVE_ID(value.pullNumber)) throw new ProtocolError('invalid_request', 'pullNumber is missing or invalid')
+      if (!POSITIVE_ID(value.commentId)) throw new ProtocolError('invalid_request', 'commentId is missing or invalid')
+      return { header: { ...envelope, op: 'review.thread', task: value.task, pullNumber: value.pullNumber, commentId: value.commentId }, payloadBytes: 0 }
     }
     default:
       throw new ProtocolError('invalid_request', `Unknown broker operation: ${String(value.op)}`)

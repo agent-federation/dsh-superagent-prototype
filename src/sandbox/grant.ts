@@ -179,7 +179,7 @@ export interface GrantScopeInput {
  * the grant; an element that cannot be attributed to a scope (for example an `gh` argv with a
  * repository or endpoint the grant does not name) is outside it.
  */
-export function grantScopeRefusal(scopes: GrantScopes, op: 'git.fetch' | 'git.push' | 'gh' | 'lark', input: GrantScopeInput): string | undefined {
+export function grantScopeRefusal(scopes: GrantScopes, op: GrantOperation, input: GrantScopeInput): string | undefined {
   if (input.repository !== undefined && input.repository.toLowerCase() !== scopes.repository.toLowerCase())
     return `repository ${input.repository} is outside the grant of ${scopes.repository}`
   const refs = input.refs ?? []
@@ -189,6 +189,9 @@ export function grantScopeRefusal(scopes: GrantScopes, op: 'git.fetch' | 'git.pu
       return undefined
     case 'git.push':
       for (const ref of refs) if (!scopes.pushRefs.includes(ref)) return `ref ${ref} is outside the grant's push scope`
+      return undefined
+    case 'review.thread':
+      // The pull request, the thread and its author are the host's own read; nothing the caller sent is a scope.
       return undefined
     case 'gh':
       if (input.head !== undefined) {
@@ -218,7 +221,7 @@ export interface GrantRequest {
   assignmentId: string
   assignmentGeneration: number
   nonce: string
-  op: 'git.fetch' | 'git.push' | 'gh' | 'lark'
+  op: GrantOperation
   scope: GrantScopeInput
   /** The capability nonce the capability file carries (C-2); recorded with the grant it was issued for. */
   capabilityNonce: string
@@ -414,15 +417,23 @@ export function bindGrant(request: GrantRequest, options: BindGrantOptions): Gra
  * The grant's operation set: an operation is in it when the grant names a scope for it (fetch
  * refs, push refs, `gh` heads, connector destinations). The K-11.2 allowlist still checks the
  * argv of every `gh` and `lark` request afterwards; this check does not replace it.
+ *
+ * A review-thread resolve (#153) is in the grant's set exactly when the grant has an `gh` scope:
+ * it acts on a pull request of the grant's repository whose head is a granted one, and the host
+ * derives both from GitHub rather than from the request.
  */
-export function grantOperationAllowed(grant: GrantRecord, op: 'git.fetch' | 'git.push' | 'gh' | 'lark'): boolean {
+export function grantOperationAllowed(grant: GrantRecord, op: GrantOperation): boolean {
   switch (op) {
     case 'git.fetch': return grant.scopes.fetchRefs.length > 0
     case 'git.push': return grant.scopes.pushRefs.length > 0
     case 'gh': return grant.scopes.ghRefHeads.length > 0
     case 'lark': return grant.scopes.connectorDestinations.length > 0
+    case 'review.thread': return grant.scopes.ghRefHeads.length > 0
   }
 }
+
+/** The broker operations a grant can authorize. */
+export type GrantOperation = 'git.fetch' | 'git.push' | 'gh' | 'lark' | 'review.thread'
 
 /** Reduces a value to a stable digest for the audit record; never the value itself. */
 export const digestOf = (value: string): string => createHash('sha256').update(value).digest('hex').slice(0, 32)

@@ -408,9 +408,11 @@ export async function runWorkerGit(argv: string[], options: WorkerCliOptions = {
 }
 
 /** The declared scope of one request: the repository, refs, head and destination the payload touches. */
-export function scopeFor(op: 'gh' | 'lark' | 'git.fetch', argv: readonly string[], binding: WorkerBinding): RequestScope {
+export function scopeFor(op: 'gh' | 'lark' | 'git.fetch' | 'review.thread', argv: readonly string[], binding: WorkerBinding): RequestScope {
   if (op === 'lark') return { destination: argv[0] }
   if (op === 'git.fetch') return { refs: [...binding.fetchRefs] }
+  // A review-thread request names no repository, ref or destination: the broker binds it to the grant itself.
+  if (op === 'review.thread') return {}
   return ghScopeOf(argv)
 }
 
@@ -634,6 +636,58 @@ export async function bundleForPush(cli: ResolvedCli, temp: string, ref: string,
 }
 
 /**
+ * Runs `dsh-broker review-thread <task> --pull <n> --comment <id>`, the one review-thread operation (#153).
+ * The Worker names a pull request and the root review comment of a thread it wants resolved; the broker
+ * derives the pull request's head, the thread and its author from GitHub and mutates nothing else.
+ */
+export async function runWorkerReviewThread(argv: string[], options: WorkerCliOptions = {}): Promise<number> {
+  const cli = resolveOptions(options)
+  const credential = credentialOf(cli, options)
+  const usage = 'usage: dsh-broker review-thread resolve-thread --pull <number> --comment <root comment id>\n'
+  let task: string | undefined, pullNumber: number | undefined, commentId: number | undefined
+  for (let index = 0; index < argv.length; index++) {
+    const argument = argv[index]!
+    const value = (): string => { const next = argv[++index]; if (next === undefined) throw new WorkerCliError('invalid_request', usage); return next }
+    if (argument === '--pull') pullNumber = Number(value())
+    else if (argument === '--comment') commentId = Number(value())
+    else if (argument.startsWith('-')) throw new WorkerCliError('invalid_request', usage)
+    else if (task === undefined) task = argument
+    else throw new WorkerCliError('invalid_request', usage)
+  }
+  const positive = (value: number | undefined): value is number => value !== undefined && Number.isInteger(value) && value > 0
+  if (task === undefined || !positive(pullNumber) || !positive(commentId))
+    throw new WorkerCliError('invalid_request', usage)
+  const request = { task, pullNumber, commentId }
+  const response = await cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs },
+    { ...envelopeOf(credential, scopeFor('review.thread', [], credential.binding)), op: 'review.thread', ...request })
+  if (!response.ok) return reportBrokerFailure(cli, response)
+  // The operation's own decision is printed as JSON, so the caller reads what the host decided rather than an exit
+  // status alone: a refusal is an allowed request whose decision was "no", and it is reported as such.
+  cli.writeStdout(`${response.stdout ?? ''}\n`)
+  return response.exitCode ?? 0
+}
+
+/** What one review-thread resolve decided, as the operation itself answers it (#153). */
+export interface ReviewThreadResolveResult { code: number; outcome: unknown; stdout: string; stderr: string }
+
+/**
+ * Runs one review-thread resolve from the host plane, over the Assignment's own broker socket and with the credential
+ * file its container uses (#153). The Executor Session tool calls this instead of reaching GitHub itself, so the
+ * request is decided and audited by the same broker as a container's would be.
+ */
+export async function reviewThreadFromHost(options: WorkerCliOptions, pullNumber: number, commentId: number): Promise<ReviewThreadResolveResult> {
+  const cli = resolveOptions(options)
+  const credential = credentialOf(cli, options)
+  const response = await cli.request({ socketPath: cli.socketPath, timeoutMs: cli.timeoutMs },
+    { ...envelopeOf(credential, {}), op: 'review.thread', task: 'resolve-thread', pullNumber, commentId })
+  if (!response.ok)
+    return { code: 1, outcome: undefined, stdout: '', stderr: `dsh-broker: ${response.error?.code ?? 'broker_error'}: ${response.error?.message ?? 'the broker refused the operation'}\n` }
+  let outcome: unknown
+  try { outcome = JSON.parse(response.stdout ?? '') } catch { outcome = undefined }
+  return { code: response.exitCode ?? 0, outcome, stdout: response.stdout ?? '', stderr: response.stderr ?? '' }
+}
+
+/**
  * Creates the complete bundle for `ref` at `path`: the branch and all the history this checkout holds, with
  * no prerequisite for the broker's mirror to supply.
  */
@@ -647,14 +701,15 @@ async function completeBundle(cli: ResolvedCli, path: string, ref: string): Prom
   return { problem: `cannot create the push bundle\n${result.stderr.trim()}` }
 }
 
-/** CLI entry: `node worker-cli.js <gh|lark|git> [args...]`. */
+/** CLI entry: `node worker-cli.js <gh|lark|git|review-thread> [args...]`. */
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const [mode, ...rest] = argv
   try {
     if (mode === 'gh') return await runWorkerGh(rest)
     if (mode === 'lark' || mode === 'lark-cli') return await runWorkerLark(rest)
     if (mode === 'git') return await runWorkerGit(rest)
-    process.stderr.write(`usage: ${basename(process.argv[1] ?? 'worker-cli.js')} <gh|lark|git> [args...]\n`)
+    if (mode === 'review-thread') return await runWorkerReviewThread(rest)
+    process.stderr.write(`usage: ${basename(process.argv[1] ?? 'worker-cli.js')} <gh|lark|git|review-thread> [args...]\n`)
     return 2
   } catch (error) {
     process.stderr.write(`dsh-broker: ${error instanceof Error ? error.message : String(error)}\n`)

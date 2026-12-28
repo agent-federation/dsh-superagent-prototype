@@ -32,7 +32,8 @@ import { randomToken, readCapability } from '../sandbox/protocol.ts'
 import { GrantAuthorityStore, GrantReplayCache, grantRecordFor, type AssignmentGrantPolicy, type GrantRecord } from '../sandbox/grant.ts'
 import { ABSENT, DispatchAuthority, WatermarkFileProbe, type FreshnessProbe } from '../sandbox/dispatch.ts'
 import type { SandboxConfig } from '../sandbox/config.ts'
-import type { HostCredentials } from '../sandbox/environment.ts'
+import { deploymentHostCredentials, type HostCredentials } from '../sandbox/environment.ts'
+import { resolveReviewThread, type ReviewThreadRequest } from '../sandbox/review-threads.ts'
 
 /** Longest a workspace preparation command, or one workspace check inside a container, may run. */
 const WORKSPACE_COMMAND_TIMEOUT_MS = 10 * 60_000
@@ -41,6 +42,17 @@ const WORKSPACE_COMMAND_TIMEOUT_MS = 10 * 60_000
 export interface WorkerSandboxOperations {
   ensure(generation: SandboxGeneration): Promise<void>
   stop(generation: SandboxGeneration, reason: string): Promise<void>
+}
+
+/**
+ * The live broker connection of one Ticket's running Assignment, for a host-side caller that must act exactly as the
+ * Worker's own CLI would (#153): the socket the container's `gh` reaches and the credential text `gh` reads. Absent
+ * when the Ticket has no running sandbox, which is the case on every deployment that does not enable one.
+ */
+export interface WorkerBrokerConnection {
+  assignmentId: string
+  socketPath: string
+  capabilityPath: string
 }
 
 export interface WorkerSandboxesOptions {
@@ -60,6 +72,8 @@ export interface WorkerSandboxesOptions {
   systemdAvailable?: () => boolean
   /** Test hook: replaces DockerSandbox construction. */
   createSandbox?: (options: ConstructorParameters<typeof DockerSandbox>[0]) => Pick<DockerSandbox, 'start' | 'stop'>
+  /** Test hook: the credential text the container's CLI reads, which the host's broker connection reuses. */
+  capabilityPath?: string
   /** Test hook: the freshness source the dispatch authority reads under the revocation barrier. */
   freshness?: FreshnessProbe
   /** Test hook: the key that signs the watermark; the credential account owns it in production (D9). */
@@ -69,6 +83,8 @@ export interface WorkerSandboxesOptions {
 
 interface ActiveAssignment {
   generation: SandboxGeneration
+  /** The credential text the container's CLI reads, re-issued for a host-side caller (#153). */
+  credential(): string
   layout: AssignmentLayout
   broker: SandboxBroker
   docker: Pick<DockerSandbox, 'start' | 'stop'>
@@ -106,6 +122,17 @@ const deploymentRepositoryOf = (options: WorkerSandboxesOptions, ticket: Ticket)
  */
 const principalAccountOf = (environment: Record<string, string>, deployment: Deployment): string =>
   environment.DSH_SUPERAGENT_GITHUB_ACCOUNT || deployment.github.login
+
+/**
+ * The broker's review-thread operation (#153) for one Assignment: the deployment's own host `gh` on the grant's
+ * repository and the Ticket's own branch. Absent when the Ticket has no execution branch, in which case every
+ * `review.thread` request is refused rather than run without the head it must be bound to.
+ */
+const reviewThreadTargetOf = (clis: SandboxClis, ticket: Ticket, branchPrefix: string): Pick<AssignmentServices, 'resolveReviewThread'> => {
+  const name = ticket.execution?.name
+  const target = name ? clis.reviewThreadTarget(`${branchPrefix}${name}`) : undefined
+  return target ? { resolveReviewThread: (request: ReviewThreadRequest) => resolveReviewThread(target, request) } : {}
+}
 
 /**
  * The binding line delivered with the capability (\n-separated second line of the credential file):
@@ -469,6 +496,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       if (!record.containerId) throw new Error('The sandbox record has no container id')
       this.active.set(generation.assignmentId, {
         generation, layout, broker, docker: sandbox, containerId: record.containerId,
+        credential: () => sandboxOptions.capability.token(record.containerId!),
         directory, ticketId: generation.ticketId, environment,
       })
       this.byTicket.set(generation.ticketId, generation.assignmentId)
@@ -477,6 +505,18 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       this.removeBrokerRoot(generation.assignmentId)
       throw error
     }
+  }
+
+  /**
+   * The broker connection of one Ticket's running Assignment (#153), or `undefined` when it has none. The caller acts
+   * through the Assignment's own socket with the credential its container holds, so the request is decided, bound and
+   * audited by the broker exactly as the Worker's own would be.
+   */
+  brokerConnection(ticketId: string): WorkerBrokerConnection | undefined {
+    const assignmentId = this.byTicket.get(ticketId)
+    const active = assignmentId ? this.active.get(assignmentId) : undefined
+    return active ? { assignmentId: active.generation.assignmentId, socketPath: active.layout.socketPath,
+      capabilityPath: this.options.capabilityPath ?? CAPABILITY_PATH } : undefined
   }
 
   /** Stops the sandbox of one Assignment and removes its broker data when no operation record still needs it. */
@@ -597,6 +637,9 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       git,
       runGh: (argv, stdin, scope) => clis.runGh(argv, stdin, scope),
       runLark: (argv, stdin) => clis.runLark(argv, stdin),
+      // #153: the review-thread resolve reads and mutates through the deployment's own host CLI under the broker's
+      // sanitized environment, on the grant's repository and the Ticket's head, and never through the Worker's argv.
+      ...reviewThreadTargetOf(clis, ticket, config.branchPrefix),
     }
     active.services = services
     return services
@@ -628,8 +671,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
 
   /** Where the deployment's host CLI credentials live, for host Git and `gh` children. */
   private hostCredentials(): HostCredentials {
-    return { hostHome: this.options.hostHome ?? homedir(),
-      ...process.env.GH_CONFIG_DIR ? { ghConfigDir: process.env.GH_CONFIG_DIR } : {} }
+    return deploymentHostCredentials({ ...this.options.hostHome ? { hostHome: this.options.hostHome } : {} })
   }
 
   /**
