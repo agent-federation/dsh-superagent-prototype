@@ -11,6 +11,8 @@ import { LOG_SINK_SELFTEST, LOG_SINK_UNPROVEN, LOG_SUBSYSTEM, fallbackFormat, in
 const root = (): Context => new Context()
 /** The plugin's own logger — the one named as the plugin entry is — which is what `src/index.ts` is handed. */
 const named = ({ logger }: Context) => (logger as unknown as (name: string) => Context['logger'])('dsh-superagent')
+/** DSH's plugin activation, typed loosely: the spec loads a minimal plugin object, not the plugin entry. */
+const activate = (ctx: Context) => ctx.plugin as unknown as (plugin: object, config: object) => PromiseLike<{ restart(): Promise<unknown> }>
 const guardNotice = 'dsh-superagent: the stale-base guard is inactive because neither executor.baseClone nor executor.baseCloneTemplate is set.'
 const watermarkFailure = 'dsh-superagent sandbox: could not publish the authorization watermark at 5: boom'
 
@@ -92,19 +94,19 @@ describe('the plugin log sink', () => {
   it('writes one line per record across a plugin restart, which re-applies the sink on the same logger', async () => {
     // DSH's own restart path for a plugin: its Fiber is disposed and `apply` runs again on a new context over the same
     // logger service. The first sink's exporter must be gone with that Fiber, or every record would be written twice.
-    const ctxRoot = new Context()
+    const ctx = root()
     const lines: string[] = []
-    // `apply` returns before the self-check's promise settles, exactly as the plugin entry's does.
-    const sink = { name: 'dsh-superagent', inject: [] as string[], apply: (ctx: Context) => {
-      installLogSink(ctx, line => lines.push(line))
+    // A plugin in the shape of the entry: `apply` registers the sink, which returns before its self-check settles.
+    const plugin = { name: 'dsh-superagent', inject: [] as string[], apply: (pluginCtx: Context) => {
+      installLogSink(pluginCtx, line => lines.push(line))
+      return Promise.resolve()
     } }
-    const fiber = ctxRoot.plugin(sink as never) as unknown as { restart(): Promise<void> }
-    await fiber
+    const fiber = await activate(ctx)(plugin, {})
     await fiber.restart()
     lines.length = 0
-    named(ctxRoot).warn('%s', guardNotice)
+    named(ctx).warn('%s', guardNotice)
     expect(lines).toEqual([`warn ${guardNotice}`])
-    await ctxRoot.fiber.dispose()
+    await ctx.fiber.dispose()
   })
 
   it('removes its exporter with the Fiber that registered it, so a restarted plugin writes no second line', async () => {
