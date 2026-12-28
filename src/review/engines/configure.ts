@@ -20,6 +20,7 @@ import type { ReviewEngineConfig } from '../service.ts'
 import type { ReviewJob } from '../contracts.ts'
 import type { ReviewOutcome } from '../evidence.ts'
 import { createPrAgentReviewEngine, PR_AGENT_ENGINE_VERSION, type PrAgentEngineOptions, type PrAgentRunner } from './pr-agent.ts'
+import { isReviewSecretName, reviewCredentials, reviewCredentialsDigest, type ResolvedReviewModel, type ReviewCredentialProblem } from '../model.ts'
 
 /** Largest environment value a deployment may hand the child; a larger value is a configuration mistake, not a secret size. */
 export const PR_AGENT_ENV_VALUE_LIMIT = 8_000
@@ -117,9 +118,12 @@ export function readProviderEnvFile(path: string, names: readonly string[]): { v
  * anywhere is reported rather than passed empty, because a provider key that silently reads as unset would surface as
  * an unexplained PR-Agent failure. Files are read in order and an explicit `env` value wins over a file's.
  */
-export function prAgentChildEnvironment(setting: Pick<PrAgentSetting, 'envNames' | 'env' | 'providerEnvFiles'>):
+export function prAgentChildEnvironment(setting: Pick<PrAgentSetting, 'envNames' | 'env' | 'providerEnvFiles'>,
+  credentials: Readonly<Record<string, string>> = {}):
   { env: NodeJS.ProcessEnv; error?: string } {
-  const names = [...new Set(setting.envNames)]
+  // A credential the review model's provider resolved (`REVIEW_API_BASE`, `OPENAI__KEY`) joins the allowlist by name: it is
+  // not added to `setting.env`, so an operator's own file never has to repeat it, and it passes the same name filter.
+  const names = [...new Set([...setting.envNames, ...Object.keys(credentials).filter(name => !setting.envNames.includes(name))])]
   const rejected = names.filter(name => !prAgentEnvNameAllowed(name))
   if (rejected.length) return { env: {}, error: `The PR-Agent environment allowlist names variables it may not pass (${rejected.join(', ')}); a token, credential helper or shell-variable name is never handed to PR-Agent` }
   const env: NodeJS.ProcessEnv = {}
@@ -129,13 +133,13 @@ export function prAgentChildEnvironment(setting: Pick<PrAgentSetting, 'envNames'
     for (const [name, value] of Object.entries(read.values)) env[name] = value
   }
   for (const name of names) {
-    const value = setting.env[name]
+    const value = setting.env[name] ?? credentials[name]
     if (value === undefined) continue
     if (value.length > PR_AGENT_ENV_VALUE_LIMIT) return { env: {}, error: `The PR-Agent environment value for ${name} is longer than ${PR_AGENT_ENV_VALUE_LIMIT} characters` }
     env[name] = value
   }
   const missing = names.filter(name => env[name] === undefined)
-  if (missing.length) return { env: {}, error: `The PR-Agent environment allowlist names variables with no value in env or providerEnvFiles: ${missing.join(', ')}` }
+  if (missing.length) return { env: {}, error: `The PR-Agent environment allowlist names variables with no value in env, providerEnvFiles or the credential store: ${missing.join(', ')}` }
   return { env }
 }
 
@@ -149,15 +153,23 @@ export function prAgentChildEnvironment(setting: Pick<PrAgentSetting, 'envNames'
  * `commandArgs` may hold wrapper flags, but not the adapter's own `--diff-file` or `--json-output`: those are what bind the
  * run to the pinned diff and to the result that is read back.
  */
-export function prAgentEngine(setting: PrAgentSetting, options: { runner?: PrAgentRunner } = {}): PrAgentComposition {
+export function prAgentEngine(setting: PrAgentSetting, options: { runner?: PrAgentRunner;
+  /** The review model the deployment resolved (#299), which replaces the block's own attribution `model`. */
+  reviewModel?: Pick<ResolvedReviewModel, 'finderModel' | 'reasoningEffort'>
+  /** Credential values resolved from the DSH credential store for the variables a review model's provider reads. */
+  reviewCredentials?: Readonly<Record<string, string>> } = {}): PrAgentComposition {
   const version = setting.engineVersion.trim() || PR_AGENT_ENGINE_VERSION
-  const finderModel = setting.model.trim() || undefined
-  const identity: ReviewEngineConfig = { name: 'pr-agent', version, ...finderModel === undefined ? {} : { finderModel } }
+  // The model the deployment configured: `review.model`, resolved with its provider, wins over the block's own `model`,
+  // which stays the attribution label of a deployment that configures no review model (#299).
+  const finderModel = options.reviewModel?.finderModel.trim() || setting.model.trim() || undefined
+  const effort = options.reviewModel?.reasoningEffort as ReviewEngineConfig['reasoningEffort']
+  const identity: ReviewEngineConfig = { name: 'pr-agent', version, ...finderModel === undefined ? {} : { finderModel },
+    ...effort === undefined ? {} : { reasoningEffort: effort } }
   const command = setting.command.trim()
   if (!command) return { identity, engine: unconfiguredPrAgent('no command is set'), problem: 'The PR-Agent configuration is invalid: pr-agent.command is required when the block is present' }
   if (setting.commandArgs.some(arg => arg === '--diff-file' || arg === '--json-output'))
     return { identity, engine: unconfiguredPrAgent('commandArgs overrides an adapter flag'), problem: 'The PR-Agent configuration is invalid: pr-agent.commandArgs must not set --diff-file or --json-output, which the adapter owns' }
-  const environment = prAgentChildEnvironment(setting)
+  const environment = prAgentChildEnvironment(setting, options.reviewCredentials)
   if (environment.error) return { identity, engine: unconfiguredPrAgent(environment.error), problem: environment.error }
   const adapter: PrAgentEngineOptions = {
     command, commandArgs: [...setting.commandArgs], env: environment.env, engineVersion: version,
@@ -169,6 +181,56 @@ export function prAgentEngine(setting: PrAgentSetting, options: { runner?: PrAge
   // The host hands the engine the disposable copy of the reviewed head the review service made; the adapter copies it into
   // its own workspace. Only the copy the service owns is offered, so no run can name the deployment's repository checkout.
   return { identity, engine: { run: (job: ReviewJob, head: ReviewedHead) => engine.run(job, head) } }
+}
+
+/** How a review's provider credential is resolved: one named variable and the value the deployment's credential store holds. */
+export type ReviewCredentialSource = (name: string) => Promise<string | undefined>
+
+/** The provider a configured review runs on, or why it cannot run at all: the deployed model block and its credential. */
+export interface ReviewProviderResolution {
+  /** The model the job records, provider-qualified. */
+  finderModel: string
+  reasoningEffort?: ResolvedReviewModel['reasoningEffort']
+  /** The provider whose credential was resolved. */
+  provider: string
+  /** The allowlisted variable names the run is given, in resolution order; their values are in {@link env}. */
+  names: string[]
+  /** The resolved values, ready for the adapter's allowlist. A secret here never leaves this object. */
+  env: Record<string, string>
+  /** A digest of {@link names} and of which of them had a value, safe to log: it identifies a credential set, not a key. */
+  digest: string
+}
+
+/**
+ * Resolves a configured review model's provider through the deployment's credential store (#299).
+ *
+ * The model names its provider (`openai/glm-5.4`), the provider names the variables a review may receive
+ * (`REVIEW_API_BASE`, `OPENAI__KEY`), and `source` reads each of them from the credential store the host itself uses for its
+ * own model calls. No key is ever written to a file: it is read here, handed to the adapter's empty-environment allowlist,
+ * and the run's receipt compares it against the artifact as every other supplied secret.
+ *
+ * A key with no value anywhere fails closed with a sentence an operator can act on, before any evidence is read: an empty
+ * key would otherwise surface as an unexplained PR-Agent authentication failure minutes into the run. A base URL is
+ * different — a review of a provider's public endpoint needs none — so its absence is not a problem.
+ */
+export async function reviewProviderResolution(model: Pick<ResolvedReviewModel, 'finderModel' | 'reasoningEffort'>,
+  source: ReviewCredentialSource): Promise<{ ok: true; resolution: ReviewProviderResolution } | { ok: false; problem: ReviewCredentialProblem }> {
+  const credential = reviewCredentials(model.finderModel)
+  if ('reason' in credential) return { ok: false, problem: credential }
+  const env: Record<string, string> = {}
+  const missing: string[] = []
+  for (const name of credential.names) {
+    const value = await source(name).catch(() => undefined)
+    if (value === undefined || value === '') { if (isReviewSecretName(name)) missing.push(name); continue }
+    if (value.length > PR_AGENT_ENV_VALUE_LIMIT)
+      return { ok: false, problem: { reason: 'review_provider_unkeyed', message: `The credential ${name} for review provider ${credential.provider} is longer than ${PR_AGENT_ENV_VALUE_LIMIT} characters; that is a configuration mistake, not a key` } }
+    env[name] = value
+  }
+  if (missing.length)
+    return { ok: false, problem: { reason: 'review_provider_unkeyed', message: `No credential is configured for review provider ${credential.provider}: the review model ${model.finderModel} reads ${missing.join(', ')} from the DSH credential store, so set ${missing[0]} there` } }
+  return { ok: true, resolution: { finderModel: model.finderModel, ...model.reasoningEffort === undefined ? {} : { reasoningEffort: model.reasoningEffort },
+    provider: credential.provider, names: [...credential.names], env,
+    digest: reviewCredentialsDigest(credential.names.filter(name => env[name] !== undefined)) } }
 }
 
 /** The engine a deployment whose PR-Agent block is unusable gets: every request refused with the configuration problem. */

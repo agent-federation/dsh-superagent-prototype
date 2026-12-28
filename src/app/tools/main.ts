@@ -439,6 +439,12 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         // A review request runs the engine on the reviewed head, read from the clone the Execution settings name. Naming the
         // setting here is more useful than the service's closed "no checkout" reason, which still applies when that clone
         // does not hold the head.
+        // A model the deployment configured but this build cannot run is refused first: it is the setting to fix, and the
+        // checkout behind a checkout-less refusal would hide it. A provider with no credential is not a reason to refuse a
+        // request: this deployment's engine may authenticate another way, and a run that cannot still refuses with its own
+        // closed reason, so only a model the job cannot carry is reported here.
+        const model = host.reviews.modelProblem()
+        if (model?.reason === 'review_model_invalid') return { refused: model }
         if (checkoutUnset)
           throw new Error(`A review of ${repository}#${args.pr_number} cannot run: no repository checkout is configured. Clone the watched repository and set its path as the Execution settings' directory root.`)
         return reviewAnswer(await host.reviews.requesting({ repository, prNumber: args.pr_number, requester: { sessionId: agent.id },

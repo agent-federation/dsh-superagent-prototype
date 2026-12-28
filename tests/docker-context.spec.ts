@@ -26,8 +26,9 @@ describe("the repository's lockfile is inside the Worker image's context", () =>
     // One `specifier:` line in the root importer and one `tarball:` line in the package's resolution.
     expect(dependencies.map(dependency => dependency.kind)).toEqual(['specifier', 'tarball'])
     for (const dependency of dependencies) expect(dependency.path).toBe(TARBALL)
-    expect(dependencies[0]?.line).toBe(130)
-    expect(dependencies[1]?.line).toBe(878)
+    // The lines move with the importer above them: this pull request adds three to the lockfile, none to either entry.
+    expect(dependencies[0]?.line).toBe(133)
+    expect(dependencies[1]?.line).toBe(881)
   })
 
   it('covers each of them with a COPY of the Dockerfile', () => {

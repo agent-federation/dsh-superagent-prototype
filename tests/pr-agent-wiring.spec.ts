@@ -300,7 +300,7 @@ describe('the deployment path: a review through orchestrator_review with PR-Agen
     prAgent: { command: join(dir, 'pr-agent'), commandArgs: [], model: 'gpt-4.1',
       engineVersion: PR_AGENT_ENGINE_VERSION, timeoutMs: 600_000, tempRoot: '', envNames: ['OPENAI__KEY', 'OPENAI__API_BASE', 'CONFIG__MODEL', 'FAKE_RECORD'],
       env: {}, providerEnvFiles: [providerFile({ FAKE_RECORD: join(dir, 'record') })] },
-    review: { checkout },
+    review: { checkout, model: { model: '', provider: '', reasoningEffort: '' } },
   })
   beforeEach(async () => {
     const made = headRepository()

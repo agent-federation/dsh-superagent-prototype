@@ -12,6 +12,7 @@ import { resolveSandboxConfig, SandboxConfigSchema, validateSandboxConfig, type 
 import type { TelegramBot } from './sources/telegram-config.ts'
 import { BOOTSTRAP_CREDENTIAL_PREFIX, validSecret } from './app/token.ts'
 import { prAgentEnvNameAllowed, type PrAgentSetting } from './review/engines/configure.ts'
+import type { ReviewSetting } from './review/model.ts'
 import type { CheckoutSource } from './review/head.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
@@ -75,7 +76,15 @@ export const Config = s.object({
   review: s.object({
     checkout: s.string().pattern(/^$|^\//).default('')
       .description('Absolute path of the Git clone a reviewed head is read from. Empty keeps the legacy fallback to the Execution settings directory root; set this to the clone when that root is a parent directory.'),
-  }).description('Host review checkout. The reviewed head is read from an existing clone; a review never clones or fetches on its own.'),
+    model: s.object({
+      model: s.string().default('')
+        .description('Model reviews run on, provider-qualified (openai/glm-5.4) or bare (glm-5.4, with review.model.provider). Empty takes REVIEW_MODEL, then the session default model. Volatile: read on each review.').volatile(),
+      provider: s.string().default('')
+        .description('Provider a bare review.model belongs to; empty takes REVIEW_PROVIDER, then the provider of the session default model. Volatile: read on each review.').volatile(),
+      reasoningEffort: s.string().default('')
+        .description("Reasoning effort both review passes run with: low, medium or high. Empty takes REVIEW_REASONING_EFFORT, then the session default's effort. Volatile: read on each review.").volatile(),
+    }).description('The model reviews run on. The precedence is --model, then REVIEW_MODEL, then review.model.model, then the session default model.'),
+  }).description('Host review checkout and model. The reviewed head is read from an existing clone; a review never clones or fetches on its own.'),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
@@ -88,12 +97,8 @@ export interface Machine {
   bootstrap: BootstrapGrant
   /** The optional PR-Agent review backend; only its command is required, and an empty command leaves reviews on Guardian. */
   prAgent: PrAgentSetting
-  /** The Git clone a reviewed head is read from, when it is not the Execution settings directory root. */
+  /** The host-side review: the clone a reviewed head is read from and the model it runs on. */
   review: ReviewSetting
-}
-/** The host-side review checkout: an explicit clone path, or empty to keep the legacy Execution-settings fallback. */
-export interface ReviewSetting {
-  checkout: string
 }
 /** What the deployment provisions at startup so a fresh instance has one operator that can issue credentials for itself. */
 export interface BootstrapGrant {
@@ -173,11 +178,19 @@ export function prAgentSetting(block: DeploymentConfig['prAgent'] | undefined): 
     envNames: [...envNames], env: { ...env }, providerEnvFiles: [...providerEnvFiles] }
 }
 
-/** Read the optional review checkout block; an absent or empty path keeps the legacy fallback. */
+/**
+ * Read the review block: the checkout a head is read from and the model it runs on.
+ *
+ * An absent or empty path keeps the legacy fallback. The model values are read as written: `machineOf` runs at every pass,
+ * so a model changed in the deployment file takes effect on the next review without a restart, and a value this build
+ * cannot use is refused by the review itself with a sentence naming the setting, never at startup.
+ */
 export function reviewSetting(block: DeploymentConfig['review'] | undefined): ReviewSetting {
   const checkout = (block?.checkout ?? '').trim()
   if (checkout !== '' && !isAbsolute(checkout)) throw new Error('dsh-superagent review.checkout must be an absolute path')
-  return { checkout }
+  const model = block?.model
+  return { checkout, model: { model: readable(model?.model, '').trim(), provider: readable(model?.provider, '').trim(),
+    reasoningEffort: readable(model?.reasoningEffort, '').trim() } }
 }
 
 export const GithubAccountsSchema = z.object({

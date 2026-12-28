@@ -52,13 +52,13 @@ describe('configuration schema', () => {
         bootstrap: { operator: '', scopes: [], credential: '' },
         prAgent: { command: '', commandArgs: [], model: '', engineVersion: '', timeoutMs: 600_000, tempRoot: '',
           envNames: [], env: {}, providerEnvFiles: [] },
-        review: { checkout: '' } })
+        review: { checkout: '', model: { model: '', provider: '', reasoningEffort: '' } } })
     expect(() => Config(minimal({ stateDir: 'relative/dir' }))).toThrow()
     expect(() => Config(minimal({ stateDir: '~/dir' }))).toThrow()
   })
   it('reads an explicit review checkout and refuses a relative one', () => {
     const read = machineOf(Config({ stateDir: join(dir, 'state'), review: { checkout: '/srv/widgets' } }))
-    expect(read.review).toEqual({ checkout: '/srv/widgets' })
+    expect(read.review).toEqual({ checkout: '/srv/widgets', model: { model: '', provider: '', reasoningEffort: '' } })
     expect(() => Config({ stateDir: join(dir, 'state'), review: { checkout: 'relative/widgets' } })).toThrow()
   })
   it('names keys the configuration does not define, and where the values of older keys live now', () => {

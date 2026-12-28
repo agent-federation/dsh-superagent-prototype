@@ -8,6 +8,9 @@
  *     --repository acme/widgets --pr 42 --base <baseSha> --head <headSha> \
  *     [--model openai/deepseek-v4.1-flash-1017] [--label real-smoke]
  *
+ * The model is `--model`, then `REVIEW_MODEL`, then `openai/deepseek-v4.1-flash-1017`. That is the flag/environment subset
+ * of the runtime's precedence (#299): a script cannot see a deployment's `review.model`, which is a runtime setting.
+ *
  * The checkout must be at `--head` and hold both commits; the helper refuses otherwise. The bundle is created from
  * `HEAD`, so the runner's `refs/bundle/head` check names the delegated head. The provider key is not part of these
  * inputs: the launcher passes it only as the container environment.
@@ -21,11 +24,14 @@ import { canonicalJson } from '../../src/packs/jcs.ts'
 import { createDelegationKeys, signDelegation } from '../../src/review/delegation.ts'
 import { CONTAINER_ENGINE_VERSION } from '../../src/review/engines/container-profile.ts'
 import { strictDiffPaths } from '../../src/review/diff.ts'
+import { isModelIdentifier } from '../../src/review/contracts.ts'
 
 const USAGE = 'usage: prepare-real-input.mjs --checkout <abs> --out <abs> --repository <owner/name> --pr <n> --base <sha> --head <sha> [--model <name>] [--label <name>] [--git <abs>]'
+/** The model a review runs on when neither `--model` nor `REVIEW_MODEL` names one. */
+const DEFAULT_MODEL = 'openai/deepseek-v4.1-flash-1017'
 const { values } = parseArgs({ args: process.argv.slice(2), allowPositionals: false, options: {
   checkout: { type: 'string' }, out: { type: 'string' }, repository: { type: 'string' }, pr: { type: 'string' },
-  base: { type: 'string' }, head: { type: 'string' }, model: { type: 'string', default: 'openai/deepseek-v4.1-flash-1017' },
+  base: { type: 'string' }, head: { type: 'string' }, model: { type: 'string' },
   label: { type: 'string', default: 'real-smoke' }, git: { type: 'string' }, help: { type: 'boolean', default: false } } })
 if (values.help === true) { process.stdout.write(`${USAGE}\n`); process.exit(0) }
 for (const name of ['checkout', 'out', 'repository', 'pr', 'base', 'head']) {
@@ -50,8 +56,11 @@ if (!/^[0-9a-f]{40}$/.test(base) || !/^[0-9a-f]{40}$/.test(head))
   throw new Error('--base and --head must be full 40-character commit ids')
 const label = String(values.label)
 if (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$/.test(label)) throw new Error(`--label is not an identifier: ${label}`)
-const model = String(values.model)
-if (!/^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/.test(model)) throw new Error(`--model is not the contract's model identifier: ${model}`)
+// The flag/environment subset of the runtime's precedence (#299): --model, then REVIEW_MODEL, then the default. A prepare
+// script never sees a deployment's `review.model` — that is a runtime setting and out of a script's reach — so a smoke run
+// reproduces a deployment's model only through REVIEW_MODEL, which ranks below the setting on the runtime side.
+const model = String(values.model ?? process.env.REVIEW_MODEL ?? DEFAULT_MODEL)
+if (!isModelIdentifier(model)) throw new Error(`the model is not the contract's model identifier: ${model}`)
 const GIT = values.git === undefined ? '/usr/bin/git' : absolute(values.git, 'git')
 
 const git = (cwd, ...args) => {

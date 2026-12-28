@@ -25,6 +25,13 @@ import { currentReview, reviewView, type ReviewView } from './view.ts'
 export const REVIEW_BUDGET = { timeoutMs: 900_000, maxTokens: 200_000 } as const
 /** The graph the reviewed head is handed as: a source root the review runtime builds from, never a prebuilt artifact. */
 export const REVIEW_GRAPH_ROOT = 'review-head'
+/** The model and effort one review runs on, and the place that decided the model. */
+export interface ReviewModelAnswer { finderModel: string; reasoningEffort?: ReviewJob['engine']['reasoningEffort']; provider?: string;
+  source: 'engine' | 'flag' | 'environment' | 'setting' | 'session' }
+/** A request refused because the configured model cannot run: the review tool answers with this closed reason. */
+const MODEL_REASON = 'review_model_invalid' as const
+/** The refusal reason for a provider that has no credential a review can resolve. */
+const CREDENTIAL_REASON = 'review_provider_unkeyed' as const
 /** Why a review from the author's own side is refused: the two sentences a `not_independent` refusal carries. */
 const NOT_INDEPENDENT = {
   unbound: 'This pull request is bound to no Ticket, so a Worker or Ticket Session cannot prove it is not its author; the main Session requests the review',
@@ -56,6 +63,14 @@ export interface ReviewServiceHost {
   agentLogin(): string
   /** The configured engine, or undefined while reviews are not configured. */
   engine(): ReviewEngineConfig | undefined
+  /**
+   * The model a review of this engine runs on, resolved from `review.model`, `REVIEW_MODEL` and the session default (#299),
+   * or the sentence explaining why a configured model cannot run. Undefined leaves the engine's own identity, which is the
+   * behaviour of a deployment that configures no review model.
+   */
+  model?(): ReviewModelAnswer | { error: string } | undefined
+  /** The variable names a review of `finderModel` resolves its credential under, or why its provider has none. */
+  credentials?(finderModel: string): { names: string[] } | { error: string }
   /**
    * The reviewed head's checkout source, or undefined while no repository checkout is configured. The review service reads
    * it once the pull request's head is known, because a checkout holds one commit: the host resolves it for `headSha`, the
@@ -185,8 +200,12 @@ export class ReviewService {
     this.refuse(input, input.authorTicketId)
     if (input.ticketId && input.authorTicketId && input.ticketId !== input.authorTicketId)
       throw new ReviewRefusal('ticket_mismatch', `Pull request ${input.repository}#${input.prNumber} does not belong to the named Ticket`)
-    const engine = this.host.engine()
-    if (!engine) throw new ReviewRefusal('evidence_unavailable', 'Reviews are not configured on this deployment')
+    const composed = this.host.engine()
+    if (!composed) throw new ReviewRefusal('evidence_unavailable', 'Reviews are not configured on this deployment')
+    // The configured model is applied to a copy of the engine before any evidence is read: a model the job would refuse, or
+    // a provider whose credential cannot be resolved, is one closed sentence at the start of the request — never a
+    // contract error after the diff was read, and never a provider error inside the engine (#299).
+    const engine = this.modeled(composed)
     const snapshot = await readPullEvidence(this.host.commands(), { repository: input.repository, prNumber: input.prNumber })
     const source = this.host.checkout(snapshot.headSha)
     if (!source) throw new ReviewRefusal('evidence_unavailable', 'No repository checkout is configured for reviews')
@@ -215,7 +234,10 @@ export class ReviewService {
       baseSequence: generation, diff, issue: [snapshot.title, snapshot.body].filter(Boolean).join('\n\n'), checks: snapshot.checks, engine })
     const outcome = await this.run(job, source.path, changedPaths(diff))
     // A refused run produces no review: nothing is stored, so no partial or unbound result can be read back later.
-    if (!outcome.ok) throw new ReviewRefusal('evidence_unavailable', outcome.refusal.message)
+    // A run refused for its model or its provider's credential keeps that reason: the two are configuration, not evidence, and
+    // a caller acting on the refusal needs to know which setting to open.
+    if (!outcome.ok) throw new ReviewRefusal(outcome.refusal.reason === MODEL_REASON ? MODEL_REASON
+      : outcome.refusal.reason === CREDENTIAL_REASON ? CREDENTIAL_REASON : 'evidence_unavailable', outcome.refusal.message)
     const fingerprint = reviewEngineFingerprint(job.engine)
     const previous = reviewsOf(this.host.store, this.host.records, job.repository, job.prNumber, fingerprint)
       .filter(record => record.baseSequence < generation).at(0)
@@ -259,6 +281,41 @@ export class ReviewService {
     if (written.state === 'unreadable')
       throw new ReviewRefusal('record_conflict', `A stored review of ${snapshot.repository}#${snapshot.prNumber} this version cannot read already occupies this comparison; it was left untouched and this run's review is not stored`)
     return this.presented(written.record, { baseSha: snapshot.baseSha, headSha: snapshot.headSha })
+  }
+  /**
+   * The engine identity one request reviews under: the composed engine with the configured model and effort, or the composed
+   * engine itself when the deployment configures no review model.
+   */
+  modeled(engine: ReviewEngineConfig): ReviewEngineConfig {
+    const answer = this.host.model?.()
+    // No answer means the deployment configures no review model: the composed engine is the one it would have run anyway, and
+    // nothing about the request changes, including the credential its engine resolves for itself. An answer that names no
+    // model says the same thing, so a host need not have two ways to spell "unconfigured".
+    if (answer === undefined || !('error' in answer) && answer.finderModel === '') return engine
+    if ('error' in answer) throw new ReviewRefusal(MODEL_REASON, answer.error)
+    const model = answer
+    // The credential of a configured model is checked here, by asking the host for the variable names it would resolve, so a
+    // provider no review can authenticate to fails closed before the pull request is read.
+    // Only a provider this build has no credential variable for is refused here. A variable that merely holds no value yet
+    // is left to the run, whose engine may authenticate another way and which refuses closed with its own sentence if it
+    // cannot; refusing every request over it would break a deployment that never asked a review for a key.
+    const credentials = this.host.credentials?.(model.finderModel)
+    if (credentials !== undefined && 'error' in credentials) throw new ReviewRefusal(CREDENTIAL_REASON, credentials.error)
+    return { ...engine, finderModel: model.finderModel, ...model.reasoningEffort === undefined ? {} : { reasoningEffort: model.reasoningEffort } }
+  }
+  /**
+   * The closed refusal a configured model or provider would produce right now, or undefined when the configuration is usable.
+   * `orchestrator_review` asks it before it checks anything else, so a setting an operator has to fix is named first.
+   */
+  modelProblem(): { reason: 'review_model_invalid'; message: string } | undefined {
+    const engine = this.host.engine()
+    if (!engine) return undefined
+    try { this.modeled(engine) } catch (error) {
+      if (error instanceof ReviewRefusal && error.reason === MODEL_REASON) return { reason: MODEL_REASON, message: error.message }
+      if (error instanceof ReviewRefusal && error.reason === CREDENTIAL_REASON) return undefined
+      throw error
+    }
+    return undefined
   }
   /** Checks the reviewed head out beside the request, hands the engine its changed files, and releases the checkout. */
   private async run(job: ReviewJob, source: string, paths: string[]): Promise<ReviewOutcome<ReviewResult>> {

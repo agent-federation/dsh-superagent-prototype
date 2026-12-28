@@ -106,6 +106,7 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 | `stateDir` | yes | Absolute path: the database, the lock, the management capability token, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. It must be a private `0700` directory owned by the service user; startup fails if an existing directory has group or other permission bits. Back it up before upgrades |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
 | `review.checkout` | no | Absolute path of the clone a reviewed head is read from; empty falls back to the Execution settings' directory root only when that root is itself the clone |
+| `review.model`, `review.model.provider`, `review.reasoningEffort` | no | The model reviews run on, the provider a bare model name belongs to, and the reasoning effort. Empty takes `REVIEW_MODEL`, then the session default model. See "Review model and provider" below. Volatile: read on each review |
 | `prAgent` | no | The optional PR-Agent review backend; absent, reviews run on Guardian. See "PR-Agent review backend" below |
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
@@ -178,6 +179,65 @@ legacy fallback to the Execution settings root, which is only correct when that 
 
 The child never inherits the service environment: `process.env` is not copied, so the deployment's own credentials, a Git
 token or a credential helper cannot reach PR-Agent. Keep the provider key in the environment file with mode `0600`.
+
+### Review model and provider (#299)
+
+Which model a review runs on is configuration, not code. One precedence decides it; `scripts/review/prepare-*.mjs`
+implement its flag/environment subset (`--model`, then `REVIEW_MODEL`), because a prepare script never sees this
+deployment's file:
+
+```
+--model  >  review.model  >  REVIEW_MODEL  >  the session default model
+```
+
+`--model` is a prepare script's own flag, never a runtime setting. `REVIEW_MODEL` is the variable the review image and the
+smoke scripts already read, and it ranks below the setting on purpose: a service that inherits it from its own launching
+shell (a deploy script, a Docker `--env`, a shell profile) must not silently move every review a configured deployment runs.
+A key supplied the same way (`OPENAI__KEY` in the launch environment) is read as the provider's credential, so the
+container and script workflows keep working unchanged.
+
+```yaml
+- id: dsh-superagent
+  config:
+    review:
+      checkout: /home/me/src/widgets
+      model:
+        # Provider-qualified, the form the review job records as `engine.finderModel`: `openai/glm-5.4`,
+        # `openai/deepseek-v4.1-flash-1017`. A bare `glm-5.4` takes the provider below.
+        model: openai/glm-5.4
+        # Optional, and only needed for a bare model name.
+        provider: openai
+      reasoningEffort: high   # low, medium or high; must be one the model supports
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `review.model` | no | Model reviews run on, provider-qualified or bare. Empty takes `REVIEW_MODEL`, then the session default model. This is the job's `engine.finderModel` |
+| `review.model.provider` | no | Provider a bare `review.model` belongs to; empty takes `REVIEW_PROVIDER`. Neither is borrowed from the session default: a model id the session runs elsewhere need not exist on that provider |
+| `review.reasoningEffort` | no | `low`, `medium` or `high`, both passes' effort. Empty takes `REVIEW_REASONING_EFFORT`, then the session default's effort when the session model is the review model |
+
+The model and effort are part of the engine identity a review is stored under, so changing either starts that
+deployment's next review of a head on a new line and reads the older ones back unchanged. There is no separate skeptic
+setting: the PR-Agent adapter runs one model for both passes and records no skeptic model, so a second setting would name a
+model no run reads.
+
+**Provider and credential.** The model's provider segment decides the credential a review receives. A review of
+`openai/…` reads `OPENAI__KEY` (and optionally `REVIEW_API_BASE`) from the DSH credential store — the store the host's own
+model calls use, `$DSH_HOME/.credentials.yaml` or the launch environment — and hands those values to the review engine's
+allowlist. No key is written to a file, no key is copied next to the service token, and no key appears in a record or a
+log line (the startup log names the variable set by a digest). `anthropic/…` reads `ANTHROPIC__KEY`, `deepseek/…` reads
+`DEEPSEEK__KEY`; `vertex/…` and `bedrock/…` read only the base URL because their engine authenticates another way.
+
+A missing key fails closed at the start of the request with `review_provider_unkeyed` and the sentence naming the variable
+to set, and a provider outside that table is refused the same way, rather than reaching the engine and failing there as an
+authentication error. A model the review job cannot accept is refused with `review_model_invalid`, also before any
+evidence is read. Set the key in the DSH credential store (Models page or `.credentials.yaml`) or in the environment the
+service is launched with:
+
+```sh
+# once, for this deployment's reviews
+dsh credentials set OPENAI__KEY     # or add OPENAI__KEY: sk-... to $DSH_HOME/.credentials.yaml
+```
 
 **Installation and version.** This repository builds no Python environment. Install PR-Agent v0.51.0 (the release whose
 plain-diff JSON the adapter parses) in its own virtual environment and point `command` at its `pr-agent` entry:
