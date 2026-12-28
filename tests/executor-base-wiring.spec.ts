@@ -103,8 +103,12 @@ async function advanceRemote(remote: string, name: string): Promise<string> {
   return head(other)
 }
 
-beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'executor-base-wiring-')) })
-afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+/** Whether `beforeEach` got as far as naming a root, so that `afterEach` knows there is one to remove. */
+let made = false
+beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'executor-base-wiring-')); made = true })
+// A `mkdtempSync` that throws leaves no root to remove: removing the undefined path would replace that setup error with a
+// `TypeError` in the report, which hides the reason the test did not run. The flag, not the path, says whether there is one.
+afterEach(() => { if (made) rmSync(root, { recursive: true, force: true }); made = false })
 
 describe('the stale-base guard wiring, driven through checkBaseClone (#320)', () => {
   /**
