@@ -256,7 +256,7 @@ describe('settings migration', () => {
       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
       // Task routing arrives at its defaults: off, with no route per class, so an unchanged deployment routes nothing.
       executor: { model: null, routing: { enabled: false, tasks: { coding: null, research: null, review: null, other: null } },
-        maxWorkers: 5, directory: '', prepare: '', blockedCommands: [] },
+        maxWorkers: 5, directory: '', prepare: '', baseClone: '', baseBranch: 'main', blockedCommands: [] },
     })
     expect(migrateSettings(migrated)).toEqual(migrated)
   })
@@ -274,6 +274,25 @@ it('renames the variables a stored prepare command reads from earlier project na
 it('reads a stored GitHub Source configuration that names a merge account without it', () => {
   const settings = SettingsSchema.parse(migrateSettings({ sources: { github: { enabled: true, config: { repository: 'acme/widgets', cli: 'gh-agent', mergeCli: 'gh-merge-account', pollSeconds: 120 } } } }))
   expect(settings.sources.github!.config).toEqual({ repository: 'acme/widgets', cli: 'gh-agent', pollSeconds: 120 })
+})
+
+describe('executor base clone settings', () => {
+  const parse = (executor: Record<string, unknown>) => SettingsSchema.parse({ executor }).executor
+  it('reads the base branch with the linear branch-name rule, and refuses what Git refuses without backtracking', () => {
+    // The sandbox base branch and this one share one validator, so a value the schema accepts is a name Git can use.
+    expect(['main', 'release/2.0', 'feature/a-b_c.d'].map(baseBranch => parse({ baseBranch }).baseBranch)).toEqual(['main', 'release/2.0', 'feature/a-b_c.d'])
+    for (const baseBranch of ['-lead', '/lead', 'trail/', 'a//b', 'a..b', 'x@{y', 'a b', 'a~1', 'a'.repeat(256)]) {
+      expect(() => parse({ baseBranch }), baseBranch).toThrow()
+    }
+    // The rule this replaced backtracked exponentially on a run of slashes; the validator checks the shape in one pass.
+    const started = Date.now()
+    expect(() => parse({ baseBranch: `${'/'.repeat(2000)}${'a'.repeat(2000)}` })).toThrow()
+    expect(Date.now() - started).toBeLessThan(1000)
+  })
+  it('defaults the base clone to none and the base branch to main', () => {
+    expect(parse({})).toMatchObject({ baseClone: '', baseBranch: 'main' })
+    expect(() => parse({ baseClone: 'relative/path' })).toThrow()
+  })
 })
 
 describe('assessment outcomes', () => {

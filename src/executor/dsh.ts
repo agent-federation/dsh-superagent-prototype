@@ -18,6 +18,8 @@ import type { Sessions } from '../app/sessions.ts'
 import type { SandboxGeneration } from '../app/sandbox.ts'
 import { sandboxGeneration, type LaunchCheck } from '../sandbox/worker.ts'
 import { WorkspaceError, prepareSandboxWorkspace, sandboxWorkspaceProbeScript, type SandboxWorkspacePlan, type WorkspaceMode } from '../sandbox/workspace.ts'
+import { BASE_CLONE_UNUSABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, StaleBaseError, baseCloneOf, checkBaseClone, staleBaseMessage,
+  unusableBaseMessage, type BaseCheck } from './base.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -87,7 +89,8 @@ export interface ExecutorHost {
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
   /** The `worker` health entry, which reports whether background worker event handling failed. */
   readonly health: HealthEntry
-  readonly machine: Pick<Machine, 'stateDir'>
+  /** The deployment's machine settings: the state directory, and the sandbox configuration the prepare variables report. */
+  readonly machine: Pick<Machine, 'stateDir' | 'sandbox'>
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
   readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds' | 'exists'>
@@ -290,9 +293,11 @@ export class DshExecutor implements Executor {
   /**
    * Prepares a new ticket's workspace the way this deployment executes Workers (#304).
    *
-   * Host mode runs the configured `executor.prepare` command in the workspace's parent directory with the ticket's
-   * execution environment variables, then verifies the directory as the worker sees it.
+   * Host mode first refuses a base clone that is behind its remote (#311), then runs the configured `executor.prepare`
+   * command in the workspace's parent directory with the ticket's execution environment variables, then verifies the
+   * directory as the worker sees it.
    * A failed prepare command throws `PrepareFailed`, which is not retried automatically; an empty directory it left is removed, a non-empty one kept.
+   * @throws StaleBaseError when the base clone the command names is behind its remote, before the command runs.
    * @throws PrepareFailed with the command's output when the prepare command fails.
    */
   private async prepareDirectory(ticket: Ticket): Promise<void> {
@@ -301,6 +306,7 @@ export class DshExecutor implements Executor {
     await mkdir(dirname(directory), { recursive: true })
     const command = this.host.store.settings().executor.prepare.trim()
     const env = this.prepareEnvironment(ticket)
+    await this.refuseStaleBase(ticket, directory)
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
     if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal, env)
@@ -311,6 +317,30 @@ export class DshExecutor implements Executor {
       })
     await mkdir(directory, { recursive: true })
     await verifyDirectory(directory, this.host.context.subprocess, this.host.lifetime)
+  }
+
+  /**
+   * Refuses a Launch whose workspace would be prepared from a base clone that is behind its remote (#311): the prepare
+   * command decides what a workspace contains, and a base it never refreshed hands the Worker a tree that predates the
+   * change it was dispatched for. The comparison is made before the command runs, so nothing is prepared from a stale
+   * base, and the Ticket fails with the reason `workspace_base_stale` rather than starting the Worker on such a tree.
+   *
+   * A resumed ticket reuses its prepared directory: a workspace is prepared from the base once, and a later launch
+   * cannot re-prepare it, so the comparison then covers the base clone alone and refuses only when that clone is stale.
+   * @throws StaleBaseError with `workspace_base_stale` when the base clone is behind `refs/remotes/origin/<baseBranch>`, and
+   * with `base_clone_unusable` when the configured clone is not a Git repository.
+   */
+  private async refuseStaleBase(ticket: Ticket, directory: string): Promise<void> {
+    const { baseClone, baseBranch } = this.host.store.settings().executor
+    // A deployment that names no base clone prepares however its command says, as before.
+    if (!baseClone) return
+    const base = baseCloneOf(baseClone, baseBranch)
+    const check: BaseCheck = await checkBaseClone(this.host.context.subprocess, base,
+      AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)]))
+    if (check.state === 'unusable') throw new StaleBaseError(BASE_CLONE_UNUSABLE, unusableBaseMessage(base.directory, base.branch, check.reason))
+    if (check.state !== 'stale') return
+    const reused = await stat(directory).then(() => true, () => false) ? `Its workspace ${directory} was already prepared and is reused` : ''
+    throw new StaleBaseError(WORKSPACE_BASE_STALE, staleBaseMessage(check, base.directory, reused))
   }
 
   /** Whether this deployment executes Workers in the sandbox, whose workspace the host cannot prepare. */
@@ -680,6 +710,10 @@ export class DshExecutor implements Executor {
    * loaded Sessions and closed followed Threads are handled synchronously.
    */
   resume(): Promise<void> {
+    // The guard is opt-in by `executor.baseClone`; a deployment that leaves it off hears that once, not on every Ticket.
+    if (!this.host.store.settings().executor.baseClone) {
+      try { this.host.context.logger.warn('%s', STALE_BASE_GUARD_INACTIVE) } catch { /* a host without a logger */ }
+    }
     const cold: { ticketId: string; assignmentId: string }[] = []
     for (const ticket of this.host.store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
       // Only the latest Assignment can be pending or running: the Engine closes the current one before adding the next.

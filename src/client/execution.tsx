@@ -134,6 +134,14 @@ export function ExecutionSettings() {
               onChange={event => edit({ prepare: event.target.value })} />
           </Field>
           <EnvironmentVariables groups={environment.variables} sources={sources} onPick={insert} />
+          <Field label={t('baseClone')} hint={t('baseCloneHint')}>
+            <Input className="dt-mono" value={value.baseClone} placeholder={t('baseCloneEmpty')} spellCheck={false} pattern="/.*"
+              onChange={event => edit({ baseClone: event.target.value })} />
+          </Field>
+          <Field label={t('baseCloneBranch')}>
+            <Input className="dt-mono" value={value.baseBranch} placeholder="main" spellCheck={false}
+              onChange={event => edit({ baseBranch: event.target.value })} />
+          </Field>
           <Field label={t('blockedCommands')} hint={t('blockedCommandsHint')}>
             <Input className="dt-mono" value={value.blockedCommands} placeholder={t('blockedCommandsNone')} spellCheck={false}
               onChange={event => edit({ blockedCommands: event.target.value })} />
