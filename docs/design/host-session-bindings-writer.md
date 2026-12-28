@@ -441,7 +441,7 @@ timestamp, so the file is stable across resumes and boots.
 The write is temp-file + `rename` **in the same directory**:
 
 1. Re-read the current file under the held parent fd (the check in §4.3) — the read and the rename are close together,
-   and §5 explains what that does and does not guarantee under concurrency.
+   and §8.2 explains what that does and does not guarantee under concurrency.
 2. Create `session-bindings.json.<random>.tmp` with `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`, mode `0o600`, in the
    same directory.
 3. Write the full document (existing entries plus the new one) to the fd; `fsync` the fd.
