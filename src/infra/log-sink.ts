@@ -98,7 +98,8 @@ function writeRecord(line: string): void {
 /**
  * Register the plugin's process-log exporter and prove it with the startup self-check line.
  * @param ctx the plugin context, whose `ctx.logger` is DSH's `LoggerService`.
- * @param write receives each finished record, terminator included: `process.stdout.write` in production, a collector in a test.
+ * @param write receives each finished record **without** its terminator and owns ending it as one line: `writeRecord`
+ *   (`process.stdout.write` with the `\n`) in production, a collector in a test.
  * @returns a disposer that removes the exporter, and `ready`, which settles once the self-check has been written.
  */
 export function installLogSink(ctx: Context, write: (line: string) => void = writeRecord): { dispose(): void; ready: Promise<void> } {
