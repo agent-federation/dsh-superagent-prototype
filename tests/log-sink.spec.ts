@@ -77,6 +77,37 @@ describe('the plugin log sink', () => {
     await ctx.fiber.dispose()
   })
 
+  it('reports an unproven sink when the logger has no memory exporter, instead of failing to start', async () => {
+    const ctx = root()
+    const lines: string[] = []
+    // A logger without DSH's memory buffer: there is nothing to prove the record against, so the sink says so.
+    delete (ctx.logger as unknown as { buffer?: unknown }).buffer
+    const sink = installLogSink(ctx as never, line => { if (line.startsWith('error ')) lines.push(line) })
+    await expect(sink.ready).resolves.toBeUndefined()
+    expect(lines).toEqual([`error ${LOG_SINK_UNPROVEN}`])
+    sink.dispose()
+    await ctx.fiber.dispose()
+  })
+
+  it('removes its exporter with the Fiber that registered it, so a restarted plugin writes no second line', async () => {
+    const first = root()
+    const lines: string[] = []
+    installLogSink(first as never, line => lines.push(`first:${line}`))
+    await first.fiber.dispose()
+    // DSH registered the exporter under the context's effect: disposing that context removed it.
+    expect(first.logger.exporters.size).toBe(1)
+    // A second context's sink writes each record once; the disposed one never sees it.
+    const second = root()
+    const sink = installLogSink(second as never, line => lines.push(line))
+    await sink.ready
+    const written = lines.filter(line => !line.startsWith('first:')).length
+    named(second).warn('%s', guardNotice)
+    expect(lines.filter(line => line === `warn ${guardNotice}`)).toHaveLength(1)
+    expect(lines.filter(line => !line.startsWith('first:'))).toHaveLength(written + 1)
+    sink.dispose()
+    await second.fiber.dispose()
+  })
+
   it('never breaks the reporter when writing throws', async () => {
     const ctx = root()
     const sink = installLogSink(ctx as never, () => { throw new Error('stdout is gone') })
@@ -94,5 +125,7 @@ describe('the plugin log sink', () => {
     expect(logLine(message('error', ['a literal %s notice']), fallbackFormat)).toBe('error a literal %s notice')
     expect(logLine(message('warn', [new Error('boom')]), fallbackFormat)).toContain('at ')
     expect(logLine(message('info', ['%d of %j', 3, { a: 1 }]), fallbackFormat)).toBe('info 3 of {"a":1}')
+    // An empty record renders as nothing, not as a lone `%o`.
+    expect(fallbackFormat({}, message('info', []))).toBe('')
   })
 })

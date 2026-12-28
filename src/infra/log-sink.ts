@@ -42,6 +42,7 @@ export function logLine(message: Message, format: Format): string {
  */
 export function fallbackFormat(_exporter: unknown, message: Message): string {
   const args = message.args.slice()
+  if (!args.length) return ''
   if (args[0] instanceof Error) { args.unshift('%s'); args[1] = (args[1] as Error).stack ?? (args[1] as Error).message }
   else if (typeof args[0] !== 'string') args.unshift('%o')
   let text = String(args.shift() ?? '')
@@ -107,13 +108,15 @@ export function installLogSink(ctx: Context, write: (line: string) => void = lin
   try { caller.info('%s', LOG_SINK_SELFTEST) } catch { /* recorded as unproven below */ }
   const ready = Promise.resolve().then(() => {
     // Read now, not in the exporter: only after the call above has returned has the write run to its end.
-    const recorded = logger.buffer.at(-1)
+    const recorded = logger.buffer?.at(-1)
     const retained = String(recorded?.args[0]) === '%s' && recorded?.args[1] === LOG_SINK_SELFTEST
-    if (!selftest || !delivered || !retained) {
+    // A logger without DSH's memory exporter cannot hold the record: that is unproven, not a crash of this plugin.
+    if (!logger.buffer || !selftest || !delivered || !retained) {
       // Written straight out: the sink itself is what failed, so it cannot be the one that reports it.
       try { write(`error ${LOG_SINK_UNPROVEN}`) } catch { /* no destination at all */ }
     }
   })
-  // DSH removes the exporter with the effect it registered on; disposing it here only makes that immediate.
+  // DSH registers the exporter with an effect of its own, which removes it when this Fiber is disposed; `dispose`
+  // also removes it at once, for a caller that wants that, and is safe to call after the Fiber already removed it.
   return { ready, dispose: () => { try { exporter() } catch { /* removed with its fiber already */ } } }
 }
