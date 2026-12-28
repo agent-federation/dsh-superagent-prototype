@@ -50,8 +50,6 @@ export type BaseCheck =
   | { state: 'unusable'; directory: string; reason: string }
   | { state: 'skipped'; reason: string }
 
-/** The variables the prepare command receives, by name, so the guard reads the same values the command does. */
-export type PrepareVariables = Readonly<Record<string, string>>
 /** Runs one command as the worker sees it: the subprocess service the prepare command itself runs through. */
 type Runner = Parameters<typeof runAsWorker>[0]
 
