@@ -351,23 +351,82 @@ describe('resolving a base clone for a Ticket repository (#317)', () => {
     // A base clone wins over a template, as the single clone every Ticket is prepared from.
     expect(baseCloneFor('acme/gadgets', { ...single, baseCloneTemplate: '/home/me/src/{repo}' })).toMatchObject({ miss: { reason: 'unlisted' } })
   })
-  it('names the covered and uncovered repositories in the one startup notice', () => {
-    const notice = staleBaseGuardNotice({ settings: templateSettings('/home/me/src/{repo}'), branch: 'main',
+  it('names the covered and uncovered repositories in the one startup notice, per repository as the template resolves them', () => {
+    const notice = staleBaseGuardNotice({ settings: templateSettings('/home/me/src/{repo}', ['/home/me/src']), branch: 'main',
       watched: ['agent-federation/dsh-plugins', 'agent-federation/fer-poc'] })
     expect(notice).toContain('executor.baseCloneTemplate (/home/me/src/{repo})')
+    expect(notice).toContain('below executor.baseCloneRoots (/home/me/src)')
     expect(notice).toContain('agent-federation/dsh-plugins (/home/me/src/dsh-plugins)')
     expect(notice).toContain('agent-federation/fer-poc (/home/me/src/fer-poc)')
-    // Any other repository is stated to be uncovered, not left to implication.
+    // Any other repository is stated to be uncovered, not left to implication: the enumeration is the list of what is covered.
     expect(notice).toContain('Every other repository is not covered')
     expect(notice).toContain('refs/remotes/origin/main')
     expect(notice).toContain(WORKSPACE_BASE_STALE)
+  })
+  it('says what a template covers when the source names no repository, instead of that nothing is', () => {
+    // The deployment of #326: organization mode with an empty allow-list, and a template that names a clone for any repository.
+    const settings = templateSettings('/home/me/src/{repo}', ['/home/me/src'])
+    const notice = staleBaseGuardNotice({ settings, branch: 'main', watched: [] })
+    // The two false sentences the notice used to print in exactly the configuration that covers everything.
+    expect(notice).not.toContain('Covered: no repository')
+    expect(notice).not.toContain('is not covered')
+    expect(notice).toContain('executor.baseCloneTemplate (/home/me/src/{repo})')
+    expect(notice).toContain('below executor.baseCloneRoots (/home/me/src)')
+    // It states the template's coverage: one clone per repository a Ticket names, guarded while that clone exists.
+    expect(notice).toContain('Covered: every repository a Ticket names')
+    expect(notice).toContain('through the clone the template names for its name, and only while that clone is a Git repository')
+    expect(notice).toContain(`refused with ${BASE_CLONE_UNUSABLE}`)
+    expect(notice).toContain('refs/remotes/origin/main')
+    expect(notice).toContain(WORKSPACE_BASE_STALE)
+    // With no roots the same sentence holds, without a root list it does not have.
+    const unbounded = staleBaseGuardNotice({ settings: templateSettings('/home/me/src/{repo}'), branch: 'main', watched: [] })
+    expect(unbounded).not.toContain('no repository')
+    expect(unbounded).not.toContain('baseCloneRoots')
+    expect(unbounded).toContain('Covered: every repository')
+    // The notice describes what baseCloneFor does: each repository it expands the template for gets its own clone.
+    expect(baseCloneFor('acme/widgets', settings)).toMatchObject({ kind: 'base', base: { directory: '/home/me/src/widgets' } })
+    expect(baseCloneFor('agent-federation/dsh-superagent-prototype', settings)).toMatchObject({ kind: 'base', base: { directory: '/home/me/src/dsh-superagent-prototype' } })
+  })
+  it('keeps the enumeration when a template is set and the source does name repositories', () => {
+    // The roots are listed once in the leading sentence: naming them again in "not guarded" would repeat them.
+    const notice = staleBaseGuardNotice({ settings: templateSettings('/home/me/src/{repo}', ['/home/me/src']), branch: 'main',
+      watched: ['acme/widgets', 'acme/gadgets'] })
+    expect(notice.indexOf('executor.baseCloneRoots')).toBe(notice.lastIndexOf('executor.baseCloneRoots'))
+    expect(notice).toContain('Covered: acme/widgets (/home/me/src/widgets); acme/gadgets (/home/me/src/gadgets).')
+    expect(notice).toContain('Every other repository is not covered')
+    // A named repository the template cannot expand keeps its own reason rather than being omitted from the list.
+    const escaped = staleBaseGuardNotice({ settings: templateSettings('/home/me/src/{repo}', ['/home/me/other']), branch: 'main', watched: ['acme/widgets'] })
+    expect(escaped).toContain('acme/widgets (not guarded: executor.baseCloneTemplate expands to /home/me/src/widgets for acme/widgets')
+  })
+  it('keeps the single base clone\'s wording, which covers only its own repository', () => {
     const single = staleBaseGuardNotice({ settings: { ...templateSettings(''), baseClone: '/home/me/src/widgets' }, branch: 'main',
       watched: ['acme/widgets', 'acme/other'] })
     expect(single).toContain('executor.baseClone (/home/me/src/widgets)')
-    expect(single).toContain('acme/widgets (/home/me/src/widgets)')
+    expect(single).toContain('Covered: acme/widgets (/home/me/src/widgets)')
     expect(single).toContain('acme/other (not guarded: executor.baseClone is not the clone of acme/other)')
+    expect(single).toContain('A Ticket in a repository this guard does not name is prepared exactly as the prepare command says.')
+    // No clone named at all: the fallback is still the honest one there, because no template covers anything.
     expect(staleBaseGuardNotice({ settings: templateSettings(''), branch: 'main', watched: [] }))
-      .toContain('no repository (the deployment has not named one yet)')
+      .toContain('Covered: no repository (the deployment has not named one yet)')
+  })
+  it('names the setting baseCloneFor uses when both a single clone and a template are set', () => {
+    // Migrating from one clone to a template leaves both set: baseCloneFor prefers baseClone and ignores the template then, so
+    // the notice must name the setting in effect rather than describe per-repository coverage it does not give.
+    const both = { baseClone: '/home/me/src/widgets', baseCloneTemplate: '/home/me/src/{repo}', baseCloneRoots: ['/home/me/src'], baseBranch: 'main' }
+    expect(baseCloneFor('acme/gadgets', both)).toMatchObject({ miss: { reason: 'unlisted' } })
+    const named = staleBaseGuardNotice({ settings: both, branch: 'main', watched: ['acme/widgets', 'acme/gadgets'] })
+    expect(named).toContain('names the base clone executor.baseClone (/home/me/src/widgets), the clone that belongs to one repository')
+    // The single clone guards its own repository only, which the same sentence says two clauses later: never "every" Ticket.
+    expect(named).not.toContain('every Ticket')
+    expect(named).not.toContain('executor.baseCloneTemplate')
+    expect(named).toContain('acme/widgets (/home/me/src/widgets)')
+    expect(named).toContain('acme/gadgets (not guarded: executor.baseClone is not the clone of acme/gadgets)')
+    expect(named).toContain('A Ticket in a repository this guard does not name is prepared exactly as the prepare command says.')
+    // An empty list with both set covers nothing, as the single clone covers only its own repository.
+    const empty = staleBaseGuardNotice({ settings: both, branch: 'main', watched: [] })
+    expect(empty).toContain('names the base clone executor.baseClone (/home/me/src/widgets)')
+    expect(empty).not.toContain('executor.baseCloneTemplate')
+    expect(empty).toContain('Covered: no repository (the deployment has not named one yet)')
   })
   it('says that a template it cannot expand is a configuration error, with the reason and the setting', () => {
     const choice = baseCloneFor('acme/.git', templateSettings('/home/me/src/{repo}'))
@@ -482,6 +541,17 @@ describe('the guard a Ticket launches under names that Ticket\'s repository', ()
     expect(error.message).toContain(BASE_CLONE_UNUSABLE)
     expect(error.message).toContain(`there is no directory at ${join(root, 'src', 'absent')}`)
     expect(error.message).toContain('executor.baseCloneTemplate')
+  })
+  it('logs a startup notice that names the template\'s coverage when the source names no repository', async () => {
+    const lines: string[] = []
+    // Organization mode with an empty allow-list, as the deployment of #326 runs: the template covers every repository.
+    await executorWith(lines, '', 'main', { ...template(), sources: githubSource({ repository: '', organization: 'acme', repositories: [] }) }).resume()
+    const guard = lines.filter(line => line.includes('stale-base guard'))
+    expect(guard).toHaveLength(1)
+    expect(guard[0]).not.toContain('no repository')
+    expect(guard[0]).not.toContain('is not covered')
+    expect(guard[0]).toContain(`executor.baseCloneTemplate (${join(root, 'src', '{repo}')}) below executor.baseCloneRoots (${join(root, 'src')})`)
+    expect(guard[0]).toContain('Covered: every repository')
   })
   it('logs one startup notice naming which watched repositories the guard covers', async () => {
     const lines: string[] = []
