@@ -55,7 +55,11 @@ const subprocess = (): SubprocessRuntime => ({
     child.stdout.on('data', chunk => { output.stdout += String(chunk) })
     child.stderr.on('data', chunk => { output.stderr += String(chunk) })
     const reader = (name: 'stdout' | 'stderr') => ({ readFrom: () => ({ text: output[name], nextOffset: 0, lossy: false }) })
-    const done = new Promise(resolve => child.on('close', (code: number | null, stopped: string | null) => resolve({ exitCode: code, signal: stopped })))
+    // A `git` that could not be spawned at all fails this command as the real service does, rather than as an unhandled event.
+    const done = new Promise((resolve, reject) => {
+      child.on('error', reject)
+      child.on('close', (code: number | null, stopped: string | null) => resolve({ exitCode: code, signal: stopped }))
+    })
     return { done, terminate: () => child.kill(), collected: { stdout: reader('stdout'), stderr: reader('stderr') } }
   },
 }) as unknown as SubprocessRuntime
