@@ -289,6 +289,12 @@ describe('resolving a base clone for a Ticket repository (#317)', () => {
     expect(baseCloneFor('acme/widgets', rooted)).toMatchObject({ base: { directory: '/home/me/src/widgets' } })
     // A clone directory below the root is still inside it.
     expect(baseCloneFor('acme/widgets', templateSettings('/home/me/src/{repo}/clone', ['/home/me/src']))).toMatchObject({ base: { directory: '/home/me/src/widgets/clone' } })
+    // The filesystem root contains everything, including paths far below it and paths under it that are not siblings.
+    for (const roots of [['/'], ['/home/me/src', '/']]) {
+      expect(baseCloneFor('acme/widgets', templateSettings('/home/me/src/{repo}', roots)), JSON.stringify(roots))
+        .toMatchObject({ kind: 'base', base: { directory: '/home/me/src/widgets' } })
+    }
+    expect(baseCloneFor('acme/widgets', templateSettings('/{repo}', ['/'])), 'root template').toMatchObject({ kind: 'base', base: { directory: '/widgets' } })
     // A root is matched by path components: `/home/me/srcish` is not `/home/me/src`.
     const escaped = baseCloneFor('acme/widgets', templateSettings('/home/me/srcish/{repo}', ['/home/me/src']))
     expect(escaped).toMatchObject({ miss: { reason: 'invalid' } })

@@ -23,7 +23,7 @@
  * from that Ticket's repository alone: a Ticket in one repository is never compared against another repository's clone.
  */
 import { existsSync, realpathSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative as relative_, resolve } from 'node:path'
 import { runAsWorker } from '../infra/environment.ts'
 import { REPOSITORY_PLACEHOLDER } from '../policy.ts'
 
@@ -126,8 +126,15 @@ export type BaseCloneMiss = { reason: 'unset' | 'unlisted'; detail: string } | {
  */
 export type BaseCloneChoice = { kind: 'base'; base: BaseClone; repository: string; source: 'baseClone' | 'template' } | { kind: 'miss'; miss: BaseCloneMiss }
 
-/** True when `path` is `root` or lies below it, comparing the components of both rather than their prefixes. */
-const within = (root: string, path: string): boolean => resolve(path) === resolve(root) || resolve(path).startsWith(`${resolve(root)}${sep}`)
+/**
+ * True when `path` is `root` or lies below it, by path components rather than by string prefix, so `/home/me/srcish` is not
+ * below `/home/me/src`. Comparing the relative path keeps the filesystem root (`/`, whose `${root}${sep}` would be `//`)
+ * and other roots of unusual spelling working: no separator is glued onto the root.
+ */
+const within = (root: string, path: string): boolean => {
+  const relative = relative_(resolve(root), resolve(path))
+  return relative === '' || (!relative.startsWith('..') && !isAbsolute(relative))
+}
 
 /**
  * Resolves the base clone of `repository` from the settings, and says why when it resolves none. Pure: it reads no
