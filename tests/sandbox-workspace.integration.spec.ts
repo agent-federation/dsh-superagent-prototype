@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { SandboxLedger, sandboxId, sandboxName, type SandboxGeneration } from '../src/app/sandbox.ts'
 import { DockerSandbox, NodeRunner, type SandboxSpec } from '../src/app/sandbox-docker.ts'
 import { SandboxBroker } from '../src/sandbox/broker.ts'
@@ -103,6 +103,18 @@ describe.skipIf(skipped !== undefined)(`#304 sandbox workspace over the real con
   /** The plan the Executor hands the preparation: the host mirror path and the container's mirror path. */
   const plan = () => ({ directory, base: { branch: 'main' }, branch: headBranch, mirror: { host: layout.mirror, container: MIRROR_PATH } })
 
+  /**
+   * Removes this fixture's container before each scenario. Every scenario starts a container under the Assignment's
+   * deterministic name, so a container left by a failed scenario would otherwise fail the next one with a name
+   * conflict; removing it here makes each scenario independent and makes a concurrent run of the same suite fail
+   * loudly instead of interleaving records.
+   */
+  beforeEach(() => {
+    const name = sandboxName(sandboxId(generation))
+    docker(['rm', '-f', name])
+    for (let attempt = 0; attempt < 50 && docker(['inspect', name]).code === 0; attempt++) spawnSync('sleep', ['0.1'])
+  })
+
   afterAll(() => {
     for (const name of created) docker(['rm', '-f', name])
     rmSync(MOUNTS, { recursive: true, force: true })
@@ -126,13 +138,19 @@ describe.skipIf(skipped !== undefined)(`#304 sandbox workspace over the real con
     git(seed, ['commit', '-qm', 'initial'])
     git(seed, ['remote', 'add', 'origin', remote])
     git(seed, ['push', '-q', 'origin', 'main'])
+    // Phase markers on stderr: a hang in this hook is otherwise indistinguishable from a slow build.
+    const phase = (name: string): void => { process.stderr.write(`phase: ${name}\n`) }
+    phase('git-fixture')
     // The Worker image from this checkout: its git wrapper is the Worker CLI built from lib/.
+    phase('lib')
     const built = spawnSync('pnpm', ['build'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, PATH: `${process.env.HOME}/.local/bin:${process.env.PATH}` } })
     expect(built.status, built.stderr).toBe(0)
+    phase('image')
     // Not `-q`: the quiet build's progress stream stalls when its output is piped by the test runner.
     const image = spawnSync('docker', ['build', '-f', join(ROOT, 'scripts', 'broker', 'Dockerfile'), '-t', IMAGE, ROOT],
       { encoding: 'utf8', env: { ...process.env, BUILDKIT_PROGRESS: 'plain' }, timeout: 900_000 })
     expect(image.status, image.stderr).toBe(0)
+    phase('binaries')
     // The broker layout, as the runtime lays it out: the Assignment mirror at its host path, served at `/run/dsh-git`.
     brokerFs = join(base, 'broker-fs')
     mkdirSync(brokerFs, { mode: 0o700, recursive: true })
@@ -140,6 +158,7 @@ describe.skipIf(skipped !== undefined)(`#304 sandbox workspace over the real con
     const binaries = join(base, 'binaries')
     execFileSync('sh', [join(ROOT, 'scripts', 'broker', 'build.sh'), binaries], { stdio: 'ignore' })
     execFileSync('sh', [join(ROOT, 'scripts', 'bootstrap', 'build.sh'), join(binaries, 'bootstrap')], { stdio: 'ignore' })
+    phase('binaries-built')
     // The container's entrypoint here runs as the container root of the rootless user namespace; the bootstrap must
     // be executable for it, and the fixture's own directories traversable.
     chmodSync(join(binaries, 'bootstrap'), 0o755)
@@ -238,7 +257,9 @@ describe.skipIf(skipped !== undefined)(`#304 sandbox workspace over the real con
       host: { peerDiagnostic: process.env.DSH_BROKER_PEER_DIAGNOSTIC === '1',
         assignment: id => id === generation.assignmentId ? services as never : undefined,
         audit: new BrokerAudit(join(brokerFs, 'operations')), grants, replay: new GrantReplayCache(), dispatch: () => dispatch } })
+    process.stderr.write('phase: broker-start\n')
     await serving.start()
+    process.stderr.write('phase: broker-started\n')
     // The socket directory exists from here on (start creates it before the helper publishes the socket).
     const spec: SandboxSpec = {
       image: JSON.parse(docker(['image', 'inspect', IMAGE, '--format', '{{json .Id}}']).stdout) as string,
@@ -266,6 +287,7 @@ describe.skipIf(skipped !== undefined)(`#304 sandbox workspace over the real con
         generation: 1, containerId: container, grant: { grantId: grant.grantId, grantGeneration: 1 } })}\n${binding}`, path: '/tmp/dsh-capability' } })
       .start(generation).then(record => { created.add(record.name); return record.containerId! })
     services.containerId = id
+    process.stderr.write('phase: container-started\n')
     return { id, broker: serving }
   }
 
