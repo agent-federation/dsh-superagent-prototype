@@ -3,12 +3,16 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
 import { Runtime } from './app/runtime.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
+import { installLogSink } from './infra/log-sink.ts'
 import { assertEngines, dshRuntimeVersion, readEngines } from './preflight.ts'
 
 export const name = 'dsh-superagent'
 export const inject = ['agents', 'sessionController', 'modelController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
 export { Config }
 export async function apply(ctx: Context, config: DeploymentConfig): Promise<void> {
+  // DSH's ctx.logger records into memory and writes no process log, so without this sink every notice this plugin
+  // records is silent (#319). Registered first, so a failure below is stated through it.
+  const { ready: logSink } = installLogSink(ctx)
   // Fail here, naming the required range and running version, instead of failing later inside a DSH or Node runtime call.
   const dsh = dshRuntimeVersion(ctx)
   if (!dsh) ctx.logger.warn('dsh-superagent could not determine the running DSH version; skipping the engines.dsh startup check')
@@ -26,6 +30,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const runtime = new Runtime(ctx, machine, restart)
   ctx.effect(() => async () => { await runtime.stop() })
   await runtime.ready
+  await logSink
   ctx.logger.info(runtime.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel' : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'

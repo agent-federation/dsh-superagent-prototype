@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { WorkerSandboxes } from '../src/app/worker-sandbox.ts'
+import { installLogSink } from '../src/infra/log-sink.ts'
 import { WatermarkFileProbe } from '../src/sandbox/dispatch.ts'
 import { resolveSandboxConfig, SandboxConfigSchema } from '../src/sandbox/config.ts'
 import { testDeployment } from './fixtures/deployment.ts'
@@ -188,6 +189,27 @@ describe('WorkerSandboxes enabled', () => {
     expect(warnings).toEqual([])
     await service.start()
     expect(warnings.join('\n')).toMatch(/freshness watermark is unreadable at startup/)
+  })
+
+  it('reports a degraded sandbox through the logger the service log carries, so it is not silent (#319)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-log-')); tempDirs.push(root)
+    const first = create(root)
+    writeFileSync(join(first.config.brokerFs, '..', 'state', 'credentials', 'freshness-watermark.json'), '{"body":', { mode: 0o600 })
+    // DSH's logger records into memory and writes no process log; the sink installed by the plugin entry is what puts
+    // this record in the service log. Here the sink's writer stands in for that log, so it is what the test reads.
+    const ctx = new Context()
+    const lines: string[] = []
+    const sink = installLogSink(ctx, line => lines.push(line))
+    await sink.ready
+    const config = sandboxConfig(root)
+    for (const path of [config.bootstrapPath, config.gatePath, config.gitPath, config.dockerBinary]) writeFileSync(path, 'x')
+    new WorkerSandboxes(ctx, { machine: machine(config), store: memoryStore([ticket(join(root, 'state', 'work', 'ticket-1'))]) as never,
+      environment: () => [], deployment: () => testDeployment(), verifyBrokerFs: () => undefined,
+      systemdAvailable: () => true }).start()
+    // Construction found the damage before any logger was wired; start() reports it, through the logger, into the log.
+    expect(lines.join('\n')).toMatch(/^warn dsh-superagent sandbox: freshness watermark is unreadable at startup: /m)
+    sink.dispose()
+    await ctx.fiber.dispose()
   })
 
   it('starts reconciliation with no records and reports unavailable targets before any Assignment starts', async () => {

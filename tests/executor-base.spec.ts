@@ -14,7 +14,9 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { installLogSink } from '../src/infra/log-sink.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { DshExecutor } from '../src/executor/dsh.ts'
 import { testTicket } from './fixtures/ticket.ts'
@@ -120,18 +122,37 @@ describe('baseIsBehind', () => {
  * launch, whose `DSH_SUPERAGENT_GITHUB_REPOSITORY` decides which repository the guard compares.
  */
 function executorWith(lines: string[], baseClone: string, baseBranch = 'main',
-  options: { prepare?: string; executor?: Record<string, unknown>; sources?: unknown } = {}) {
+  options: { prepare?: string; executor?: Record<string, unknown>; sources?: unknown; sinks?: boolean } = {}) {
+  // Each reading starts from a fresh array: `lines` is what this call recorded, nothing from an earlier call.
+  lines.length = 0
   const settings = SettingsSchema.parse({ executor: { baseClone, baseBranch,
     prepare: options.prepare ?? 'git worktree add "$DSH_SUPERAGENT_DIR"', ...options.executor } })
   const store = { settings: () => settings, tickets: { open: () => [], get: () => undefined } }
-  // DSH's logger takes a format and its arguments; the notice is the argument here.
-  const logger = { info: (format: string, ...args: unknown[]) => lines.push(args.length ? args.map(String).join(' ') : format),
-    warn: (format: string, ...args: unknown[]) => lines.push(args.length ? args.map(String).join(' ') : format), debug: () => {} }
+  // DSH's own logger records into memory and writes no process log; the plugin sink is what puts a record in the
+  // process log an operator reads, so a reading with `sinks` is the service log's.
+  const ctx = new Context()
+  // The plugin's own logger: a facade over DSH's service, named as the plugin entry's own context is, so its records
+  // reach the sink as they do in production. Without `sinks` each record is shown once through `lines`.
+  const caller = (ctx.logger as unknown as (name: string) => Record<'info' | 'warn', (...args: unknown[]) => void>)('dsh-superagent')
+  if (options.sinks) installLogSink(ctx, line => lines.push(line.replace(/^(info|warn|error|debug) /, '')))
+  const logger = { info: (format: string, ...args: unknown[]) => {
+    if (options.sinks) caller.info(format, ...args)
+    else lines.push(args.length ? args.map(String).join(' ') : format)
+  }, warn: (format: string, ...args: unknown[]) => {
+    if (options.sinks) caller.warn(format, ...args)
+    else lines.push(args.length ? args.map(String).join(' ') : format)
+  }, debug: () => {} }
   return new DshExecutor({ context: { subprocess: runner, logger, agents: { get: () => undefined } }, store, effects: { handle: () => {} },
     health: {}, lifetime: signal, machine: { stateDir: join(root, 'state'), sandbox: { baseBranch } },
     environment: () => Object.entries(environment.current).map(([key, value]) => ({ key, value, description: { zh: key, en: key }, owner: 'github' })),
     ...options.sources !== undefined ? { sources: options.sources } : {} } as never)
 }
+/** An executor over a given DSH logger, for readings of DSH's own fan-out: what it records, and what a sink adds. */
+const executorOver = (logger: unknown) => new DshExecutor({ context: { subprocess: runner, logger, agents: { get: () => undefined } },
+  store: { settings: () => SettingsSchema.parse({ executor: { baseClone: '', baseBranch: 'main', prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"' } }),
+    tickets: { open: () => [], get: () => undefined } },
+  effects: { handle: () => {} }, health: {}, lifetime: signal, machine: { stateDir: join(root, 'state'), sandbox: { baseBranch: 'main' } },
+  environment: () => [] } as never)
 /**
  * The execution environment the launch tests hand the executor's prepare environment. It is read at the moment a launch
  * reads it, so a test names the repository of each Ticket before preparing it, exactly as the real environment does.
@@ -144,6 +165,22 @@ const prepareDirectory = (executor: DshExecutor, ticket: ReturnType<typeof testT
     .prepareDirectory(ticket, ticket.execution!.directory, environment)
 
 describe('the guard is opt-in, and says so when it is off', () => {
+  it('does not reach the process log without the plugin sink, which is the silence #319 reported', async () => {
+    // DSH's own logger with no sink: the notice is recorded in memory and written nowhere.
+    const ctx = new Context()
+    await executorOver(ctx.logger).resume()
+    expect(String(ctx.logger.buffer.at(-1)?.args.at(-1))).toContain('stale-base guard is inactive')
+    await ctx.fiber.dispose()
+  })
+  it('reaches the process log through the plugin sink, so the service log an operator reads carries it', async () => {
+    const lines: string[] = []
+    await executorWith(lines, '', 'main', { sinks: true }).resume()
+    // The startup self-check proves the sink before any notice of this start is recorded.
+    expect(lines[0]).toContain('log sink active')
+    // The guard notice is one line in that log, which is what an operator's grep finds.
+    expect(lines.filter(line => line.includes('stale-base guard is inactive'))).toHaveLength(1)
+    expect(lines.find(line => line.includes('stale-base guard is inactive'))).toContain('executor.baseClone')
+  })
   it('reports one startup line, naming the setting, when no base clone is configured', async () => {
     const lines: string[] = []
     await executorWith(lines, '').resume()

@@ -26,7 +26,7 @@ Read this before restarting the service, changing a webhook or touching `state/`
 | Service command | `dsh --profile superagent-federation --no-open`, started by the unit |
 | Web and API port | `127.0.0.1:3084` |
 | Fleet panel | `http://100.90.123.73:8445/` (Caddy, `bind` on the tailnet address) |
-| Log | `~/.dsh-superagent-federation/logs/runtime.log` (the unit appends both stdout and stderr there) |
+| Log | `~/.dsh-superagent-federation/logs/runtime.log` (the unit appends both stdout and stderr there). Its plugin lines are written by the plugin's own log sink (#319, `src/infra/log-sink.ts`), because DSH's `ctx.logger` has no console sink; the startup self-check `grep "log sink active" …/runtime.log` proves they arrive. [006](../006-deployment.md#what-dsh-superagent-records-and-where) has the rest |
 | Checkout | `/home/agent/src/dsh-superagent` (the unit's `WorkingDirectory`); today at `a351744`, DSH `0.3.0-rc.4`, Node `26.15.1` |
 
 The unit sets `DSH_HOME`, a pinned Node `PATH` and `EnvironmentFile=~/.dsh-superagent-federation/runtime.env`

@@ -449,6 +449,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/infra/paths.ts` | The package's root, where packaged files are |
 | `src/infra/text.ts` | Word counts and the chat message limit, `fill` and `sameName` |
 | `src/infra/health.ts` | The `HealthBoard`, every part's health entry, each claimed by its one writer |
+| `src/infra/log-sink.ts` | #319: the plugin's one process-log exporter. DSH's `ctx.logger` fans out to its memory buffer and no console sink, so a plugin's records reached no log; this sink writes each `dsh-superagent` record to stdout as one level-prefixed line, proves itself at startup with `LOG_SINK_SELFTEST`, and reports `LOG_SINK_UNPROVEN` instead of failing silent |
 | `src/sources/kind.ts` | The `SourceKind` protocol |
 | `src/sources/registry.ts` | `SourceRegistry` |
 | `src/sources/host.ts` | `SourceHost`, `SourceContext`, `Health`, `health` and the fixed health texts |
@@ -585,7 +586,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/sandbox-broker.spec.ts` | Peer identity, CLI allowlists, gh payload scope derivation, broker binding (own grant, cross-ticket reuse, revoked and expired grants, unknown callers, replay, out-of-scope payloads, the K-11.2 allowlist under a grant, the host-plane mode, audit rows) and the real peer-identity helper |
 | `tests/sandbox-config.spec.ts` | Sandbox configuration defaults, validation and `machineOf` integration |
 | `tests/worker-shell.spec.ts` | Container-backed shell executor: argv/env allowlist, stdin, local fallback, kill and timeout behavior |
-| `tests/worker-sandbox.spec.ts` | `WorkerSandboxes`: disabled mode, startup prerequisites, sandbox lifecycle and target resolution |
+| `tests/worker-sandbox.spec.ts` | `WorkerSandboxes`: disabled mode, startup prerequisites, sandbox lifecycle and target resolution, and a startup warning arriving in the process log through the plugin's log sink |
+| `tests/log-sink.spec.ts` | #319: the process-log sink against DSH's own `LoggerService`: the self-check line, the guard and watermark notices in the log, the silence without the sink, removal, and the unproven report when a write fails |
 | `tests/resume-provisioning.spec.ts` | #303: the Executor's launch preflight for a Worker sandbox it cannot provision, which a resume refuses on instead of handing the Worker a Session whose first command fails |
 | `tests/worker-cli.spec.ts` | In-container `gh`/`lark`/`git` clients: lease parsing, branch derivation, fetch-through-mirror, thin-bundle push and its retry, the complete bundle of a shallow checkout, refusals and output handling |
 | `tests/acceptance-runner.spec.ts` | C-2 acceptance runner: predicate language and errors, argument parsing, manifest completeness, PASS/FAIL/BLOCKED exits, timeout and cleanup, read-only evidence |

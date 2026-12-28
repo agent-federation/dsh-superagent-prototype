@@ -1,0 +1,98 @@
+/**
+ * #319: DSH's `ctx.logger` writes no process log, so every notice this plugin recorded was silent in the service log.
+ * The sink is exercised against DSH's own `LoggerService`, never a stand-in, and the assertion is the operator's: the
+ * startup self-check line and the notices an operator must act on appear in what the process writes.
+ */
+import { Context } from '@deepseek-ai/cordis'
+import { describe, expect, it } from 'vitest'
+import { LOG_SINK_SELFTEST, LOG_SINK_UNPROVEN, LOG_SUBSYSTEM, fallbackFormat, installLogSink, logLine } from '../src/infra/log-sink.ts'
+
+/** A root context whose logger is DSH's service, as a DSH profile provides it. */
+const root = (): Context => new Context()
+/** The plugin's own logger — the one named as the plugin entry is — which is what `src/index.ts` is handed. */
+const named = ({ logger }: Context) => (logger as unknown as (name: string) => Context['logger'])('dsh-superagent')
+const guardNotice = 'dsh-superagent: the stale-base guard is inactive because neither executor.baseClone nor executor.baseCloneTemplate is set.'
+const watermarkFailure = 'dsh-superagent sandbox: could not publish the authorization watermark at 5: boom'
+
+describe('the plugin log sink', () => {
+  it('writes plugin records to the process log and proves it with one startup self-check line', async () => {
+    const ctx = root()
+    const lines: string[] = []
+    const sink = installLogSink(ctx as never, line => lines.push(line))
+    await sink.ready
+    expect(lines).toEqual([`info ${LOG_SINK_SELFTEST}`])
+    expect(LOG_SUBSYSTEM).toBe('dsh-superagent')
+    // Every notice the plugin records afterwards reaches the same log, with its level in front.
+    const log = named(ctx)
+    log.warn('%s', guardNotice)
+    log.info('%s', 'a detail')
+    log.error('%s', watermarkFailure)
+    expect(lines.slice(1)).toEqual([`warn ${guardNotice}`, 'info a detail', `error ${watermarkFailure}`])
+    await ctx.fiber.dispose()
+  })
+
+  it('drops nothing: the same notice DSH keeps in memory is the one the log receives', async () => {
+    const ctx = root()
+    const lines: string[] = []
+    const sink = installLogSink(ctx as never, line => lines.push(line))
+    await sink.ready
+    named(ctx).warn('%s', guardNotice)
+    // DSH's memory exporter is the last word on what was recorded; the process log carries exactly that record.
+    expect(ctx.logger.buffer.at(-1)?.type).toBe('warn')
+    expect(lines.at(-1)).toBe(`warn ${guardNotice}`)
+    await ctx.fiber.dispose()
+  })
+
+  it('stops writing when the sink is removed, which is the state the service log was in before it', async () => {
+    const ctx = root()
+    const log = named(ctx)
+    // Without a sink DSH records the notice in memory and writes nothing to the process log.
+    log.warn('%s', guardNotice)
+    expect(ctx.logger.buffer.at(-1)?.args).toEqual(['%s', guardNotice])
+    const lines: string[] = []
+    const sink = installLogSink(ctx as never, line => lines.push(line))
+    await sink.ready
+    const written = lines.length
+    log.warn('%s', guardNotice)
+    expect(lines).toHaveLength(written + 1)
+    sink.dispose()
+    log.warn('%s', 'recorded after the sink was removed')
+    expect(lines).toHaveLength(written + 1)
+    await ctx.fiber.dispose()
+  })
+
+  it('reports a write that failed as unproven, in the log it could not write through', async () => {
+    const ctx = root()
+    // A writer that fails on the self-check, as a closed stdout does: the line reached no log, and the sink says so.
+    const lines: string[] = []
+    const sink = installLogSink(ctx as never, line => {
+      if (line.includes(LOG_SINK_SELFTEST)) throw new Error('stdout is closed')
+      lines.push(line)
+    })
+    await sink.ready
+    expect(lines).toEqual([`error ${LOG_SINK_UNPROVEN}`])
+    // The record itself did reach DSH; it is the process log that did not receive it, which is what is reported.
+    expect(ctx.logger.buffer.at(-1)?.args).toEqual(['%s', LOG_SINK_SELFTEST])
+    sink.dispose()
+    await ctx.fiber.dispose()
+  })
+
+  it('never breaks the reporter when writing throws', async () => {
+    const ctx = root()
+    const sink = installLogSink(ctx as never, () => { throw new Error('stdout is gone') })
+    await expect(sink.ready).resolves.toBeUndefined()
+    expect(() => named(ctx).warn('%s', guardNotice)).not.toThrow()
+    sink.dispose()
+    await ctx.fiber.dispose()
+  })
+
+  it('renders the messages the plugin records, with or without DSH\'s facade formatter', () => {
+    const message = (type: 'info' | 'warn' | 'error', args: unknown[]) => ({ sn: 1, ts: 0, name: LOG_SUBSYSTEM, type, level: 0, args })
+    // Every notice uses `ctx.logger.warn('%s', text)`; DSH's `Logger.format` renders it.
+    expect(logLine(message('warn', ['%s', 'two words: kept']), fallbackFormat)).toBe('warn two words: kept')
+    // A literal message keeps its `%s`; a record that carries an Error renders its stack, as DSH's formatter does.
+    expect(logLine(message('error', ['a literal %s notice']), fallbackFormat)).toBe('error a literal %s notice')
+    expect(logLine(message('warn', [new Error('boom')]), fallbackFormat)).toContain('at ')
+    expect(logLine(message('info', ['%d of %j', 3, { a: 1 }]), fallbackFormat)).toBe('info 3 of {"a":1}')
+  })
+})
