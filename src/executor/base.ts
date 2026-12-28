@@ -312,27 +312,44 @@ export const STALE_BASE_GUARD_INACTIVE = 'dsh-superagent: the stale-base guard i
   + 'executor.baseBranch to the branch it tracks, to refuse such a base with workspace_base_stale.'
 
 /**
- * The one line a deployment with the guard on records at startup (#316, extended by #317): which repositories it covers and
- * which it does not, so that a repository whose Ticket is prepared unguarded is named rather than silent.
+ * The one line a deployment with the guard on records at startup (#316, extended by #317 and #326): which repositories it covers
+ * and which it does not, so that a repository whose Ticket is prepared unguarded is named rather than silent.
+ *
+ * The two settings cover differently, and the notice says which. A single `executor.baseClone` covers one repository, so the
+ * watched repositories are what is covered and any other one is not. A template covers every repository a Ticket can name,
+ * one clone each (#326), so an empty list means the Source names no repository, not that no repository is covered: the notice
+ * then describes what the template covers instead of enumerating repositories there are none of.
  * @param args.watched the repositories the deployment's GitHub Source reads, `owner/name`, read from its settings: the one
- * repository of repository mode, or the allow-list of organization mode. Any other repository is stated to be uncovered.
+ * repository of repository mode, or the allow-list of organization mode. An empty allow-list names no repository, not none.
  * @param args.branch the base branch the clones are compared against.
  */
 export function staleBaseGuardNotice(args: { settings: BaseCloneSettings; watched: readonly string[]; branch: string }): string {
   const { settings, watched, branch } = args
   const roots = settings.baseCloneRoots.length ? ` below executor.baseCloneRoots (${settings.baseCloneRoots.join(', ')})` : ''
+  const leading = settings.baseCloneTemplate
+    ? `the stale-base guard names a base clone per repository through executor.baseCloneTemplate (${settings.baseCloneTemplate})${roots}`
+    : `the stale-base guard names the base clone executor.baseClone (${settings.baseClone})`
+  const compares = `compares each Ticket's clone with refs/remotes/origin/${branch}`
+  const trailing = ` A base clone that is behind its remote is refused with ${WORKSPACE_BASE_STALE}.`
+  // A template names a clone for any repository a Ticket can name, so an empty list is not an empty coverage: say what the
+  // template does. (A single baseClone with an empty list really does cover nothing, and keeps the fallback below.)
+  if (settings.baseCloneTemplate && !settings.baseClone && watched.length === 0) {
+    // The expansion can fail too: a name that is not one directory name, or a path outside the roots, is not a clone to check.
+    const outside = roots ? `, or expands outside executor.baseCloneRoots (${settings.baseCloneRoots.join(', ')})` : ''
+    return `dsh-superagent: ${leading}, and ${compares}. Covered: every repository a Ticket names, through the clone the template `
+      + 'names for its name, and only while that clone is a Git repository: a Ticket in such a repository is compared with its '
+      + `clone, and refused with ${BASE_CLONE_UNUSABLE} (prepared from nothing) when the path is not one. A Ticket the template `
+      + `cannot name a clone for (its name is not one directory name${outside}) is prepared exactly as the prepare command says.`
+      + trailing
+  }
   const covered = watched.map(repository => {
     const choice = baseCloneFor(repository, { ...settings, baseBranch: branch })
     return choice.kind === 'base' ? `${repository} (${choice.base.directory})` : `${repository} (not guarded: ${choice.miss.detail})`
   })
-  const leading = settings.baseCloneTemplate
-    ? `the stale-base guard names a base clone per repository through executor.baseCloneTemplate (${settings.baseCloneTemplate})${roots}`
-    : `the stale-base guard names the base clone executor.baseClone (${settings.baseClone})`
   // In organization mode the allow-list is a list, not the organization's repository set: say so rather than imply coverage.
   const rest = settings.baseCloneTemplate && !settings.baseClone
     ? ' Every other repository is not covered: its Tickets are prepared exactly as the prepare command says.'
     : ' A Ticket in a repository this guard does not name is prepared exactly as the prepare command says.'
-  return `dsh-superagent: ${leading}, and compares each Ticket's clone with refs/remotes/origin/${branch}. Covered: `
-    + `${covered.join('; ') || 'no repository (the deployment has not named one yet)'}.${rest} A base clone that is behind its `
-    + `remote is refused with ${WORKSPACE_BASE_STALE}.`
+  return `dsh-superagent: ${leading}, and ${compares}. Covered: `
+    + `${covered.join('; ') || 'no repository (the deployment has not named one yet)'}.${rest}` + trailing
 }
