@@ -70,12 +70,35 @@ export function cgroupNamesContainer(cgroupText: string, containerId: string): b
   return false
 }
 
+/** Where `verifyPeerIdentity` records the steps of the pass it runs, while a caller has turned tracing on. */
+let peerTrace: Record<string, unknown>[] | undefined
+
+/**
+ * Runs `verify` with tracing on and returns its verdict and every step it recorded. Concurrent verifications are not
+ * traced (the sink is for one call at a time, as the broker's deny path uses it); a caller that finds no trace falls
+ * back to the verifier's own message.
+ */
+export function tracePeerVerification<T>(verify: () => T): { result: T; steps: Record<string, unknown>[] } {
+  const previous = peerTrace
+  const steps: Record<string, unknown>[] = []
+  peerTrace = steps
+  try {
+    return { result: verify(), steps }
+  } finally {
+    peerTrace = previous
+  }
+}
+
+/** The errno the last `/proc/<pid>/stat` read reported, for the trace only (never part of a decision). */
+let statErrno = ''
+
 function readStat(pid: number, readFile: (path: string) => string): { state: string; starttime: string } | 'gone' | 'unreadable' {
   let text: string
   try {
     text = readFile(`/proc/${pid}/stat`)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
+    statErrno = code ?? 'unknown'
     return code === 'ENOENT' || code === 'ESRCH' || code === 'ENOTDIR' ? 'gone' : 'unreadable'
   }
   const close = text.lastIndexOf(')')
@@ -102,29 +125,79 @@ export interface PeerIdentityInput {
  * expected host uid. Any ambiguity fails closed.
  */
 export function verifyPeerIdentity(input: PeerIdentityInput): PeerVerification {
-  if (!Number.isInteger(input.pid) || input.pid <= 0) return { ok: false, code: 'peer_not_found', message: 'The peer process does not exist' }
+  const started = Date.now()
+  const record = (outcome: string, more: Record<string, unknown> = {}): void => {
+    if (!peerTrace) return
+    peerTrace.push({ verdict: outcome, peerPid: input.pid, peerUid: input.uid, peerGid: input.gid,
+      expectedHostUid: input.expectedHostUid, containerId: input.containerId, elapsedMs: Date.now() - started, ...more })
+  }
+  statErrno = ''
+  return verifyPeerIdentityRecorded(input, record)
+}
+
+/**
+ * One verification pass, recording every observable step through `record`: the before stat (state and starttime, or
+ * the errno), the cgroup read (path, errno or text, and whether it names the container), the after stat, and the
+ * branch that returned. Nothing is read twice, so a trace never disagrees with the decision it explains.
+ */
+function verifyPeerIdentityRecorded(input: PeerIdentityInput, record: (outcome: string, more?: Record<string, unknown>) => void): PeerVerification {
+  if (!Number.isInteger(input.pid) || input.pid <= 0) {
+    record('peer_not_found', { rule: 'pid not positive' })
+    return { ok: false, code: 'peer_not_found', message: 'The peer process does not exist' }
+  }
   if (!/^[0-9a-f]{64}$/.test(input.containerId)) return { ok: false, code: 'peer_not_in_container', message: 'The Assignment has no valid container id' }
   const readFile = input.readFile ?? (path => readFileSync(path, 'utf8'))
   const before = readStat(input.pid, readFile)
-  if (before === 'gone') return { ok: false, code: 'peer_not_found', message: 'The peer process has exited' }
-  if (before === 'unreadable') return { ok: false, code: 'peer_identity_unreadable', message: 'The peer process identity is unreadable' }
-  if (before.state === 'Z' || before.state === 'X') return { ok: false, code: 'peer_not_found', message: 'The peer process is not running' }
+  const beforeStat = before === 'gone' || before === 'unreadable'
+    ? ({ stat: before, errno: statErrno } as Record<string, unknown>)
+    : ({ stat: 'read', state: before.state, starttime: before.starttime } as Record<string, unknown>)
+  if (before === 'gone') {
+    record('peer_not_found', { ...beforeStat, rule: 'stat before: gone' })
+    return { ok: false, code: 'peer_not_found', message: 'The peer process has exited' }
+  }
+  if (before === 'unreadable') {
+    record('peer_identity_unreadable', { ...beforeStat, rule: 'stat before: unreadable' })
+    return { ok: false, code: 'peer_identity_unreadable', message: 'The peer process identity is unreadable' }
+  }
+  if (before.state === 'Z' || before.state === 'X') {
+    record('peer_not_found', { ...beforeStat, rule: 'stat before: not running' })
+    return { ok: false, code: 'peer_not_found', message: 'The peer process is not running' }
+  }
   let cgroup: string
   try {
     cgroup = readFile(`/proc/${input.pid}/cgroup`)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
+    record(code === 'ENOENT' || code === 'ESRCH' || code === 'ENOTDIR' ? 'peer_not_found' : 'peer_identity_unreadable',
+      { ...beforeStat, cgroupRead: `error ${code ?? 'unknown'}`, rule: 'cgroup read failed' })
     return code === 'ENOENT' || code === 'ESRCH' || code === 'ENOTDIR'
       ? { ok: false, code: 'peer_not_found', message: 'The peer process has exited' }
       : { ok: false, code: 'peer_identity_unreadable', message: 'The peer process cgroup is unreadable' }
   }
-  if (!cgroupNamesContainer(cgroup, input.containerId))
+  const named = cgroupNamesContainer(cgroup, input.containerId)
+  const cgroupTrace = { ...beforeStat, cgroupRead: 'ok', procCgroup: cgroup.trim(), cgroupNamesContainer: named }
+  if (!named) {
+    record('peer_not_in_container', { ...cgroupTrace, rule: 'cgroup does not name the container' })
     return { ok: false, code: 'peer_not_in_container', message: 'The peer process is not inside the attested Assignment container' }
+  }
   const after = readStat(input.pid, readFile)
-  if (after === 'gone') return { ok: false, code: 'peer_not_found', message: 'The peer process has exited' }
-  if (after === 'unreadable') return { ok: false, code: 'peer_identity_unreadable', message: 'The peer process identity is unreadable' }
-  if (after.starttime !== before.starttime) return { ok: false, code: 'peer_changed', message: 'The peer process changed during identity verification' }
-  if (input.uid !== input.expectedHostUid) return { ok: false, code: 'peer_uid_mismatch', message: 'The peer process runs as an unexpected host user' }
+  if (after === 'gone') {
+    record('peer_not_found', { ...cgroupTrace, afterStat: 'gone', afterErrno: statErrno, rule: 'stat after: gone' })
+    return { ok: false, code: 'peer_not_found', message: 'The peer process has exited' }
+  }
+  if (after === 'unreadable') {
+    record('peer_identity_unreadable', { ...cgroupTrace, afterStat: 'unreadable', afterErrno: statErrno, rule: 'stat after: unreadable' })
+    return { ok: false, code: 'peer_identity_unreadable', message: 'The peer process identity is unreadable' }
+  }
+  if (after.starttime !== before.starttime) {
+    record('peer_changed', { ...cgroupTrace, afterStarttime: after.starttime, rule: 'starttime changed' })
+    return { ok: false, code: 'peer_changed', message: 'The peer process changed during identity verification' }
+  }
+  if (input.uid !== input.expectedHostUid) {
+    record('peer_uid_mismatch', { ...cgroupTrace, rule: 'uid differs from the host uid' })
+    return { ok: false, code: 'peer_uid_mismatch', message: 'The peer process runs as an unexpected host user' }
+  }
+  record('ok', { ...cgroupTrace })
   return { ok: true, starttime: before.starttime, cgroup }
 }
 
@@ -133,26 +206,6 @@ export function verifyPeerIdentity(input: PeerIdentityInput): PeerVerification {
  * It is unset in production: a diagnostic that is always on would put per-connection identity data in the service log.
  */
 export const PEER_DIAGNOSTIC_VARIABLE = 'DSH_BROKER_PEER_DIAGNOSTIC'
-
-/**
- * What the broker received about one refused peer, for `PEER_DIAGNOSTIC_VARIABLE`: the pid, uid and gid the helper
- * reported, whether `/proc/<pid>/cgroup` exists, the cgroup text when it does and whether it names the attested
- * container. Never a request payload, a capability or a path outside `/proc`.
- */
-export function peerDiagnostic(input: PeerIdentityInput): Record<string, unknown> {
-  const verdict = verifyPeerIdentity(input)
-  const report: Record<string, unknown> = {
-    code: verdict.ok ? 'peer_ok' : verdict.code,
-    peerPid: input.pid, peerUid: input.uid, peerGid: input.gid, expectedHostUid: input.expectedHostUid,
-    containerId: input.containerId, pidIsPositive: Number.isInteger(input.pid) && input.pid > 0,
-  }
-  if (!report.pidIsPositive) return report
-  let cgroup: string | undefined
-  try { cgroup = (input.readFile ?? (path => readFileSync(path, 'utf8')))(`/proc/${input.pid}/cgroup`) } catch {
-    return { ...report, procCgroup: 'absent' }
-  }
-  return { ...report, procCgroup: cgroup.trim(), cgroupNamesContainer: cgroupNamesContainer(cgroup, input.containerId) }
-}
 
 /** Host-side services of one active Assignment that the broker may invoke. */
 export interface AssignmentServices {
@@ -477,10 +530,13 @@ export class SandboxBroker {
       containerId: assignment.containerId,
       ...this.options.host.readFile ? { readFile: this.options.host.readFile } : {},
     }
-    const peer = verifyPeerIdentity(peerInput)
+    // With the diagnostic on, the same verification pass records why it refused (never a second read: a trace that
+    // disagreed with the decision it explains would be useless). Off by default, and only peers of Worker connections.
+    const diagnose = process.env[PEER_DIAGNOSTIC_VARIABLE] === '1'
+    const { result: peer, steps } = diagnose ? tracePeerVerification(() => verifyPeerIdentity(peerInput)) : { result: verifyPeerIdentity(peerInput), steps: [] }
     if (!peer.ok) {
-      if (process.env[PEER_DIAGNOSTIC_VARIABLE] === '1')
-        try { process.stderr.write(`dsh-broker peer refusal ${JSON.stringify(peerDiagnostic(peerInput))}\n`) } catch { /* never mask */ }
+      if (diagnose)
+        try { process.stderr.write(`dsh-broker peer refusal ${JSON.stringify({ code: peer.code, steps })}\n`) } catch { /* never mask */ }
       return { ok: false, code: peer.code, message: peer.message }
     }
     return { ok: true, assignment, claims, principal: { kind: 'worker', instanceId: this.options.instanceId, accountId: assignment.accountId } }

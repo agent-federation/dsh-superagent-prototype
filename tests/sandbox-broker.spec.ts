@@ -8,7 +8,7 @@ import { Readable } from 'node:stream'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { BrokerLayout } from '../src/sandbox/layout.ts'
 import { BrokerAudit, OperationRecords } from '../src/sandbox/records.ts'
-import { cgroupNamesContainer, parseHelperHeader, peerDiagnostic, PEER_DIAGNOSTIC_VARIABLE, SandboxBroker, verifyPeerIdentity,
+import { cgroupNamesContainer, parseHelperHeader, PEER_DIAGNOSTIC_VARIABLE, SandboxBroker, tracePeerVerification, verifyPeerIdentity,
   type AssignmentServices } from '../src/sandbox/broker.ts'
 import { ghRequestScope, parsePullRequestView,
   SandboxClis, validateGhArgv, validateLarkArgv, SandboxCommandError, type HostCommandRunner } from '../src/sandbox/commands.ts'
@@ -69,28 +69,31 @@ describe('helper header and peer identity', () => {
     expect(cgroupNamesContainer(`0::/x/docker-${CONTAINER}.scope\n`, 'short')).toBe(false)
   })
 
-  it('names the branch a peer refusal took, and what /proc shows for the pid, for the diagnostic', () => {
-    // The diagnostic is opt-in by environment variable and writes to stderr only on a refusal.
+  it('records the branch a refusal took and every /proc step of one pass, for the diagnostic', () => {
     expect(PEER_DIAGNOSTIC_VARIABLE).toBe('DSH_BROKER_PEER_DIAGNOSTIC')
     const containerId = 'a'.repeat(64)
     const base = { uid: 1003, gid: 1003, expectedHostUid: 1003, containerId }
-    // A pid no process has: the refusal is decided before /proc is read.
-    expect(peerDiagnostic({ ...base, pid: 0, readFile: () => { throw new Error('must not read /proc for pid 0') } }))
-      .toMatchObject({ code: 'peer_not_found', peerPid: 0, pidIsPositive: false })
-    // A positive pid with no /proc entry: the process is gone in the broker's namespace.
-    const gone = (path: string): string => ENOENT(path)
-    expect(peerDiagnostic({ ...base, pid: 4242, readFile: gone })).toMatchObject({ code: 'peer_not_found', pidIsPositive: true, procCgroup: 'absent' })
-    // A process outside the container: its cgroup text is reported and does not name the container.
+    const trace = (pid: number, readFile: (path: string) => string) =>
+      tracePeerVerification(() => verifyPeerIdentity({ ...base, pid, readFile })).steps
+    // Not a positive pid: decided before /proc is touched.
+    expect(trace(0, () => { throw new Error('must not read /proc for pid 0') })).toEqual([expect.objectContaining({
+      verdict: 'peer_not_found', rule: 'pid not positive', peerPid: 0 })])
+    // The stat read itself was ENOENT -- "already gone", not "gone after the cgroup read".
+    expect(trace(4242, path => ENOENT(path))).toEqual([expect.objectContaining({
+      verdict: 'peer_not_found', rule: 'stat before: gone', stat: 'gone', errno: 'ENOENT' })])
+    // The stat was readable and the cgroup read failed: a different branch, and the trace says which.
+    const cgroupGone = (path: string): string => path.endsWith('/stat') ? statLine(4242, 'S', '9') : ENOENT(path)
+    expect(trace(4242, cgroupGone)).toEqual([expect.objectContaining({
+      verdict: 'peer_not_found', rule: 'cgroup read failed', stat: 'read', starttime: '9', cgroupRead: 'error ENOENT' })])
+    // A cgroup that does not name the container is reported with its text.
     const outside = (path: string): string => path.endsWith('/stat') ? statLine(4242, 'S', '9')
-      : path.endsWith('/cgroup') ? '0::/user.slice/user-1003.slice/user@1003.service/app.slice/x.scope\n' : ENOENT(path)
-    expect(peerDiagnostic({ ...base, pid: 4242, readFile: outside })).toMatchObject({
-      code: 'peer_not_in_container', procCgroup: '0::/user.slice/user-1003.slice/user@1003.service/app.slice/x.scope',
-      cgroupNamesContainer: false,
-    })
-    // A process inside the container passes, and the diagnostic says so.
-    expect(peerDiagnostic({ ...base, pid: 4242, readFile: path => path.endsWith('/cgroup')
-      ? `0::/user.slice/docker-${containerId}.scope\n` : path.endsWith('/stat') ? statLine(4242, 'S', '9') : ENOENT(path) }))
-      .toMatchObject({ code: 'peer_ok', cgroupNamesContainer: true })
+      : '0::/user.slice/user-1003.slice/user@1003.service/app.slice/x.scope\n'
+    expect(trace(4242, outside)).toEqual([expect.objectContaining({ verdict: 'peer_not_in_container', cgroupRead: 'ok',
+      procCgroup: '0::/user.slice/user-1003.slice/user@1003.service/app.slice/x.scope', cgroupNamesContainer: false })])
+    // A peer that passes is recorded as accepted, with the cgroup that named the container.
+    const inside = (path: string): string => path.endsWith('/stat') ? statLine(4242, 'S', '9')
+      : `0::/user.slice/docker-${containerId}.scope\n`
+    expect(trace(4242, inside)).toEqual([expect.objectContaining({ verdict: 'ok', cgroupNamesContainer: true })])
   })
 
   it('accepts a peer inside the attested container and refuses hosts, zombies, races and uid mismatches', () => {
