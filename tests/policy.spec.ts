@@ -256,7 +256,7 @@ describe('settings migration', () => {
       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
       // Task routing arrives at its defaults: off, with no route per class, so an unchanged deployment routes nothing.
       executor: { model: null, routing: { enabled: false, tasks: { coding: null, research: null, review: null, other: null } },
-        maxWorkers: 5, directory: '', prepare: '', baseClone: '', baseBranch: 'main', blockedCommands: [] },
+        maxWorkers: 5, directory: '', prepare: '', baseClone: '', baseCloneTemplate: '', baseCloneRoots: [], baseBranch: 'main', blockedCommands: [] },
     })
     expect(migrateSettings(migrated)).toEqual(migrated)
   })
@@ -290,8 +290,16 @@ describe('executor base clone settings', () => {
     expect(Date.now() - started).toBeLessThan(1000)
   })
   it('defaults the base clone to none and the base branch to main', () => {
-    expect(parse({})).toMatchObject({ baseClone: '', baseBranch: 'main' })
+    expect(parse({})).toMatchObject({ baseClone: '', baseCloneTemplate: '', baseCloneRoots: [], baseBranch: 'main' })
     expect(() => parse({ baseClone: 'relative/path' })).toThrow()
+  })
+  it('reads a per-repository template only when it is absolute and holds {repo}, with absolute roots', () => {
+    expect(parse({ baseCloneTemplate: '/home/me/src/{repo}', baseCloneRoots: ['/home/me/src'] }))
+      .toMatchObject({ baseCloneTemplate: '/home/me/src/{repo}', baseCloneRoots: ['/home/me/src'] })
+    for (const baseCloneTemplate of ['src/{repo}', '/home/me/src', '/home/me/src/{owner}', '/home/me/src/{repo', '/home/me/src/{}']) {
+      expect(() => parse({ baseCloneTemplate }), baseCloneTemplate).toThrow()
+    }
+    expect(() => parse({ baseCloneRoots: ['relative/root'] })).toThrow()
   })
 })
 

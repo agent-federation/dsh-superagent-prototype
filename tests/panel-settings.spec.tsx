@@ -50,6 +50,9 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
     'DSH_SUPERAGENT_GITHUB_REPOSITORY仓库GitHub · 已关闭'])
   await click('DSH_SUPERAGENT_DIR')
   expect(field<HTMLTextAreaElement>(zh.prepareCommand).value).toBe('git worktree add "$DSH_SUPERAGENT_DIR"')
+  // A per-repository template and its roots are edited as space-separated text and saved as the settings they are (#317).
+  await type(field<HTMLInputElement>(zh.baseCloneTemplate), '/srv/src/{repo}')
+  await type(field<HTMLInputElement>(zh.baseCloneRoots), '/srv/src  /srv/alt')
   await type(field<HTMLInputElement>(zh.blockedCommands), 'gh-personal  gh.other')
   const [workerProvider, workerModel, effort] = all('.dt-model input')
   await type(workerProvider as HTMLInputElement, 'worker-provider'); await type(workerModel as HTMLInputElement,
@@ -58,7 +61,7 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   await click(zh.save)
   // Task routing keeps its defaults here: off, and no route per class.
   expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
-    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', baseClone: '', baseBranch: 'main',
+    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', baseClone: '', baseCloneTemplate: '/srv/src/{repo}', baseCloneRoots: ['/srv/src', '/srv/alt'], baseBranch: 'main',
     blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
       model: 'worker-model', reasoningEffort: 'high' },
     routing: { enabled: false, tasks: { coding: null, research: null, review: null, other: null } } })

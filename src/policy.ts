@@ -112,6 +112,8 @@ export const EvalConfigSchema = z.object({
   timeoutSeconds: z.number().int().min(LIMITS.evalTimeoutSeconds.min).max(LIMITS.evalTimeoutSeconds.max).default(120),
   model: RoleModelSchema.nullable().default(null),
 }).strict()
+/** The placeholder a `baseCloneTemplate` writes for a repository's name, without its owner (#317). */
+export const REPOSITORY_PLACEHOLDER = '{repo}'
 const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
 /**
@@ -129,6 +131,15 @@ export const ExecutorConfigSchema = z.object({
    * `refs/remotes/origin/` it must not fall behind (#311). Empty means the guard does not run.
    */
   baseClone: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for no base clone').default(''),
+  /**
+   * The same clone per repository, when a deployment serves different repositories on one layout (#317): `{repo}` is the
+   * repository's name without its owner, and the expansion must stay below a configured root. Empty means no template.
+   */
+  baseCloneTemplate: z.string().trim().max(LIMITS.prepareCommand)
+    .refine(template => template === '' || (template.startsWith('/') && template.includes(REPOSITORY_PLACEHOLDER)), 'An absolute path holding {repo}, or empty for no template')
+    .refine(template => !/[{}]/.test(template.split(REPOSITORY_PLACEHOLDER).join('')), 'Only {repo} may be written in braces').default(''),
+  /** The directories a `baseCloneTemplate` may expand into; empty allows every absolute expansion. */
+  baseCloneRoots: z.array(z.string().trim().refine(path => path.startsWith('/'), 'An absolute path')).default([]),
   // The same linear-time rule the sandbox base branch uses: no regular expression decides it, so a hostile value cannot
   // make the check backtrack.
   baseBranch: z.string().trim().max(255).refine(isValidBranchName, 'A branch name such as main').default('main'),

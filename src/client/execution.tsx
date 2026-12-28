@@ -88,9 +88,11 @@ export function ExecutionSettings() {
   const { blocks, environment, sources } = useSettings().settings
   // Keep raw user text (such as separators between blocked commands) in the draft and parse only on save.
   const executor = blocks.executor.value
-  const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' ') }
+  const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' '),
+    baseCloneRoots: executor.baseCloneRoots.join(' ') }
   const draft = useBlockDraft('executor', saved, blocks.executor.revision,
-    value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }))
+    value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean),
+      baseCloneRoots: value.baseCloneRoots.split(/[\s,]+/).filter(Boolean) }))
   const value = draft.value
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
   const prepare = useRef<HTMLTextAreaElement>(null)
@@ -137,6 +139,14 @@ export function ExecutionSettings() {
           <Field label={t('baseClone')} hint={t('baseCloneHint')}>
             <Input className="dt-mono" value={value.baseClone} placeholder={t('baseCloneEmpty')} spellCheck={false} pattern="/.*"
               onChange={event => edit({ baseClone: event.target.value })} />
+          </Field>
+          <Field label={t('baseCloneTemplate')} hint={t('baseCloneTemplateHint')}>
+            <Input className="dt-mono" value={value.baseCloneTemplate} placeholder={t('baseCloneTemplateEmpty')} spellCheck={false} pattern="/.*"
+              onChange={event => edit({ baseCloneTemplate: event.target.value })} />
+          </Field>
+          <Field label={t('baseCloneRoots')} hint={t('baseCloneRootsHint')}>
+            <Input className="dt-mono" value={value.baseCloneRoots} placeholder={t('baseCloneRootsNone')} spellCheck={false}
+              onChange={event => edit({ baseCloneRoots: event.target.value })} />
           </Field>
           <Field label={t('baseCloneBranch')}>
             <Input className="dt-mono" value={value.baseBranch} placeholder="main" spellCheck={false}
