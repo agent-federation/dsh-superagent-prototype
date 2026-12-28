@@ -18,7 +18,8 @@ import type { Sessions } from '../app/sessions.ts'
 import type { SandboxGeneration } from '../app/sandbox.ts'
 import { sandboxGeneration } from '../sandbox/worker.ts'
 import { WorkspaceError, prepareSandboxWorkspace, sandboxWorkspaceProbeScript, type SandboxWorkspacePlan, type WorkspaceMode } from '../sandbox/workspace.ts'
-import { WORKSPACE_BASE_STALE, StaleBaseError, baseCloneOf, checkBaseClone, staleBaseMessage, type BaseCheck } from './base.ts'
+import { BASE_CLONE_UNUSABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, StaleBaseError, baseCloneOf, checkBaseClone, staleBaseMessage,
+  unusableBaseMessage, type BaseCheck } from './base.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -322,7 +323,8 @@ export class DshExecutor implements Executor {
    *
    * A resumed ticket reuses its prepared directory: a workspace is prepared from the base once, and a later launch
    * cannot re-prepare it, so the comparison then covers the base clone alone and refuses only when that clone is stale.
-   * @throws StaleBaseError when the base clone is behind `refs/remotes/origin/<baseBranch>`.
+   * @throws StaleBaseError with `workspace_base_stale` when the base clone is behind `refs/remotes/origin/<baseBranch>`, and
+   * with `base_clone_unusable` when the configured clone is not a Git repository.
    */
   private async refuseStaleBase(ticket: Ticket, directory: string): Promise<void> {
     const { baseClone, baseBranch } = this.host.store.settings().executor
@@ -331,6 +333,7 @@ export class DshExecutor implements Executor {
     const base = baseCloneOf(baseClone, baseBranch)
     const check: BaseCheck = await checkBaseClone(this.host.context.subprocess, base,
       AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)]))
+    if (check.state === 'unusable') throw new StaleBaseError(BASE_CLONE_UNUSABLE, unusableBaseMessage(base.directory, base.branch, check.reason))
     if (check.state !== 'stale') return
     const reused = await stat(directory).then(() => true, () => false) ? `Its workspace ${directory} was already prepared and is reused` : ''
     throw new StaleBaseError(WORKSPACE_BASE_STALE, staleBaseMessage(check, base.directory, reused))
@@ -686,6 +689,10 @@ export class DshExecutor implements Executor {
    * loaded Sessions and closed followed Threads are handled synchronously.
    */
   resume(): Promise<void> {
+    // The guard is opt-in by `executor.baseClone`; a deployment that leaves it off hears that once, not on every Ticket.
+    if (!this.host.store.settings().executor.baseClone) {
+      try { this.host.context.logger.warn('%s', STALE_BASE_GUARD_INACTIVE) } catch { /* a host without a logger */ }
+    }
     const cold: { ticketId: string; assignmentId: string }[] = []
     for (const ticket of this.host.store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
       // Only the latest Assignment can be pending or running: the Engine closes the current one before adding the next.

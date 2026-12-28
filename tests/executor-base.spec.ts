@@ -2,19 +2,25 @@
  * The stale-base guard (#311): the verdict is a pure function of two commits and an ancestry probe, and the Git reader
  * that feeds it is exercised against a real local remote. No Docker.
  *
+ * The base clone is an explicit setting (`executor.baseClone`): the readings here are of a clone the deployment named.
+ *
  * What is not covered here, deliberately: turning the deployment's prepare command into a base clone path. That reading
  * runs inside the vitest module loader, where this repository's transform mis-evaluates the string expressions it needs
  * (documented in the PR body), so the wiring from command to `checkBaseClone` has no test yet. The refusal itself, the
  * ancestor rule and the Git reading are covered.
  */
 import { execFile, spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { SettingsSchema } from '../src/policy.ts'
+import { DshExecutor } from '../src/executor/dsh.ts'
+import { testTicket } from './fixtures/ticket.ts'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { WORKSPACE_BASE_STALE, baseIsBehind, checkBaseClone, staleBaseMessage } from '../src/executor/base.ts'
+import { BASE_CLONE_UNUSABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, baseIsBehind, checkBaseClone, staleBaseMessage,
+  unusableBaseMessage } from '../src/executor/base.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -60,7 +66,7 @@ async function remoteAndClone(): Promise<{ remote: string; clone: string }> {
 /** One more commit on the remote's `main`, made from its own clone so no other clone's remote-tracking ref moves with it. */
 async function advanceRemote(remote: string): Promise<string> {
   const other = join(root, 'other')
-  if (!(await git(root, ['rev-parse', '--verify', '--quiet', other]).then(() => true, () => false))) await git(root, ['clone', '-q', remote, other])
+  if (!existsSync(join(other, '.git'))) await git(root, ['clone', '-q', remote, other])
   writeFileSync(join(other, `change-${Date.now()}-${Math.random()}`), 'two\n')
   await git(other, ['add', '.'])
   await git(other, ['-c', 'user.name=Seed', '-c', 'user.email=seed@example.com', 'commit', '-qm', 'two'])
@@ -108,6 +114,32 @@ describe('baseIsBehind', () => {
   })
 })
 
+/** An executor over a temporary store, which records startup lines through the logger it is given. */
+function executorWith(lines: string[], baseClone: string, baseBranch = 'main') {
+  const settings = SettingsSchema.parse({ executor: { baseClone, baseBranch, prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"' } })
+  const store = { settings: () => settings, tickets: { open: () => [], get: () => undefined } }
+  // DSH's logger takes a format and its arguments; the notice is the argument here.
+  const logger = { info: () => {}, warn: (format: string, ...args: unknown[]) => lines.push(args.length ? args.map(String).join(' ') : format), debug: () => {} }
+  return new DshExecutor({ context: { subprocess: runner, logger, agents: { get: () => undefined } }, store, effects: { handle: () => {} },
+    health: {}, lifetime: signal, machine: { stateDir: join(root, 'state'), sandbox: { baseBranch } } } as never)
+}
+
+describe('the guard is opt-in, and says so when it is off', () => {
+  it('reports one startup line, naming the setting, when no base clone is configured', async () => {
+    const lines: string[] = []
+    await executorWith(lines, '').resume()
+    expect(lines.filter(line => line.includes('stale-base guard is inactive'))).toHaveLength(1)
+    expect(lines[0]).toContain('executor.baseClone')
+    // A second start of the same process does not repeat it per Ticket; there is exactly one line per start.
+    expect(lines.length).toBe(1)
+  })
+  it('reports nothing about the guard when a base clone is configured', async () => {
+    const lines: string[] = []
+    await executorWith(lines, join(root, 'src', 'widgets')).resume()
+    expect(lines.filter(line => line.includes('stale-base guard'))).toHaveLength(0)
+  })
+})
+
 describe('stale base guard over Git', () => {
   it('reads a base one commit behind its remote as stale, and one at, ahead of or off it as current', async () => {
     const { remote, clone } = await remoteAndClone()
@@ -119,13 +151,50 @@ describe('stale base guard over Git', () => {
     const tip = await advanceRemote(remote)
     await git(clone, ['fetch', '-q', 'origin'])
     expect(await head(clone)).toBe(behind)
-    expect(await checkBaseClone(runner, base, signal)).toEqual({ state: 'stale', branch: 'main', head: behind, remote: tip })
+    expect(await checkBaseClone(runner, base, signal)).toMatchObject({ state: 'stale', branch: 'main', head: behind, remote: tip, behind: 1 })
     // A local commit ahead of the remote is legitimate, and is not behind it.
     await git(clone, ['-c', 'user.name=Local', '-c', 'user.email=local@example.com', 'commit', '-qm', 'local', '--allow-empty'])
     expect(await checkBaseClone(runner, base, signal)).toEqual({ state: 'current' })
-    // Nothing to compare is never a refusal.
-    expect((await checkBaseClone(runner, { directory: join(root, 'absent'), branch: 'main' }, signal)).state).toBe('skipped')
+    // A clone with no such remote-tracking ref has nothing ahead of it, so nothing to compare and nothing to refuse.
     expect((await checkBaseClone(runner, { directory: clone, branch: 'no-such-branch' }, signal)).state).toBe('skipped')
+  })
+  it('distinguishes a configured clone that is not a Git repository from a stale base', async () => {
+    // A configured path with no directory, and a directory that is not a repository, are configuration errors.
+    expect(await checkBaseClone(runner, { directory: join(root, 'absent'), branch: 'main' }, signal))
+      .toEqual({ state: 'unusable', directory: join(root, 'absent'), reason: `there is no directory at ${join(root, 'absent')}` })
+    const plain = join(root, 'plain')
+    mkdirSync(plain)
+    expect(await checkBaseClone(runner, { directory: plain, branch: 'main' }, signal)).toMatchObject({ state: 'unusable', directory: plain })
+    // A directory inside some other repository is not that base clone either, even though Git finds a history above it.
+    const { clone } = await remoteAndClone()
+    const nested = join(clone, 'nested')
+    mkdirSync(nested)
+    expect(await checkBaseClone(runner, { directory: nested, branch: 'main' }, signal)).toMatchObject({ state: 'unusable' })
+    expect(unusableBaseMessage(plain, 'main', 'there is no repository')).toContain(`(${BASE_CLONE_UNUSABLE})`)
+    expect(unusableBaseMessage(plain, 'main', 'there is no repository')).toContain('executor.baseClone')
+  })
+  it('counts how far behind the base is, and says so with the setting names', async () => {
+    const { remote, clone } = await remoteAndClone()
+    const tip = await advanceRemote(remote)
+    await git(clone, ['fetch', '-q', 'origin'])
+    expect(await checkBaseClone(runner, { directory: clone, branch: 'main' }, signal)).toMatchObject({ state: 'stale', behind: 1 })
+    // Two commits behind counts two.
+    const ahead = await advanceRemote(remote)
+    await git(clone, ['fetch', '-q', 'origin'])
+    const check = await checkBaseClone(runner, { directory: clone, branch: 'main' }, signal)
+    expect(check).toMatchObject({ state: 'stale', behind: 2, remote: ahead })
+    const message = staleBaseMessage(check as Extract<typeof check, { state: 'stale' }>, clone)
+    expect(message).toContain('2 commits behind its remote')
+    expect(message).toContain('executor.baseClone')
+    expect(message).toContain('branch main')
+    expect(message).toContain(`(${WORKSPACE_BASE_STALE})`)
+    expect(tip).not.toBe(ahead)
+  })
+  it('says once, in words, what a deployment loses when it leaves the guard off', () => {
+    expect(STALE_BASE_GUARD_INACTIVE).toContain('stale-base guard is inactive')
+    expect(STALE_BASE_GUARD_INACTIVE).toContain('executor.baseClone')
+    expect(STALE_BASE_GUARD_INACTIVE).toContain('executor.baseBranch')
+    expect(STALE_BASE_GUARD_INACTIVE).toContain(WORKSPACE_BASE_STALE)
   })
   it('names the reason and the refresh that makes the Ticket preparable again', async () => {
     const { remote, clone } = await remoteAndClone()
@@ -135,7 +204,6 @@ describe('stale base guard over Git', () => {
     expect(check.state).toBe('stale')
     const message = staleBaseMessage(check as Extract<typeof check, { state: 'stale' }>, clone)
     expect(WORKSPACE_BASE_STALE).toBe('workspace_base_stale')
-    expect(message).toContain(`base clone ${clone} is behind its remote`)
     expect(message).toContain(`(${WORKSPACE_BASE_STALE})`)
     expect(message).toContain(`git -C ${clone} fetch --prune origin main`)
     expect(message).toContain(`git -C ${clone} merge --ff-only origin/main`)

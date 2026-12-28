@@ -17,12 +17,14 @@
  * a Ticket repository of its own rather than a worktree of a shared one) has nothing stale to compare and prepares
  * normally.
  */
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { runAsWorker } from '../infra/environment.ts'
 
 /** The named reason a workspace whose base is behind its remote is not prepared; see docs/003-execution.md. */
 export const WORKSPACE_BASE_STALE = 'workspace_base_stale'
+/** The named reason a configured base clone cannot be read at all: a configuration error, not a stale base. */
+export const BASE_CLONE_UNUSABLE = 'base_clone_unusable'
 
 /** The commit the base clone is compared against when no base branch is configured: the remote's default branch. */
 const DEFAULT_BASE_BRANCH = 'HEAD'
@@ -35,11 +37,17 @@ export interface BaseClone {
   branch: string
 }
 
-/** The verdict of the guard on one base clone. */
+/**
+ * The verdict of the guard on the configured base clone.
+ *
+ * `unusable` means the setting names a path that does not exist or is not a Git repository: the deployment is misconfigured,
+ * which is not the same as a base that exists and is behind. `skipped` is only about the comparison itself: the clone has
+ * no commit yet, or no `refs/remotes/origin/<branch>` to be behind, which is nothing to refuse.
+ */
 export type BaseCheck =
   | { state: 'current' }
-  | { state: 'stale'; branch: string; head: string; remote: string }
-  /** Nothing to compare: no base clone, no Git history, no such remote branch, or a directory that is not a repository. */
+  | { state: 'stale'; branch: string; head: string; remote: string; behind?: number }
+  | { state: 'unusable'; directory: string; reason: string }
   | { state: 'skipped'; reason: string }
 
 /** The variables the prepare command receives, by name, so the guard reads the same values the command does. */
@@ -111,16 +119,31 @@ export function baseIsBehind(head: string, remote: string | undefined, isAncesto
   return ancestor ? 'behind' : 'current'
 }
 
+/** True when two host paths name the same directory, allowing for a symbolic link such as macOS's `/tmp`. */
+function samePath(a: string, b: string): boolean {
+  if (resolve(a) === resolve(b)) return true
+  try {
+    return realpathSync.native(a) === realpathSync.native(b)
+  } catch {
+    return false
+  }
+}
+
 /** The two commits a base clone is compared by, read through Git as the worker sees it. */
 type BaseCommits =
   | { read: true; head: string; remote: string | undefined }
-  /** Nothing to compare, and why: no repository, no commit, or a history Git could not read. */
-  | { read: false; reason: string }
+  /** Nothing to compare, and why: no repository (a configuration error), no commit, or a history Git could not read. */
+  | { read: false; unusable?: string; reason: string }
 
 async function baseCommits(subprocess: Runner, base: BaseClone, signal: AbortSignal, env: Record<string, string | undefined>): Promise<BaseCommits> {
-  if (!existsSync(base.directory)) return { read: false, reason: `there is no base clone at ${base.directory}` }
+  if (!existsSync(base.directory)) return { read: false, unusable: `there is no directory at ${base.directory}`, reason: '' }
+  // The checkout or repository root Git resolves from the path must be the path itself: a directory inside some other
+  // repository, or one Git reads through an ambient GIT_DIR, is a configuration error, not a base that is behind.
+  const top = await git(subprocess, base.directory, ['rev-parse', '--show-toplevel'], signal, env)
+    ?? await git(subprocess, base.directory, ['rev-parse', '--absolute-git-dir'], signal, env)
+  if (top === undefined || !samePath(top, base.directory)) return { read: false, unusable: `${base.directory} is not a Git repository`, reason: '' }
   const head = await git(subprocess, base.directory, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], signal, env)
-  if (head === undefined) return { read: false, reason: `${base.directory} has no commit` }
+  if (head === undefined) return { read: false, reason: `${base.directory} has no commit yet` }
   // A clone with no such remote-tracking ref is compared with what it has: nothing is ahead, so nothing is behind.
   const remote = await git(subprocess, base.directory, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base.branch}^{commit}`], signal, env)
   return { read: true, head, remote }
@@ -128,13 +151,16 @@ async function baseCommits(subprocess: Runner, base: BaseClone, signal: AbortSig
 
 /**
  * Checks whether `base` is behind `refs/remotes/origin/<branch>`: `stale` when its commit is an ancestor of the remote
- * ref, `current` when it is at, ahead of or off it, and `skipped` when there is nothing to compare. A skipped check never
- * refuses an assignment: only a provably stale base does.
+ * ref, `unusable` when the configured clone is not a Git repository, `current` when it is at, ahead of or off it, and
+ * `skipped` when there is nothing to compare. Only a provably stale base or an unusable configuration refuses an
+ * assignment.
  */
 export async function checkBaseClone(subprocess: Runner, base: BaseClone, signal: AbortSignal,
   env: Record<string, string | undefined> = {}): Promise<BaseCheck> {
   const commits = await baseCommits(subprocess, base, signal, env)
-  if (!commits.read) return { state: 'skipped', reason: commits.reason }
+  if (!commits.read) return commits.unusable !== undefined
+    ? { state: 'unusable', directory: base.directory, reason: commits.unusable }
+    : { state: 'skipped', reason: commits.reason }
   // The probe is a separate `git` child, which exits 0 for an ancestor and 1 for anything else; any other exit proves nothing.
   let ancestor: boolean | undefined
   if (commits.remote !== undefined && commits.remote !== commits.head) {
@@ -142,16 +168,34 @@ export async function checkBaseClone(subprocess: Runner, base: BaseClone, signal
       base.directory, signal, env).then(() => true, (error: unknown) => (error as { exitCode?: number }).exitCode === 1 ? false : undefined)
   }
   const verdict = baseIsBehind(commits.head, commits.remote, () => ancestor)
-  if (verdict === 'behind') return { state: 'stale', branch: base.branch, head: commits.head, remote: commits.remote! }
+  if (verdict === 'behind') {
+    // How far behind, for the operator: the commits the remote has and the clone does not.
+    const count = await git(subprocess, base.directory, ['rev-list', '--count', `${commits.head}..${commits.remote}`], signal, env)
+    const behind = count === undefined ? undefined : Number(count)
+    return { state: 'stale', branch: base.branch, head: commits.head, remote: commits.remote!, ...behind !== undefined && Number.isFinite(behind) ? { behind } : {} }
+  }
   return verdict === 'current' ? { state: 'current' } : { state: 'skipped', reason: `the history of ${base.directory} could not be compared` }
 }
 
-/** A `workspace_base_stale` refusal, failing the Ticket before its workspace is prepared from the stale base. */
+/** A refusal of the stale-base guard, failing the Ticket before its workspace is prepared: stale, or misconfigured. */
 export class StaleBaseError extends Error {
-  constructor(readonly reason: typeof WORKSPACE_BASE_STALE, message: string) {
+  constructor(readonly reason: typeof WORKSPACE_BASE_STALE | typeof BASE_CLONE_UNUSABLE, message: string) {
     super(message)
     this.name = 'StaleBaseError'
   }
+}
+
+/** "n commit(s)" for a count, the wording an operator reads. */
+const commits = (count: number): string => `${count} commit${count === 1 ? '' : 's'}`
+
+/**
+ * The description of a configured base clone the guard cannot read, naming the setting to fix.
+ * @param reason - what Git or the filesystem said about the path.
+ */
+export function unusableBaseMessage(directory: string, branch: string, reason: string): string {
+  return `The base clone configured as executor.baseClone cannot be used: ${reason}. No workspace is prepared from it until the setting `
+    + `names a Git repository whose branch executor.baseBranch (${branch}) is tracked (${BASE_CLONE_UNUSABLE}). Set executor.baseClone to the `
+    + 'host path of the clone the prepare command adds worktrees to, or clear it to prepare without the stale-base guard.'
 }
 
 /**
@@ -160,8 +204,18 @@ export class StaleBaseError extends Error {
  * @param note - what else that state means for this Ticket, such as a workspace it already prepared.
  */
 export function staleBaseMessage(stale: Extract<BaseCheck, { state: 'stale' }>, directory: string, note = ''): string {
-  return `The base clone ${directory} is behind its remote: its HEAD ${stale.head} is an ancestor of `
-    + `refs/remotes/origin/${stale.branch} ${stale.remote}. No workspace is prepared from a base that predates the change its Ticket was `
-    + `dispatched for (${WORKSPACE_BASE_STALE}). Refresh the clone, for example with "git -C ${directory} fetch --prune origin `
+  const distance = stale.behind === undefined ? 'behind' : `${commits(stale.behind)} behind`
+  return `The base clone ${directory} (executor.baseClone, branch ${stale.branch}) is ${distance} its remote: its HEAD ${stale.head} is an `
+    + `ancestor of refs/remotes/origin/${stale.branch} ${stale.remote}. No workspace is prepared from a base that predates the change its `
+    + `Ticket was dispatched for (${WORKSPACE_BASE_STALE}). Refresh the clone, for example with "git -C ${directory} fetch --prune origin `
     + `${stale.branch}" followed by "git -C ${directory} merge --ff-only origin/${stale.branch}", and retry the Ticket.${note ? ` ${note}` : ''}`
 }
+
+/**
+ * The one line a deployment that leaves the stale-base guard off records at startup: the guard is opt-in by
+ * `executor.baseClone`, and a deployment that prepares through `executor.prepare` alone should know the hole exists.
+ */
+export const STALE_BASE_GUARD_INACTIVE = 'dsh-superagent: the stale-base guard is inactive because executor.baseClone is not set. A '
+  + 'workspace may be prepared from a base clone that is behind its remote, whose Worker then reads a tree older than the change its '
+  + 'Ticket was dispatched for. Set executor.baseClone to the host path of the clone executor.prepare adds worktrees to, and '
+  + 'executor.baseBranch to the branch it tracks, to refuse such a base with workspace_base_stale.'

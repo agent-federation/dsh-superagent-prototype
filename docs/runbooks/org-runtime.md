@@ -117,6 +117,37 @@ same host instead of inventing a value.
 no credential directory and seeds no floors it cannot use. The revision and epoch therefore only
 matter once `sandbox.enabled` is turned back on, and the file must survive untouched until then.
 
+## Base clone freshness
+
+Each Ticket workspace here is a `git worktree` of the shared base clone `~/src/<repo>`, made by the Execution prepare
+command. That clone is never refreshed by the runtime: whatever it was left at is what the Ticket starts from. To keep a
+Worker from being handed a tree older than the change it was dispatched for, name the clone in the Execution settings:
+
+| Key | Value here | Meaning |
+| --- | --- | --- |
+| `executor.baseClone` | `~/src/<repo>` as an absolute path | The base clone `executor.prepare` adds worktrees to |
+| `executor.baseBranch` | `main` | The branch whose `refs/remotes/origin/<branch>` the clone's `HEAD` is compared with |
+
+Before the prepare command runs, the Executor compares the clone's `HEAD` with `refs/remotes/origin/<branch>`. When the
+`HEAD` is an ancestor of it, the Ticket fails with the reason `workspace_base_stale`, naming the clone, the branch and how
+many commits behind it is; the message carries the two commands that fix it:
+
+```sh
+git -C ~/src/<repo> fetch --prune origin main
+git -C ~/src/<repo> merge --ff-only origin/main
+```
+
+A base at the remote tip, ahead of it, or on a commit neither contains is not refused, because a commit made in the clone
+is deliberate. Nothing is refused when the clone has no such remote-tracking ref to be behind. A configured path that is
+missing or is not itself a Git repository fails the Ticket with `base_clone_unusable`, since that is a configuration error
+rather than a stale base.
+
+**With `executor.baseClone` empty the guard is off**, which is how every deployment behaves until it opts in: preparation
+runs exactly as the prepare command says. The instance logs one warning at startup — `the stale-base guard is inactive
+because executor.baseClone is not set` — and then says nothing more. While it is off, a stale base clone silently produces
+workspaces that predate the fix their Ticket was dispatched for; refreshing the clone by hand, or setting `baseClone` and
+letting the refusal speak, is the only protection.
+
 ## Sandbox status
 
 `sandbox.enabled: false` is deliberate right now, not an oversight. Container-mode Workers cannot yet
