@@ -17,6 +17,11 @@
  * hold it as the newest record, or the sink writes `LOG_SINK_UNPROVEN` instead of leaving an operator to read silence
  * as success. `tests/log-sink.spec.ts` runs the same path through DSH's own `LoggerService` under `pnpm check`, so a
  * change in DSH that drops plugin records fails the build.
+ *
+ * The exporter lives exactly as long as the plugin's activation, with no disposer to remember: `ctx.logger` is one
+ * service per process and `logger.exporter()` registers under the effect of the Fiber that calls it — in `apply`, that
+ * is the plugin's own Fiber — so DSH removes the exporter when that Fiber disposes or restarts. A restart therefore
+ * never accumulates a second exporter, and a record is written once (a test drives DSH's own `Fiber.restart()`).
  */
 import type { Context, Exporter, LoggerService, Message } from '@deepseek-ai/cordis'
 

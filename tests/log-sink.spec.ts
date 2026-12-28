@@ -89,6 +89,24 @@ describe('the plugin log sink', () => {
     await ctx.fiber.dispose()
   })
 
+  it('writes one line per record across a plugin restart, which re-applies the sink on the same logger', async () => {
+    // DSH's own restart path for a plugin: its Fiber is disposed and `apply` runs again on a new context over the same
+    // logger service. The first sink's exporter must be gone with that Fiber, or every record would be written twice.
+    const ctxRoot = new Context()
+    const lines: string[] = []
+    // `apply` returns before the self-check's promise settles, exactly as the plugin entry's does.
+    const sink = { name: 'dsh-superagent', inject: [] as string[], apply: (ctx: Context) => {
+      installLogSink(ctx, line => lines.push(line))
+    } }
+    const fiber = ctxRoot.plugin(sink as never) as unknown as { restart(): Promise<void> }
+    await fiber
+    await fiber.restart()
+    lines.length = 0
+    named(ctxRoot).warn('%s', guardNotice)
+    expect(lines).toEqual([`warn ${guardNotice}`])
+    await ctxRoot.fiber.dispose()
+  })
+
   it('removes its exporter with the Fiber that registered it, so a restarted plugin writes no second line', async () => {
     const first = root()
     const lines: string[] = []
