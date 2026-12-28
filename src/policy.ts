@@ -123,6 +123,12 @@ export const ExecutorConfigSchema = z.object({
   maxWorkers: z.number().int().min(LIMITS.maxWorkers.min).max(LIMITS.maxWorkers.max).default(3),
   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
   prepare: z.string().max(LIMITS.prepareCommand).default(''),
+  /**
+   * The base clone the prepare command makes each Ticket workspace from, as an absolute host path, and the branch whose
+   * `refs/remotes/origin/` it must not fall behind (#311). Empty means the guard does not run.
+   */
+  baseClone: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for no base clone').default(''),
+  baseBranch: z.string().trim().regex(/^[^/\s-][^\s]*(?:\/[^\s]+)*$/, 'A branch name such as main').default('main'),
   blockedCommands: z.array(CommandNameSchema).default([]),
 }).strict()
 export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()

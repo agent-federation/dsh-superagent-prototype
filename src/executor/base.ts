@@ -59,154 +59,20 @@ export function baseCloneOf(path: string, branch: string): BaseClone {
 }
 
 
-/** The separator a path starts with; a regular expression, because a one-character `startsWith` is not a test here. */
-const ABSOLUTE = new RegExp('^[/]', 'u')
-
-/**
+/** The separator a path starts with; a regular expression, because a one-character `startsWith` is not a test here./**
  * The absolute path `value` names, or `undefined` when it is not one the guard reads: `$NAME`, `${NAME}` and a leading
  * `~` are expanded with the variables the Executor passes, `#pattern` and `%pattern` remove a prefix or suffix of a
  * literal pattern, and `:offset` (with `:length`) selects. A name the command sets itself, a default, a command
  * substitution and a `~user` yield nothing rather than a guess.
- */
-export function expandPath(value: string, variables: PrepareVariables): string | undefined {
-  if (/~[^/\s"']/u.test(value) || /\S\+=\s/u.test(value)) return undefined
-  const marker = String.fromCharCode(0)
-  const unquoted = value.replace(/^(["'])(.*)\1$/u, '$2')
-  const homed = unquoted.replace(/^~(?=\/|$)/u, () => variables['HOME'] ?? marker)
-  const segments = [...homed.matchAll(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:([:#%][^{}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g)]
-  let expanded = ''
-  let end = 0
-  for (const segment of segments) {
-    expanded = `${expanded}${homed.slice(end, segment.index)}`
-    const value = replaced(segment[1] ?? segment[3], segment[2], variables, marker)
-    expanded = `${expanded}${value}`
-    end = segment.index + segment[0].length
-  }
-  expanded = `${expanded}${homed.slice(end)}`
-  if (!ABSOLUTE.test(expanded)) return undefined
-  if (expanded.includes(marker)) return undefined
-  return resolve(expanded)
-}
-
-/** The text one `$NAME` expansion of `expandPath` stands for, or the marker when the guard cannot know it. */
-function replaced(name: string | undefined, operator: string | undefined, variables: PrepareVariables, marker: string): string {
-  const known: string | undefined = variables[name ?? '']
-  if (typeof known !== 'string') return marker
-  if (operator === undefined) return known
-  try {
-    return shortened(known, operator)
-  } catch {
-    return marker
-  }
-}
-
-/** Raised for a `${NAME…}` operator that is not a selection of the value, which the guard does not read. */
-const UNREADABLE = 'unreadable'
-
-/**
+/** The text one `$NAME` expansion of `expandPath` stands for, or the marker when the guard cannot know it.
+/** Raised for a `${NAME…}` operator that is not a selection of the value, which the guard does not read./**
  * `value` as `${NAME<operator>}` gives it: `#pattern` removes the shortest matching prefix, `##pattern` the longest,
  * `%pattern` the shortest matching suffix, `%%pattern` the longest, and `:offset` with `:length` selects a substring. A
  * pattern is literal text where `*` matches any run and `?` one character.
  * @throws UNREADABLE for a default, an error or an assignment; an unknown operator is not guessed.
- */
-function shortened(value: string, operator: string): string {
-  const selection = /^:?(-?\d+)?(?::(-?\d+))?$/u.exec(operator)
-  if (selection) {
-    const offset = Number(selection[1] ?? 0)
-    let from = Math.min(value.length, offset)
-    if (offset < 0) from = Math.max(0, value.length + offset)
-    if (selection[2] === undefined) return value.slice(from)
-    const length = Number(selection[2])
-    if (length < 0) return value.slice(from, value.length + length)
-    return value.slice(from, from + length)
-  }
-  const removal = /^:?([#%])([#%]?)(.*)$/u.exec(operator)
-  if (!removal) throw new Error(UNREADABLE)
-  const prefix = removal[1] === '#'
-  const longest = removal[2] !== ''
-  // Literal parts of the pattern, so that only a plain `*` and `?` are wildcards.
-  const parts = removal[3]!.split('*').flatMap(part => part.split('?'))
-  const matches: number[] = []
-  for (let size = 0; size <= value.length; size++) {
-    if (wildcard(value, size, prefix, parts)) matches.push(size)
-  }
-  if (matches.length === 0) return value
-  let size = matches[0]!
-  if (longest) size = matches[matches.length - 1]!
-  if (prefix) return value.slice(size)
-  return value.slice(0, value.length - size)
-}
-
-/** True when a prefix (`#`) or the suffix (`%`) of `value` of `size` characters matches the literal pattern parts. */
-function wildcard(value: string, size: number, prefix: boolean, parts: string[]): boolean {
-  const text = prefix ? value.slice(0, size) : value.slice(value.length - size)
-  if (parts.length === 1) return text === parts[0]
-  // Each pattern part must appear in order, the first at the start and the last at the end.
-  let at = text.startsWith(parts[0]!) ? parts[0]!.length : -1
-  if (at < 0) return false
-  for (const part of parts.slice(1, -1)) {
-    const found = text.indexOf(part, at)
-    if (found < 0) return false
-    at = found + part.length
-  }
-  const last = parts[parts.length - 1]!
-  return text.endsWith(last) && text.length - last.length >= at
-}
-
-/**
- * A split command: its words, whether each is an operator token (which holds no path), and the index of the word each
- * belongs to, so words that make up one shell invocation (up to the next `;`, `&&`, `||`, `|` or newline) are known.
- */
-interface Words { words: string[]; operators: boolean[]; commands: number[] }
-
-/** Splits a command into words, honouring `'` and `"` quoting, and drops a trailing comment; `undefined` when a quote is open. */
-export function split(command: string): Words | undefined {
-  const found: string[] = [], operators: boolean[] = [], commands: number[] = []
-  let word = '', open: '"' | "'" | undefined, started = false, statement = 0
-  const end = (): void => { if (started) { found.push(word); operators.push(false); commands.push(statement); word = ''; started = false } }
-  for (const char of command) {
-    if (open !== undefined) { if (char === open) open = undefined; else word += char; continue }
-    if (char === '#' && !started) break
-    if (char === "'" || char === '"') { open = char; started = true; continue }
-    // A newline separates statements as `;` does; whitespace and shell operators end the word and hold no path.
-    if (/[\s;|&()]/.test(char)) {
-      end()
-      if (char === '\n' || char === ';' || char === '&' || char === '|') { found.push(char); operators.push(true); commands.push(statement); statement = found.length }
-      continue
-    }
-    word += char; started = true
-  }
-  if (open !== undefined) return undefined
-  end()
-  return { words: found, operators, commands }
-}
-/** The words of a command, without its operator tokens. */
-export function words(command: string): string[] | undefined {
-  const split2 = split(command)
-  return split2 && split2.words.filter((_, index) => !split2.operators[index])
-}
-/** True when a word is a path this guard can expand, rather than a literal such as a branch name or a ref. */
-const pathWord = (word: string): boolean => /^["']?[@\/~\$]/u.test(word)
-
-/**
+/** True when a prefix (`#`) or the suffix (`%`) of `value` of `size` characters matches the literal pattern parts./** Splits a command into words, honouring `'` and `"` quoting, and drops a trailing comment; `undefined` when a quote is open./** The words of a command, without its operator tokens./** True when a word is a path this guard can expand, rather than a literal such as a branch name or a ref./**
  * The base clone the documented refresh of docs/003-execution.md leaves at the remote's own default-branch checkout of a
- * bare mirror (a bare repository has no working tree, so `--work-tree` lets it be checked out as if it had one).
- */
-const bareMirrorCheckout = (command: string, variables: PrepareVariables): BaseClone | undefined => {
-  const parts = split(command)
-  if (!parts) return undefined
-  for (let index = 0; index < parts.words.length; index++) {
-    const token = parts.words[index]!
-    if (parts.operators[index] || !/^(?:-C|-c|--git-dir|--work-tree)(?:=.*)?$/u.test(token)) continue
-    const named = token.includes('=') ? token.slice(token.indexOf('=') + 1) : parts.words[index + 1]
-    if (named === undefined || !pathWord(named)) continue
-    const gitDir = expandPath(named, variables)
-    if (gitDir !== undefined && existsSync(`${gitDir}/HEAD`)) return baseCloneOf(gitDir, '')
-  }
-  return undefined
-}
-
-/**
+ * bare mirror (a bare repository has no working tree, so `--work-tree` lets it be checked out as if it had one)./**
  * The base clone a host prepare command uses: the repository path it names with `-C` or `--work-tree`, or else the parent
  * of the Ticket directory when one of the two stands in a repository's working tree.
  *
@@ -214,60 +80,11 @@ const bareMirrorCheckout = (command: string, variables: PrepareVariables): BaseC
  * this cannot follow, has no base clone to compare — the same as a command that creates the workspace from a plain clone.
  * A standalone Ticket repository is not a base clone, because the Ticket directory itself is never one.
  * @returns the base clone, or `undefined` when the command names none.
- */
-export function baseCloneFrom(command: string, variables: PrepareVariables): BaseClone | undefined {
-  if (command.trim().length === 0) return undefined
-  const repository = variables['DSH_SUPERAGENT_GITHUB_REPOSITORY']
-  // A Ticket without a repository keeps its Ticket directory as the workspace, where no worktree is added.
-  if (typeof repository === 'string' && repository.length === 0) return undefined
-  const ticket: string | undefined = variables['DSH_SUPERAGENT_DIR']
-  if (ticket === undefined || !ticket.startsWith('/')) return undefined
-  // The variables the command sets for itself, then the Executor's own, which win.
-  const resolved: PrepareVariables = { ...assignedVariables(command, variables), ...variables }
-  const branch = resolved['DSH_SUPERAGENT_BASE_BRANCH'] ?? ''
-  const parts = split(command)
-  for (const [index, token] of (parts?.words ?? []).entries()) {
-    // Only a path a Git invocation names to select its repository counts, and only where that invocation also creates
-    // the worktree: a clone script's `-C` names where the clone runs, not where a workspace's worktree comes from.
-    if (parts?.operators[index] || !/^(?:-C|--work-tree)(?:=.*)?$/u.test(token)) continue
-    const named = token.includes('=') ? token.slice(token.indexOf('=') + 1) : parts?.words[index + 1]
-    if (named === undefined || !pathWord(named)) continue
-    // The same shell invocation creates the worktree: a statement of a clone script that sets its clone up does not.
-    const start = parts!.commands[index] ?? 0
-    const statement = parts!.words.slice(start, parts!.commands.findLastIndex(at => at === start) + 1)
-    const creates = statement.includes('worktree')
-    // A plain clone into the Ticket directory makes it the workspace, not a worktree of a base clone.
-    const clone = statement.includes('clone') && statement.some(word => expandPath(word, resolved) === resolve(ticket))
-    const path = expandPath(named, resolved)
-    if (path !== undefined && path !== resolve(ticket) && creates && !clone && existsSync(`${path}/.git`)) return baseCloneOf(path, branch)
-  }
-  const mirror = bareMirrorCheckout(command, resolved)
-  if (mirror !== undefined) return mirror
-  const parent = resolve(ticket, '..')
-  return existsSync(`${parent}/.git`) ? baseCloneOf(parent, branch) : undefined
-}
-
 /**
  * The variables a prepare command sets for itself, as far as the guard can read them: plain `NAME=value` assignments of
  * a command that are an absolute path once the Executor's own variables are expanded. A command such as the documented one
  * derives its clone path this way, and refuses itself when the assignment names no repository; anything the guard cannot
  * read (a command substitution, an exported or patterned value) is left unknown rather than guessed.
- */
-export function assignedVariables(command: string, variables: PrepareVariables): PrepareVariables {
-  const found: Record<string, string> = {}
-  const words = split(command)?.words ?? []
-  // The command runs top to bottom, so an assignment may use an earlier one.
-  for (const word of words) {
-    const match = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(word)
-    if (!match) continue
-    const name = match[1]!
-    const raw = match[2]!
-    const value = expandPath(raw, { ...variables, ...found })
-    if (value !== undefined) found[name] = value
-  }
-  return found
-}
-
 /** Runs one Git command in a base clone with the worker's environment; its trimmed output, or `undefined` when it fails. */
 async function git(subprocess: Runner, directory: string, args: string[], signal: AbortSignal,
   env: Record<string, string | undefined>): Promise<string | undefined> {
@@ -275,25 +92,58 @@ async function git(subprocess: Runner, directory: string, args: string[], signal
     .then(output => output.trim()).catch(() => undefined)
 }
 
+/** What a merge-base probe reports: whether `head` is an ancestor of `remote`, or nothing it could tell. */
+export type AncestorProbe = (head: string, remote: string) => boolean | undefined
+
+/**
+ * Whether `head` is behind `remote`: true exactly when `remote` exists, differs from `head`, and `head` is an ancestor of
+ * it. A base at the remote tip is not behind; a base ahead of the remote, or on a commit neither contains, is not behind
+ * either, because an operator who commits in the clone does so deliberately and a divergent branch is not this defect.
+ * The ancestry comes entirely from `isAncestor`, so this decision is a pure function of what the caller measured.
+ *
+ * @param remote - the remote's commit, or `undefined` when the clone has no such remote-tracking ref.
+ */
+export function baseIsBehind(head: string, remote: string | undefined, isAncestor: AncestorProbe): 'behind' | 'current' | 'unknown' {
+  if (remote === undefined) return 'unknown'
+  if (head === remote) return 'current'
+  const ancestor = isAncestor(head, remote)
+  if (ancestor === undefined) return 'unknown'
+  return ancestor ? 'behind' : 'current'
+}
+
+/** The two commits a base clone is compared by, read through Git as the worker sees it. */
+type BaseCommits =
+  | { read: true; head: string; remote: string | undefined }
+  /** Nothing to compare, and why: no repository, no commit, or a history Git could not read. */
+  | { read: false; reason: string }
+
+async function baseCommits(subprocess: Runner, base: BaseClone, signal: AbortSignal, env: Record<string, string | undefined>): Promise<BaseCommits> {
+  if (!existsSync(base.directory)) return { read: false, reason: `there is no base clone at ${base.directory}` }
+  const head = await git(subprocess, base.directory, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], signal, env)
+  if (head === undefined) return { read: false, reason: `${base.directory} has no commit` }
+  // A clone with no such remote-tracking ref is compared with what it has: nothing is ahead, so nothing is behind.
+  const remote = await git(subprocess, base.directory, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base.branch}^{commit}`], signal, env)
+  return { read: true, head, remote }
+}
+
 /**
  * Checks whether `base` is behind `refs/remotes/origin/<branch>`: `stale` when its commit is an ancestor of the remote
- * ref, `current` when it is at or ahead of it or on a divergent branch, and `skipped` when there is nothing to compare.
- * A skipped check never refuses an assignment: only a provably stale base does.
+ * ref, `current` when it is at, ahead of or off it, and `skipped` when there is nothing to compare. A skipped check never
+ * refuses an assignment: only a provably stale base does.
  */
 export async function checkBaseClone(subprocess: Runner, base: BaseClone, signal: AbortSignal,
-  env?: Record<string, string | undefined>): Promise<BaseCheck> {
-  if (!existsSync(base.directory)) return { state: 'skipped', reason: `there is no base clone at ${base.directory}` }
-  const head = await git(subprocess, base.directory, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], signal, env ?? {})
-  if (head === undefined) return { state: 'skipped', reason: `${base.directory} has no commit` }
-  const remote = await git(subprocess, base.directory, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base.branch}^{commit}`],
-    signal, env ?? {})
-  if (remote === undefined) return { state: 'skipped', reason: `${base.directory} has no refs/remotes/origin/${base.branch}` }
-  if (head === remote) return { state: 'current' }
-  const ancestry = await runAsWorker(subprocess, ['git', '--no-pager', 'merge-base', '--is-ancestor', head, remote], base.directory, signal,
-    env ?? {}).then(() => 0, (error: unknown) => (error as { exitCode?: number }).exitCode)
-  if (ancestry === 0) return { state: 'stale', branch: base.branch, head, remote }
-  // Ahead of the remote (exit 1) is legitimate; any other failure leaves nothing proven.
-  return ancestry === 1 ? { state: 'current' } : { state: 'skipped', reason: `the history of ${base.directory} could not be compared` }
+  env: Record<string, string | undefined> = {}): Promise<BaseCheck> {
+  const commits = await baseCommits(subprocess, base, signal, env)
+  if (!commits.read) return { state: 'skipped', reason: commits.reason }
+  // The probe is a separate `git` child, which exits 0 for an ancestor and 1 for anything else; any other exit proves nothing.
+  let ancestor: boolean | undefined
+  if (commits.remote !== undefined && commits.remote !== commits.head) {
+    ancestor = await runAsWorker(subprocess, ['git', '--no-pager', 'merge-base', '--is-ancestor', commits.head, commits.remote],
+      base.directory, signal, env).then(() => true, (error: unknown) => (error as { exitCode?: number }).exitCode === 1 ? false : undefined)
+  }
+  const verdict = baseIsBehind(commits.head, commits.remote, () => ancestor)
+  if (verdict === 'behind') return { state: 'stale', branch: base.branch, head: commits.head, remote: commits.remote! }
+  return verdict === 'current' ? { state: 'current' } : { state: 'skipped', reason: `the history of ${base.directory} could not be compared` }
 }
 
 /** A `workspace_base_stale` refusal, failing the Ticket before its workspace is prepared from the stale base. */

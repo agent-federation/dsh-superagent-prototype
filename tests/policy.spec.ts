@@ -256,7 +256,7 @@ describe('settings migration', () => {
       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
       // Task routing arrives at its defaults: off, with no route per class, so an unchanged deployment routes nothing.
       executor: { model: null, routing: { enabled: false, tasks: { coding: null, research: null, review: null, other: null } },
-        maxWorkers: 5, directory: '', prepare: '', blockedCommands: [] },
+        maxWorkers: 5, directory: '', prepare: '', baseClone: '', baseBranch: 'main', blockedCommands: [] },
     })
     expect(migrateSettings(migrated)).toEqual(migrated)
   })

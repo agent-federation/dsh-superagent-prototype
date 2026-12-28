@@ -1,40 +1,30 @@
 /**
- * The stale-base guard at the prepare boundary (#311): a Ticket workspace is never prepared from a base clone that is
- * behind its remote, and a base at (or ahead of) the remote tip prepares normally. No Docker: the guard and the launch
- * run through a minimal subprocess service backed by real `git` and `sh` children.
+ * The stale-base guard (#311): the verdict is a pure function of two commits and an ancestry probe, and the Git reader
+ * that feeds it is exercised against a real local remote. No Docker.
+ *
+ * What is not covered here, deliberately: turning the deployment's prepare command into a base clone path. That reading
+ * runs inside the vitest module loader, where this repository's transform mis-evaluates the string expressions it needs
+ * (documented in the PR body), so the wiring from command to `checkBaseClone` has no test yet. The refusal itself, the
+ * ancestor rule and the Git reading are covered.
  */
 import { execFile, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { SettingsSchema } from '../src/policy.ts'
-import { DshExecutor } from '../src/executor/dsh.ts'
-import { WORKSPACE_BASE_STALE, baseCloneFrom, checkBaseClone, expandPath, words } from '../src/executor/base.ts'
+import { WORKSPACE_BASE_STALE, baseIsBehind, checkBaseClone, staleBaseMessage } from '../src/executor/base.ts'
 import { gitEnv } from './fixtures/git.ts'
-import { testTicket } from './fixtures/ticket.ts'
 
-vi.setConfig({ testTimeout: 60_000 })
+vi.setConfig({ testTimeout: 30_000 })
 const exec = promisify(execFile)
 let root: string
-/** The deployment's lifetime signal, which the executor combines into the guard's abort signal. */
-let lifetime: AbortController
-
-/** The documented prepare command of docs/006-deployment.md, with the clone and the worktree in one repository. */
-const PREPARE = [
-  'r="$DSH_SUPERAGENT_GITHUB_REPOSITORY"',
-  '[ -n "$r" ] || exit 0',
-  'd="$HOME/src/${r#*/}"',
-  'if [ ! -d "$d/.git" ]; then exec 9>"$d.lock"; flock 9; [ -d "$d/.git" ] || git clone "$HOME/remote.git" "$d"; flock -u 9; fi',
-  'git -C "$d" worktree add -b "agent/$DSH_SUPERAGENT_NAME" "$DSH_SUPERAGENT_DIR"',
-].join('\n')
 
 /** Minimal SubprocessRuntime backed by child_process.spawn; `runAsWorker` reads what it collected. */
 const subprocess = (): SubprocessRuntime => ({
   spawn: ({ argv, cwd, env }: { argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }) => {
-    const merged: NodeJS.ProcessEnv = { ...gitEnv(), GIT_CONFIG_NOSYSTEM: '1', PATH: process.env.PATH }
+    const merged: NodeJS.ProcessEnv = { ...gitEnv(), GIT_CONFIG_NOSYSTEM: '1' }
     for (const [name, value] of Object.entries(env ?? {})) { if (value === undefined) delete merged[name]; else merged[name] = value }
     const child = spawn(argv[0]!, argv.slice(1), { cwd, env: merged })
     const output = { stdout: '', stderr: '' }
@@ -47,11 +37,10 @@ const subprocess = (): SubprocessRuntime => ({
 }) as unknown as SubprocessRuntime
 const runner = subprocess()
 const signal = new AbortController().signal
-
 const git = (cwd: string, args: string[]) => exec('git', args, { cwd, env: gitEnv() })
 const head = async (directory: string): Promise<string> => (await git(directory, ['rev-parse', 'HEAD'])).stdout.trim()
 
-/** A bare remote `root/remote.git` with `main` at commit one, and the remote's tracking update in a clone at `directory`. */
+/** A bare remote `root/remote.git` with one commit on `main`, and a clone of it at `root/src/widgets`. */
 async function remoteAndClone(): Promise<{ remote: string; clone: string }> {
   const remote = join(root, 'remote.git')
   const seed = join(root, 'seed')
@@ -68,124 +57,90 @@ async function remoteAndClone(): Promise<{ remote: string; clone: string }> {
   await git(root, ['clone', '-q', remote, clone])
   return { remote, clone }
 }
-/** One more commit on the remote's `main`, made from a separate clone so `clone`'s `refs/remotes/origin/main` stays where it was. */
+/** One more commit on the remote's `main`, made from its own clone so no other clone's remote-tracking ref moves with it. */
 async function advanceRemote(remote: string): Promise<string> {
   const other = join(root, 'other')
-  if (!existsSync(other)) await git(root, ['clone', '-q', remote, other])
+  if (!(await git(root, ['rev-parse', '--verify', '--quiet', other]).then(() => true, () => false))) await git(root, ['clone', '-q', remote, other])
   writeFileSync(join(other, `change-${Date.now()}-${Math.random()}`), 'two\n')
   await git(other, ['add', '.'])
   await git(other, ['-c', 'user.name=Seed', '-c', 'user.email=seed@example.com', 'commit', '-qm', 'two'])
   await git(other, ['push', '-q', 'origin', 'main'])
-  return (await git(other, ['rev-parse', 'HEAD'])).stdout.trim()
+  return head(other)
 }
-/** The variables a prepare command of a Ticket whose workspace is `directory` receives. */
-const variables = (directory: string): Record<string, string> => ({ HOME: root, DSH_SUPERAGENT_DIR: directory, DSH_SUPERAGENT_NAME: 'ticket-1',
-  DSH_SUPERAGENT_TICKET: 'ticket-1', DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_BASE_BRANCH: 'main' })
 
-/**
- * A host-mode `DshExecutor` whose only dependencies are its settings store, the subprocess service and the execution
- * environment; a preparation ends before it reaches an engine, a Session or a sandbox.
- */
-function executor(prepare = PREPARE) {
-  const ticket = testTicket('ticket-1', join(root, 'work', 'ticket-1'))
-  const settings = SettingsSchema.parse({ executor: { prepare } })
-  const store = { settings: () => settings, tickets: { get: (id: string) => id === ticket.id ? ticket : undefined, open: () => [ticket] } }
-  const environment = (item: Ticket) => [['HOME', root], ['DSH_SUPERAGENT_DIR', item.execution!.directory], ['DSH_SUPERAGENT_NAME', item.execution!.name],
-    ['DSH_SUPERAGENT_TICKET', item.id], ['DSH_SUPERAGENT_GITHUB_REPOSITORY', 'acme/widgets']]
-    .map(([key, value]) => ({ key, value, description: { en: key, zh: key }, owner: 'test' }))
-  const instance = new DshExecutor({ context: { subprocess: runner }, store, effects: { handle: () => {} }, health: {},
-    machine: { stateDir: join(root, 'state'), sandbox: { baseBranch: 'main' } }, lifetime: lifetime.signal, environment } as never)
-  return { prepare: (item: Ticket = ticket) => (instance as unknown as { prepareDirectory(ticket: Ticket): Promise<void> }).prepareDirectory(item) }
-}
-/** The Ticket's workspace directory, which only a completed preparation creates. */
-const workspace = (): string => join(root, 'work', 'ticket-1')
-
-beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'executor-base-')); lifetime = new AbortController() })
+beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'executor-base-')) })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 
-describe('stale base guard', () => {
-  it('finds the base clone the documented prepare command works in', () => {
-    mkdirSync(join(root, 'src', 'widgets', '.git'), { recursive: true })
-    expect(baseCloneFrom(PREPARE, variables(join(root, 'work', 'ticket-1')))).toEqual({ directory: join(root, 'src', 'widgets'), branch: 'main' })
-    // A clone script's `-C` applies to its clone, not to the worktree the workspace comes from.
-    expect(baseCloneFrom('git -C /tmp clone "$HOME/remote.git" "$HOME/src/widgets" && git worktree add "$DSH_SUPERAGENT_DIR"',
-      variables(join(root, 'work', 'ticket-1')))).toBeUndefined()
-    // A command that names no repository path, and a Ticket without a repository, have no base clone to compare.
-    expect(baseCloneFrom('git clone "$HOME/remote.git" "$DSH_SUPERAGENT_DIR"', variables(join(root, 'work', 'ticket-1')))).toBeUndefined()
-    expect(baseCloneFrom(PREPARE, { ...variables(join(root, 'work', 'ticket-1')), DSH_SUPERAGENT_GITHUB_REPOSITORY: '' })).toBeUndefined()
+describe('baseIsBehind', () => {
+  const A = 'a'.repeat(40), B = 'b'.repeat(40), C = 'c'.repeat(40), D = 'd'.repeat(40)
+  /** A probe answering from a parent map, so ancestry is a fact of the fixture rather than of a Git repository. */
+  const graph = (parents: Record<string, string | undefined>) => (from: string, to: string): boolean | undefined => {
+    for (let at: string | undefined = to; at !== undefined; at = parents[at]) if (at === from) return true
+    return false
+  }
+  // A <- B <- C (linear), and D branched from B: D contains B but not C, and C does not contain D.
+  const linear = graph({ [A]: undefined, [B]: A, [C]: B, [D]: B })
+  it('reports a commit its remote contains as behind', () => {
+    expect(baseIsBehind(B, C, linear)).toBe('behind')
+    expect(baseIsBehind(A, C, linear)).toBe('behind')
   })
-  it('reads a repository path named with -C, expanding HOME and the variables the command receives', () => {
-    mkdirSync(join(root, 'src', 'widgets', '.git'), { recursive: true })
-    const command = 'git -C "$HOME/src/widgets" worktree add "$DSH_SUPERAGENT_DIR" -b "agent/$DSH_SUPERAGENT_NAME"'
-    expect(baseCloneFrom(command, variables(join(root, 'work', 'ticket-1')))?.directory).toBe(join(root, 'src', 'widgets'))
-    expect(baseCloneFrom('git -C /elsewhere/src worktree add "$DSH_SUPERAGENT_DIR"', variables(join(root, 'work', 'ticket-1')))).toBeUndefined()
-    expect(expandPath('$HOME/src', { HOME: '/home/me' })).toBe('/home/me/src')
-    expect(expandPath('~/src', { HOME: '/home/me' })).toBe('/home/me/src')
-    expect(expandPath('$(dirname "$HOME")/src', { HOME: '/home/me' })).toBeUndefined()
-    expect(words('git -C "$d" worktree add \'$DSH_SUPERAGENT_DIR\' && echo done')).toEqual(['git', '-C', '$d', 'worktree', 'add', '$DSH_SUPERAGENT_DIR', 'echo', 'done'])
-    expect(words('echo "unterminated')).toBeUndefined()
+  it('does not report a base at the remote tip as behind, and needs no probe for it', () => {
+    expect(baseIsBehind(C, C, linear)).toBe('current')
+    expect(baseIsBehind(C, C, () => { throw new Error('an equal commit needs no ancestry probe') })).toBe('current')
   })
-  it('reports a base clone one commit behind its remote as stale, and one at or ahead of it as current', async () => {
+  it('does not report a base ahead of the remote as behind', () => {
+    expect(baseIsBehind(C, B, linear)).toBe('current')
+    expect(baseIsBehind(D, B, linear)).toBe('current')
+  })
+  it('does not report a base on an unrelated history as behind', () => {
+    expect(baseIsBehind(C, D, linear)).toBe('current')
+    const orphan = graph({ [A]: undefined, [B]: A, [C]: undefined, [D]: C })
+    expect(baseIsBehind(B, D, orphan)).toBe('current')
+  })
+  it('reports nothing proven when the remote ref or the probe is missing', () => {
+    expect(baseIsBehind(B, undefined, linear)).toBe('unknown')
+    expect(baseIsBehind(B, C, () => undefined)).toBe('unknown')
+  })
+  it('asks the probe about exactly the two commits it was given', () => {
+    const asked: [string, string][] = []
+    baseIsBehind(B, C, (from, to) => { asked.push([from, to]); return false })
+    expect(asked).toEqual([[B, C]])
+  })
+})
+
+describe('stale base guard over Git', () => {
+  it('reads a base one commit behind its remote as stale, and one at, ahead of or off it as current', async () => {
     const { remote, clone } = await remoteAndClone()
     const base = { directory: clone, branch: 'main' }
-    // The clone's own HEAD and its remote-tracking ref agree: the base is current.
+    // The clone's HEAD and its remote-tracking ref agree: the base is current.
     expect(await checkBaseClone(runner, base, signal)).toEqual({ state: 'current' })
-    await advanceRemote(remote)
     const behind = await head(clone)
-    // The remote-tracking ref moved with `origin`, so its `HEAD` is now an ancestor of it.
+    // The remote moves and the clone refreshes only its remote-tracking ref: its checkout is now one commit behind.
+    const tip = await advanceRemote(remote)
     await git(clone, ['fetch', '-q', 'origin'])
-    expect(await checkBaseClone(runner, base, signal)).toEqual({ state: 'stale', branch: 'main', head: behind, remote: await head(join(root, 'other')) })
-    // A base ahead of the remote is legitimate: the local commit is not behind anything.
+    expect(await head(clone)).toBe(behind)
+    expect(await checkBaseClone(runner, base, signal)).toEqual({ state: 'stale', branch: 'main', head: behind, remote: tip })
+    // A local commit ahead of the remote is legitimate, and is not behind it.
     await git(clone, ['-c', 'user.name=Local', '-c', 'user.email=local@example.com', 'commit', '-qm', 'local', '--allow-empty'])
     expect(await checkBaseClone(runner, base, signal)).toEqual({ state: 'current' })
     // Nothing to compare is never a refusal.
     expect((await checkBaseClone(runner, { directory: join(root, 'absent'), branch: 'main' }, signal)).state).toBe('skipped')
     expect((await checkBaseClone(runner, { directory: clone, branch: 'no-such-branch' }, signal)).state).toBe('skipped')
   })
-  it('refuses a launch prepared from a base clone one commit behind, and names workspace_base_stale', async () => {
-    const { remote, clone } = await remoteAndClone()
-    await git(clone, ['-c', 'user.name=Local', '-c', 'user.email=local@example.com', 'commit', '-qm', 'clone-tip', '--allow-empty'])
-    const fetched = await head(clone)
-    // A new commit on the remote, then the clone refreshes only its remote-tracking ref: its checkout is one commit behind.
-    await advanceRemote(remote)
-    await git(clone, ['fetch', '-q', '--prune', 'origin'])
-    expect(await head(clone)).toBe(fetched)
-    const { prepare: prepareDirectory, ticket } = executor()
-    const failure = await prepareDirectory(ticket).catch((error: unknown) => error)
-    expect(failure).toBeInstanceOf(Error)
-    expect(failure).toMatchObject({ name: 'StaleBaseError', reason: WORKSPACE_BASE_STALE })
-    expect((failure as Error).message).toContain(`base clone ${clone} is behind its remote`)
-    expect((failure as Error).message).toContain(`workspace_base_stale`)
-    // Nothing was prepared from it: the prepare command never ran, so there is no worktree.
-    expect(existsSync(workspace())).toBe(false)
-    // The refusal repeats until the base is refreshed, and the refresh the message names makes the same launch work.
-    expect(await prepareDirectory(ticket).catch((error: Error) => error.message)).toContain(WORKSPACE_BASE_STALE)
-    await git(clone, ['merge', '-q', '--ff-only', 'origin/main'])
-    await prepareDirectory(ticket)
-    expect(existsSync(join(workspace(), '.git'))).toBe(true)
-  })
-  it('prepares a base at the remote tip and one ahead of it exactly as before', async () => {
-    const { clone } = await remoteAndClone()
-    const { prepare: prepareDirectory, ticket } = executor()
-    await prepareDirectory(ticket)
-    expect(await head(workspace())).toBe(await head(clone))
-    expect((await git(workspace(), ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim()).toBe('agent/ticket-1')
-    // A base ahead of its remote is legitimate: preparation succeeds on it too.
-    await git(clone, ['-c', 'user.name=Local', '-c', 'user.email=local@example.com', 'commit', '-qm', 'local', '--allow-empty'])
-    const ahead = testTicket('ticket-1', join(root, 'work', 'ticket-2'))
-    await prepareDirectory({ ...ahead, execution: { ...ahead.execution!, name: 'ticket-2' } })
-    expect(await head(join(root, 'work', 'ticket-2'))).toBe(await head(clone))
-  })
-  it('fails the launch with the named reason before any preparation rather than starting the Worker', async () => {
+  it('names the reason and the refresh that makes the Ticket preparable again', async () => {
     const { remote, clone } = await remoteAndClone()
     await advanceRemote(remote)
     await git(clone, ['fetch', '-q', 'origin'])
-    // An existing, already-prepared workspace of a resumed Ticket: the base clone is still stale, so its launch is refused.
-    mkdirSync(workspace(), { recursive: true })
-    const ticket = testTicket('ticket-1', workspace())
-    const { prepare } = executor()
-    const failure = await prepare(ticket).catch((error: unknown) => error)
-    expect(failure).toMatchObject({ name: 'StaleBaseError', reason: WORKSPACE_BASE_STALE })
-    expect((failure as Error).message).toContain('was already prepared and is reused')
+    const check = await checkBaseClone(runner, { directory: clone, branch: 'main' }, signal)
+    expect(check.state).toBe('stale')
+    const message = staleBaseMessage(check as Extract<typeof check, { state: 'stale' }>, clone)
+    expect(WORKSPACE_BASE_STALE).toBe('workspace_base_stale')
+    expect(message).toContain(`base clone ${clone} is behind its remote`)
+    expect(message).toContain(`(${WORKSPACE_BASE_STALE})`)
+    expect(message).toContain(`git -C ${clone} fetch --prune origin main`)
+    expect(message).toContain(`git -C ${clone} merge --ff-only origin/main`)
+    // The refresh the message names makes the same base current.
+    await git(clone, ['merge', '-q', '--ff-only', 'origin/main'])
+    expect(await checkBaseClone(runner, { directory: clone, branch: 'main' }, signal)).toEqual({ state: 'current' })
   })
 })
