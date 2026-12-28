@@ -106,14 +106,14 @@ export function selfContainedGitDirectory(directory: string): boolean {
   if (entry.isDirectory() && !entry.isSymbolicLink()) return within(root, canonical(dotGit))
   if (!entry.isFile() || entry.isSymbolicLink()) return false
   // A `.git` file holds one `gitdir:` line; the value is read without a backtracking pattern.
-  const target = readFileSync(dotGit, 'utf8').split('\n')
-    .find(line => line.startsWith('gitdir:'))?.slice('gitdir:'.length).trim() // NOSONAR(S8707): the .git pointer of the host-owned Ticket directory.
+  const target = readFileSync(dotGit, 'utf8') // NOSONAR(S8707): the .git pointer of the host-owned Ticket directory; the
+    .split('\n') // resolved target is checked by within() before it is trusted, and no command is built from it.
+    .find(line => line.startsWith('gitdir:'))?.slice('gitdir:'.length).trim()
   if (target === undefined || target.length === 0) return false
   const gitdir = canonical(resolve(root, target))
   // The Assignment directory itself, or one of its ancestors, names a repository through .git/worktrees/<name>.
   return within(root, gitdir) && gitdir !== root
 }
-
 
 /**
  * True when the repository in `directory` is a plain checkout. A worktree, a bare layout and a separate Git
