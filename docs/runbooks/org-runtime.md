@@ -1,0 +1,175 @@
+# The agent-federation org runtime
+
+**Status:** operator runbook for the deployment on this host. It records what runs today, not a
+target setup.
+
+**Scope:** the DSH runtime, its state, GitHub source, model provider, restart behaviour, sandbox flag
+and fleet row. It does not cover installing dsh-superagent ([SETUP.md](../../SETUP.md)) or the
+design documents in [docs/](../).
+
+This is the deployment that runs dsh-superagent for the whole `agent-federation` organization on
+the host `zaebian`. Since 2026-12-28 it is **one** runtime: one DSH profile, one home, one state
+directory, one broker filesystem and one set of service binaries. It replaced the split pair
+`superagent-agent-federation` (a `contract-builder` runtime whose state was borrowed) and
+`superagent-c3-dev` (whose broker was borrowed from another runtime). Never point this profile at
+another runtime's `stateDir`: one runtime owns exactly one state and one broker image.
+
+Read this before restarting the service, changing a webhook or touching `state/`.
+
+## Identity
+
+| | |
+| --- | --- |
+| DSH profile | `superagent-federation`, in `~/.dsh-superagent-federation/profiles/superagent-federation/` |
+| DSH home | `~/.dsh-superagent-federation` (`DSH_HOME`; `stateDir` is `<home>/state`) |
+| systemd user unit | `dsh-superagent-federation.service` |
+| Service command | `dsh --profile superagent-federation --no-open`, started by the unit |
+| Web and API port | `127.0.0.1:3084` |
+| Fleet panel | `http://100.90.123.73:8445/` (Caddy, `bind` on the tailnet address) |
+| Log | `~/.dsh-superagent-federation/logs/runtime.log` (the unit appends both stdout and stderr there) |
+| Checkout | `/home/agent/src/dsh-superagent` (the unit's `WorkingDirectory`); today at `a351744`, DSH `0.3.0-rc.4`, Node `26.15.1` |
+
+The unit sets `DSH_HOME`, a pinned Node `PATH` and `EnvironmentFile=~/.dsh-superagent-federation/runtime.env`
+(which holds the agent's `GH_TOKEN`), and opens with an `ExecStartPre` that refuses to start unless
+`state/broker-fs` is a mountpoint.
+
+## State
+
+Everything the runtime remembers lives under `~/.dsh-superagent-federation/state/` (mode `0700`; the
+unit sets `UMask=0077`). Back it up before an upgrade.
+
+| Path | What it is |
+| --- | --- |
+| `orchestrator.sqlite` | Threads, Triggers, Tickets, Decisions, settings versions. Checkpointed backups sit beside it as `orchestrator.sqlite.bak-pre-*`; they are kept by hand, not by the runtime |
+| `broker-fs.img` | This runtime's own 1664 MiB ext4 broker filesystem (mounted at `state/broker-fs` as ext4). The sandbox checks `statfs.blocks * bsize` against `sandbox.brokerFsBytes` (`1678770176`) and refuses a mismatch beyond one block |
+| `broker-fs/` | The mount point of `broker-fs.img`; only a mountpoint while the image is mounted |
+| `bin/dsh-bootstrap` | Worker bootstrap baked into the broker; `sha256 4adc5d5c…367f6`, checked by the profile's `bootstrapDigest` |
+| `bin/dsh-peer-helper` | Host-only broker helper; `sha256 87703cc8…a5a553` |
+| `bin/dsh-git-gate` | Host-only git gate; `sha256 952fb2a3…0c5407` |
+| `credentials/freshness-watermark.json` | The signed authorization watermark (see [Restart safety](#restart-safety)) |
+| `credentials/freshness-watermark.key` | The 32-byte HMAC key that signs that watermark; both are `0600` |
+| `management-token` | The service credential the fleet relay and launcher present to the management API |
+| `work/` | One directory per Ticket; the Executor Session works in it |
+| `sandbox/`, `worker-bin/`, `worker-gitconfig` | Per-Assignment sandbox and per-worker shell material, regenerated as needed |
+
+Check the three digests with `sha256sum state/bin/*`. A `bootstrapDigest` mismatch stops the runtime
+from starting; replace the file with the build from `scripts/bootstrap/build.sh` rather than editing it.
+
+## GitHub source
+
+| | |
+| --- | --- |
+| Scope | Organization mode: `organization: agent-federation`, `repository` empty |
+| Repository list | Empty: every repository the App installation covers is watched. The Executor clones or reuses `~/src/<repo>` per repository |
+| CLI | `/home/agent/.local/bin/gh-agent` (signed in as `it-start`) |
+| Polling | Every 60 s for new issues, PRs and comments |
+| Labels | `ready-for-agent` and `agent-ready`, matched exactly. With the filter on, an Issue or PR that does not mention the agent is ingested only when it carries one of them; one that does mention the agent is ingested anyway |
+| Webhooks | Enabled on the App installation: ingress `127.0.0.1:8137`, path `/github/webhook`, GitHub App `6377975`, installation `196955444` |
+| Public route | `https://fleet.zae.life/github/webhook`, reverse-proxied to `127.0.0.1:8137` by the root Caddy (via the Docker-bridge forwarder on `:8137`). A POST without a valid signature answers `401 {"reason":"badSignature"}` |
+| Allowed senders | `zaebee`, `it-start`, `agent-federation-superlead` |
+
+The webhook is wake-only: it starts an intake pass early, and polling remains the source of truth, so a
+dropped delivery delays processing instead of losing it. A change to `port`, `path` or the App ids
+restarts the runtime.
+
+## Model provider
+
+| | |
+| --- | --- |
+| Provider | `qwen-token-plan-individual` (plugin `@deepseek-ai/dsh-llm-pi-ai`, base URL `https://token-plan.maas.qwencloudapi.com/compatible-mode/v1`) |
+| Default model | `deepseek-v4.1-flash-1017` (`agent-default-model`) |
+| Key | `QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY`, referenced by the provider's `apiKeyEnv` and stored in `~/.dsh-superagent-federation/.credentials.yaml` (never in the repository or `runtime.env`) |
+| Other models | `deepseek-v4.1-flash-1214`, `deepseek-v4.1-flash`, `glm-5.3`, `glm-5.4`, `qwen3.8-max` |
+
+The disabled `deepseek-*` provider entries in the profile are deliberate: this runtime has one provider.
+
+The review model is a separate, optional setting, `review.model` (with `review.model.provider` and
+`review.reasoningEffort`), configured by #305. It is **empty by default**, and the profile sets no
+`review:` block today, so a review follows the precedence `--model`, then `REVIEW_MODEL`, then
+`review.model`, then the default model above. Set it only when reviews should run on another model.
+
+## Restart safety
+
+```sh
+systemctl --user restart dsh-superagent-federation
+systemctl --user status  dsh-superagent-federation   # or: journalctl --user -u dsh-superagent-federation -f
+```
+
+A plain `restart` is safe since #300 (`63515a1`). Before that fix, a restart rebuilt the in-memory
+authorization revision and revocation epoch from zero while `state/credentials/freshness-watermark.json`
+still held revision N: the first publish after the restart was refused for not moving forward, the
+tuple stayed at zero, and every dispatch was refused as `ticket_malformed` (the Ticket generation is
+invalid). The watermark's signed epoch was not read back either, so the first advance after a restart
+published epoch 0 over a file holding epoch N.
+
+The **watermark** `state/credentials/freshness-watermark.json`, signed with the HMAC key in
+`state/credentials/freshness-watermark.key` (both `0600`), is the only thing that carries the
+published revision and epoch across a restart: a Ticket directory, branch or Session that survives it
+carries neither. #300 reads it once at startup and adopts those values before the first decision, so
+the next publish moves to revision N+1 instead of starting over.
+
+Deleting, truncating or hand-writing the watermark is **not** the fix for anything. A hand-written
+revision is worse than none: too high admits Sessions a revocation removed, too low refuses the next
+assignment again. If it is ever lost or unreadable, restore it from its `.bak-*` predecessor on the
+same host instead of inventing a value.
+
+**With the sandbox off (today's setting) the watermark is not read at all**: a disabled instance reads
+no credential directory and seeds no floors it cannot use. The revision and epoch therefore only
+matter once `sandbox.enabled` is turned back on, and the file must survive untouched until then.
+
+## Sandbox status
+
+`sandbox.enabled: false` is deliberate right now, not an oversight. Container-mode Workers cannot yet
+resolve the prepared worktree's `.git`: the prepare command adds a `git worktree` whose `.git` file
+points into the host base clone (`~/src/<repo>`), and the broker mirror the container sees is empty,
+so a Worker's `git status` fails before any work starts. That is #304, still open.
+
+| Key | Value today | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Workers keep the host shell, the host `git`, `gh` and `lark-cli`. No per-Assignment container is started |
+| `brokerFs` | `state/broker-fs` | Mount point of `broker-fs.img`; kept mounted so the image and digests stay provisioned |
+| `image` | `ghcr.io/agent-federation/dsh-superagent-worker@sha256:80af0f07…b484e2` | The pinned Worker image |
+| `bootstrapPath`, `bootstrapDigest` | `state/bin/dsh-bootstrap`, `4adc5d5c…367f6` | Host-built static bootstrap |
+| `helperPath`, `gatePath` | `state/bin/dsh-peer-helper`, `state/bin/dsh-git-gate` | Host-only broker helper and git gate |
+| `brokerFsBytes` | `1678770176` | 1664 MiB: the mounted `statfs.blocks * bsize`, checked within one block |
+
+Turning the sandbox back on requires #304 to be fixed first; enabling it before that only moves the
+failure inside the container. The rest of the host provisioning (the filesystem, the pinned image,
+the three binaries and their digests) is already in place, so the switch is the profile's
+`sandbox.enabled` value plus a restart, once #304 lands.
+
+## Fleet registry
+
+The runtime is registered in `~/.superagent/instances.tsv` so the fleet panel and agents can see and
+reach it:
+
+```
+superagent-federation  agent-federation/*  3084  8445  /home/agent/.dsh-superagent-federation/state  3  …  org  /home/agent/.dsh-superagent-federation
+```
+
+The columns are profile, target, service port, panel port, state directory, workers, creation time,
+mode and the instance's own `DSH_HOME` (the last column keeps the launcher from resolving the profile
+against the fleet default home).
+
+This runtime is **systemd-managed**, so it is named in `~/.superagent/systemd-managed.txt`. Both
+`~/.dsh-superagent/bin/boot.sh` (the `@reboot` launcher) and `~/.dsh-superagent/bin/monitor.sh` (the
+every-5-minutes health check) read that file and skip any profile listed in it. Without the entry,
+boot would start a second copy of the profile under `scripts/dsh-superagent` and the monitor would
+fight systemd's restart policy. Keep the entry when editing the registry, and start or stop the
+service with `systemctl --user` only.
+
+`~/.superagent/DEPLOYMENT.md` still lists the retired `superagent-agent-federation` and
+`superagent-c3-dev` rows; it is generated by `superagent-instance doc` and is not the current view.
+
+## Health
+
+```sh
+curl -fsS https://fleet.zae.life/healthz      # {"ok":true,…,"peers":3,…}
+curl -sS https://fleet.zae.life/fleet/status -H "Authorization: Bearer <~/.config/fleet/relay-token>"
+```
+
+The fleet relay (`/home/agent/.local/bin/fleet-relay.mjs`, `:8450`) reports one row per registry entry
+and reads each instance's management API with `<stateDir>/management-token`. The `superagent-federation`
+row should show `org: agent-federation`, `agent: it-start`, `health: ok`, `paused: false`,
+`problem: null` and `maxWorkers: 3`, with the deployed DSH, Node and commit versions. An `HTTP 401`
+in that row means the relay failed to present the instance's token; fix the token, not the profile.

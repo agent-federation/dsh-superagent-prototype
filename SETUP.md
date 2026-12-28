@@ -77,3 +77,11 @@ Send one message, under 300 words: what will be installed, the accounts and CLIs
 - How to try it: from an account on the allowed list, comment `@<agent login> <request>` on an issue in the repository. A Ticket appears on the overview within about a minute.
 - Three rules for the operator, from the Responsibility section of `docs/000-philosophy.md`: start narrow, tune for less noise, own what the agent says.
 - Where to read more: [docs/README.md](docs/README.md) chooses a path by intent; the numbered documents are design records, not a reading order.
+
+## This host: the agent-federation org runtime
+
+This host also runs the single agent-federation organization runtime: one profile, one home, one state
+and one broker for the whole `agent-federation` organization, managed by systemd rather than by this
+setup. Read [docs/runbooks/org-runtime.md](docs/runbooks/org-runtime.md) before restarting it, changing
+its webhook or touching its `state/`, and never run the setup flow above against the
+`superagent-federation` profile: it would replace a running deployment.
