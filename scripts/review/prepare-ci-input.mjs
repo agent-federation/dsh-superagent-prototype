@@ -29,6 +29,7 @@ import { canonicalJson } from '../../src/packs/jcs.ts'
 import { createDelegationKeys, signDelegation } from '../../src/review/delegation.ts'
 import { CONTAINER_ENGINE_VERSION } from '../../src/review/engines/container-profile.ts'
 import { strictDiffPaths } from '../../src/review/diff.ts'
+import { isModelIdentifier } from '../../src/review/contracts.ts'
 
 const USAGE = 'usage: prepare-ci-input.mjs --checkout <abs> --out <abs> --repository <owner/name> --pr <n> --base <sha> --head <sha> [--model <name>] [--label <name>]\n'
   + '       prepare-ci-input.mjs fixture --dir <abs>'
@@ -122,11 +123,11 @@ if (!/^[0-9a-f]{40}$/.test(base) || !/^[0-9a-f]{40}$/.test(head))
   throw new Error('--base and --head must be full 40-character commit ids')
 const label = String(values.label ?? '')
 if (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$/.test(label)) throw new Error(`--label is not an identifier: ${label}`)
-// One precedence for every caller (#299): --model, then REVIEW_MODEL, then the default. It is the precedence the runtime
-// documents for review.model, so a smoke script and a deployment cannot disagree about which model a review runs on.
+// The flag/environment subset of the runtime's precedence (#299): --model, then REVIEW_MODEL, then the default. A prepare
+// script never sees a deployment's `review.model` — that is a runtime setting and out of a script's reach — so a smoke run
+// reproduces a deployment's model only through REVIEW_MODEL, which ranks below the setting on the runtime side.
 const model = String(values.model ?? process.env.REVIEW_MODEL ?? DEFAULT_MODEL)
-const MODEL = /^(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?)(?:[/.:@][A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?)*$/
-if (!MODEL.test(model) || model.length > 200) throw new Error(`the model is not the contract's model identifier: ${model}`)
+if (!isModelIdentifier(model)) throw new Error(`the model is not the contract's model identifier: ${model}`)
 
 if (!statSync(checkout).isDirectory()) throw new Error(`--checkout is not a directory: ${checkout}`) // NOSONAR(S8707): the operator's own checkout.
 if (git(checkout, 'rev-parse', '--is-inside-work-tree') !== 'true')

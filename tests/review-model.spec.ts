@@ -1,6 +1,6 @@
 /**
  * #299: the review model and provider are configuration, not code. The host resolves one model by one documented
- * precedence (`--model` > `REVIEW_MODEL` > `review.model` > the session default), records it provider-qualified in the
+ * precedence (`--model` > `review.model` > `REVIEW_MODEL` > the session default), records it provider-qualified in the
  * job's `engine.finderModel`, and resolves the provider's credential through the DSH credential store instead of a second
  * copy of the key in a file. A model or provider that cannot run fails closed with a sentence naming the setting.
  *
@@ -8,7 +8,7 @@
  * and a fake PR-Agent executable, so no test needs a provider, a key or the network.
  */
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -16,7 +16,7 @@ import { Config, machineOf, reviewSetting, type Machine } from '../src/deploymen
 import { parseReviewJob, reviewEngineFingerprint, reviewEngineModelProblem } from '../src/review/contracts.ts'
 import { prAgentEngine, prAgentChildEnvironment, reviewProviderResolution, type PrAgentSetting } from '../src/review/engines/configure.ts'
 import { PR_AGENT_ENGINE_VERSION } from '../src/review/engines/pr-agent.ts'
-import { isReviewEffort, isReviewSecretName, resolveReviewModel, reviewCredentials, reviewProviderOf, REVIEW_MODEL_ENV } from '../src/review/model.ts'
+import { isReviewEffort, isReviewSecretName, resolveReviewModel, reviewCredentials, reviewCredentialsDigest, reviewProviderOf, REVIEW_MODEL_ENV } from '../src/review/model.ts'
 import { reviewJobOf } from '../src/review/service.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { gitEnv } from './fixtures/git.ts'
@@ -74,6 +74,12 @@ describe('the review model precedence', () => {
     // A model the deployment names never inherits another model's effort.
     expect(resolved({ setting: { model: { model: 'glm-5.4', provider: 'openai', reasoningEffort: '' } }, sessionDefault: session }).reasoningEffort).toBeUndefined()
     expect(resolved({ setting: NO_SETTING, sessionDefault: session }).reasoningEffort).toBe('high')
+    // A deployed model with no effort in the setting, the environment or the session is run at the provider's own default: an
+    // effort another model was configured with is never inherited.
+    expect(resolved({ setting: { model: { model: 'glm-5.4', provider: 'openai', reasoningEffort: '' } },
+      env: { model: 'openai/env-model', provider: 'openai' }, sessionDefault: session })).toMatchObject({ finderModel: 'openai/glm-5.4' })
+    expect(resolved({ setting: { model: { model: 'glm-5.4', provider: 'openai', reasoningEffort: '' } },
+      env: { model: 'openai/env-model', provider: 'openai' }, sessionDefault: session })).not.toHaveProperty('reasoningEffort')
     expect(resolved({ setting: { model: { model: 'glm-5.4', provider: 'openai', reasoningEffort: '' } }, env: { reasoningEffort: 'medium' } }).reasoningEffort).toBe('medium')
   })
 
@@ -89,6 +95,13 @@ describe('the review model precedence', () => {
     expect(bad({ setting: { model: { model: 'not a model', provider: 'openai', reasoningEffort: '' } } })).toMatch(/review\.model cannot be used: not a model is finderModel must be a model identifier/)
     expect(bad({ setting: { model: { model: '../models/x', provider: 'openai', reasoningEffort: '' } } })).toMatch(/finderModel must be a model identifier/)
     expect(bad({ setting: { model: { model: 'glm-5.4', provider: '', reasoningEffort: '' } } })).toMatch(/names no provider/)
+    // A name the contract's own rule rejects reports the setting it came from, not a bare contract message.
+    for (const name of ['openai/', 'openai//x', '  ']) {
+      expect(bad({ setting: { model: { model: name, provider: 'openai', reasoningEffort: '' } } }))
+        .toMatch(/^The review model from review\.model cannot be used: .*finderModel must be a model identifier/)
+      expect(bad({ setting: NO_SETTING, env: { model: name, provider: 'openai' } }))
+        .toMatch(/^The review model from REVIEW_MODEL cannot be used: .*finderModel must be a model identifier/)
+    }
     // The refusal keeps the wording of the reason it refused: a bare name with no provider and an unsupported effort.
     expect(bad({ setting: { model: { model: 'glm-5.4', provider: 'openai', reasoningEffort: 'extreme' } } }))
       .toMatch(/review reasoning effort extreme \(from review\.model\) cannot be used: low, medium, high are the supported efforts/)
@@ -116,6 +129,11 @@ describe('the review provider credential', () => {
     // The digest identifies the credential set, never the key.
     const digest = found.ok ? found.resolution.digest : ''
     expect(digest).toMatch(/^[0-9a-f]{16}$/)
+    // The order the digest folds in is a code-unit order, the same on every host whatever its locale, so two deployments
+    // compare equal for equal credential sets.
+    expect(reviewCredentialsDigest(['OPENAI__KEY', 'REVIEW_API_BASE'])).toBe(reviewCredentialsDigest(['REVIEW_API_BASE', 'OPENAI__KEY']))
+    expect(reviewCredentialsDigest(['B', 'a'])).toBe(reviewCredentialsDigest(['a', 'B']))
+    expect(reviewCredentialsDigest(['B', 'a'])).not.toBe(reviewCredentialsDigest(['a']))
     expect(JSON.stringify(found)).not.toContain('sk-test-not-a-real-key' === digest ? 'never' : '\u0000')
     // A base URL is optional; a key is not.
     const keyOnly = await reviewProviderResolution({ finderModel: 'openai/glm-5.4', reasoningEffort: 'high' }, async name => name === 'OPENAI__KEY' ? 'k' : undefined)
@@ -230,6 +248,7 @@ describe('the deployment path: a configured review.model reaches the job and the
 
   /** The scripted GitHub layer, installed before the first runtime boots so every restart of this block reads through it. */
   const scriptGithub = () => {
+    vi.restoreAllMocks()
     vi.spyOn(Commands.prototype, 'gh').mockResolvedValue({ default_branch: 'main', permissions: { push: true } })
     vi.spyOn(Commands.prototype, 'at').mockImplementation(function () { return {
       api: async (...args: unknown[]) => typeof args[0] === 'string'
@@ -237,9 +256,10 @@ describe('the deployment path: a configured review.model reaches the job and the
         : { number: 42, title: 'Change x', body: 'See src/app/x.ts', user: { login: 'agent-bot' }, head: { sha: head }, base: { sha: base }, state: 'open' },
     } } as never)
   }
-  /** Restarts the runtime with another deployment block; the GitHub layer stays installed on the prototype. */
+  /** Restarts the runtime with another deployment block, booting it under the same scripted GitHub layer. */
   const restart = async (review: Record<string, unknown>, launch = true) => {
     await h.stop()
+    scriptGithub()
     h = await startRuntime(undefined, launch ? context => { context.launchEnvironment = launchEnvironment({ OPENAI__KEY: 'sk-test-not-a-real-key' }) } : undefined,
       machine(review, fakePrAgent()))
   }
@@ -285,14 +305,14 @@ describe('the deployment path: a configured review.model reaches the job and the
   })
 
   it('names the variable a provider without a key needs, and never starts the engine', async () => {
-    // A provider the review path knows and the credential store holds no value for. Nothing is reviewed, no record is stored,
-    // and the sentence says which variable to set: this is not left to surface as an authentication failure mid-run.
-    const resolution = await reviewProviderResolution({ finderModel: 'anthropic/claude-sonnet-4' }, async () => undefined)
-    expect(resolution).toMatchObject({ ok: false, problem: { reason: 'review_provider_unkeyed' } })
-    expect(JSON.stringify(resolution)).toMatch(/set ANTHROPIC__KEY there/)
-    // And a value does satisfy it, from the same seam.
-    expect(await reviewProviderResolution({ finderModel: 'anthropic/claude-sonnet-4' }, async name => name === 'ANTHROPIC__KEY' ? 'k' : undefined))
-      .toMatchObject({ ok: true, resolution: { env: { ANTHROPIC__KEY: 'k' } } })
+    // A provider the review path knows and the credential store holds no value for. Nothing is reviewed and no record is
+    // stored: the sentence says which variable to set, rather than leaving it to an authentication failure mid-run.
+    await restart({ model: 'anthropic/claude-sonnet-4' })
+    const answered = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 }) as Record<string, never>
+    expect(answered.refused).toMatchObject({ reason: 'review_provider_unkeyed' })
+    expect((answered.refused as unknown as { message: string }).message).toMatch(/set ANTHROPIC__KEY there/)
+    expect(h.runtime.store.keys('review-record')).toHaveLength(0)
+    expect(existsSync(recorded())).toBe(false)
   })
 
   it('composes the engine exactly as before when no review model is configured', async () => {

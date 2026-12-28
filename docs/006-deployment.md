@@ -182,8 +182,9 @@ token or a credential helper cannot reach PR-Agent. Keep the provider key in the
 
 ### Review model and provider (#299)
 
-Which model a review runs on is configuration, not code. One precedence decides it, and it is the same one the review
-image's launcher and `scripts/review/prepare-*.mjs` apply, so a deployment and a smoke run cannot disagree:
+Which model a review runs on is configuration, not code. One precedence decides it; `scripts/review/prepare-*.mjs`
+implement its flag/environment subset (`--model`, then `REVIEW_MODEL`), because a prepare script never sees this
+deployment's file:
 
 ```
 --model  >  review.model  >  REVIEW_MODEL  >  the session default model

@@ -1,7 +1,8 @@
 /**
  * Which model and provider a review runs on, decided before the review job is built (#299).
  *
- * One precedence, shared by the host and the smoke scripts so the two cannot disagree:
+ * One precedence. The host resolves all of it; the smoke scripts implement its flag/environment subset (`--model`, then
+ * `REVIEW_MODEL`), because a script never sees a deployment's `review.model`:
  *
  *   `--model` (a script's own flag) > `review.model` (the deployment) > `REVIEW_MODEL` (this process's environment) > the
  *   session default model
@@ -124,6 +125,8 @@ function selected(input: ReviewModelInput): { value: string; source: ReviewModel
   if (setting) return { value: setting, source: 'setting' }
   const env = input.env?.model?.trim()
   if (env) return { value: env, source: 'environment' }
+  // A variable that was set to whitespace is a model written and not a model, reported like the blank setting above.
+  if ((input.env?.model?.length ?? 0) > 0) return { value: '', source: 'environment' }
   return undefined
 }
 
@@ -141,7 +144,12 @@ const firstEffort = (...values: (string | undefined)[]): string => values.map(va
 export function resolveReviewModel(input: ReviewModelInput):
   { ok: true; resolved: ResolvedReviewModel } | { ok: false; error: string; unconfigured?: boolean } {
   const pick = selected(input)
+  // A setting that holds only whitespace is still a setting that was written, and it is reported as the invalid value it is
+  // rather than falling through to the next candidate and leaving an operator's typo in place.
   const name = pick?.value ?? input.sessionDefault?.model?.trim() ?? ''
+  // A value that was written and holds only whitespace is reported as the invalid model it is, naming where it was written.
+  if (!name && (input.setting.model.model.length > 0 || (input.env?.model?.length ?? 0) > 0 && pick !== undefined))
+    return { ok: false, error: `The review model from ${pick?.source === 'environment' ? FROM.environment : FROM.setting} cannot be used: ${INVALID}: the value is blank` }
   // Nothing names a model anywhere: that is the deployment that configured none, not one whose model is wrong. It is told
   // apart so a host can keep the engine's own identity instead of refusing reviews nobody asked to configure.
   if (!name) return { ok: false, unconfigured: true, error: `No review model is configured: set review.model, set ${REVIEW_MODEL_ENV} in the service environment, or give the session a default model` }
@@ -188,7 +196,16 @@ export function reviewCredentials(finderModel: string): ReviewCredentials | Revi
 export const isReviewSecretName = (name: string): boolean => name !== REVIEW_BASE_URL_ENV
 
 /**
+ * Orders two strings by UTF-16 code unit: a total order that does not depend on the host's locale.
+ *
+ * A digest is compared between deployments, so the order it folds in must be the same everywhere. `localeCompare` is not:
+ * two hosts with different `LANG` would order the same credential names differently and report two credential sets where
+ * there is one, which is the false alarm the digest exists to rule out.
+ */
+const byCodeUnit = (left: string, right: string): number => left < right ? -1 : left > right ? 1 : 0
+
+/**
  * A digest of the credential names a review receives and which of them had a value, safe to log: it lets an operator
  * compare two deployments' credential sets without a key ever appearing in a log line or a record.
  */
-export const reviewCredentialsDigest = (names: readonly string[]): string => createHash('sha256').update([...names].sort().join('\n')).digest('hex').slice(0, 16)
+export const reviewCredentialsDigest = (names: readonly string[]): string => createHash('sha256').update([...names].sort(byCodeUnit).join('\n')).digest('hex').slice(0, 16)

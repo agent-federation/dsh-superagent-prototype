@@ -296,6 +296,9 @@ export class ReviewService {
     const model = answer
     // The credential of a configured model is checked here, by asking the host for the variable names it would resolve, so a
     // provider no review can authenticate to fails closed before the pull request is read.
+    // Only a provider this build has no credential variable for is refused here. A variable that merely holds no value yet
+    // is left to the run, whose engine may authenticate another way and which refuses closed with its own sentence if it
+    // cannot; refusing every request over it would break a deployment that never asked a review for a key.
     const credentials = this.host.credentials?.(model.finderModel)
     if (credentials !== undefined && 'error' in credentials) throw new ReviewRefusal(CREDENTIAL_REASON, credentials.error)
     return { ...engine, finderModel: model.finderModel, ...model.reasoningEffort === undefined ? {} : { reasoningEffort: model.reasoningEffort } }
@@ -304,12 +307,12 @@ export class ReviewService {
    * The closed refusal a configured model or provider would produce right now, or undefined when the configuration is usable.
    * `orchestrator_review` asks it before it checks anything else, so a setting an operator has to fix is named first.
    */
-  modelProblem(): { reason: 'review_model_invalid' | 'review_provider_unkeyed'; message: string } | undefined {
+  modelProblem(): { reason: 'review_model_invalid'; message: string } | undefined {
     const engine = this.host.engine()
     if (!engine) return undefined
     try { this.modeled(engine) } catch (error) {
-      if (error instanceof ReviewRefusal && (error.reason === MODEL_REASON || error.reason === CREDENTIAL_REASON))
-        return { reason: error.reason, message: error.message }
+      if (error instanceof ReviewRefusal && error.reason === MODEL_REASON) return { reason: MODEL_REASON, message: error.message }
+      if (error instanceof ReviewRefusal && error.reason === CREDENTIAL_REASON) return undefined
       throw error
     }
     return undefined

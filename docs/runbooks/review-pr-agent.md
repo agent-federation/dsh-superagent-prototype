@@ -150,10 +150,11 @@ docker run --rm --network none --user 10001:10001 --read-only \
 ```
 
 `REVIEW_REMOTE` is required: a bundle carries no remote configuration, and the runner checks the repository it is told
-against the envelope's. `REVIEW_MODEL` is the model name the artifact records. The model is chosen by one precedence, shared
-with the runtime and the prepare scripts (#299): a prepare script's `--model`, then the deployment's `review.model`, then
-`REVIEW_MODEL`, then `openai/deepseek-v4.1-flash-1017`. A container run sets `REVIEW_MODEL`; a deployment that configures
-`review.model` is described in the "Review model and provider" section of [the deployment guide](../006-deployment.md). The default provider allowlist is
+against the envelope's. `REVIEW_MODEL` is the model name the artifact records. The runtime's precedence is `--model` >
+`review.model` > `REVIEW_MODEL` > the session default (#299); the prepare scripts implement its flag/environment subset —
+`--model`, then `REVIEW_MODEL`, then `openai/deepseek-v4.1-flash-1017` — because a script never sees a deployment's
+`review.model`. A container run sets `REVIEW_MODEL`; a deployment that configures `review.model` is described in the
+"Review model and provider" section of [the deployment guide](../006-deployment.md). The default provider allowlist is
 `OPENAI__KEY,CONFIG__MODEL`, and the profile refuses a name it receives no value for; a run with no key passes
 `--env REVIEW_ENGINE_ENV_NAMES=CONFIG__MODEL` (and no `--env OPENAI__KEY`) so the allowlist is exactly what the
 launcher supplies. A key, when there is one, is a launcher `--env` only: never a file, never a mount, never in the
