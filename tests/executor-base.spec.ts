@@ -19,7 +19,7 @@ import { SettingsSchema } from '../src/policy.ts'
 import { DshExecutor } from '../src/executor/dsh.ts'
 import { testTicket } from './fixtures/ticket.ts'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { BASE_CLONE_UNUSABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, baseIsBehind, checkBaseClone, staleBaseMessage,
+import { BASE_CLONE_UNUSABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, baseCloneOf, baseIsBehind, checkBaseClone, staleBaseMessage,
   unusableBaseMessage } from '../src/executor/base.ts'
 import { gitEnv } from './fixtures/git.ts'
 
@@ -157,6 +157,20 @@ describe('stale base guard over Git', () => {
     expect(await checkBaseClone(runner, base, signal)).toEqual({ state: 'current' })
     // A clone with no such remote-tracking ref has nothing ahead of it, so nothing to compare and nothing to refuse.
     expect((await checkBaseClone(runner, { directory: clone, branch: 'no-such-branch' }, signal)).state).toBe('skipped')
+  })
+  it('takes executor.baseClone literally, including before the clone exists', async () => {
+    // During initial setup the configured clone does not exist yet: it is still that path, never a guess below it.
+    const configured = join(root, 'src', 'widgets')
+    expect(baseCloneOf(configured, 'main')).toEqual({ directory: configured, branch: 'main' })
+    // A relative spelling is made absolute, and nothing is appended to it.
+    expect(baseCloneOf('src/widgets', 'main')).toEqual({ directory: join(process.cwd(), 'src', 'widgets'), branch: 'main' })
+    expect(baseCloneOf(`${configured}/`, ' main ')).toEqual({ directory: configured, branch: 'main' })
+    // A branch that is not a usable name falls back to the remote's default branch rather than failing every Ticket.
+    expect(baseCloneOf(configured, '-weird').branch).toBe('HEAD')
+    // The refusal names the path the operator configured, not a normalised or extended one.
+    const check = await checkBaseClone(runner, baseCloneOf(configured, 'main'), signal)
+    expect(check).toEqual({ state: 'unusable', directory: configured, reason: `there is no directory at ${configured}` })
+    expect(unusableBaseMessage(configured, 'main', `there is no directory at ${configured}`)).toContain(`cannot be used: there is no directory at ${configured}`)
   })
   it('distinguishes a configured clone that is not a Git repository from a stale base', async () => {
     // A configured path with no directory, and a directory that is not a repository, are configuration errors.

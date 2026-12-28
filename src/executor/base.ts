@@ -56,43 +56,16 @@ export type PrepareVariables = Readonly<Record<string, string>>
 type Runner = Parameters<typeof runAsWorker>[0]
 
 /**
- * The base clone a base path names. A path that already *is* a repository's working tree, or that holds a bare
- * repository, stands for itself; otherwise the path of the documented clone command stands for the clone it would create.
- * A branch that names no usable ref is treated as the remote's default branch rather than failing every Ticket.
+ * The base clone `executor.baseClone` names, taken literally: the configured path is the clone, whether or not it exists
+ * yet, and a path that is not a directory that exists is reported as unusable under the path the operator configured
+ * rather than under a guess. A branch that is not a usable name falls back to the remote's default branch rather than
+ * failing every Ticket.
  */
 export function baseCloneOf(path: string, branch: string): BaseClone {
   const trimmed = branch.trim()
-  const directory = existsSync(`${path}/.git`) || existsSync(`${path}/HEAD`) ? path : resolve(path, path.slice(path.lastIndexOf('/') + 1))
-  return { directory, branch: trimmed && !trimmed.startsWith('-') ? trimmed : DEFAULT_BASE_BRANCH }
+  return { directory: resolve(path), branch: trimmed && !trimmed.startsWith('-') ? trimmed : DEFAULT_BASE_BRANCH }
 }
 
-
-/** The separator a path starts with; a regular expression, because a one-character `startsWith` is not a test here./**
- * The absolute path `value` names, or `undefined` when it is not one the guard reads: `$NAME`, `${NAME}` and a leading
- * `~` are expanded with the variables the Executor passes, `#pattern` and `%pattern` remove a prefix or suffix of a
- * literal pattern, and `:offset` (with `:length`) selects. A name the command sets itself, a default, a command
- * substitution and a `~user` yield nothing rather than a guess.
-/** The text one `$NAME` expansion of `expandPath` stands for, or the marker when the guard cannot know it.
-/** Raised for a `${NAME…}` operator that is not a selection of the value, which the guard does not read./**
- * `value` as `${NAME<operator>}` gives it: `#pattern` removes the shortest matching prefix, `##pattern` the longest,
- * `%pattern` the shortest matching suffix, `%%pattern` the longest, and `:offset` with `:length` selects a substring. A
- * pattern is literal text where `*` matches any run and `?` one character.
- * @throws UNREADABLE for a default, an error or an assignment; an unknown operator is not guessed.
-/** True when a prefix (`#`) or the suffix (`%`) of `value` of `size` characters matches the literal pattern parts./** Splits a command into words, honouring `'` and `"` quoting, and drops a trailing comment; `undefined` when a quote is open./** The words of a command, without its operator tokens./** True when a word is a path this guard can expand, rather than a literal such as a branch name or a ref./**
- * The base clone the documented refresh of docs/003-execution.md leaves at the remote's own default-branch checkout of a
- * bare mirror (a bare repository has no working tree, so `--work-tree` lets it be checked out as if it had one)./**
- * The base clone a host prepare command uses: the repository path it names with `-C` or `--work-tree`, or else the parent
- * of the Ticket directory when one of the two stands in a repository's working tree.
- *
- * This is a reading of the command, not its execution. A command that names no repository path, or builds one in a way
- * this cannot follow, has no base clone to compare — the same as a command that creates the workspace from a plain clone.
- * A standalone Ticket repository is not a base clone, because the Ticket directory itself is never one.
- * @returns the base clone, or `undefined` when the command names none.
-/**
- * The variables a prepare command sets for itself, as far as the guard can read them: plain `NAME=value` assignments of
- * a command that are an absolute path once the Executor's own variables are expanded. A command such as the documented one
- * derives its clone path this way, and refuses itself when the assignment names no repository; anything the guard cannot
- * read (a command substitution, an exported or patterned value) is left unknown rather than guessed.
 /** Runs one Git command in a base clone with the worker's environment; its trimmed output, or `undefined` when it fails. */
 async function git(subprocess: Runner, directory: string, args: string[], signal: AbortSignal,
   env: Record<string, string | undefined>): Promise<string | undefined> {
@@ -136,6 +109,7 @@ type BaseCommits =
   | { read: false; unusable?: string; reason: string }
 
 async function baseCommits(subprocess: Runner, base: BaseClone, signal: AbortSignal, env: Record<string, string | undefined>): Promise<BaseCommits> {
+  // Both messages name the configured path itself: a normalised spelling is not what the operator can fix.
   if (!existsSync(base.directory)) return { read: false, unusable: `there is no directory at ${base.directory}`, reason: '' }
   // The checkout or repository root Git resolves from the path must be the path itself: a directory inside some other
   // repository, or one Git reads through an ambient GIT_DIR, is a configuration error, not a base that is behind.
