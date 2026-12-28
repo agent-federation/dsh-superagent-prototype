@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { WorkerSandboxes } from '../src/app/worker-sandbox.ts'
+import { WatermarkFileProbe } from '../src/sandbox/dispatch.ts'
 import { resolveSandboxConfig, SandboxConfigSchema } from '../src/sandbox/config.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 import type { Ticket } from '../src/core/index.ts'
@@ -61,6 +62,30 @@ const ticket = (directory: string): Ticket => ({
 }) as never
 
 describe('WorkerSandboxes disabled', () => {
+  it('does not read or adopt the watermark while the sandbox is disabled', () => {
+    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-off-wm-')); tempDirs.push(root)
+    // An absolute state directory, still disabled: the instance must not even read the credential file.
+    const config = sandboxConfig(root, { enabled: false })
+    const credentials = join((machine(config) as unknown as { stateDir: string }).stateDir, 'credentials')
+    mkdirSync(credentials, { recursive: true, mode: 0o700 })
+    // The same signing key the service will use: a different key would make read() fail verification, so
+    // both the gated and the ungated code would leave the floor at 0 and the test could not fail at all.
+    const key = Buffer.alloc(32, 5)
+    new WatermarkFileProbe(join(credentials, 'freshness-watermark.json'), key).publish({ revision: 4, revocationEpoch: 2 }, Date.now())
+    const warnings: string[] = []
+    const service = new WorkerSandboxes(new Context(), {
+      machine: machine(config), store: memoryStore([]) as never, environment: () => [], deployment: () => testDeployment(),
+      report: message => warnings.push(message), watermarkKey: key,
+    })
+    const internals = service as unknown as {
+      grants: { authorization: () => { revision: number } }
+      dispatch: { acceptedRevision: number }
+    }
+    expect(internals.grants.authorization().revision).toBe(0)
+    expect(internals.dispatch.acceptedRevision).toBe(0)
+    expect(warnings).toEqual([])
+  })
+
   it('leaves every shell on the host and does nothing on ensure/stop', async () => {
     const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-off-')); tempDirs.push(root)
     const config = resolveSandboxConfig(SandboxConfigSchema.parse({}), join(root, 'state'))
@@ -86,7 +111,8 @@ describe('WorkerSandboxes enabled', () => {
   })
   afterAll(() => rmSync(binaryDirectory, { recursive: true, force: true }))
 
-  function create(root: string, options: { configOverrides?: Record<string, unknown>; tickets?: Ticket[]; environment?: () => { key: string; value: string;
+  function create(root: string, options: { configOverrides?: Record<string, unknown>; tickets?: Ticket[]; report?: (message: string) => void;
+    environment?: () => { key: string; value: string;
     description: { zh: string; en: string }; owner: string }[] } = {}) {
     const config = sandboxConfig(root, options.configOverrides ?? {})
     mkdirSync(config.brokerFs, { recursive: true, mode: 0o700 })
@@ -110,6 +136,7 @@ describe('WorkerSandboxes enabled', () => {
         { key: 'DSH_HOME', value: '/home/agent/.dsh-superagent', description: { zh: '', en: '' }, owner: 'dsh' },
       ]),
       deployment: () => testDeployment({ repository: 'owner/name' }),
+      ...options.report ? { report: options.report } : {},
       verifyBrokerFs: () => undefined,
       systemdAvailable: () => true,
       createSandbox: sandboxOptions => ({
@@ -133,6 +160,35 @@ describe('WorkerSandboxes enabled', () => {
     })
     return { service, config, ticketDirectory, ledgerRecords, capturedOptions, capturedCredentials }
   }
+
+  it('adopts the persisted watermark revision and epoch at construction, before the first decision (#300)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-watermark-')); tempDirs.push(root)
+    // The first instance provisions the signing key; the previous process then publishes revision 4, epoch 2.
+    const first = create(root)
+    const credentials = join(first.config.brokerFs, '..', 'state', 'credentials')
+    const key = readFileSync(join(credentials, 'freshness-watermark.key'))
+    new WatermarkFileProbe(join(credentials, 'freshness-watermark.json'), key).publish({ revision: 4, revocationEpoch: 2 }, Date.now())
+    // A restart builds the service over the same state and must seed both floors from that one read.
+    const { service } = create(root)
+    const internals = service as unknown as {
+      grants: { authorization: () => { revision: number; s: { revocationEpoch: number } } }
+      dispatch: { acceptedRevision: number }
+    }
+    expect(internals.grants.authorization()).toMatchObject({ revision: 4, s: { revocationEpoch: 2 } })
+    expect(internals.dispatch.acceptedRevision).toBe(4)
+  })
+
+  it('reports a damaged watermark after start instead of silently starting from zero', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-badwm-')); tempDirs.push(root)
+    const first = create(root)
+    writeFileSync(join(first.config.brokerFs, '..', 'state', 'credentials', 'freshness-watermark.json'), '{"body":', { mode: 0o600 })
+    const warnings: string[] = []
+    const { service } = create(root, { report: message => warnings.push(message) })
+    // Construction has no logger, so nothing is claimed there; the warning is flushed once start() runs.
+    expect(warnings).toEqual([])
+    await service.start()
+    expect(warnings.join('\n')).toMatch(/freshness watermark is unreadable at startup/)
+  })
 
   it('starts reconciliation with no records and reports unavailable targets before any Assignment starts', async () => {
     const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-start-')); tempDirs.push(root)
