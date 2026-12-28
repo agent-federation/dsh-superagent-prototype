@@ -30,6 +30,16 @@ export const REVIEW_GRAPH_MODES = ['artifact', 'build'] as const
 export const REVIEW_ENGINES = ['guardian', 'pr-agent'] as const
 /** Models of the finder and skeptic passes, or the reasoning effort, that the engine configuration admits. */
 export const REVIEW_REASONING_EFFORTS = ['low', 'medium', 'high'] as const
+/**
+ * The form of a model name: one or more segments of letters, digits, `_` and `-`, separated by a single `/`, `.`, `:` or
+ * `@`. It admits a provider-qualified name (`openai/glm-5.3`, `openai/deepseek-v4.1-flash-1017`) and a model path in a
+ * provider's own namespace (`huggingface/meta-llama/Llama-3.1`) alike, and it refuses a relative path (`./x`, `a/../b`),
+ * an absolute one (`/opt/model`) and any whitespace. The segments are a capture-free subset of what the state file of
+ * `CONTRACT_TYPES` names an engine by, so a model this contract accepts is one the file can hold as well.
+ */
+export const MODEL_IDENTIFIER = /^(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?)(?:[/.:@][A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?)*$/
+/** Whether `value` is a model identifier: the form a job's engine records and a provider resolver reads. */
+export const isModelIdentifier = (value: string): boolean => value.length > 0 && value.length <= REVIEW_LIMITS.model && MODEL_IDENTIFIER.test(value)
 
 /** Severities, skeptic verdicts and evidence kinds of a finding. */
 export const SEVERITIES = ['blocker', 'major', 'minor', 'nit'] as const
@@ -175,11 +185,28 @@ export const ReviewGraphSchema = z.strictObject({
 export const ReviewEngineSchema = z.strictObject({
   name: z.enum(REVIEW_ENGINES).describe('Review engine that runs the job'),
   version: z.string().trim().min(1, 'version must not be empty').max(REVIEW_LIMITS.model)
-    .regex(MODEL, 'version must be an engine version identifier').optional().describe('Engine release or configuration version'),
-  finderModel: z.string().trim().min(1, 'finderModel must name a model').max(REVIEW_LIMITS.model).regex(MODEL, 'finderModel must be a model identifier').optional(),
-  skepticModel: z.string().trim().min(1, 'skepticModel must name a model').max(REVIEW_LIMITS.model).regex(MODEL, 'skepticModel must be a model identifier').optional(),
+    .regex(MODEL_IDENTIFIER, 'version must be an engine version identifier').optional().describe('Engine release or configuration version'),
+  finderModel: z.string().trim().min(1, 'finderModel must name a model').max(REVIEW_LIMITS.model).regex(MODEL_IDENTIFIER, 'finderModel must be a model identifier').optional(),
+  skepticModel: z.string().trim().min(1, 'skepticModel must name a model').max(REVIEW_LIMITS.model).regex(MODEL_IDENTIFIER, 'skepticModel must be a model identifier').optional(),
   reasoningEffort: z.enum(REVIEW_REASONING_EFFORTS).optional().describe('Reasoning effort both passes run with'),
 })
+
+/**
+ * The model and effort an engine value names, checked by {@link ReviewEngineSchema} itself rather than by a copy of its
+ * rules. The host validates a configured `review.model` with this before a request reads any evidence, so a model the job
+ * would reject is one closed `review_model_invalid` sentence at the start of the request, never a contract error after
+ * the pull request's diff was read — and never a provider 404 inside the engine.
+ */
+export function reviewEngineModelProblem(engine: Pick<ReviewJob['engine'], 'finderModel' | 'reasoningEffort'>): string | undefined {
+  const finder = engine.finderModel === undefined ? undefined
+    : ReviewEngineSchema.shape.finderModel.safeParse(engine.finderModel)
+  if (finder !== undefined && !finder.success) return `review.model: ${finder.error.issues.map(issue => issue.message).join('; ')}`
+  const effort = engine.reasoningEffort === undefined ? undefined
+    : ReviewEngineSchema.shape.reasoningEffort.safeParse(engine.reasoningEffort)
+  // The effort is the schema's own enum, so an effort the engine cannot run is refused here and not at run time.
+  if (effort !== undefined && !effort.success) return `review.reasoningEffort: ${effort.error.issues.map(issue => issue.message).join('; ')}`
+  return undefined
+}
 
 /** Hard ceiling of one review: wall-clock timeout and token budget. */
 export const ReviewBudgetSchema = z.strictObject({

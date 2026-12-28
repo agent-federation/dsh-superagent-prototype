@@ -166,7 +166,10 @@ export function checkSummary(headSha: string, runs: z.infer<typeof CheckRunsSche
 
 /** The closed reason codes a review can be refused with, before any job or record exists. */
 export const REVIEW_REFUSALS = ['unknown_pr', 'unknown_head', 'pr_closed', 'head_moved', 'self_review', 'not_independent', 'ticket_mismatch', 'evidence_unavailable', 'stale',
-  'record_conflict'] as const
+  'record_conflict',
+  // The configured review model or its provider cannot run (#299): the deployment names a model the job refuses, or a
+  // provider whose key the credential store does not hold. Both are decided before the pull request's evidence is read.
+  'review_model_invalid', 'review_provider_unkeyed'] as const
 /** A review refusal reason. */
 export type ReviewRefusalReason = (typeof REVIEW_REFUSALS)[number]
 /** A refused review request: the closed code, and the sentence the caller reads. */

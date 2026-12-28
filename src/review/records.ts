@@ -47,6 +47,11 @@ export const ReviewRecordSchema = z.strictObject({
   /** The configured engine version, when the deployment set one. It is configuration, not part of the review digest. */
   engineVersion: z.string().trim().min(1).max(REVIEW_LIMITS.model).optional(),
   model: z.strictObject({ finder: z.string().nullish(), skeptic: z.string().nullish() }),
+  /**
+   * The models a run that produced no usable review was launched with (#299), so its record names them next to the review
+   * it returns. Absent in a record written before review models were configurable, which is a forward-compatible read.
+   */
+  failedModel: z.strictObject({ finder: z.string().nullish(), skeptic: z.string().nullish() }).optional(),
   status: z.enum(REVIEW_OUTCOMES),
   parseFailed: z.boolean(),
   salvaged: z.boolean().optional(),

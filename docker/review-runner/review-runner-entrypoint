@@ -13,7 +13,8 @@
 # `--profile container` is what makes the image, not the launcher, own the engine command and the PR-Agent version; the
 # CLI refuses `--engine-command`, `--engine-version` and `--engine-env-file` under it. A bundle carries no remote
 # configuration, so the reviewed repository is the launcher's `REVIEW_REMOTE`, which the runner checks against the
-# envelope; the reviewed model name is `REVIEW_MODEL`, and `REVIEW_ENGINE_ENV_NAMES` narrows the default provider
+# envelope; the reviewed model name is `REVIEW_MODEL` (the deployment's `review.model` is advertised here the same way when
+# a launcher exports it, #299), and `REVIEW_ENGINE_ENV_NAMES` narrows the default provider
 # allowlist (`OPENAI__KEY,CONFIG__MODEL`) to the subset a launcher actually passes, because the profile refuses an
 # allowlisted name it receives no value for. The smoke uses that to run with no key at all.
 #

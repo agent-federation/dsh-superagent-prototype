@@ -32,9 +32,11 @@ import { strictDiffPaths } from '../../src/review/diff.ts'
 
 const USAGE = 'usage: prepare-ci-input.mjs --checkout <abs> --out <abs> --repository <owner/name> --pr <n> --base <sha> --head <sha> [--model <name>] [--label <name>]\n'
   + '       prepare-ci-input.mjs fixture --dir <abs>'
+/** The model a review runs on when neither `--model` nor `REVIEW_MODEL` names one. */
+const DEFAULT_MODEL = 'openai/deepseek-v4.1-flash-1017'
 const { values, positionals } = parseArgs({ args: process.argv.slice(2), allowPositionals: true, options: {
   checkout: { type: 'string' }, out: { type: 'string' }, repository: { type: 'string' }, pr: { type: 'string' },
-  base: { type: 'string' }, head: { type: 'string' }, model: { type: 'string', default: 'openai/deepseek-v4.1-flash-1017' },
+  base: { type: 'string' }, head: { type: 'string' }, model: { type: 'string' },
   label: { type: 'string', default: 'review-poc' }, dir: { type: 'string' },
   help: { type: 'boolean', default: false } } })
 if (values.help === true) { process.stdout.write(`${USAGE}\n`); process.exit(0) }
@@ -120,8 +122,11 @@ if (!/^[0-9a-f]{40}$/.test(base) || !/^[0-9a-f]{40}$/.test(head))
   throw new Error('--base and --head must be full 40-character commit ids')
 const label = String(values.label ?? '')
 if (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$/.test(label)) throw new Error(`--label is not an identifier: ${label}`)
-const model = String(values.model ?? '')
-if (!/^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/.test(model)) throw new Error(`--model is not the contract's model identifier: ${model}`)
+// One precedence for every caller (#299): --model, then REVIEW_MODEL, then the default. It is the precedence the runtime
+// documents for review.model, so a smoke script and a deployment cannot disagree about which model a review runs on.
+const model = String(values.model ?? process.env.REVIEW_MODEL ?? DEFAULT_MODEL)
+const MODEL = /^(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?)(?:[/.:@][A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?)*$/
+if (!MODEL.test(model) || model.length > 200) throw new Error(`the model is not the contract's model identifier: ${model}`)
 
 if (!statSync(checkout).isDirectory()) throw new Error(`--checkout is not a directory: ${checkout}`) // NOSONAR(S8707): the operator's own checkout.
 if (git(checkout, 'rev-parse', '--is-inside-work-tree') !== 'true')

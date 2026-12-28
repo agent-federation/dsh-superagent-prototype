@@ -8,7 +8,7 @@
  */
 import type { ReviewJob, ReviewResult } from '../review/contracts.ts'
 import type { ReviewOutcome } from '../review/evidence.ts'
-import type { ReviewEngineConfig } from '../review/service.ts'
+import type { ReviewEngineConfig, ReviewModelAnswer } from '../review/service.ts'
 import type { CheckoutSource } from '../review/head.ts'
 
 /** The changed files of the reviewed head a run may read: their copies under `root`, and the paths they came from. */
@@ -20,6 +20,14 @@ export interface ReviewEngine {
 /** The host's reviews: the configured engine, checkout and worktree root, and which pull requests are an agent's own. */
 export interface ReviewHost {
   engine(): ReviewEngineConfig | undefined
+  /**
+   * The model reviews run on (#299), resolved from `review.model`, `REVIEW_MODEL` and the session default, or the sentence
+   * explaining why a configured model cannot run. Undefined leaves the engine's own identity, as a deployment that
+   * configures no review model does.
+   */
+  model?(): ReviewModelAnswer | { error: string } | undefined
+  /** The variable names a review of `finderModel` resolves its credential under, or why its provider has none. */
+  credentials?(finderModel: string): { names: string[] } | { error: string }
   /** The checkout that holds the reviewed head; the optional head is the one the request captured. */
   checkout(headSha?: string): CheckoutSource | undefined
   checkoutRoot(): string

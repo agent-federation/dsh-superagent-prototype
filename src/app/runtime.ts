@@ -59,16 +59,21 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import { processInstanceId } from './views/capacity.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
-import { ReviewService, type ReviewEngineConfig } from '../review/service.ts'
+import { ReviewService, type ReviewEngineConfig, type ReviewModelAnswer } from '../review/service.ts'
+import type { ReviewJob, ReviewResult } from '../review/contracts.ts'
+import type { ReviewOutcome } from '../review/evidence.ts'
 import { pruneReviewWorktrees } from '../review/head.ts'
 import type { ReviewKeyFamily } from '../review/records.ts'
 import type { CheckoutSource } from '../review/head.ts'
 import { pullsOf } from '../sources/github-pull.ts'
 import { unconfiguredReviewEngine, type ReviewEngine, type ReviewHost } from './review-engine.ts'
-import { prAgentEngine } from '../review/engines/configure.ts'
+import { prAgentEngine, reviewProviderResolution, type ReviewProviderResolution } from '../review/engines/configure.ts'
+import { resolveReviewModel, reviewCredentials, REVIEW_EFFORT_ENV, REVIEW_MODEL_ENV, REVIEW_PROVIDER_ENV, type ReviewModelSetting } from '../review/model.ts'
 import { checkPrAgentVersion } from '../review/engines/version.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { ConfigurationGuard } from './mutation-guard.ts'
+// The launcher's environment snapshot, whose context slot this file reads for the review credential (#299).
+import type {} from '@deepseek-ai/dsh-launch-environment'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
@@ -120,6 +125,12 @@ export class Runtime extends Service implements SourceHost {
   reviewEngineConfig: ReviewEngineConfig | undefined
   /** Why the configured PR-Agent engine cannot run, when its block is invalid; null when it is usable or not configured. */
   prAgentProblem: string | null = null
+  /** The provider the configured review model resolves to, cached by the model it was resolved for (#299). */
+  private reviewProvider: { model: string; resolution: ReviewProviderResolution | { problem: string } } | undefined
+  /** The credential digest the startup log already reported, so a re-resolution on every pass logs once. */
+  private reportedCredentials: string | undefined
+  /** The DSH default model selection, the last one a pass or the startup could read. */
+  private defaultSelection: { provider: string; model: string; reasoningEffort?: string } | undefined
   /** A repository checkout to use instead of the one the Execution settings name. */
   reviewCheckout: CheckoutSource | undefined
   private readonly board = new HealthBoard()
@@ -243,10 +254,15 @@ export class Runtime extends Service implements SourceHost {
       // started at; a deployment that injects a checkout source keeps it.
       const reviewHost: ReviewHost = {
         engine: () => this.reviewEngineConfig ?? (machine.prAgent.command.trim() ? prAgent.identity : undefined),
+        model: () => this.reviewModelOf(),
+        credentials: finderModel => {
+          const credential = reviewCredentials(finderModel)
+          return 'reason' in credential ? { error: credential.message } : { names: credential.names }
+        },
         checkout: headSha => this.reviewCheckout ?? reviewCheckoutOf(store.settings().executor.directory, headSha ?? '', machine.review.checkout),
         checkoutRoot: () => join(machine.stateDir, 'review-worktrees'),
         // The service hands the engine the job and the reviewed head; the seam runs it under the runtime's lifetime.
-        run: (job, head) => this.reviewEngine.run(job, head),
+        run: (job, head) => this.runReview(job, head),
       }
       this.reviews = new ReviewService({ store, records: KV.review.record as unknown as ReviewKeyFamily,
         ledgers: KV.review.heads as unknown as (repository: string, prNumber: number) => never, commands: () => this.commands,
@@ -288,7 +304,12 @@ export class Runtime extends Service implements SourceHost {
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
-      const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
+      const evaluateDue = () => {
+        // The default model is read with the catalog once per pass, so a default changed on the Deployment page reaches the
+        // next review without a restart, and the per-request resolution below stays synchronous.
+        void this.refreshModelDefault().catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent could not read the default model: %s', String(error)) })
+        engine.evaluateDue(); evals.set(evalsHealth(store))
+      }
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
@@ -337,12 +358,129 @@ export class Runtime extends Service implements SourceHost {
   sendReplies(): Promise<void> { return this.outbox.sent() }
   private closing(): boolean { return this.closingFlag }
   /**
+   * Runs one review job, with the provider credential of the model it carries resolved from the DSH credential store (#299).
+   *
+   * A job whose engine records no model runs the engine exactly as composed, which is the behaviour of a deployment that
+   * configures no review model. A job that records one is run by an engine composed for it: the adapter's child receives
+   * the resolved key and base URL in its allowlist instead of a second copy of the key in a file, and the run's receipt
+   * compares those values against the artifact as it does every other supplied secret.
+   */
+  private async runReview(job: ReviewJob, head: { root: string; paths: string[] }): Promise<ReviewOutcome<ReviewResult>> {
+    // Only a review the deployment configured receives a provider credential. A deployment that configures no review model
+    // runs the engine it always composed, with whatever the engine resolves for itself: nothing about that run changes (#299).
+    const reviewModel = this.reviewModelOf()
+    if (this.reviewEngineConfig !== undefined || reviewModel === undefined) return this.reviewEngine.run(job, head)
+    if ('error' in reviewModel) return { ok: false, refusal: { reason: 'review_model_invalid', message: reviewModel.error } }
+    const finderModel = job.engine.finderModel ?? reviewModel.finderModel
+    const resolved = await this.reviewProviderOf(finderModel)
+    // The request already refused a provider with no credential; this is the same check for a job that reached here another
+    // way, and it stays a closed refusal rather than an engine run with no key.
+    if ('problem' in resolved) return { ok: false, refusal: { reason: 'review_provider_unkeyed', message: resolved.problem } }
+    if (this.reviewEngineConfig !== undefined || !this.machine.prAgent.command.trim()) return this.reviewEngine.run(job, head)
+    // The composed engine is the deployment's own PR-Agent block; only the model and the credential come from the review
+    // setting. The adapter is built from that same block, so nothing else about the run changes.
+    const composed = prAgentEngine(this.machine.prAgent, { reviewModel: { finderModel: resolved.finderModel, ...resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort } }, reviewCredentials: resolved.env })
+    if (composed.problem) return { ok: false, refusal: { reason: 'evidence_unavailable', message: composed.problem } }
+    return composed.engine.run(job, head)
+  }
+  /**
+   * The review model one request resolves to, or undefined when no request should resolve one.
+   *
+   * A model configured where reviews are configured is resolved: the `review` block of the deployment file, `REVIEW_MODEL`
+   * or `REVIEW_PROVIDER` in the launch environment, or an engine configuration a host supplied. A deployment whose PR-Agent
+   * block names its own `model` already chose the model for its reviews, and the session default is never borrowed for a
+   * deployment that configured no review model at all: either way no request invents a model, which is the behaviour of a
+   * deployment that configures nothing (#299).
+   */
+  private reviewModelOf(): ReviewModelAnswer | { error: string } | undefined {
+    const model: ReviewModelSetting = this.machine.review.model
+    // `review.model.provider` qualifies a model: it names none, so it alone never makes a review model configured.
+    const configured = model.model.trim() !== ''
+    // A review runs on a configured review model or exactly as it did before `review.model` existed. An engine a host injected
+    // already names its model, and a block that configured nothing keeps the engine it always composed: neither invents a
+    // model here.
+    if (this.reviewEngineConfig !== undefined || !configured) return undefined
+    // A deployment that names a model runs on it; one that names nothing falls through to REVIEW_MODEL, then the session
+    // default, the model the deployment's own sessions run on.
+    const envName = (name: string): string | undefined => this.ctx.launchEnvironment?.get(name)?.value || process.env[name] || undefined
+    const resolved = resolveReviewModel({ setting: { model }, env: { model: envName(REVIEW_MODEL_ENV), provider: envName(REVIEW_PROVIDER_ENV),
+      reasoningEffort: envName(REVIEW_EFFORT_ENV) }, ...this.sessionDefaultModel() })
+    // Nothing was configured anywhere, not even a session default: the engine keeps its own identity.
+    if (!resolved.ok && resolved.unconfigured) return undefined
+    if (!resolved.ok) return { error: resolved.error }
+    const { finderModel, reasoningEffort, source } = resolved.resolved
+    return { finderModel, ...reasoningEffort === undefined ? {} : { reasoningEffort: reasoningEffort as ReviewModelAnswer['reasoningEffort'] }, source }
+  }
+  /**
+   * The session default route: the exact model DSH uses for an unconfigured Session, as the Deployment page shows it. It is
+   * the value {@link refreshModelDefault} last read, so a request never waits for the model catalog.
+   */
+  private sessionDefaultModel(): { sessionDefault?: { provider: string; model: string; reasoningEffort?: string } } {
+    const selected = this.modelDefault()
+    return selected?.provider && selected.model ? { sessionDefault: { provider: selected.provider, model: selected.model,
+      ...selected.reasoningEffort === undefined ? {} : { reasoningEffort: selected.reasoningEffort } } } : {}
+  }
+  /** The DSH default model selection as last read, refreshed with the model catalog once per pass and at startup. */
+  private modelDefault(): { provider: string; model: string; reasoningEffort?: string } | undefined { return this.defaultSelection }
+  /**
+   * Reads the DSH default model selection from the model catalog, which is the only place DSH publishes it. A failure leaves
+   * the previous value in place: an unreadable catalog must not silently change which model reviews run on.
+   */
+  private async refreshModelDefault(): Promise<void> {
+    const catalog = await this.ctx.modelController.catalog()
+    const { provider, model, reasoningEffort } = catalog.default
+    if (provider && model) this.defaultSelection = { provider, model, ...reasoningEffort === undefined ? {} : { reasoningEffort } }
+  }
+  /**
+   * The provider a configured review model resolves to, with its credential read from the DSH credential store.
+   *
+   * One resolution is kept per model: the credentials are read again only when the model changes, so a deployment that
+   * rotates a key in the store is followed on its next review without a restart, and every pass does not hit the store.
+   */
+  private reviewProviderOf(finderModel: string): Promise<ReviewProviderResolution | { problem: string }> {
+    const cached = this.reviewProvider
+    if (cached?.model === finderModel) return Promise.resolve(cached.resolution)
+    return reviewProviderResolution({ finderModel }, name => this.reviewCredential(name))
+      .then(result => {
+        const resolution: ReviewProviderResolution | { problem: string } = result.ok ? result.resolution : { problem: result.problem.message }
+        this.reviewProvider = { model: finderModel, resolution }
+        return resolution
+      })
+  }
+  /**
+   * One review credential, its value only ever held in memory.
+   *
+   * It is resolved through the DSH credential store first — the store the host itself authenticates its own model calls
+   * with — and then through the launch-time environment snapshot, which is where the review image and the smoke scripts
+   * already name their key (`OPENAI__KEY`). The snapshot is what a value this deployment was launched with reads as; the live
+   * `process.env` is not consulted, because setup applies and restores worker variables there and a review must not depend
+   * on that bookkeeping. An empty value is no value, whichever side it came from.
+   */
+  private async reviewCredential(name: string): Promise<string | undefined> {
+    const stored = await resolveCredentialRef(this.ctx, credentialRef(name)).catch(() => undefined)
+    if (stored !== undefined && stored !== '') return stored
+    const ambient = this.ctx.launchEnvironment?.get(name)?.value ?? ''
+    return ambient === '' ? undefined : ambient
+  }
+  /**
    * Reports the PR-Agent expectation once at startup: an invalid block, a command that cannot run, or a release other than
    * the configured one is logged so the operator sees it before the first review; a usable engine logs its version.
    */
   private reportPrAgent(): void {
     const setting = this.machine.prAgent
     if (this.prAgentProblem) { this.ctx.logger.warn('dsh-superagent leaves PR-Agent reviews refusing: %s', this.prAgentProblem); return }
+    // A configured review model is reported once too, so a deployment pointed at a model or provider it does not hold says
+    // so at startup rather than on the first review. It never stops the deployment: the review refuses, nothing else does.
+    const model = this.reviewModelOf()
+    if (model === undefined) { /* no review model configured: the engine's own identity, as before #299 */ }
+    else if ('error' in model) this.ctx.logger.warn('dsh-superagent leaves reviews refusing: %s', model.error)
+    else void this.reviewProviderOf(model.finderModel).then(result => {
+      const line = 'problem' in result ? `dsh-superagent leaves reviews refusing: ${result.problem}`
+        : `dsh-superagent reviews run on ${result.finderModel}${result.reasoningEffort === undefined ? '' : ` at effort ${result.reasoningEffort}`}, credential set ${result.digest}`
+      if (this.reportedCredentials === line) return
+      this.reportedCredentials = line
+      if ('problem' in result) this.ctx.logger.warn('%s', line); else this.ctx.logger.info('%s', line)
+    })
     if (!setting.command.trim()) return
     const session = this.stopped.signal
     void checkPrAgentVersion(this.ctx.subprocess, setting.command, setting.commandArgs, setting.engineVersion,
@@ -361,7 +499,8 @@ export class Runtime extends Service implements SourceHost {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
     // The PR-Agent expectation is reported whether or not setup resolves, because it is a property of this deployment's
-    // file, not of the repository access that setup checks.
+    // file, not of the repository access that setup checks. The default model a review falls back to is read first.
+    await this.refreshModelDefault().catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent could not read the default model: %s', String(error)) })
     this.reportPrAgent()
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })

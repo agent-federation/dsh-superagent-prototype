@@ -314,7 +314,7 @@ describe('scripts/review/prepare-ci-input.mjs and the launcher', () => {
       '--base', fixture.base.slice(0, 12), '--head', fixture.head, '--out', join(work, 'd')]).stderr).toMatch(/40-character commit ids/)
     expect(helper(['--checkout', join(work, 'checkout'), '--repository', 'sandcovery/review-fixture', '--pr', '1',
       '--base', fixture.base, '--head', fixture.head, '--model', 'not a model', '--out', join(work, 'e')]).stderr)
-      .toMatch(/--model is not the contract's model identifier/)
+      .toMatch(/the model is not the contract's model identifier/)
   }, 60_000)
 
   it('takes no executable input: the helper runs the absolute Git and never one its arguments name', () => {
