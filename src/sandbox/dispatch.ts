@@ -151,8 +151,12 @@ export const sameTuple = (left: AuthorizationTuple, right: AuthorizationTuple): 
 /** A freshness probe that could not establish the watermark: this is a refusal, never an extension. */
 export interface WatermarkFailure { ok: false; code: 'authorization_stale'; message: string }
 
-/** The watermark a probe read: its monotonic revision and the digest of the signed content it read. */
-export interface Watermark { ok: true; revision: number; digest: string }
+/**
+ * The watermark a probe read: its monotonic revision, the revocation epoch it carries and the digest of
+ * the signed content it read. The epoch is descriptive for ordering (the revision is the only primitive),
+ * but it is fenced against in-flight tickets, so a restart reads it back instead of starting from 0.
+ */
+export interface Watermark { ok: true; revision: number; revocationEpoch: number; digest: string }
 
 /** The freshness source: reads the coordinator's signed monotonic watermark. Called under the barrier. */
 export interface FreshnessProbe { read(): Watermark | WatermarkFailure }
@@ -234,7 +238,7 @@ export class WatermarkFileProbe implements FreshnessProbe {
     const body: WatermarkBody = { v: 1, revision, revocationEpoch: epoch, updatedAt: raw.updatedAt }
     if (!sameSignature(signWatermark(body, this.key), parsed.signature))
       return watermarkFailure('The freshness watermark signature does not verify')
-    return { ok: true, revision, digest: watermarkDigest(body, parsed.signature, parsed.previous) }
+    return { ok: true, revision, revocationEpoch: body.revocationEpoch, digest: watermarkDigest(body, parsed.signature, parsed.previous) }
   }
 
   /**
@@ -286,12 +290,12 @@ export class WatermarkFileProbe implements FreshnessProbe {
       try { rmSync(temporary, { force: true }) } catch { /* best effort */ }
       throw error
     }
-    return { ok: true, revision: full.revision, digest: watermarkDigest(full, signature, previous) }
+    return { ok: true, revision: full.revision, revocationEpoch: full.revocationEpoch, digest: watermarkDigest(full, signature, previous) }
   }
 }
 
 /** The message a read returns for an absent watermark, so a first publish can tell absence from damage. */
-const ABSENT = 'The freshness watermark does not exist'
+export const ABSENT = 'The freshness watermark does not exist'
 
 const watermarkFailure = (message: string): WatermarkFailure => ({ ok: false, code: 'authorization_stale', message })
 
@@ -323,6 +327,18 @@ export class DispatchAuthority {
 
   /** The highest revision this authority accepted, as the ledger sees it. */
   get acceptedRevision(): number { return this.accepted }
+
+  /**
+   * Adopts the revision floor of a persisted watermark at startup. Without it a restart forgets the
+   * highest revision it accepted, so a watermark rolled back across the restart would be accepted as
+   * fresh; the same read that seeds the grant authority seeds this one (#300).
+   */
+  adoptAcceptedRevision(revision: number): boolean {
+    if (!Number.isInteger(revision) || revision < 0) return false
+    if (revision <= this.accepted) return false
+    this.accepted = revision
+    return true
+  }
 
   /** Every ledger entry, oldest first, as copies. */
   list(): DispatchTicketRecord[] { return [...this.tickets.values()].map(copy) }

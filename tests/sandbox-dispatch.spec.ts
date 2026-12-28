@@ -246,6 +246,39 @@ describe('crash between the start and the external call', () => {
 })
 
 describe('authorization freshness and the watermark', () => {
+  it('a restarted authority that adopted the published floor refuses a rolled-back watermark and then decides at N+1', () => {
+    const w = world()
+    w.advance()
+    w.advance()
+    const persisted = w.watermark.read()
+    expect(persisted.ok && persisted.revision).toBe(2)
+    // Simulate the restart: a fresh authority over the same state and probe, seeded exactly as
+    // WorkerSandboxes seeds it from the one watermark read (#300).
+    const restarted = new DispatchAuthority({
+      current: () => ({ revision: w.state.revision, s: { ...w.state.s } }),
+      freshness: w.watermark,
+      record: () => {},
+      now: () => NOW,
+    })
+    if (persisted.ok) expect(restarted.adoptAcceptedRevision(persisted.revision)).toBe(true)
+    expect(restarted.acceptedRevision).toBe(2)
+    // A floor that does not move forward is not adopted, and the caller can tell.
+    expect(restarted.adoptAcceptedRevision(2)).toBe(false)
+    const issue = () => restarted.issue({
+      ticketId: newDispatchTicketId(), nonce: newDispatchNonce(), revision: 3, s: { ...w.state.s },
+      operationDigest: operationDigestOf({ op: 'gh', assignmentId: 'assignment-1', assignmentGeneration: 1, payload: 'argv:[true]' }),
+      expiresAt: NOW + 60_000,
+    })
+    // An older watermark restored across the restart is a rollback, not freshness.
+    const rolledBack: WatermarkBody = { v: 1, revision: 1, revocationEpoch: 0, updatedAt: NOW }
+    writeFileSync(w.path, `${JSON.stringify({ body: rolledBack, signature: signWatermark(rolledBack, KEY) })}\n`, { mode: 0o600 })
+    expect(issue).toThrowError(/older than a revision this authority already accepted/)
+    // The same authority still decides once the watermark moves forward.
+    w.state.revision = 3
+    w.watermark.publish({ revision: 3, revocationEpoch: 0 }, NOW)
+    expect(issue().revision).toBe(3)
+  })
+
   it('refuses when the watermark is missing, unreadable, malformed, unsigned, misowned or insecurely permissioned', () => {
     const w = world()
     const probe = new WatermarkFileProbe(w.path, KEY)

@@ -28,7 +28,7 @@ import { SandboxClis } from '../sandbox/commands.ts'
 import { allowlistedWorkerEnvironment, sandboxGeneration, type ShellTarget, type WorkerSandboxShellHost } from '../sandbox/worker.ts'
 import { randomToken, readCapability } from '../sandbox/protocol.ts'
 import { GrantAuthorityStore, GrantReplayCache, grantRecordFor, type AssignmentGrantPolicy, type GrantRecord } from '../sandbox/grant.ts'
-import { DispatchAuthority, WatermarkFileProbe, type FreshnessProbe } from '../sandbox/dispatch.ts'
+import { ABSENT, DispatchAuthority, WatermarkFileProbe, type FreshnessProbe } from '../sandbox/dispatch.ts'
 import type { SandboxConfig } from '../sandbox/config.ts'
 import type { HostCredentials } from '../sandbox/environment.ts'
 
@@ -146,6 +146,8 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
   private gate: ScopeRunner | undefined
   private brokerStarttime = '0'
   private started = false
+  /** Startup findings that must be reported once the logger is wired: construction has no logger yet. */
+  private readonly startupWarnings: string[] = []
 
   constructor(ctx: Context, private readonly options: WorkerSandboxesOptions) {
     super(ctx, 'workerSandbox')
@@ -161,6 +163,21 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     this.grants = new GrantAuthorityStore(options.store)
     this.watermark = new WatermarkFileProbe(join(options.machine.stateDir, 'credentials', 'freshness-watermark.json'),
       options.watermarkKey ?? provisionWatermarkKey(join(options.machine.stateDir, 'credentials', 'freshness-watermark.key')))
+    // A restart keeps the watermark file but loses the in-memory floors: the grant authority's
+    // authorization revision and epoch, and the dispatch authority's accepted revision. Adopt the
+    // persisted values in both before the first decision, else the first publish after a restart is
+    // refused ("a watermark revision must move forward"), the tuple stays zero and every dispatch fails
+    // as `ticket_malformed`; a regressed epoch would also stop fencing pre-restart tickets (#300). An
+    // absent file is a first start and stays at 0; a damaged one is reported and leaves the floors at 0,
+    // so the freshness probe refuses it as `authorization_stale` instead of a fresh watermark being
+    // written over the damage.
+    // No sandbox, no worker plane: a disabled instance neither reads the credential directory nor seeds
+    // floors it can never use.
+    const persisted = this.enabled ? this.watermark.read() : undefined
+    if (persisted?.ok) this.grants.adoptRevision(persisted.revision, persisted.revocationEpoch)
+    // Deferred: the constructor runs before the logger exists, so reporting here would be swallowed.
+    else if (persisted !== undefined && persisted.message !== ABSENT)
+      this.startupWarnings.push(`freshness watermark is unreadable at startup: ${persisted.message}`)
     // The dispatch authority reads the authorization revision from the grant authority and the watermark
     // under the same barrier every revocation passes, so a revocation and a start are serialized.
     this.dispatch = new DispatchAuthority({
@@ -178,6 +195,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       }) },
       ...options.now ? { now: options.now } : {},
     })
+    if (persisted?.ok) this.dispatch.adoptAcceptedRevision(persisted.revision)
     this.grants.dispatch = this.dispatch
     this.capacity = new SandboxCapacity(SandboxCapacity.hostProbes(this.layout.brokerFs, () => this.mirrorFuture()))
   }
@@ -241,6 +259,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
 
   /** Starts reconciliation and the host broker prerequisites when the sandbox is enabled. */
   async start(): Promise<void> {
+    for (const warning of this.startupWarnings.splice(0)) this.report(warning)
     if (!this.enabled || this.started) return
     const config = this.options.machine.sandbox
     this.verifyBrokerFs(config)

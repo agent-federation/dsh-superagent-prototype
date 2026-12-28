@@ -486,6 +486,8 @@ export class GrantAuthorityStore implements GrantAuthority {
   private revision = 0
   /** The authorization state tuple `s` of the last advance, by Revision. */
   private tuple: AuthorizationTuple | undefined
+  /** The revocation epoch adopted from the persisted watermark; it fences tickets minted before the restart. */
+  private epochFloor = 0
   /** The dispatch authority (K-11.4); without one, no ticket is minted and no operation starts. */
   dispatch: DispatchAuthority | undefined
   constructor(private readonly tickets: GrantTicketSource) {}
@@ -521,10 +523,33 @@ export class GrantAuthorityStore implements GrantAuthority {
     return copyGrant(next)
   }
 
+  /**
+   * Adopts the revision floor of a persisted watermark after a restart: the file keeps moving
+   * forward across process lifetimes, so an in-memory store that started at 0 would refuse its
+   * first publish ("a watermark revision must move forward") and leave every dispatch refused as
+   * `ticket_malformed`. The tuple itself is not persisted and stays unset until the next advance, which
+   * rebuilds it from the live grant; the epoch floor keeps the restarted tuple from regressing the epoch
+   * the watermark already published.
+   */
+  adoptRevision(revision: number, revocationEpoch = 0): boolean {
+    if (!Number.isInteger(revision) || revision < 0) return false
+    if (Number.isInteger(revocationEpoch) && revocationEpoch > this.epochFloor) this.epochFloor = revocationEpoch
+    if (revision <= this.revision) return false
+    this.revision = revision
+    return true
+  }
+
   /** The current authorization revision and state tuple a decision is made against (ADR §6.2.2). */
   authorization(): { revision: number; s: AuthorizationTuple } {
-    if (this.tuple) return { revision: this.revision, s: { ...this.tuple } }
-    return { revision: 0, s: { ticketId: '', ticketGeneration: 0, assignmentGeneration: 0, grantId: '', grantGeneration: 0, mandateGeneration: 0, policyVersion: '', revocationEpoch: 0 } }
+    // The revision is the ordering primitive and outlives the tuple: after a restart the floor is
+    // adopted from the watermark, while `s` stays the empty state until the next advance. Reporting 0
+    // here would hide the adopted floor and make the very next publish ask for revision 1 again (#300).
+    return {
+      revision: this.revision,
+      s: this.tuple
+        ? { ...this.tuple }
+        : { ticketId: '', ticketGeneration: 0, assignmentGeneration: 0, grantId: '', grantGeneration: 0, mandateGeneration: 0, policyVersion: '', revocationEpoch: this.epochFloor },
+    }
   }
 
   /**

@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest'
+import { mkdirSync, mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import {
   bindGrant, GrantAuthorityStore, GrantIssueError, GrantReplayCache, grantRecordFor, grantScopeRefusal, principalRefusal,
   validateGrant, type AssignmentGrantPolicy, type CallerPrincipal, type GrantRecord, type GrantTicketSource,
 } from '../src/sandbox/grant.ts'
+import { WatermarkFileProbe, type AuthorizationTuple } from '../src/sandbox/dispatch.ts'
 
 const NOW = 1_700_000_000_000
 const WORKER: CallerPrincipal = { kind: 'worker', instanceId: 'instance-1', accountId: 'agent' }
@@ -99,6 +103,70 @@ describe('grant records', () => {
       scopes: { ...grantRecordFor(POLICY, NOW, { instanceId: 'instance-1' }).scopes, ghRefHeads: ['agent/fix-1'] } })
     expect(grant.audience.roles).toEqual(['worker-tool'])
     expect(grant.scopes.ghRefHeads).toEqual(['refs/heads/agent/fix-1'])
+  })
+})
+
+describe('authorization revision across restarts', () => {
+  const TUPLE: AuthorizationTuple = {
+    ticketId: 'ticket-1', ticketGeneration: 1, assignmentGeneration: 1, grantId: 'grant-1', grantGeneration: 1,
+    mandateGeneration: 0, policyVersion: 'v1', revocationEpoch: 0,
+  }
+
+  it('reports the adopted revision before any advance, not 0 (#300)', () => {
+    const store = new GrantAuthorityStore(tickets())
+    expect(store.authorization().revision).toBe(0)
+    expect(store.adoptRevision(5)).toBe(true)
+    // A floor that does not move forward is not adopted, and the caller can tell.
+    expect(store.adoptRevision(5)).toBe(false)
+    // The regression the fix exists for: authorization() used to report 0 whenever the tuple was unset,
+    // which hid the adopted floor and made the next publish ask for revision 1 again.
+    expect(store.authorization().revision).toBe(5)
+    const next = store.advance(TUPLE)
+    expect(next.revision).toBe(6)
+    expect(store.authorization().revision).toBe(6)
+  })
+
+  it('survives a real restart: a store seeded from the published watermark advances and publishes N+1', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'grant-restart-')), 'credentials', 'freshness-watermark.json')
+    mkdirSync(dirname(path), { recursive: true })
+    const watermark = new WatermarkFileProbe(path, Buffer.alloc(32, 7))
+    // The previous process advanced to revision 4 and published it with the revocation epoch 2.
+    watermark.publish({ revision: 4, revocationEpoch: 2 }, NOW)
+    // The restarted process starts empty and adopts the published revision, exactly as WorkerSandboxes does.
+    const restarted = new GrantAuthorityStore(tickets())
+    expect(restarted.authorization().revision).toBe(0)
+    const persisted = watermark.read()
+    expect(persisted.ok).toBe(true)
+    if (persisted.ok) expect(restarted.adoptRevision(persisted.revision, persisted.revocationEpoch)).toBe(true)
+    // The epoch is part of the persisted state: a restarted empty tuple must not fence at epoch 0 again.
+    expect(restarted.authorization().s.revocationEpoch).toBe(2)
+    const advanced = restarted.advance({ ...TUPLE, revocationEpoch: restarted.authorization().s.revocationEpoch })
+    expect(advanced.revision).toBe(5)
+    expect(advanced.s.revocationEpoch).toBe(2)
+    // Before the fix this publish threw "A watermark revision must move forward" and the worker plane died.
+    expect(() => watermark.publish({ revision: advanced.revision, revocationEpoch: advanced.s.revocationEpoch }, NOW)).not.toThrow()
+    const after = watermark.read()
+    expect(after.ok && after.revision).toBe(5)
+    expect(after.ok && after.revocationEpoch).toBe(2)
+  })
+
+  it('refuses to adopt a revision from a watermark it cannot verify', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'grant-restart-')), 'credentials', 'freshness-watermark.json')
+    mkdirSync(dirname(path), { recursive: true })
+    new WatermarkFileProbe(path, Buffer.alloc(32, 7)).publish({ revision: 4, revocationEpoch: 0 }, NOW)
+    const tampered = new WatermarkFileProbe(path, Buffer.alloc(32, 9))
+    const read = tampered.read()
+    expect(read.ok).toBe(false)
+    const store = new GrantAuthorityStore(tickets())
+    if (read.ok) store.adoptRevision(read.revision)
+    expect(store.authorization().revision).toBe(0)
+  })
+
+  it('ignores a floor that is not a non-negative integer', () => {
+    const store = new GrantAuthorityStore(tickets())
+    store.adoptRevision(-1)
+    store.adoptRevision(1.5)
+    expect(store.authorization().revision).toBe(0)
   })
 })
 
