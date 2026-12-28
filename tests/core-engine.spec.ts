@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
-import { Engine, MemoryRepositories, UserError, followupOwners, key, runningAssignment, ticketOutcome, ticketStage,
+import { Engine, MemoryRepositories, UserError, canRetry, followupOwners, key, runningAssignment, ticketOutcome, ticketStage,
   waitsForPerson } from '../src/core/index.ts'
-import type { Assessor, Assignment, Candidate, EngineOptions, Executor, OutboundMessage, Outcome, Policy, Ticket, Trigger } from '../src/core/index.ts'
+import type { Assessor, Assignment, Candidate, EngineOptions, Executor, Launchability, OutboundMessage, Outcome, Policy, Ticket,
+  Trigger } from '../src/core/index.ts'
 
 const member = { source: 'chat', id: 'alice' }
 const guest = { source: 'chat', id: 'guest' }
@@ -11,8 +12,10 @@ function trigger(id: string, overrides: Partial<Trigger> = {}): Trigger {
 interface Hooks {
   emit?: (event: { type: string; data: Record<string, unknown> }) => void
   prepareTicket?: EngineOptions['prepareTicket']
+  /** What the Executor knows before a launch starts, such as a Worker sandbox it cannot provision (#303). */
+  launchable?: Executor['launchable']
 }
-function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }: Hooks = {}) {
+function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, launchable }: Hooks = {}) {
   const repo = new MemoryRepositories()
   const outbox: OutboundMessage[] = []
   const withdrawn: string[] = []
@@ -24,7 +27,9 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }:
   const delivered: [string, string][] = []
   const executor: Executor = {
     start: vi.fn((ticket, assignment) => { launches.push([ticket, assignment]) }), deliver: vi.fn(ticket => { deliveries.add(ticket.id) }), stop: vi.fn(),
+    ...launchable ? { launchable } : {},
   }
+  const events: { type: string; data: Record<string, unknown> }[] = []
   let version = 'v1', paused = false
   const policy: Policy = {
     get version() { return version }, get paused() { return paused }, evalTimeoutMs: 60_000,
@@ -41,7 +46,8 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }:
     withdraw: id => { withdrawn.push(id) },
   }
   const engine = new Engine({ repo, scope, policy: () => policy, assessor, executor, outbox: queued,
-    ...emit ? { emit } : {}, ...prepareTicket ? { prepareTicket } : {}, now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
+    emit: event => { events.push(event); emit?.(event) }, ...prepareTicket ? { prepareTicket } : {},
+    now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
   /** Simulate the executor starting queued assignments (unless `launch` is false) and delivering pending ticket inputs. */
   function settle({ launch = true } = {}) {
     for (;;) {
@@ -61,11 +67,11 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }:
   const read = (ticketId: string) => engine.inputsRead(ticketId, repo.tickets.get(ticketId)!.inputs.flatMap(input =>
     input.kind === 'trigger' && input.readAt === null ? [input.id] : []))
   const decide = (candidate: Candidate, outcome: Outcome) => engine.decide(candidate.triggers[0]!.id, { ...outcome, evalId: candidate.evalId })
-  return { repo, engine, outbox, withdrawn, requests, assessor, executor, delivered, settle, pump, read, decide,
+  return { repo, engine, outbox, withdrawn, requests, assessor, executor, delivered, events, settle, pump, read, decide,
     setVersion: (value: string) => { version = value }, setPaused: (value: boolean) => { paused = value }, tick: (seconds: number) => { clock += seconds } }
 }
-function accepted(h: ReturnType<typeof harness>, id = '1', thread = 't1') {
-  h.engine.receive(trigger(id, { threads: [{ source: 'chat', id: thread }] })); h.pump()
+function accepted(h: ReturnType<typeof harness>, id = '1', thread = 't1', actor = member) {
+  h.engine.receive(trigger(id, { actor, threads: [{ source: 'chat', id: thread }] })); h.pump()
   const decision = h.decide(h.requests.at(-1)!, { kind: 'accept', direction: { implementation_requested: true }, title: 'Fix', scope: 'small', reason: 'requested', acknowledgement: 'ok' })
   h.settle()
   return decision
@@ -319,6 +325,31 @@ describe('resume and stop', () => {
     h.pump()
     expect(h.repo.tickets.get(ticketId)).toMatchObject({ inputs: expect.arrayContaining([expect.objectContaining({ kind: 'resumed' })]) })
     expect(h.repo.tickets.get(ticketId)).not.toHaveProperty('ended')
+  })
+  it('refuses a resume whose Assignment the Executor cannot launch, and reports it as runtime state (#303)', async () => {
+    // A Ticket that ended with an Assignment whose Worker sandbox is gone would resume into a Session whose every command fails.
+    const launchable = vi.fn((ticket: Ticket): Launchability => ({ ok: false, code: 'sandbox_not_provisioned',
+      reason: `The Worker sandbox has not started for ${ticket.id}` }))
+    const h = harness({}, { launchable })
+    const ticketId = await ended(h, 'executor')
+    const starts = vi.mocked(h.executor.start).mock.calls.length
+    h.engine.receive(trigger('2', { actor: guest }))
+    // Not a failure at the first command: the Ticket stays ended, its next Assignment never starts, and the message goes back to
+    // Eval, which decides it as new work instead of leaving it to a Worker that cannot act on it.
+    expect(h.repo.tickets.get(ticketId)).toMatchObject({ ended: expect.anything(), undelivered: [] })
+    expect(h.repo.tickets.get(ticketId)!.assignments).toHaveLength(1)
+    expect(h.executor.start).toHaveBeenCalledTimes(starts)
+    expect(h.repo.triggers.disposition('2')!.fanout).toEqual([])
+    expect(h.repo.threads.get('chat:t1')!.pending).toEqual(['2'])
+    // The refusal names the runtime state, rather than surfacing later as an error of the Worker's first command.
+    expect(h.events.filter(event => event.type === 'ticket.resumeRefused')).toEqual([expect.objectContaining({ data: { ticketId,
+      triggerId: '2', code: 'sandbox_not_provisioned', reason: `The Worker sandbox has not started for ${ticketId}` } })])
+    expect(h.events.some(event => event.type === 'ticket.resumed')).toBe(false)
+    // A request that reaches the Thread once the runtime can provision a launch starts a Ticket of its own, as any does.
+    launchable.mockReturnValue({ ok: true })
+    const fresh = accepted(h, '3', 'other', member)
+    expect(fresh.ticketId).not.toBe(ticketId)
+    expect(h.repo.tickets.get(fresh.ticketId!)).toMatchObject({ assignments: [expect.objectContaining({ state: 'running' })] })
   })
   it('resumes an ended ticket at once when a person attaches a message to it', async () => {
     const h = harness()

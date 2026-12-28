@@ -1,7 +1,8 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { followsDone, isoTime, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
+import { followsDone, isoTime, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson }
+  from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, Regret, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
@@ -278,19 +279,31 @@ export class Tickets extends EnginePart {
   }
   /**
    * Resume an ended ticket under its unchanged Mandate when a person's message on one of its Threads waits for it: no Eval
-   * and no Decision, since nothing new is authorized. One whose Mandate the current Policy no longer holds stays ended and
-   * takes nothing (see `refuse`). While processing is paused the message waits, and the first pass after the pause resumes
-   * the ticket under the Policy then. Reads the ticket afresh, so it is idempotent and leaves an already-resumed ticket alone.
+   * and no Decision, since nothing new is authorized. One whose next Assignment its Executor could not launch, such as a
+   * resumed Session left without a Worker sandbox (#303), stays ended and takes nothing (see `refuse`), and the refusal is
+   * reported as `ticket.resumeRefused` with the runtime state it names, so the message reaches Eval as new work instead of a
+   * Worker that could not act on it. One whose Mandate the current Policy no longer holds stays ended the same way. While
+   * processing is paused the message waits, and the first pass after the pause resumes the ticket under the Policy then.
+   * Reads the ticket afresh, so it is idempotent and leaves an already-resumed ticket alone.
    */
   wake(ticketId: string): void {
     const ticket = this.repo.tickets.get(ticketId)
     if (!ticket || liveTicket(ticket) || ticket.ended?.by === 'human' || !ticket.undelivered.length) return
     const policy = this.policy()
     if (policy.paused) return
-    if (!policy.revalidate(ticket.mandate)) { this.refuse(ticket); return }
     // Only a human's message resumes an ended ticket; bot/CI triggers wait alongside inputs from before the ticket ended.
     const first = ticket.undelivered.map(id => ticket.inputs.find(input => input.id === id)).find(input => input?.kind === 'trigger' && input.human)
     if (first?.kind !== 'trigger') return
+    if (!policy.revalidate(ticket.mandate)) { this.refuse(ticket); return }
+    // A resume must not hand the worker a Session whose first command cannot run (#303): an Assignment its Executor cannot
+    // provision is not started, and the person's message goes back to Eval, which decides it as new work, with the runtime
+    // state the refusal names reported as `ticket.resumeRefused` and, by the Executor's own launch preflight, as the reason.
+    const launch = this.options.executor.launchable?.(ticket)
+    if (launch && !launch.ok) {
+      this.refuse(ticket)
+      this.emit('ticket.resumeRefused', { ticketId, triggerId: first.triggerId, code: launch.code, reason: launch.reason })
+      return
+    }
     const at = this.now()
     delete ticket.ended; ticket.updatedAt = at
     const assignment = this.newAssignment(ticket)

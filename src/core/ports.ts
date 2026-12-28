@@ -69,7 +69,22 @@ export interface Executor {
   deliver(ticket: Ticket, assignment: Assignment): void
   /** End an assignment's work, such as cancelling its Session's turn; called after the ticket or assignment has already ended in the domain. */
   stop(ticket: Ticket, assignment: Assignment, reason: string): void
+  /**
+   * Whether a launch of `ticket`'s latest Assignment would start the Worker runtime that Assignment needs, to be checked
+   * before an ended Ticket resumes on a new one: a launch the Executor would fail before its worker's first command is not a
+   * resume. Undefined when the Executor knows of none, such as a host that runs every Worker directly.
+   */
+  launchable?(ticket: Ticket): Launchability | undefined
 }
+
+/**
+ * What an Executor knows before a launch starts: whether it can provision what the Assignment's Worker runs in. It is
+ * runtime state, read when a Ticket resumes, never a judgement of the work.
+ */
+export type Launchability =
+  | { ok: true }
+  /** The launch cannot start: `code` names the missing runtime state, which a person must fix, and `reason` says it. */
+  | { ok: false; code: 'sandbox_not_provisioned'; reason: string }
 
 /** A message for a Channel; `ticketId` names the Ticket it is for, when there is one. */
 export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string }
@@ -92,6 +107,8 @@ export interface DomainEvents {
   'decision.recorded': { decisionId: string; kind: DecisionKind; threadKey: string }
   'ticket.created': { ticketId: string; decisionId: string; strength: Strength }
   'ticket.resumed': { ticketId: string; triggerId: string }
+  /** A person's message would resume an ended Ticket, but its Executor cannot provision what its next Assignment runs in, so it stays ended and the message goes back to Eval. */
+  'ticket.resumeRefused': { ticketId: string; triggerId: string; code: 'sandbox_not_provisioned'; reason: string }
   'ticket.ended': { ticketId: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string }
   'assignment.started': { ticketId: string; assignmentId: string }
   'assignment.ended': { ticketId: string; assignmentId: string; reason: string }
@@ -126,7 +143,7 @@ export interface Repositories {
     save(ticket: Ticket): void
     list(): Ticket[]
     open(): Ticket[]
-    /** Tickets with undelivered Inputs or a pending or running Assignment, which is always the latest. */
+    /** Tickets with undelivered Inputs or a pending or running Assignment, which is always the last one. */
     active(): Ticket[]
   }
   decisions: {

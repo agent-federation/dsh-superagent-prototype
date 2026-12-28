@@ -585,6 +585,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/sandbox-config.spec.ts` | Sandbox configuration defaults, validation and `machineOf` integration |
 | `tests/worker-shell.spec.ts` | Container-backed shell executor: argv/env allowlist, stdin, local fallback, kill and timeout behavior |
 | `tests/worker-sandbox.spec.ts` | `WorkerSandboxes`: disabled mode, startup prerequisites, sandbox lifecycle and target resolution |
+| `tests/resume-provisioning.spec.ts` | #303: the Executor's launch preflight for a Worker sandbox it cannot provision, which a resume refuses on instead of handing the Worker a Session whose first command fails |
 | `tests/worker-cli.spec.ts` | In-container `gh`/`lark`/`git` clients: lease parsing, branch derivation, fetch-through-mirror, thin-bundle push and its retry, the complete bundle of a shallow checkout, refusals and output handling |
 | `tests/acceptance-runner.spec.ts` | C-2 acceptance runner: predicate language and errors, argument parsing, manifest completeness, PASS/FAIL/BLOCKED exits, timeout and cleanup, read-only evidence |
 | `tests/sandbox-workspace.spec.ts` | #304 workspace lifecycle over real Git: worktree, absolute-pointer, symbolic-link and separate-git-dir refusals, the container-path clone (origin, branch, fresh Ticket branch, recovered checkout, non-empty and missing-mirror refusals, quoting) and the in-container probe script |
