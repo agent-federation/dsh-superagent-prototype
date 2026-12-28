@@ -410,12 +410,14 @@ describe('resolving a base clone for a Ticket repository (#317)', () => {
       .toContain('Covered: no repository (the deployment has not named one yet)')
   })
   it('names the setting baseCloneFor uses when both a single clone and a template are set', () => {
-    // Migrating from one clone to a template leaves both set: baseCloneFor compares every Ticket with baseClone and ignores the
-    // template, so the notice must say so rather than describe per-repository coverage that is not in effect.
+    // Migrating from one clone to a template leaves both set: baseCloneFor prefers baseClone and ignores the template then, so
+    // the notice must name the setting in effect rather than describe per-repository coverage it does not give.
     const both = { baseClone: '/home/me/src/widgets', baseCloneTemplate: '/home/me/src/{repo}', baseCloneRoots: ['/home/me/src'], baseBranch: 'main' }
     expect(baseCloneFor('acme/gadgets', both)).toMatchObject({ miss: { reason: 'unlisted' } })
     const named = staleBaseGuardNotice({ settings: both, branch: 'main', watched: ['acme/widgets', 'acme/gadgets'] })
-    expect(named).toContain('names the base clone executor.baseClone (/home/me/src/widgets)')
+    expect(named).toContain('names the base clone executor.baseClone (/home/me/src/widgets), the clone that belongs to one repository')
+    // The single clone guards its own repository only, which the same sentence says two clauses later: never "every" Ticket.
+    expect(named).not.toContain('every Ticket')
     expect(named).not.toContain('executor.baseCloneTemplate')
     expect(named).toContain('acme/widgets (/home/me/src/widgets)')
     expect(named).toContain('acme/gadgets (not guarded: executor.baseClone is not the clone of acme/gadgets)')

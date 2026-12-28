@@ -326,10 +326,11 @@ export const STALE_BASE_GUARD_INACTIVE = 'dsh-superagent: the stale-base guard i
 export function staleBaseGuardNotice(args: { settings: BaseCloneSettings; watched: readonly string[]; branch: string }): string {
   const { settings, watched, branch } = args
   const roots = settings.baseCloneRoots.length ? ` below executor.baseCloneRoots (${settings.baseCloneRoots.join(', ')})` : ''
-  // The order is baseCloneFor's: a set baseClone is the clone every Ticket is prepared from, and the template is ignored then,
-  // so the notice names the setting in effect rather than the one that merely is set.
+  // The order is baseCloneFor's: a set baseClone takes precedence, and the template is ignored then, so the notice names the
+  // setting in effect rather than the one that merely is set. It claims no more than that: the clone below is the one that
+  // belongs to a single repository, while a template names one per repository.
   const leading = settings.baseClone
-    ? `the stale-base guard names the base clone executor.baseClone (${settings.baseClone}), the clone every Ticket is prepared from`
+    ? `the stale-base guard names the base clone executor.baseClone (${settings.baseClone}), the clone that belongs to one repository`
     : `the stale-base guard names a base clone per repository through executor.baseCloneTemplate (${settings.baseCloneTemplate})${roots}`
   const compares = `compares each Ticket's clone with refs/remotes/origin/${branch}`
   const trailing = ` A base clone that is behind its remote is refused with ${WORKSPACE_BASE_STALE}.`
