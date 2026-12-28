@@ -58,6 +58,13 @@ describe('the broker review-thread resolve (#153)', () => {
     expect(gh.calls[0]!.find(arg => arg.startsWith('query='))).toContain('__typename')
   })
 
+  it('refuses a task it does not serve before GitHub is read at all', async () => {
+    const gh = fakeGh()
+    const outcome = await resolveReviewThread(gh.target, { task: 'delete-thread', pullNumber: PULL, commentId: BOT_ROOT })
+    expect(outcome).toMatchObject({ allowed: false, code: 'review_thread_task_unknown' })
+    expect(gh.calls).toEqual([])
+  })
+
   it('refuses a human-authored thread before any mutation and says which thread was looked at', async () => {
     const gh = fakeGh()
     const outcome = await resolveReviewThread(gh.target, { task: 'resolve-thread', pullNumber: PULL, commentId: HUMAN_ROOT })

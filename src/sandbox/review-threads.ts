@@ -115,6 +115,9 @@ const automated = (typeName: string | undefined): boolean => typeName === 'Bot'
 export async function resolveReviewThread(target: ReviewThreadTarget, request: ReviewThreadRequest): Promise<ReviewThreadOutcome> {
   const attempt: ReviewThreadAttempt = { task: request.task, pullNumber: request.pullNumber, commentId: request.commentId }
   const refuse = (code: string): ReviewThreadOutcome => ({ ...attempt, allowed: false, code })
+  // The protocol admits any well-formed task name so a future task needs no protocol change; this mediator serves exactly
+  // one, and a name it does not serve is refused here rather than falling through to the resolve.
+  if (request.task !== RESOLVE_REVIEW_THREAD_TASK) return refuse('review_thread_task_unknown')
   const [owner, name] = target.repository.split('/') as [string, string]
   const found = graphqlResult(DiscoverySchema, await target.run([target.ghCli, 'api', 'graphql',
     '-f', `query=${REVIEW_THREADS_QUERY}`,
