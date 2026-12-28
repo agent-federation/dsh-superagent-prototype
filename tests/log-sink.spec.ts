@@ -23,12 +23,11 @@ const watermarkFailure = 'dsh-superagent sandbox: could not publish the authoriz
  */
 async function atStdout(install: (ctx: Context) => Promise<void>): Promise<string[]> {
   const writes: unknown[][] = []
-  // Writes that are not this sink's — a reporter, an unhandled rejection — still reach the process, and stay out of the
-  // assertion: the sink's records start with their level and the subsystem, as `logLine` writes them. They are listed in
-  // that order on purpose: an edit that reversed it would end a write or start one without the terminator, and the exact
-  // expectations below would catch it.
-  const indent = `${LOG_SUBSYSTEM}`
-  const isSinkRecord = (chunk: string) => /^(info|warn|error|debug) /.test(chunk) && chunk.slice(chunk.indexOf(' ') + 1).startsWith(indent)
+  // The filter decides whose writes are compared: this subsystem's records, by the level and name `logLine` writes.
+  // Writes that are not them — a reporter, an unhandled rejection — still reach the process and stay out of the
+  // assertion; the exact `toEqual` below is what catches a record that is mis-prefixed or unterminated.
+  const isSinkRecord = (chunk: string) => /^(info|warn|error|debug) /.test(chunk)
+    && chunk.slice(chunk.indexOf(' ') + 1).startsWith(LOG_SUBSYSTEM)
   const original = process.stdout.write
   const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((...args: unknown[]) => {
     if (typeof args[0] === 'string' && isSinkRecord(args[0])) {
