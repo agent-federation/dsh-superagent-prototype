@@ -55,6 +55,8 @@ export interface SandboxRecord {
   containerId?: string
   configDigest?: string
   attestationDigest?: string
+  /** Further mounts the container was created with, so attestation expects exactly them (test fixtures only). */
+  extraMounts?: { source: string; target: string; rw: boolean }[]
   /** Why a record is quarantined or failed, for the operator. */
   detail?: string
   /** What the last quarantine pass could do, kept so a repeated pass repeats it. */

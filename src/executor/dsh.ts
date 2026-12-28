@@ -17,6 +17,7 @@ import { sessionRoute, ticketRoute } from '../app/routing.ts'
 import type { Sessions } from '../app/sessions.ts'
 import type { SandboxGeneration } from '../app/sandbox.ts'
 import { sandboxGeneration } from '../sandbox/worker.ts'
+import { WorkspaceError, prepareSandboxWorkspace, sandboxWorkspaceProbeScript, type SandboxWorkspacePlan, type WorkspaceMode } from '../sandbox/workspace.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -97,7 +98,29 @@ export interface ExecutorHost {
   /** Stored Trigger of the message `trigger` replies to, when it replies to one. */
   repliedTo(trigger: Trigger): Trigger | undefined
   /** Starts and stops the Worker sandbox of an Assignment when the Worker sandbox is enabled. */
-  readonly sandbox?: { ensure(generation: SandboxGeneration): Promise<void>; stop(generation: SandboxGeneration, reason: string): Promise<void> }
+  readonly sandbox?: ExecutorSandbox
+}
+
+/**
+ * What the Executor needs from the Worker sandbox when it is enabled (#304). Its presence alone does not decide
+ * the workspace mode; `workspaceMode` does, and it is `sandbox` whenever the deployment enabled the sandbox.
+ */
+export interface ExecutorSandbox {
+  ensure(generation: SandboxGeneration): Promise<void>
+  stop(generation: SandboxGeneration, reason: string): Promise<void>
+  /** How this deployment prepares a workspace: the host path, or the sandbox path inside the Assignment directory. */
+  readonly workspaceMode: WorkspaceMode
+  /** The paths of a Ticket's sandbox workspace, and the branch its mirror serves. */
+  workspaceTable(generation: SandboxGeneration): { plan: Omit<SandboxWorkspacePlan, 'branch'>; branch?: string }
+  /** Refreshes the Assignment mirror through the broker before the Workspace preparation clones from it. */
+  refreshMirror(generation: SandboxGeneration, refs: readonly string[]): Promise<void>
+  /** Runs one shell script inside the Assignment's started container, as the Worker sees it. */
+  runInContainer(generation: SandboxGeneration, script: string, workdir: string): Promise<{ code: number; stdout: string; stderr: string }>
+  /** The host-side command runner of the sandbox Workspace preparation, with the ticket's execution environment. */
+  workspaceRunner(environment: Record<string, string>): (argv: string[], cwd: string) => Promise<string>
+  /** Records that this process prepared the Ticket's workspace the sandbox way, and whether it did. */
+  markPrepared(ticketId: string, directory: string): void
+  preparedHere(ticketId: string, directory: string): boolean
 }
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
@@ -264,16 +287,19 @@ export class DshExecutor implements Executor {
     return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir) }
   }
   /**
-   * Runs the configured `executor.prepare` command for a new ticket workspace in its parent directory with the ticket's
+   * Prepares a new ticket's workspace the way this deployment executes Workers (#304).
+   *
+   * Host mode runs the configured `executor.prepare` command in the workspace's parent directory with the ticket's
    * execution environment variables, then verifies the directory as the worker sees it.
    * A failed prepare command throws `PrepareFailed`, which is not retried automatically; an empty directory it left is removed, a non-empty one kept.
    * @throws PrepareFailed with the command's output when the prepare command fails.
    */
   private async prepareDirectory(ticket: Ticket): Promise<void> {
+    if (this.sandboxMode()) return this.prepareSandboxDirectory(ticket)
     const directory = ticket.execution?.directory ?? ''
     await mkdir(dirname(directory), { recursive: true })
     const command = this.host.store.settings().executor.prepare.trim()
-    const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
+    const env = this.prepareEnvironment(ticket)
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
     if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal, env)
@@ -285,6 +311,71 @@ export class DshExecutor implements Executor {
     await mkdir(directory, { recursive: true })
     await verifyDirectory(directory, this.host.context.subprocess, this.host.lifetime)
   }
+
+  /** Whether this deployment executes Workers in the sandbox, whose workspace the host cannot prepare. */
+  private sandboxMode(): boolean {
+    const sandbox = this.host.sandbox
+    return sandbox !== undefined && sandbox.workspaceMode === 'sandbox'
+  }
+
+  /** The execution environment variables a preparation runs with, as `executor.prepare` receives them. */
+  private prepareEnvironment(ticket: Ticket): Record<string, string> {
+    return Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
+  }
+
+  /**
+   * Prepares a ticket's workspace for sandbox execution (#304), before any container exists: the Assignment mirror
+   * is refreshed through the broker, and a self-contained checkout of it is created inside the Assignment
+   * directory the container mounts. A workspace this cannot do fails the ticket with `PrepareFailed`, before a
+   * Worker starts; host preparation is never tried instead.
+   *
+   * @throws PrepareFailed naming what the workspace could not do, never a host worktree the container cannot use.
+   */
+  private async prepareSandboxDirectory(ticket: Ticket): Promise<void> {
+    const sandbox = this.host.sandbox!
+    const directory = ticket.execution?.directory ?? ''
+    if (!directory) throw new PrepareFailed('The sandbox workspace has no Ticket directory')
+    const assignment = latestAssignment(ticket)
+    if (!assignment || !ticket.execution?.name) throw new PrepareFailed('The sandbox workspace needs a Ticket Assignment and branch')
+    const generation = sandboxGeneration(ticket, assignment.id)
+    const { plan, branch } = sandbox.workspaceTable(generation)
+    const environment = this.prepareEnvironment(ticket)
+    try {
+      // The mirror is refreshed before the checkout reads it, and only for the refs the checkout needs: the base
+      // branch it is cloned from, and the Ticket's own branch the Worker pushes. The mirror is the Assignment
+      // mirror the container fetches from; the deployment's host repository is never touched.
+      await sandbox.refreshMirror(generation, [...new Set([`refs/heads/${plan.base.branch}`, ...branch ? [`refs/heads/${branch}`] : []])])
+      await prepareSandboxWorkspace({ plan: { ...plan, ...branch ? { branch } : {} }, run: sandbox.workspaceRunner(environment) })
+      sandbox.markPrepared(ticket.id, directory)
+    } catch (error) {
+      if (error instanceof WorkspaceError) throw new PrepareFailed(`The sandbox workspace could not be prepared: ${error.message}`)
+      throw new PrepareFailed(`The sandbox workspace could not be prepared: ${errorDetail(error)}`)
+    }
+  }
+
+  /**
+   * Checks a workspace prepared outside this process as the container sees it (#304): `git status` and the checkout
+   * must work inside the sandbox, or the Assignment fails before its Worker starts. A deployment without a sandbox
+   * has no such check, and the host check of `prepareDirectory` has already run.
+   */
+  private async verifySandboxWorkspace(ticket: Ticket): Promise<void> {
+    const sandbox = this.host.sandbox!
+    const directory = ticket.execution?.directory ?? ''
+    const assignment = latestAssignment(ticket)
+    if (!assignment || !ticket.execution?.name) return
+    const generation = sandboxGeneration(ticket, assignment.id)
+    const { plan, branch } = sandbox.workspaceTable(generation)
+    const checking = { ...plan, ...branch ? { branch } : {} }
+    // A repository this process did not prepare is checked as it is, by the same checks plus one that a recovered
+    // checkout satisfies and a foreign one may not.
+    const script = sandbox.preparedHere(ticket.id, directory) ? sandboxWorkspaceProbeScript(checking) : sandboxWorkspaceProbeScript(checking, { recovered: true })
+    const result = await sandbox.runInContainer(generation, script, directory).catch((error: unknown) => ({ code: 1, stdout: '',
+      stderr: `the Assignment container could not run the workspace check: ${errorDetail(error)}` }))
+    if (result.code === 0) return
+    const detail = result.stderr.trim() || result.stdout.split('\n').map(line => line.trim()).find(line => line.length > 0) || `exit ${result.code}`
+    throw new PrepareFailed(`The sandbox workspace could not be used inside the container: ${detail}`)
+  }
+
   /** Enqueues a `launch` effect for an accepted or resumed assignment; launches start in queue order as worker slots free up. */
   start(ticket: Ticket, assignment: Assignment): void {
     this.host.effects.enqueue('launch', assignment.id, { ticketId: ticket.id, assignmentId: assignment.id })
@@ -473,6 +564,10 @@ export class DshExecutor implements Executor {
     // When the U16-C Worker sandbox is enabled, the container is started and released before
     // the Worker Session can run a shell command; the shell executor fails closed without it.
     await this.host.sandbox?.ensure(sandboxGeneration(ticket, assignment.id))
+    if (!current()) return
+    // The start above released the container; its workspace must now work inside it, or the Assignment fails
+    // before its Worker starts rather than at the Worker's first Git command.
+    if (this.sandboxMode()) await this.verifySandboxWorkspace(ticket)
     if (!current()) return
     const sessionId = workerSessionId(ticket.id)
     // The Ticket's stored route applies here, when its worker Session is created: a retry or a restart reuses an existing Session and

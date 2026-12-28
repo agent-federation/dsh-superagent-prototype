@@ -380,6 +380,11 @@ export interface SandboxGitContext {
   maxObjects?: number
   /** Test hook: overrides the 200,000-object pre-import pack-header limit. */
   maxPackObjects?: number
+  /**
+   * Test hook: leaves the layout directories' modes as found instead of requiring the broker's 0700. A fixture that
+   * must let another user read the mirror through a bind mount sets them itself.
+   */
+  keepDirectoryModes?: boolean
   /** Test hook: overrides the 256 MiB mirror cap. */
   mirrorCapBytes?: number
   /** Test hook: overrides the pinned HTTPS remote URL. */
@@ -421,7 +426,10 @@ export class SandboxGit {
   /** Creates the layout directories (never the mirror itself, which only a fetch creates). */
   ensureLayout(): void {
     for (const path of [this.layout.socketDirectory, this.layout.gitDirectory, this.layout.work, this.layout.tmp,
-      this.layout.control]) ensurePrivateDirectory(path, 0o700)
+      this.layout.control]) {
+      if (!this.ctx.keepDirectoryModes) { ensurePrivateDirectory(path, 0o700); continue }
+      if (!existsSync(path)) mkdirSync(path, { recursive: true, mode: 0o700 })
+    }
   }
 
   /** The pinned HTTPS remote URL, built from the validated repository name only. */
@@ -801,9 +809,17 @@ export class SandboxGit {
     if (remoteOid !== lease.expected) throw new SandboxGitError('lease_mismatch', `The remote ref ${lease.ref} is ${remoteOid}, not the expected ${lease.expected}`)
   }
 
-  /** Refreshes the per-Assignment mirror from the pinned remote for granted refs only. */
-  async fetch(requestedRefs?: readonly string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  /**
+   * Refreshes the per-Assignment mirror from the pinned remote for granted refs only.
+   *
+   * `mount` keeps the directory the container mounts at the mirror destination (`<gitDirectory>`), which only
+   * the swap step of a fetch ever creates: the sandbox workspace preparation (#304) fetches into a mirror the
+   * container will read before the container exists, so it asks for that directory to exist with the mirror.
+   * The Worker's own `git fetch` never passes it.
+   */
+  async fetch(requestedRefs?: readonly string[], options: { mount?: boolean } = {}): Promise<{ code: number; stdout: string; stderr: string }> {
     this.ensureLayout()
+    if (options.mount && !existsSync(this.layout.gitDirectory)) mkdirSync(this.layout.gitDirectory, { mode: 0o700 })
     const opId = `fetch-${randomToken(8)}`
     this.ctx.capacity.reserveOperation(opId, this.layout.assignmentId)
     const tempDirectory = join(this.layout.tmp, opId)
