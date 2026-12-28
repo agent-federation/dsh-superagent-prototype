@@ -2,6 +2,7 @@
  * Runtime settings schemas, assessment validation, and policy gate evaluation.
  * Who may originate work is configured per Source in that Source's own identities; the Policy never maps a person across Sources.
  */
+import { isValidBranchName } from './sandbox/bundle.ts'
 import { LIMITS } from './limits.ts'
 import { z } from 'zod'
 import { ADMISSION_DEFAULTS, type Admission, type AdmissionCell, type AdmissionRow } from './admission.ts'
@@ -128,7 +129,9 @@ export const ExecutorConfigSchema = z.object({
    * `refs/remotes/origin/` it must not fall behind (#311). Empty means the guard does not run.
    */
   baseClone: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for no base clone').default(''),
-  baseBranch: z.string().trim().regex(/^[^/\s-][^\s]*(?:\/[^\s]+)*$/, 'A branch name such as main').default('main'),
+  // The same linear-time rule the sandbox base branch uses: no regular expression decides it, so a hostile value cannot
+  // make the check backtrack.
+  baseBranch: z.string().trim().max(255).refine(isValidBranchName, 'A branch name such as main').default('main'),
   blockedCommands: z.array(CommandNameSchema).default([]),
 }).strict()
 export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
