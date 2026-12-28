@@ -43,7 +43,7 @@ runtime currently runs with it off),
 repository's read scope and are not in this checkout. This record therefore **does not claim to have re-read the relay
 protocol, the envelope fields or agent-board's validator**. Where it names a wire field (`messageId`, `sender`,
 `signature`, `nonce`, `sentAt`) it means *whatever the relay's own verified envelope provides under that role*, and the
-implementation slice's first step is to pin the actual schema ([§9](#10-what-the-owner-decides)). If the relay's
+implementation slice's first step is to pin the actual schema ([§10](#10-what-the-owner-decides)). If the relay's
 envelope differs, the relay's contract wins and the mapping is reconciled before any code.
 
 **Authority:** this record grants none. It does not authorize a code change, a runtime restart, a key, a token, a
@@ -79,7 +79,7 @@ identity, stamped with the `sessionId` of the ticket and assignment that produce
 
 **The blast radius of a compromised orchestrator is the whole local authority the orchestrator already has** — which is
 why Option A's value is not a smaller orchestrator, but that no worker, subagent or reviewer can be recruited directly by
-a p-e sender ([§7](#8-options)). Option A is recommended for that reason and not because it is cheaper.
+a p-e sender ([§8](#8-options)). Option A is recommended for that reason and not because it is cheaper.
 
 The three decisions worth reading twice:
 
@@ -91,7 +91,7 @@ The three decisions worth reading twice:
   are recorded on the Ticket and on the Outbox receipt when the reply is *queued*, never by the worker and never read
   back from a live Session at delivery time; an ended ticket or a restarted Session therefore cannot misattribute a
   reply, and cannot leave one undelivered either (#303).
-- **Sandbox off is a prerequisite, not a detail (§8.3).** Under this runtime's current `sandbox.enabled: false`, a
+- **Sandbox off is a prerequisite, not a detail (§8.4).** Under this runtime's current `sandbox.enabled: false`, a
   worker's shell runs with the host's own authority, and a same-UID process can read `stateDir`. That does **not**
   reopen the worker p-e question (workers still get no key and no p-e tool), but it does mean a prompt-injected worker
   could reach the orchestrator's local surface indirectly. The record states it instead of designing around it.
@@ -129,7 +129,7 @@ identity — and (2): how a p-e message can become work without a GitHub issue, 
 | Workers | One `worker-<ticketId>` Session per Ticket, the `dsh-superagent-worker` preset, `WORK_TOOLS` plus Ticket-scoped `orchestrator_*` tools, no p-e tools | The worker cannot originate or answer a p-e call; the orchestrator must |
 | Orchestrator | The persistent router Session: `orchestrator_*` tools only, no shell or filesystem, model can load only runtime-registered skills | Anything the design puts in the orchestrator's tool surface is reachable by a prompt-injected orchestrator turn; the record says so instead of assuming otherwise |
 | Replies | The Outbox queues per-ticket replies to the Ticket's channels with receipts and retries; a `Channel.allowed` check decides whether a destination is still listened to | The p-e reply channel is a `Channel`; `sessionId` attribution must be written when the reply is queued |
-| Sandbox | `sandbox.enabled` off by default; with it off a Worker's shell executes on the host ([§8.3](#84-what-this-runtime-does-not-isolate)) | A privilege statement, not a design constraint on this record's routing |
+| Sandbox | `sandbox.enabled` off by default; with it off a Worker's shell executes on the host ([§8.4](#84-what-this-runtime-does-not-isolate)) | A privilege statement, not a design constraint on this record's routing |
 
 ### 1.3 Non-equivalences this record keeps explicit
 
@@ -148,9 +148,9 @@ identity — and (2): how a p-e message can become work without a GitHub issue, 
 
 | # | Decision | Rejected alternative |
 | --- | --- | --- |
-| D1 | **One p-e principal per runtime**, at the orchestrator Session: its p-e label, key custody and session binding are the orchestrator's, established per #285's orchestrator mark and provisioned once by the operator (`onboard-principal plan` remains the preflight) | Per-worker keys or tokens (Option B, §7) |
+| D1 | **One p-e principal per runtime**, at the orchestrator Session: its p-e label, key custody and session binding are the orchestrator's, established per #285's orchestrator mark and provisioned once by the operator (`onboard-principal plan` remains the preflight) | Per-worker keys or tokens (Option B, §8) |
 | D2 | **Workers, subagents, reviewers and side conversations get no p-e identity, key, token, tool, label or binding.** #285 refuses them as `not_an_orchestrator`; this record adds no worker path | `agentPresets`/cwd as a per-worker p-e identity (the #290 test showed it resolves a preset but not a board capability) |
-| D3 | **Workers are addressed internally by the host.** The orchestrator routes through the tools it already has — accept a Trigger, attach a Trigger to a Ticket, answer a question — and the host creates, resumes or wakes `worker-<ticketId>`. There is no orchestrator→worker message bus, no worker mailbox and no direct agent-to-agent call | A direct session-to-session channel (the peer-to-peer question, §5.6) |
+| D3 | **Workers are addressed internally by the host.** The orchestrator routes through the tools it already has — accept a Trigger, attach a Trigger to a Ticket, answer a question — and the host creates, resumes or wakes `worker-<ticketId>`. There is no orchestrator→worker message bus, no worker mailbox and no direct agent-to-agent call | A direct session-to-session channel (the peer-to-peer question, §8.7) |
 | D4 | **An inbound p-e message is a `Trigger` from a p-e `Source`.** The Source verifies the envelope, de-duplicates by message identity, classifies the sender, and translates to a Trigger whose `meta` carries the envelope digest and relay facts. It creates no Ticket itself and calls no Engine API beyond `receive` | An internal task queue beside the Engine ("orchestrator → tickets" bypass) |
 | D5 | **The ordinary Policy gate decides.** No p-e-specific accept mode, no "trusted sender ⇒ accept" shortcut. Sender class enters the gate as the Trigger's actor and Source facts, and the admission table decides exactly as it does for chat Sources | p-e as an authority channel (§4.3) |
 | D6 | **p-e may start a Ticket without a GitHub issue.** A verified, policy-accepted request from an allowed sender creates the same `coding` Ticket a GitHub request would, with a Mandate whose `basis` names the p-e Source and the envelope digest | Requiring an issue first (Option C) for *every* request |
@@ -184,7 +184,7 @@ the arguments:
 | One provider and one model route; a ticket exists with a dispatch tuple (ticket id, assignment, generation, watermark) that GitHub calls authenticate | The same tuple is a natural attribution key for a reply (§6.2) |
 | A GitHub Source with per-source scope; org mode is notification-only | A p-e Source would be a **second** Source in the same process, with its own `scope()` and admission rows — not a mode of the GitHub Source |
 | Ticket workers run as `worker-<ticketId>` in their own directory, each with a Worker sandbox seat | "One ticket, one worker Session" holds, which is what makes `sessionId` attribution meaningful |
-| `sandbox.enabled: false` after #304/#309/#310; workers run shell commands on the host as the operator's OS user | Isolation is **not** a property this runtime currently has (§8.3); it is a stated prerequisite for any stronger claim, not a premise of this record |
+| `sandbox.enabled: false` after #304/#309/#310; workers run shell commands on the host as the operator's OS user | Isolation is **not** a property this runtime currently has (§8.4); it is a stated prerequisite for any stronger claim, not a premise of this record |
 | The C3 test recorded in #291: a fresh C3 worker Session resolved its preset through `agentPresets`/cwd but could not call `board_post`, because `workOnly` restricts it to `WORK_TOOLS` + `orchestrator_*` and the Session had no host `.dsh-c3`/key/trust context | Worker-level p-e access is not merely unwanted — under the current worker surface it does not work, and making it work would mean widening the worker surface, which the owner direction forbids |
 
 Two failures found on this runtime also shape §6. The #303 defect is the one this record must not reproduce: a Ticket
@@ -209,7 +209,7 @@ Channel (reply), both of which already exist in this codebase as host components
 credential, and no `orchestrator_p_e_*` tool is added: every p-e *write* this design needs is a reply the Communication
 policy already authorises through the outbox, and the orchestrator already has a reply tool for that.
 
-> **Open (O7, §9):** whether the orchestrator may ever need an explicit p-e action (for example "post a status to the
+> **Open (O7, §13):** whether the orchestrator may ever need an explicit p-e action (for example "post a status to the
 > relay"). This record says **no** for the first slice, and treats any such action as a new design with its own trust
 > argument.
 
@@ -233,7 +233,7 @@ orchestrator turn (router Session, orchestrator_* tools only)
 | A worker's open question | the ticket id whose attention is open | the question's `reply_to_trigger` tie, used to route the answer |
 | Nothing (a Ticket at hand) | — | the orchestrator states a new request in its turn; the host opens a Ticket whose `origin` is the orchestrator's own turn |
 
-That last row is the **first implementation slice's** route (§9): a person's or a sender's message creates a Trigger, the
+That last row is the **first implementation slice's** route (§10): a person's or a sender's message creates a Trigger, the
 orchestrator accepts it the way it accepts a GitHub comment, and nothing new is added to the worker side at all. There
 is no worker mailbox, no worker label, no worker token — a worker cannot be addressed *by anyone but its host*, and the
 host addresses it only through Ticket lifecycle operations that already exist.
@@ -303,7 +303,7 @@ relay message — the local analogue of #288's "one signed board message read ba
 | **Sender verification** | The Source verifies the relay's envelope (signature/auth tag over the exact bytes, a known verification key/epoch, a sender id present and well-formed) before anything else. The result is recorded in `meta`; an unverified envelope is refused at the Source | `pe_unverified`, `pe_unknown_key`, `pe_malformed` — no Trigger is created; one refusal record |
 | **Replay protection** | Two layers: (a) the envelope's `messageId`/`nonce` in a bounded, persisted seen-set with a retention window longer than the relay's own freshness window — the second delivery of the same message is dropped silently as a duplicate; (b) a stale envelope (`sentAt` outside the window, or `sentAt` in the future beyond skew) is refused. (c) idempotence at the domain layer as defense in depth: the `meta.digest` makes a re-delivered Trigger recognised by the Engine's existing Trigger store | `pe_replay` (silent drop, counted), `pe_stale`, `pe_future` |
 | **Provenance** | `Trigger.actor`, `Trigger.at`, `meta.digest`, and the Mandate `basis` (Source, receiving scope/row, sender/rules, admission path) — the same fields a GitHub Ticket carries today, plus the digest | Mandate written with the digest; a Ticket without one cannot exist for a p-e Trigger |
-| **Audit** | The existing local trail: Trigger, disposition, Eval, Decision, Mandate, Ticket, assignments, reports, outbox receipts; plus one p-e Source record per envelope (accepted / refused + static code) in bounded counters and in the Source's log | The bounded refusal counters are the observable; the full envelope is **not** stored in the refusal record (§8.2) |
+| **Audit** | The existing local trail: Trigger, disposition, Eval, Decision, Mandate, Ticket, assignments, reports, outbox receipts; plus one p-e Source record per envelope (accepted / refused + static code) in bounded counters and in the Source's log | The bounded refusal counters are the observable; the full envelope is **not** stored in the refusal record (§4.3) |
 | **Local policy check** | The unchanged Policy gate: Source scope, allowed list, admission table, bot list, accept mode, explicit vs inferred strength | Every existing refusal reason applies unchanged; p-e adds no bypass |
 | **What still needs GitHub** | A merge, a release, a deploy or a change to a protected repository; a review whose process is defined on GitHub; anything whose durable record must be a GitHub issue. A p-e request may *produce* a PR; it cannot *merge* one (§4.5) | The Delivery rules and the merge CLI policy are unchanged |
 
@@ -407,7 +407,7 @@ the p-e Source's thread, with three additions over the GitHub and Telegram chann
 | --- | --- |
 | Every queued reply carries an **attribution block** (ticket id, assignment id, `sessionId`, report/trigger id, envelope source digest) | A p-e conversation is often one thread across many tickets; the reply must be traceable to the work that produced it without the orchestrator's prose being trusted for that |
 | The reply is **addressable to a relay thread**, resolved from the Ticket that produced it | A Ticket remembers which Channel it came from; a reply to that thread does not need the orchestrator to reconstruct an address |
-| The reply carries a **loop marker** (the reply's own relay `messageId` is recorded as *this runtime's own* output) | A relay echo of our own reply must never be ingested as work (§7, S3) |
+| The reply carries a **loop marker** (the reply's own relay `messageId` is recorded as *this runtime's own* output) | A relay echo of our own reply must never be ingested as work (§7 F6, §10 S3) |
 
 ### 6.2 The `sessionId` attribution record
 
@@ -477,7 +477,7 @@ reason vocabulary.
 | F7 | **Loop, one runtime** — a Ticket's completion triggers a p-e message that re-opens the same Ticket | Tickets never re-open an ended one for a p-e Trigger (§6.4); a p-e reply cannot attach a Trigger | `no_open_question` / a new Trigger with a new Decision | No resurrection of ended work |
 | F8 | **Task injection** — a message tries to instruct the worker directly, to name a tool, to claim authority, or to carry hidden instructions | The message is *data*: it becomes a Trigger and a Ticket; the worker's Assignment text is derived from the original source by the worker, per the routing policy | The ticket exists and the worker proceeds under the ordinary prompts (which already state that quoted content is data) | No special "sanitised" text that would let the orchestrator rewrite the request |
 | F9 | **Cross-repo scope** — a sender asks for work in a repository outside the runtime's GitHub scope | The host's `Commands.at` scope and the worker's own Delivery rules; a p-e sender cannot widen either | Host GitHub calls refuse `out_of_scope`; the worker's PR attempt fails loudly | No scope widening from a message |
-| F10 | **Orchestrator-only vs peer-to-peer** — another orchestrator addresses this one with a peer request | It is a p-e sender like any other: classified, gated, and if admitted becomes a Trigger (§8.6) | Gate reason, or a Ticket if policy admits | No implicit peer authority, no auto-accept between orchestrators |
+| F10 | **Orchestrator-only vs peer-to-peer** — another orchestrator addresses this one with a peer request | It is a p-e sender like any other: classified, gated, and if admitted becomes a Trigger (§8.7) | Gate reason, or a Ticket if policy admits | No implicit peer authority, no auto-accept between orchestrators |
 | F11 | **Replay of an *authority-shaped* request** — e.g. a stop message replayed later | The stop path requires explicit human strength and a live ownership check | Stop refused with the existing reason | No stop from a stale message |
 | F12 | **Broker/dispatch failure at delivery** (the pre-cutover `ticket_malformed` class) | The dispatch tuple is validated before a worker turn; a failure is surfaced, not retried into another Session | An explicit failed delivery on the Ticket, the orchestrator notified | No silent re-route to a different Session (#303) |
 | F13 | **Duplicate work** — the same request arrives over p-e and GitHub | Both are Triggers; the Decision records both; the orchestrator may attach one to the other Ticket instead of opening a second | Ordinary Decision / attach | No dedupe by text similarity (too easy to suppress a real request) |
@@ -635,6 +635,11 @@ The first implementation slice is the owner's to authorize. This record proposes
 Each slice is separately reviewable, separately revertible (disable the Source), and adds authority only in S2. The
 owner's gates on each: the Source's scope root, the admitted senders, the repositories the Tickets may touch, and whether
 the sandbox must be on before S2 runs in a deployment with real data.
+
+**S0 is not an authority step and does not have to wait for the owner.** Reading the relay's envelope, verification and
+replay contract and writing the reconciled mapping table is research on a document, changes no code, configuration or
+authority, and can be dispatched as soon as someone can read the relay's specification. It is listed here because
+every later slice needs its output, not because it needs an owner decision; S1 onwards do.
 
 ## 11. Consequences
 
