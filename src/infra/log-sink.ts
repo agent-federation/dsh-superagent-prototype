@@ -86,12 +86,23 @@ function formatterOf(logger: LoggerService, name: string): Format {
 }
 
 /**
+ * The production writer: one write, one record, ending in the terminator that makes it one line of the process log.
+ * `logLine` stays pure and terminator-free; DSH's own process output is written with its newline, so a sink record
+ * without one would be glued onto the line before or after it (`…this line proves itwarn dsh-superagent …`, #325).
+ * No other flow control is written: `process.stdout` in a DSH profile is a terminal or a file the launcher opened.
+ */
+function writeRecord(line: string): void {
+  process.stdout.write(`${line}\n`)
+}
+
+/**
  * Register the plugin's process-log exporter and prove it with the startup self-check line.
  * @param ctx the plugin context, whose `ctx.logger` is DSH's `LoggerService`.
- * @param write receives each finished line; `process.stdout.write` in production, a collector in a test.
+ * @param write receives each finished record **without** its terminator and owns ending it as one line: `writeRecord`
+ *   (`process.stdout.write` with the `\n`) in production, a collector in a test.
  * @returns a disposer that removes the exporter, and `ready`, which settles once the self-check has been written.
  */
-export function installLogSink(ctx: Context, write: (line: string) => void = line => { process.stdout.write(line) }): { dispose(): void; ready: Promise<void> } {
+export function installLogSink(ctx: Context, write: (line: string) => void = writeRecord): { dispose(): void; ready: Promise<void> } {
   const logger = ctx.logger as unknown as LoggerService
   const format = formatterOf(logger, LOG_SUBSYSTEM)
   /** The self-check record this exporter handled, and whether its write returned: together, the proof it arrived. */
