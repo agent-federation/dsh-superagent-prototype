@@ -211,7 +211,11 @@ static void relay(int client_fd, int internal_fd) {
     if (i2c_off > 0) { memmove(i2c, i2c + i2c_off, i2c_len - i2c_off); i2c_len -= i2c_off; i2c_off = 0; }
     size_t c2i_pending = c2i_len;
     size_t i2c_pending = i2c_len;
-    if (internal_eof) { client_eof = 1; c2i_len = c2i_off = 0; c2i_pending = 0; }
+    /* A broker that half-closes after its response has said nothing about the client: the client still has to see
+     * that EOF (it reads until then), and anything the client is still sending must still be forwarded. Treating the
+     * internal EOF as a client EOF dropped the client's bytes and ended the relay before the client was told, so a
+     * client that keeps its write side open -- as the Worker CLI does -- waited until its own timeout. */
+    if (client_eof && internal_eof) { c2i_len = c2i_off = 0; c2i_pending = 0; }
     if (client_eof && c2i_pending == 0 && !internal_shut) { shutdown(internal_fd, SHUT_WR); internal_shut = 1; }
     if (internal_eof && i2c_pending == 0 && !client_shut) { shutdown(client_fd, SHUT_WR); client_shut = 1; }
     if (client_eof && internal_eof && c2i_pending == 0 && i2c_pending == 0) break;
