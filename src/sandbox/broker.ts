@@ -45,14 +45,29 @@ import { helperStartFailure } from './peer-helper-guard.ts'
 export const HELPER_MAGIC = 'DSHBHELPER1'
 export const DEFAULT_CAPABILITY_TTL_SECONDS = 12 * 3600
 
-/** Header written by the peer helper before the request bytes. */
-export interface HelperHeader { secretHex: string; pid: number; uid: number; gid: number }
+/**
+ * What the helper saw of the peer at `accept()`, carried inside the helper header. The client cannot set or omit it:
+ * the helper writes the whole line, and the line is only trusted when its secret matches this broker's.
+ */
+export type HelperAttestation =
+  | { available: true; starttime: string; cgroup: string }
+  | { available: false; reason: string }
 
-/** Parses `DSHBHELPER1 <secret> <pid> <uid> <gid>`. */
+/** Header written by the peer helper before the request bytes. */
+export interface HelperHeader { secretHex: string; pid: number; uid: number; gid: number; attestation?: HelperAttestation }
+
+/** Parses `DSHBHELPER1 <secret> <pid> <uid> <gid> [starttime:<n>;cgroup:<text> | unavailable:<reason>]`. */
 export function parseHelperHeader(line: string): HelperHeader | undefined {
-  const match = /^DSHBHELPER1 ([0-9a-f]{32,128}) (\d{1,10}) (\d{1,10}) (\d{1,10})$/.exec(line.trim())
+  const match = /^DSHBHELPER1 ([0-9a-f]{32,128}) (\d{1,10}) (\d{1,10}) (\d{1,10})(?: (.+))?$/.exec(line.trim())
   if (!match) return undefined
-  return { secretHex: match[1]!, pid: Number(match[2]), uid: Number(match[3]), gid: Number(match[4]) }
+  const header: HelperHeader = { secretHex: match[1]!, pid: Number(match[2]), uid: Number(match[3]), gid: Number(match[4]) }
+  const field = match[5]
+  if (field === undefined) return header
+  const unavailable = /^unavailable:([a-z_]+:[A-Z_a-z]+)$/.exec(field)
+  if (unavailable) return { ...header, attestation: { available: false, reason: unavailable[1]! } }
+  const attested = /^starttime:(\d{1,20});cgroup:(.*)$/.exec(field)
+  if (!attested || attested[2]!.trim() === '') return { ...header, attestation: { available: false, reason: 'malformed' } }
+  return { ...header, attestation: { available: true, starttime: attested[1]!, cgroup: attested[2]! } }
 }
 
 export type PeerVerification =
@@ -89,6 +104,33 @@ export function tracePeerVerification<T>(verify: () => T): { result: T; steps: R
   }
 }
 
+/**
+ * Decides on the helper's accept-time attestation. Every refusal is closed: a peer the helper could not attest (the
+ * process was unreadable, or not there at all) is refused with the reason the helper gave, and an attestation whose
+ * cgroup does not name the attested container is refused. The helper's own identity proves only the provenance of
+ * this record — that it came from the helper process this broker started — never that the client was in the container.
+ */
+function verifyAttestation(input: PeerIdentityInput, attestation: HelperAttestation,
+  record: (outcome: string, more?: Record<string, unknown>) => void): PeerVerification {
+  const base = { peerPid: input.pid, peerUid: input.uid, peerGid: input.gid, expectedHostUid: input.expectedHostUid, containerId: input.containerId }
+  if (!attestation.available) {
+    record('peer_identity_unreadable', { ...base, attested: false, attestationError: attestation.reason, rule: 'helper could not attest at accept' })
+    return { ok: false, code: 'peer_identity_unreadable', message: `The peer helper could not attest the peer at accept (${attestation.reason})` }
+  }
+  const named = cgroupNamesContainer(attestation.cgroup, input.containerId)
+  const trace = { ...base, attested: true, attestedStarttime: attestation.starttime, procCgroup: attestation.cgroup.trim(), cgroupNamesContainer: named }
+  if (!named) {
+    record('peer_not_in_container', { ...trace, rule: 'attested cgroup does not name the container' })
+    return { ok: false, code: 'peer_not_in_container', message: 'The peer process is not inside the attested Assignment container' }
+  }
+  if (input.uid !== input.expectedHostUid) {
+    record('peer_uid_mismatch', { ...trace, rule: 'uid differs from the host uid' })
+    return { ok: false, code: 'peer_uid_mismatch', message: 'The peer process runs as an unexpected host user' }
+  }
+  record('ok', trace)
+  return { ok: true, starttime: attestation.starttime, cgroup: attestation.cgroup }
+}
+
 /** The errno the last `/proc/<pid>/stat` read reported, for the trace only (never part of a decision). */
 let statErrno = ''
 
@@ -116,6 +158,8 @@ export interface PeerIdentityInput {
   expectedHostUid: number
   containerId: string
   readFile?: (path: string) => string
+  /** What the helper attested at accept(), when the header carried it. Preferred over any /proc read here. */
+  attestation?: HelperAttestation
 }
 
 /**
@@ -147,6 +191,9 @@ function verifyPeerIdentityRecorded(input: PeerIdentityInput, record: (outcome: 
   }
   if (!/^[0-9a-f]{64}$/.test(input.containerId)) return { ok: false, code: 'peer_not_in_container', message: 'The Assignment has no valid container id' }
   const readFile = input.readFile ?? (path => readFileSync(path, 'utf8'))
+  // The helper attested the peer at accept(); when it did, that attestation is the evidence and there is no /proc
+  // read here at all — the client may be gone by now, which is exactly why the helper read it when it was alive.
+  if (input.attestation !== undefined) return verifyAttestation(input, input.attestation, record)
   const before = readStat(input.pid, readFile)
   const beforeStat = before === 'gone' || before === 'unreadable'
     ? ({ stat: before, errno: statErrno } as Record<string, unknown>)
@@ -537,7 +584,13 @@ export class SandboxBroker {
       expectedHostUid: assignment.expectedHostUid ?? (process.getuid?.() ?? 0),
       containerId: assignment.containerId,
       ...this.options.host.readFile ? { readFile: this.options.host.readFile } : {},
+      // From the helper's secret-authenticated header, which only the helper this broker started can write.
+      ...helper.attestation !== undefined ? { attestation: helper.attestation } : {},
     }
+    // The helper this broker starts always attests; a header without one did not come from it (or came from an older
+    // helper), so the peer is refused rather than verified by a /proc read that races the client's exit.
+    if (helper.attestation === undefined)
+      return { ok: false, code: 'peer_identity_unreadable', message: 'The peer helper did not attest the peer at accept' }
     // With the diagnostic on, the same verification pass records why it refused (never a second read: a trace that
     // disagreed with the decision it explains would be useless). Off by default, and only peers of Worker connections.
     const diagnose = this.options.host.peerDiagnostic === true

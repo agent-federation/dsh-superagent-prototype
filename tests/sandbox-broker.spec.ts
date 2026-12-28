@@ -411,7 +411,10 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
    * response back. The broker's own peer verification is in force either way (the /proc reader is
    * what makes this pid look attested).
    */
-  const fakeHelper = (argv: string[], secretHex: string, pid: number): import('../src/sandbox/broker.ts').HelperProcess => {
+  // The attestation field of the header, as the C helper writes it: starttime and cgroup, or the reason it could not.
+  const attestationField = (options: { attestation?: string }): string =>
+    options.attestation ?? `starttime:12345;cgroup:0::/user.slice/user-1003.slice/user@1003.service/user.slice/docker-${CONTAINER}.scope`
+  const fakeHelper = (argv: string[], secretHex: string, pid: number, options: { attestation?: string } = {}): import('../src/sandbox/broker.ts').HelperProcess => {
     const [, socketPath, internalPath] = argv as [string, string, string]
     const server = net.createServer({ allowHalfOpen: true }, client => {
       const upstream = net.connect(internalPath)
@@ -419,7 +422,7 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
       const forwardHeader = (): void => {
         if (forwarded) return
         forwarded = true
-        upstream.write(`DSHBHELPER1 ${secretHex} ${pid} ${process.getuid?.() ?? 0} ${process.getgid?.() ?? 0}\n`)
+        upstream.write(`DSHBHELPER1 ${secretHex} ${pid} ${process.getuid?.() ?? 0} ${process.getgid?.() ?? 0} ${attestationField(options)}\n`)
         client.pipe(upstream, { end: false })
         client.on('end', () => upstream.end())
         client.on('close', () => upstream.destroy())
@@ -452,7 +455,8 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
     ticket?: { assignments?: number; ended?: boolean }; revokeBeforeStart?: boolean; repository?: string
     grantRecord?: ReturnType<typeof grantRecordFor>; clock?: () => number; mode?: 'worker' | 'control-plane'
     helperPid?: number; replay?: GrantReplayCache; watermark?: Buffer; dispatch?: (grants: GrantAuthorityStore) => { authority: DispatchAuthority; ledger: DispatchLedgerEntry[] }
-    peerDiagnostic?: boolean; helperEnvironment?: (environment: Record<string, string>) => void } = {}): Promise<Harness> {
+    peerDiagnostic?: boolean; helperEnvironment?: (environment: Record<string, string>) => void
+    helperAttestation?: string } = {}): Promise<Harness> {
     const root = mkdtempSync(join(tmpdir(), 'sandbox-broker-'))
     tempDirs.push(root)
     const brokerFs = join(root, 'broker-fs')
@@ -512,7 +516,8 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
       // A Node stand-in for the C peer helper: same argv, same header format, forwarding both directions.
       spawnHelper: (argv, environment) => {
         options.helperEnvironment?.(environment)
-        return fakeHelper(argv, SECRET.toString('hex'), options.helperPid ?? process.pid)
+        return fakeHelper(argv, SECRET.toString('hex'), options.helperPid ?? process.pid,
+          options.helperAttestation !== undefined ? { attestation: options.helperAttestation } : {})
       } })
     await broker.start()
     const capability = broker.issueCapability({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1, containerId,
@@ -1136,16 +1141,29 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
     } finally { await foreign.broker.stop() }
   })
 
-  it('refuses a request through the real helper path whose peer is outside the container cgroup', async () => {
-    const h = await harness({ readFile: (path: string) => {
-      if (path.endsWith('/stat')) return statLine(process.pid, 'S', '1')
-      if (path.endsWith('/cgroup')) return `0::/user.slice/user-1003.slice/user@1003.service/app.slice/x.scope\n`
-      return ENOENT(path)
-    } })
+  it('decides on the helper attestation, refusing a peer outside the container and an unattestable one', async () => {
+    // The broker no longer reads /proc for the peer: the helper attests at accept(), so a request is decided by the
+    // cgroup the helper put in the header. A peer outside the container is refused with its text in the trace.
+    const outside = `starttime:12345;cgroup:0::/user.slice/user-1003.slice/user@1003.service/app.slice/x.scope`
+    const h = await harness({ helperAttestation: outside, peerDiagnostic: true })
     try {
       expect(await h.request(GH)).toMatchObject({ ok: false, error: { code: 'peer_not_in_container' } })
       expect(h.calls.gh).toHaveLength(0)
+      expect(auditRows(h).at(-1)).toMatchObject({ result: 'deny', code: 'peer_not_in_container' })
     } finally { await h.broker.stop() }
+    // A helper that could not attest at accept refuses too, naming what the helper reported, and is never retried by
+    // a later /proc read that would race a client which has already exited.
+    const unattested = await harness({ helperAttestation: 'unavailable:cgroup:ENOENT' })
+    try {
+      expect(await unattested.request(GH)).toMatchObject({ ok: false, error: { code: 'peer_identity_unreadable' } })
+      expect(unattested.calls.gh).toHaveLength(0)
+    } finally { await unattested.broker.stop() }
+    // A header without any attestation did not come from the helper this broker started.
+    const headerless = await harness({ helperAttestation: '' })
+    try {
+      // An empty field is a malformed attestation, which fails closed like an absent one.
+      expect(await headerless.request(GH)).toMatchObject({ ok: false, error: { code: 'peer_identity_unreadable' } })
+    } finally { await headerless.broker.stop() }
   })
   })
 
