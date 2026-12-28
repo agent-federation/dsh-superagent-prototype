@@ -4,7 +4,7 @@
  * startup self-check line and the notices an operator must act on appear in what the process writes.
  */
 import { Context } from '@deepseek-ai/cordis'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LOG_SINK_SELFTEST, LOG_SINK_UNPROVEN, LOG_SUBSYSTEM, fallbackFormat, installLogSink, logLine } from '../src/infra/log-sink.ts'
 
 /** A root context whose logger is DSH's service, as a DSH profile provides it. */
@@ -61,6 +61,40 @@ describe('the plugin log sink', () => {
     log.warn('%s', 'recorded after the sink was removed')
     expect(lines).toHaveLength(written + 1)
     await ctx.fiber.dispose()
+  })
+
+  it('writes one newline-terminated record per call to process.stdout, the consumer the service log reads (#325)', async () => {
+    // The collector shape above is the seam; `process.stdout` is what the log file receives. Without a `write` argument
+    // the sink writes there itself, so this reads exactly what an operator's `grep` would.
+    const written = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    try {
+      const ctx = root()
+      const sink = installLogSink(ctx as never)
+      await sink.ready
+      const log = named(ctx)
+      log.warn('%s', guardNotice)
+      log.info('%s', watermarkFailure)
+      const chunks = written.mock.calls.map(call => String(call[0]))
+      expect(chunks).toEqual([`info ${LOG_SINK_SELFTEST}\n`, `warn ${guardNotice}\n`, `info ${watermarkFailure}\n`])
+      sink.dispose()
+      await ctx.fiber.dispose()
+    } finally { written.mockRestore() }
+  })
+
+  it('terminates the unproven record too, so the next process line is not glued to it (#325)', async () => {
+    const written = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    try {
+      const ctx = root()
+      // A logger without the memory exporter cannot prove the self-check: the sink writes its own failure record.
+      delete (ctx.logger as unknown as { buffer?: unknown }).buffer
+      const sink = installLogSink(ctx as never)
+      await sink.ready
+      // With no buffer to read the record back from, the sink does not reach its exporter here: the one line it writes
+      // is the unproven report, and it carries the terminator like every other record.
+      expect(written.mock.calls.map(call => String(call[0]))).toEqual([`error ${LOG_SINK_UNPROVEN}\n`])
+      sink.dispose()
+      await ctx.fiber.dispose()
+    } finally { written.mockRestore() }
   })
 
   it('reports a write that failed as unproven, in the log it could not write through', async () => {

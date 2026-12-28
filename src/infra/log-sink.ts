@@ -88,12 +88,16 @@ function formatterOf(logger: LoggerService, name: string): Format {
 /**
  * Register the plugin's process-log exporter and prove it with the startup self-check line.
  * @param ctx the plugin context, whose `ctx.logger` is DSH's `LoggerService`.
- * @param write receives each finished line; `process.stdout.write` in production, a collector in a test.
+ * @param write receives each record without its terminator; `process.stdout.write` in production, a collector in a test.
  * @returns a disposer that removes the exporter, and `ready`, which settles once the self-check has been written.
  */
-export function installLogSink(ctx: Context, write: (line: string) => void = line => { process.stdout.write(line) }): { dispose(): void; ready: Promise<void> } {
+export function installLogSink(ctx: Context, write?: (line: string) => void): { dispose(): void; ready: Promise<void> } {
   const logger = ctx.logger as unknown as LoggerService
   const format = formatterOf(logger, LOG_SUBSYSTEM)
+  // The process log is line-oriented and `process.stdout.write` appends nothing: a record without its own terminator would
+  // be glued to DSH's preceding output and to the next record (#325). One newline per record is added right here, so
+  // `logLine` stays a pure string and every `write` caller sees the same shape as the live log.
+  const emit = (line: string): void => { if (write) write(line); else process.stdout.write(`${line}\n`) }
   /** The self-check record this exporter handled, and whether its write returned: together, the proof it arrived. */
   let selftest = false
   let delivered = false
@@ -102,7 +106,7 @@ export function installLogSink(ctx: Context, write: (line: string) => void = lin
   const exporter = logger.exporter({ levels: { default: 3 }, export: message => {
     // An exporter that throws is removed from DSH's fan-out mid-dispatch, so a failed write is caught and reported.
     try {
-      write(logLine(message, format))
+      emit(logLine(message, format))
       if (message.args[1] === LOG_SINK_SELFTEST) { selftest = true; delivered = true }
     } catch { /* the self-check below states that no line of this record arrived */ }
   } } as Exporter)
@@ -118,7 +122,7 @@ export function installLogSink(ctx: Context, write: (line: string) => void = lin
     // A logger without DSH's memory exporter cannot hold the record: that is unproven, not a crash of this plugin.
     if (!logger.buffer || !selftest || !delivered || !retained) {
       // Written straight out: the sink itself is what failed, so it cannot be the one that reports it.
-      try { write(`error ${LOG_SINK_UNPROVEN}`) } catch { /* no destination at all */ }
+      try { emit(`error ${LOG_SINK_UNPROVEN}`) } catch { /* no destination at all */ }
     }
   })
   // DSH registers the exporter with an effect of its own, which removes it when this Fiber is disposed; `dispose`

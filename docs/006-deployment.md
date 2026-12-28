@@ -443,7 +443,8 @@ At startup the sink writes one self-check line and then proves it arrived. Its p
 grep "log sink active" ~/.dsh-superagent-federation/logs/runtime.log   # one line per start
 ```
 
-It reads `info dsh-superagent: log sink active, ctx.logger output reaches the process log; this line proves it`. If the
+It reads `info dsh-superagent: log sink active, ctx.logger output reaches the process log; this line proves it`, on a line of
+its own: every record the sink writes ends with one newline, so `sed -n '<line>p'` shows one record and nothing else (#325). If the
 record does not reach the log, the plugin records `dsh-superagent: log sink unproven: …` instead: report that against the
 running DSH, because it means the running DSH's logger differs from the one this sink was written for.
 
