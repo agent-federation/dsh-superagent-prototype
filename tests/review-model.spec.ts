@@ -257,11 +257,11 @@ describe('the deployment path: a configured review.model reaches the job and the
     } } as never)
   }
   /** Restarts the runtime with another deployment block, booting it under the same scripted GitHub layer. */
-  const restart = async (review: Record<string, unknown>, launch = true) => {
+  const restart = async (review: Record<string, unknown>, launch: true | { ambient: Record<string, string> } = true) => {
     await h.stop()
     scriptGithub()
-    h = await startRuntime(undefined, launch ? context => { context.launchEnvironment = launchEnvironment({ OPENAI__KEY: 'sk-test-not-a-real-key' }) } : undefined,
-      machine(review, fakePrAgent()))
+    const values = launch === true ? { OPENAI__KEY: 'sk-test-not-a-real-key' } : launch.ambient
+    h = await startRuntime(undefined, context => { context.launchEnvironment = launchEnvironment(values) }, machine(review, fakePrAgent()))
   }
   beforeEach(async () => {
     repo = join(dir, 'repo')
@@ -313,6 +313,22 @@ describe('the deployment path: a configured review.model reaches the job and the
     expect((answered.refused as unknown as { message: string }).message).toMatch(/set ANTHROPIC__KEY there/)
     expect(h.runtime.store.keys('review-record')).toHaveLength(0)
     expect(existsSync(recorded())).toBe(false)
+  })
+
+  it('uses a credential that appears after a refusal, without recreating the runtime', async () => {
+    // A deployment whose provider has no key yet, read live from a layer the test can change, as a credential store would be.
+    const ambient: Record<string, string> = {}
+    await restart({ model: 'openai/glm-5.4' }, { ambient })
+    const refused = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 }) as Record<string, never>
+    expect(refused.refused).toMatchObject({ reason: 'review_provider_unkeyed' })
+    // The operator adds the key. The same runtime, the same model, no restart: the next review resolves it and runs, so a
+    // remembered failure can never outlive the problem it reported.
+    ambient.OPENAI__KEY = 'sk-added-later'
+    const answered = await h.runTool(h.runtime.masterId, 'orchestrator_review', { pr_number: 42 }) as Record<string, never>
+    expect(answered.refused).toBeUndefined()
+    expect((answered.review as unknown as { findings: unknown[] }).findings).toEqual([])
+    expect(seen().env).toMatchObject({ OPENAI__KEY: 'sk-added-later' })
+    expect(h.runtime.store.keys('review-record')).toHaveLength(1)
   })
 
   it('composes the engine exactly as before when no review model is configured', async () => {

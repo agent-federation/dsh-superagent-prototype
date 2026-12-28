@@ -125,8 +125,6 @@ export class Runtime extends Service implements SourceHost {
   reviewEngineConfig: ReviewEngineConfig | undefined
   /** Why the configured PR-Agent engine cannot run, when its block is invalid; null when it is usable or not configured. */
   prAgentProblem: string | null = null
-  /** The provider the configured review model resolves to, cached by the model it was resolved for (#299). */
-  private reviewProvider: { model: string; resolution: ReviewProviderResolution | { problem: string } } | undefined
   /** The credential digest the startup log already reported, so a re-resolution on every pass logs once. */
   private reportedCredentials: string | undefined
   /** The DSH default model selection, the last one a pass or the startup could read. */
@@ -376,7 +374,7 @@ export class Runtime extends Service implements SourceHost {
     // The request already refused a provider with no credential; this is the same check for a job that reached here another
     // way, and it stays a closed refusal rather than an engine run with no key.
     if ('problem' in resolved) return { ok: false, refusal: { reason: 'review_provider_unkeyed', message: resolved.problem } }
-    if (this.reviewEngineConfig !== undefined || !this.machine.prAgent.command.trim()) return this.reviewEngine.run(job, head)
+    if (!this.machine.prAgent.command.trim()) return this.reviewEngine.run(job, head)
     // The composed engine is the deployment's own PR-Agent block; only the model and the credential come from the review
     // setting. The adapter is built from that same block, so nothing else about the run changes.
     const composed = prAgentEngine(this.machine.prAgent, { reviewModel: { finderModel: resolved.finderModel, ...resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort } }, reviewCredentials: resolved.env })
@@ -434,18 +432,13 @@ export class Runtime extends Service implements SourceHost {
   /**
    * The provider a configured review model resolves to, with its credential read from the DSH credential store.
    *
-   * One resolution is kept per model: the credentials are read again only when the model changes, so a deployment that
-   * rotates a key in the store is followed on its next review without a restart, and every pass does not hit the store.
+   * Every call reads the store again, and nothing about the outcome is remembered: a key added to the store after a review
+   * was refused is used by the next review, and a key rotated in it replaces the old value at once, with no restart and no
+   * stale value held in memory. A review is not a hot path, so one read per review costs nothing worth caching.
    */
   private reviewProviderOf(finderModel: string): Promise<ReviewProviderResolution | { problem: string }> {
-    const cached = this.reviewProvider
-    if (cached?.model === finderModel) return Promise.resolve(cached.resolution)
     return reviewProviderResolution({ finderModel }, name => this.reviewCredential(name))
-      .then(result => {
-        const resolution: ReviewProviderResolution | { problem: string } = result.ok ? result.resolution : { problem: result.problem.message }
-        this.reviewProvider = { model: finderModel, resolution }
-        return resolution
-      })
+      .then(result => result.ok ? result.resolution : { problem: result.problem.message })
   }
   /**
    * One review credential, its value only ever held in memory.
