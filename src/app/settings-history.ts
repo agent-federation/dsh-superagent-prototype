@@ -2,6 +2,7 @@
 import type { FieldSpec } from '../sources/kind.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { KV } from '../kv.ts'
+import { ExecutorConfigSchema } from '../policy.ts'
 import type { Store, SettingsVersion } from './store.ts'
 
 type SourceSettings = SettingsVersion['settings']['sources'][string]
@@ -9,13 +10,24 @@ type SourceSettings = SettingsVersion['settings']['sources'][string]
 export type SettingsChangeCode = 'ruleAdded' | 'ruleRenamed' | 'ruleInstruction' | 'ruleEnabled' | 'ruleDisabled' | 'ruleRemoved'
   | 'sourceEnabled' | 'sourceDisabled' | 'sourceField' | 'sourceRowsAdded' | 'sourceRowsRemoved' | 'sourceRowsChanged' | 'sourceAdmission'
   | 'mode' | 'timeout' | 'evalModel' | 'executorModel' | 'maxWorkers' | 'paused' | 'resumed' | 'executionDirectory' | 'prepareCommand'
-  | 'baseClone' | 'baseBranch' | 'blockedCommands'
+  | 'baseClone' | 'baseCloneTemplate' | 'baseCloneRoots' | 'baseBranch' | 'blockedCommands'
 /** A single settings diff entry rendered by the panel using `change.<code>` and field labels from the Source listing. */
 export interface SettingsChange {
   code: SettingsChangeCode; items?: string[]; from?: string | number | boolean; to?: string | number | boolean; name?: string; source?: string
   field?: string; part?: true
 }
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+/**
+ * The executor settings of a stored revision as the change codes read them. A revision saved by an earlier version carries
+ * no field added since, and comparing or joining an absent one would throw and take the whole diff with it (`changesOf` then
+ * returns `null`, so the panel shows that nothing changed). Defaulting the fields here keeps every comparison total, and a
+ * field a revision predates reads as its current default, which is what "before" means for it.
+ */
+function storedExecutor(settings: SettingsVersion['settings']): SettingsVersion['settings']['executor'] {
+  const executor = settings.executor as Partial<SettingsVersion['settings']['executor']> | undefined
+  const defaults = ExecutorConfigSchema.parse({})
+  return { ...defaults, ...executor, routing: { ...defaults.routing, ...executor?.routing } }
+}
 function fieldChanges(id: string, fields: readonly FieldSpec[], a: Record<string, unknown>, b: Record<string, unknown>, part?: true): SettingsChange[] {
   const changes: SettingsChange[] = []
   const at = { source: id, ...part ? { part } : {} }
@@ -44,7 +56,8 @@ function sourceChanges(id: string, before: SourceSettings | undefined, after: So
   const fill = (value: SourceSettings | undefined) => kind ? kind.schema.parse(value?.config ?? {}) : value?.config ?? {}
   return [...changes, ...fieldChanges(id, kind?.fields ?? [], fill(before), fill(after))]
 }
-function settingsChanges(before: SettingsVersion['settings'], after: SettingsVersion['settings'], sources: SourceRegistry): SettingsChange[] {
+function settingsChanges(stored: SettingsVersion['settings'], current: SettingsVersion['settings'], sources: SourceRegistry): SettingsChange[] {
+  const before = { ...stored, executor: storedExecutor(stored) }, after = { ...current, executor: storedExecutor(current) }
   const changes: SettingsChange[] = []
   for (const rule of after.policy.rules) {
     const old = before.policy.rules.find(item => item.id === rule.id)
@@ -71,6 +84,8 @@ function settingsChanges(before: SettingsVersion['settings'], after: SettingsVer
   if (before.executor.directory !== after.executor.directory) changes.push({ code: 'executionDirectory', from: before.executor.directory, to: after.executor.directory })
   if (before.executor.prepare !== after.executor.prepare) changes.push({ code: 'prepareCommand' })
   if (before.executor.baseClone !== after.executor.baseClone) changes.push({ code: 'baseClone', from: before.executor.baseClone, to: after.executor.baseClone })
+  if (before.executor.baseCloneTemplate !== after.executor.baseCloneTemplate) changes.push({ code: 'baseCloneTemplate', from: before.executor.baseCloneTemplate, to: after.executor.baseCloneTemplate })
+  if (!same(before.executor.baseCloneRoots, after.executor.baseCloneRoots)) changes.push({ code: 'baseCloneRoots', from: before.executor.baseCloneRoots.join(' '), to: after.executor.baseCloneRoots.join(' ') })
   if (before.executor.baseBranch !== after.executor.baseBranch) changes.push({ code: 'baseBranch', from: before.executor.baseBranch, to: after.executor.baseBranch })
   if (!same(before.executor.blockedCommands, after.executor.blockedCommands)) changes.push({ code: 'blockedCommands', from: before.executor.blockedCommands.join(' '), to: after.executor.blockedCommands.join(' ') })
   for (const id of new Set([...Object.keys(before.sources), ...Object.keys(after.sources)])) changes.push(...sourceChanges(id, before.sources[id], after.sources[id], sources))

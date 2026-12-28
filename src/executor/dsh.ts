@@ -11,6 +11,7 @@ import type { Machine } from '../deployment.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
+import type { SourceRegistry } from '../sources/registry.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import { sessionRoute, ticketRoute } from '../app/routing.ts'
@@ -18,8 +19,8 @@ import type { Sessions } from '../app/sessions.ts'
 import type { SandboxGeneration } from '../app/sandbox.ts'
 import { sandboxGeneration, type LaunchCheck } from '../sandbox/worker.ts'
 import { WorkspaceError, prepareSandboxWorkspace, sandboxWorkspaceProbeScript, type SandboxWorkspacePlan, type WorkspaceMode } from '../sandbox/workspace.ts'
-import { BASE_CLONE_UNUSABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, StaleBaseError, baseCloneOf, checkBaseClone, staleBaseMessage,
-  unusableBaseMessage, type BaseCheck } from './base.ts'
+import { BASE_CLONE_UNUSABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, StaleBaseError, baseCloneFor, checkBaseClone,
+  repositoryOf, staleBaseGuardNotice, staleBaseMessage, unresolvableBaseMessage, unusableBaseMessage, type BaseCheck } from './base.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -104,6 +105,8 @@ export interface ExecutorHost {
   repliedTo(trigger: Trigger): Trigger | undefined
   /** Starts and stops the Worker sandbox of an Assignment when the Worker sandbox is enabled. */
   readonly sandbox?: ExecutorSandbox
+  /** The Sources, read once at startup for the repositories the guard's notice names (#317); a host may omit them. */
+  readonly sources?: Pick<SourceRegistry, 'instance'>
 }
 
 /**
@@ -306,7 +309,7 @@ export class DshExecutor implements Executor {
     await mkdir(dirname(directory), { recursive: true })
     const command = this.host.store.settings().executor.prepare.trim()
     const env = this.prepareEnvironment(ticket)
-    await this.refuseStaleBase(ticket, directory)
+    await this.refuseStaleBase(ticket, directory, env)
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
     if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal, env)
@@ -327,22 +330,49 @@ export class DshExecutor implements Executor {
    *
    * A resumed ticket reuses its prepared directory: a workspace is prepared from the base once, and a later launch
    * cannot re-prepare it, so the comparison then covers the base clone alone and refuses only when that clone is stale.
+   *
+   * Which clone is compared against comes from the Ticket's own repository (#317): the single `executor.baseClone` when it is
+   * that repository's clone, else the one `executor.baseCloneTemplate` expands to for it. A Ticket whose repository names no
+   * clone is prepared exactly as the prepare command says, as it was before the guard existed.
    * @throws StaleBaseError with `workspace_base_stale` when the base clone is behind `refs/remotes/origin/<baseBranch>`, and
-   * with `base_clone_unusable` when the configured clone is not a Git repository.
+   * with `base_clone_unusable` when the clone is not a Git repository or the settings cannot name one for the repository.
    */
-  private async refuseStaleBase(ticket: Ticket, directory: string): Promise<void> {
-    const { baseClone, baseBranch } = this.host.store.settings().executor
-    // A deployment that names no base clone prepares however its command says, as before.
-    if (!baseClone) return
-    const base = baseCloneOf(baseClone, baseBranch)
+  private async refuseStaleBase(ticket: Ticket, directory: string, environment: Record<string, string>): Promise<void> {
+    const settings = this.host.store.settings().executor
+    const choice = baseCloneFor(repositoryOf(environment), settings)
+    if (choice.kind === 'miss') {
+      // A template that was meant to cover this repository and cannot is a configuration error; one that does not cover it
+      // is an unguarded repository, which the startup notice names and which prepares as before.
+      if (choice.miss.reason === 'invalid') throw new StaleBaseError(BASE_CLONE_UNUSABLE, unresolvableBaseMessage(choice.miss.detail, settings.baseBranch))
+      return
+    }
+    const { base } = choice
+    // Which setting named the clone decides which setting the refusal tells the operator to fix.
+    const setting = choice.source === 'template' ? 'executor.baseCloneTemplate' : 'executor.baseClone'
     const check: BaseCheck = await checkBaseClone(this.host.context.subprocess, base,
       AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)]))
-    if (check.state === 'unusable') throw new StaleBaseError(BASE_CLONE_UNUSABLE, unusableBaseMessage(base.directory, base.branch, check.reason))
+    if (check.state === 'unusable') throw new StaleBaseError(BASE_CLONE_UNUSABLE, unusableBaseMessage(base.directory, base.branch, check.reason, setting))
     if (check.state !== 'stale') return
     const reused = await stat(directory).then(() => true, () => false) ? `Its workspace ${directory} was already prepared and is reused` : ''
     throw new StaleBaseError(WORKSPACE_BASE_STALE, staleBaseMessage(check, base.directory, reused))
   }
 
+  /**
+   * The repositories the deployment's GitHub Source reads, for the startup notice of the guard (#317): the one repository of
+   * repository mode, and in organization mode the repositories on its allow-list, without the ones its deny-list excludes.
+   * A Source the host cannot reach reports none, which the notice states rather than guessing a repository.
+   */
+  private watchedRepositories(): { watched: string[] } {
+    const source = this.host.sources?.instance<{
+      repository?: string; organization?: string; repositories?: { repository: string }[]; excludedRepositories?: { repository: string }[] }>('github')
+    if (!source || source.enabled === false) return { watched: [] }
+    const config = source.config
+    if (config.repository) return { watched: [config.repository] }
+    if (!config.organization) return { watched: [] }
+    const excluded = new Set((config.excludedRepositories ?? []).map(row => row.repository.toLowerCase()))
+    // The allow-list, not the organization's whole repository set: it is the only list of repositories the settings name.
+    return { watched: (config.repositories ?? []).map(row => row.repository).filter(repository => !excluded.has(repository.toLowerCase())) }
+  }
   /** Whether this deployment executes Workers in the sandbox, whose workspace the host cannot prepare. */
   private sandboxMode(): boolean {
     const sandbox = this.host.sandbox
@@ -710,10 +740,13 @@ export class DshExecutor implements Executor {
    * loaded Sessions and closed followed Threads are handled synchronously.
    */
   resume(): Promise<void> {
-    // The guard is opt-in by `executor.baseClone`; a deployment that leaves it off hears that once, not on every Ticket.
-    if (!this.host.store.settings().executor.baseClone) {
-      try { this.host.context.logger.warn('%s', STALE_BASE_GUARD_INACTIVE) } catch { /* a host without a logger */ }
-    }
+    // The guard is opt-in; a deployment that leaves it off hears that once, not on every Ticket, and one that turns it on
+    // hears once which of the repositories it watches are covered by it (#316, #317).
+    const settings = this.host.store.settings().executor
+    try {
+      if (!settings.baseClone && !settings.baseCloneTemplate) this.host.context.logger.warn('%s', STALE_BASE_GUARD_INACTIVE)
+      else this.host.context.logger.info('%s', staleBaseGuardNotice({ settings, branch: settings.baseBranch, ...this.watchedRepositories() }))
+    } catch { /* a host without a logger */ }
     const cold: { ticketId: string; assignmentId: string }[] = []
     for (const ticket of this.host.store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
       // Only the latest Assignment can be pending or running: the Engine closes the current one before adding the next.

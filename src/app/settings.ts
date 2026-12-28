@@ -32,7 +32,8 @@ import type { ManagementAudit } from './audit.ts'
 export class SettingsConflict extends Error {}
 const now = (): string => new Date().toISOString()
 /** Executor settings that control shell execution paths, prepare commands, the base clone a workspace comes from, and command shims. */
-const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.baseClone, executor.baseBranch, executor.blockedCommands])
+const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.baseClone, executor.baseCloneTemplate,
+  executor.baseCloneRoots, executor.baseBranch, executor.blockedCommands])
 /** Task routing chooses which model a Ticket's work runs on, so it changes spend: like the environment, only a person may set it. */
 const routing = ({ executor }: SettingsValue) => JSON.stringify(executor.routing)
 

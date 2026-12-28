@@ -16,10 +16,16 @@
  * The guard reads the command and applies to an existing base clone. A prepare command that clones (no base clone yet, or
  * a Ticket repository of its own rather than a worktree of a shared one) has nothing stale to compare and prepares
  * normally.
+ *
+ * A deployment that serves several repositories names one clone per repository rather than one clone (#317): a
+ * `baseCloneTemplate` writes `{repo}` for the repository's name, and `baseCloneRoots` bounds the directories it may expand
+ * into. {@link baseCloneFor} decides which clone, if any, a Ticket's repository is compared against, and it decides it
+ * from that Ticket's repository alone: a Ticket in one repository is never compared against another repository's clone.
  */
 import { existsSync, realpathSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative as relative_, resolve } from 'node:path'
 import { runAsWorker } from '../infra/environment.ts'
+import { REPOSITORY_PLACEHOLDER } from '../policy.ts'
 
 /** The named reason a workspace whose base is behind its remote is not prepared; see docs/003-execution.md. */
 export const WORKSPACE_BASE_STALE = 'workspace_base_stale'
@@ -62,6 +68,108 @@ type Runner = Parameters<typeof runAsWorker>[0]
 export function baseCloneOf(path: string, branch: string): BaseClone {
   const trimmed = branch.trim()
   return { directory: resolve(path), branch: trimmed && !trimmed.startsWith('-') ? trimmed : DEFAULT_BASE_BRANCH }
+}
+
+/**
+ * The same grammar the GitHub Source applies to a repository, `owner/name` (#317): one owner and one name, so that the name
+ * a template is expanded with is a repository name and never a path fragment such as `..` or `a/../../b`.
+ */
+const REPOSITORY = /^[A-Za-z0-9_.-]+\/([A-Za-z0-9_.-]+)$/
+
+/**
+ * The repository `owner/name` a Ticket belongs to, read from its execution environment's `DSH_SUPERAGENT_GITHUB_REPOSITORY`,
+ * or `undefined` for a Ticket that did not start on a GitHub thread, or whose value is not `owner/name`. Nothing else is
+ * consulted: the repository a Ticket is guarded against is the one its own prepare command reads.
+ */
+export function repositoryOf(environment: Record<string, string | undefined>): string | undefined {
+  const value = environment.DSH_SUPERAGENT_GITHUB_REPOSITORY?.trim()
+  return value !== undefined && REPOSITORY.test(value) ? value : undefined
+}
+
+/** The directory names that may never name a base clone, whatever grammar a deployment's repository names follow. */
+const NOT_A_DIRECTORY = new Set(['', '.', '..', 'git', '.git'])
+
+/**
+ * The name a repository contributes to a template: the part after its owner. A name that is not a usable directory name
+ * (`.git`, or anything that is not one path segment) yields `undefined` rather than a path fragment.
+ */
+export function repositoryDirectoryName(repository: string): string | undefined {
+  const name = REPOSITORY.exec(repository)?.[1]
+  if (name === undefined || NOT_A_DIRECTORY.has(name.toLowerCase())) return undefined
+  return name
+}
+
+/** The `executor` settings a base clone is resolved from: the single clone (#311) and the per-repository template (#317). */
+export interface BaseCloneSettings {
+  /** The one clone every Ticket is compared against, when a deployment serves a single repository. */
+  baseClone: string
+  /** The template `{repo}` expands in, for a deployment that serves several repositories. */
+  baseCloneTemplate: string
+  /** The directories a template may expand into; empty allows every absolute expansion. */
+  baseCloneRoots: readonly string[]
+}
+
+/**
+ * Why a Ticket's repository is not guarded, in the words the startup notice and a refusal use: `unset` when the deployment
+ * names no base clone at all, `unlisted` when the Ticket is not in a repository the settings name (it names none, or a
+ * single clone belongs to another), and `invalid` when the settings meant to name one for it but cannot.
+ */
+export type BaseCloneMiss = { reason: 'unset' | 'unlisted'; detail: string } | { reason: 'invalid'; detail: string }
+
+/**
+ * The base clone a Ticket's repository is compared against, or why it is not guarded (#317).
+ *
+ * The single `baseClone` wins because a deployment that names one clone prepares every Ticket from it, as #311 assumed.
+ * Otherwise the template decides, and only for a repository the Ticket itself names: an expansion that is not `owner/name`
+ * with a usable name, or that leaves every configured root, names no clone and is reported as invalid instead of being
+ * compared against some other repository's clone.
+ */
+export type BaseCloneChoice = { kind: 'base'; base: BaseClone; repository: string; source: 'baseClone' | 'template' } | { kind: 'miss'; miss: BaseCloneMiss }
+
+/**
+ * True when `path` is `root` or lies below it, by path components rather than by string prefix, so `/home/me/srcish` is not
+ * below `/home/me/src`. Comparing the relative path keeps the filesystem root (`/`, whose `${root}${sep}` would be `//`)
+ * and other roots of unusual spelling working: no separator is glued onto the root.
+ */
+const within = (root: string, path: string): boolean => {
+  const relative = relative_(resolve(root), resolve(path))
+  return relative === '' || (!relative.startsWith('..') && !isAbsolute(relative))
+}
+
+/**
+ * Resolves the base clone of `repository` from the settings, and says why when it resolves none. Pure: it reads no
+ * filesystem, so a clone that does not exist yet still resolves to the path the template names.
+ *
+ * @param settings - the executor settings, whose `baseBranch` names the branch the resolved clone is compared against.
+ */
+export function baseCloneFor(repository: string | undefined, settings: BaseCloneSettings & { baseBranch: string }): BaseCloneChoice {
+  if (settings.baseClone) {
+    if (repository === undefined) {
+      return { kind: 'miss', miss: { reason: 'unlisted', detail: `this Ticket names no repository, so it cannot be the repository ${settings.baseClone} belongs to` } }
+    }
+    // A single clone belongs to a repository exactly when it is that repository's directory (`.../<name>`), which is the
+    // layout a deployment that clones each repository into one directory per name already has.
+    const name = repositoryDirectoryName(repository)
+    return name !== undefined && resolve(settings.baseClone) === resolve(join(dirname(settings.baseClone), name))
+      ? { kind: 'base', base: baseCloneOf(settings.baseClone, settings.baseBranch), repository, source: 'baseClone' }
+      : { kind: 'miss', miss: { reason: 'unlisted', detail: `executor.baseClone is not the clone of ${repository}` } }
+  }
+  if (!settings.baseCloneTemplate) return { kind: 'miss', miss: { reason: 'unset', detail: 'neither executor.baseClone nor executor.baseCloneTemplate is set' } }
+  if (repository === undefined) return { kind: 'miss', miss: { reason: 'unlisted', detail: 'this Ticket names no repository, and the template names one clone per repository' } }
+  const name = repositoryDirectoryName(repository)
+  if (name === undefined) return { kind: 'miss', miss: { reason: 'invalid', detail: `${repository} is not a repository name a template can expand: its name is not one directory name` } }
+  // The template itself must be absolute: resolving a relative one against the process's working directory would name a
+  // clone nobody configured, and that directory is not part of the deployment.
+  const expanded = settings.baseCloneTemplate.split(REPOSITORY_PLACEHOLDER).join(name)
+  if (!isAbsolute(expanded) || !isAbsolute(settings.baseCloneTemplate)) {
+    return { kind: 'miss', miss: { reason: 'invalid', detail: `executor.baseCloneTemplate does not expand to an absolute path for ${repository}` } }
+  }
+  const directory = resolve(expanded)
+  // The roots are absolute (the schema requires it), and they decide by path components: `/home/me/srcish` is not `/home/me/src`.
+  if (settings.baseCloneRoots.length > 0 && !settings.baseCloneRoots.some(root => within(root, directory))) {
+    return { kind: 'miss', miss: { reason: 'invalid', detail: `executor.baseCloneTemplate expands to ${directory} for ${repository}, which is outside executor.baseCloneRoots (${settings.baseCloneRoots.join(', ')})` } }
+  }
+  return { kind: 'base', base: { directory, branch: baseCloneOf(directory, settings.baseBranch).branch }, repository, source: 'template' }
 }
 
 /** Runs one Git command in a base clone with the worker's environment; its trimmed output, or `undefined` when it fails. */
@@ -164,10 +272,20 @@ const commits = (count: number): string => `${count} commit${count === 1 ? '' : 
  * The description of a configured base clone the guard cannot read, naming the setting to fix.
  * @param reason - what Git or the filesystem said about the path.
  */
-export function unusableBaseMessage(directory: string, branch: string, reason: string): string {
-  return `The base clone configured as executor.baseClone cannot be used: ${reason}. No workspace is prepared from it until the setting `
-    + `names a Git repository whose branch executor.baseBranch (${branch}) is tracked (${BASE_CLONE_UNUSABLE}). Set executor.baseClone to the `
+export function unusableBaseMessage(directory: string, branch: string, reason: string, setting = 'executor.baseClone'): string {
+  return `The base clone configured by ${setting} cannot be used: ${reason}. No workspace is prepared from it until the setting `
+    + `names a Git repository whose branch executor.baseBranch (${branch}) is tracked (${BASE_CLONE_UNUSABLE}). Set ${setting} to the `
     + 'host path of the clone the prepare command adds worktrees to, or clear it to prepare without the stale-base guard.'
+}
+
+/**
+ * The description of a repository the base clone settings cannot name a clone for, such as a template that expands outside
+ * its roots: a configuration error, refused with `base_clone_unusable` rather than compared against some other clone.
+ */
+export function unresolvableBaseMessage(detail: string, branch: string): string {
+  return `The stale-base guard cannot name a base clone for this Ticket: ${detail}. No workspace is prepared from a clone it cannot `
+    + `identify (${BASE_CLONE_UNUSABLE}). Fix executor.baseCloneTemplate or executor.baseCloneRoots, or clear them to prepare without `
+    + `the stale-base guard; executor.baseBranch is ${branch}.`
 }
 
 /**
@@ -187,7 +305,34 @@ export function staleBaseMessage(stale: Extract<BaseCheck, { state: 'stale' }>, 
  * The one line a deployment that leaves the stale-base guard off records at startup: the guard is opt-in by
  * `executor.baseClone`, and a deployment that prepares through `executor.prepare` alone should know the hole exists.
  */
-export const STALE_BASE_GUARD_INACTIVE = 'dsh-superagent: the stale-base guard is inactive because executor.baseClone is not set. A '
-  + 'workspace may be prepared from a base clone that is behind its remote, whose Worker then reads a tree older than the change its '
-  + 'Ticket was dispatched for. Set executor.baseClone to the host path of the clone executor.prepare adds worktrees to, and '
+export const STALE_BASE_GUARD_INACTIVE = 'dsh-superagent: the stale-base guard is inactive because neither executor.baseClone nor '
+  + 'executor.baseCloneTemplate is set. A workspace may be prepared from a base clone that is behind its remote, whose Worker then reads '
+  + 'a tree older than the change its Ticket was dispatched for. Set executor.baseClone to the host path of the clone executor.prepare '
+  + 'adds worktrees to (or executor.baseCloneTemplate, such as /home/me/src/{repo}, when it clones each repository by name), and '
   + 'executor.baseBranch to the branch it tracks, to refuse such a base with workspace_base_stale.'
+
+/**
+ * The one line a deployment with the guard on records at startup (#316, extended by #317): which repositories it covers and
+ * which it does not, so that a repository whose Ticket is prepared unguarded is named rather than silent.
+ * @param args.watched the repositories the deployment's GitHub Source reads, `owner/name`, read from its settings: the one
+ * repository of repository mode, or the allow-list of organization mode. Any other repository is stated to be uncovered.
+ * @param args.branch the base branch the clones are compared against.
+ */
+export function staleBaseGuardNotice(args: { settings: BaseCloneSettings; watched: readonly string[]; branch: string }): string {
+  const { settings, watched, branch } = args
+  const roots = settings.baseCloneRoots.length ? ` below executor.baseCloneRoots (${settings.baseCloneRoots.join(', ')})` : ''
+  const covered = watched.map(repository => {
+    const choice = baseCloneFor(repository, { ...settings, baseBranch: branch })
+    return choice.kind === 'base' ? `${repository} (${choice.base.directory})` : `${repository} (not guarded: ${choice.miss.detail})`
+  })
+  const leading = settings.baseCloneTemplate
+    ? `the stale-base guard names a base clone per repository through executor.baseCloneTemplate (${settings.baseCloneTemplate})${roots}`
+    : `the stale-base guard names the base clone executor.baseClone (${settings.baseClone})`
+  // In organization mode the allow-list is a list, not the organization's repository set: say so rather than imply coverage.
+  const rest = settings.baseCloneTemplate && !settings.baseClone
+    ? ' Every other repository is not covered: its Tickets are prepared exactly as the prepare command says.'
+    : ' A Ticket in a repository this guard does not name is prepared exactly as the prepare command says.'
+  return `dsh-superagent: ${leading}, and compares each Ticket's clone with refs/remotes/origin/${branch}. Covered: `
+    + `${covered.join('; ') || 'no repository (the deployment has not named one yet)'}.${rest} A base clone that is behind its `
+    + `remote is refused with ${WORKSPACE_BASE_STALE}.`
+}

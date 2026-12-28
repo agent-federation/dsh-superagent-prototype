@@ -19,8 +19,8 @@ import { SettingsSchema } from '../src/policy.ts'
 import { DshExecutor } from '../src/executor/dsh.ts'
 import { testTicket } from './fixtures/ticket.ts'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { BASE_CLONE_UNUSABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, baseCloneOf, baseIsBehind, checkBaseClone, staleBaseMessage,
-  unusableBaseMessage } from '../src/executor/base.ts'
+import { BASE_CLONE_UNUSABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, baseCloneFor, baseCloneOf, baseIsBehind, checkBaseClone,
+  repositoryDirectoryName, repositoryOf, staleBaseGuardNotice, staleBaseMessage, unresolvableBaseMessage, unusableBaseMessage } from '../src/executor/base.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -114,15 +114,34 @@ describe('baseIsBehind', () => {
   })
 })
 
-/** An executor over a temporary store, which records startup lines through the logger it is given. */
-function executorWith(lines: string[], baseClone: string, baseBranch = 'main') {
-  const settings = SettingsSchema.parse({ executor: { baseClone, baseBranch, prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"' } })
+/**
+ * An executor over a temporary store, which records startup lines through the logger it is given. `sources` is what the
+ * startup notice reads the watched repositories from; a host without it reports none. Env is the prepare environment of a
+ * launch, whose `DSH_SUPERAGENT_GITHUB_REPOSITORY` decides which repository the guard compares.
+ */
+function executorWith(lines: string[], baseClone: string, baseBranch = 'main',
+  options: { prepare?: string; executor?: Record<string, unknown>; sources?: unknown } = {}) {
+  const settings = SettingsSchema.parse({ executor: { baseClone, baseBranch,
+    prepare: options.prepare ?? 'git worktree add "$DSH_SUPERAGENT_DIR"', ...options.executor } })
   const store = { settings: () => settings, tickets: { open: () => [], get: () => undefined } }
   // DSH's logger takes a format and its arguments; the notice is the argument here.
-  const logger = { info: () => {}, warn: (format: string, ...args: unknown[]) => lines.push(args.length ? args.map(String).join(' ') : format), debug: () => {} }
+  const logger = { info: (format: string, ...args: unknown[]) => lines.push(args.length ? args.map(String).join(' ') : format),
+    warn: (format: string, ...args: unknown[]) => lines.push(args.length ? args.map(String).join(' ') : format), debug: () => {} }
   return new DshExecutor({ context: { subprocess: runner, logger, agents: { get: () => undefined } }, store, effects: { handle: () => {} },
-    health: {}, lifetime: signal, machine: { stateDir: join(root, 'state'), sandbox: { baseBranch } } } as never)
+    health: {}, lifetime: signal, machine: { stateDir: join(root, 'state'), sandbox: { baseBranch } },
+    environment: () => Object.entries(environment.current).map(([key, value]) => ({ key, value, description: { zh: key, en: key }, owner: 'github' })),
+    ...options.sources !== undefined ? { sources: options.sources } : {} } as never)
 }
+/**
+ * The execution environment the launch tests hand the executor's prepare environment. It is read at the moment a launch
+ * reads it, so a test names the repository of each Ticket before preparing it, exactly as the real environment does.
+ */
+const environment = { current: {} as Record<string, string> }
+beforeEach(() => { environment.current = {} })
+/** The `prepareDirectory` a guard test drives directly: it needs a directory and the environment its prepare command gets. */
+const prepareDirectory = (executor: DshExecutor, ticket: ReturnType<typeof testTicket>, environment: Record<string, string>) =>
+  (executor as unknown as { prepareDirectory(ticket: unknown, directory: string, env: Record<string, string>): Promise<void> })
+    .prepareDirectory(ticket, ticket.execution!.directory, environment)
 
 describe('the guard is opt-in, and says so when it is off', () => {
   it('reports one startup line, naming the setting, when no base clone is configured', async () => {
@@ -133,10 +152,13 @@ describe('the guard is opt-in, and says so when it is off', () => {
     // A second start of the same process does not repeat it per Ticket; there is exactly one line per start.
     expect(lines.length).toBe(1)
   })
-  it('reports nothing about the guard when a base clone is configured', async () => {
+  it('reports what the guard covers, not that it is inactive, when a base clone is configured', async () => {
     const lines: string[] = []
     await executorWith(lines, join(root, 'src', 'widgets')).resume()
-    expect(lines.filter(line => line.includes('stale-base guard'))).toHaveLength(0)
+    expect(lines.filter(line => line.includes('is inactive'))).toHaveLength(0)
+    // One line, naming the clone the guard compares against (#317).
+    expect(lines.filter(line => line.includes('stale-base guard'))).toHaveLength(1)
+    expect(lines[0]).toContain(join(root, 'src', 'widgets'))
   })
 })
 
@@ -224,5 +246,222 @@ describe('stale base guard over Git', () => {
     // The refresh the message names makes the same base current.
     await git(clone, ['merge', '-q', '--ff-only', 'origin/main'])
     expect(await checkBaseClone(runner, { directory: clone, branch: 'main' }, signal)).toEqual({ state: 'current' })
+  })
+})
+
+/** The executor settings a per-repository guard is resolved from; a settings test reads them through the schema, a unit test directly. */
+const templateSettings = (baseCloneTemplate: string, baseCloneRoots: string[] = [], baseBranch = 'main') =>
+  ({ baseClone: '', baseCloneTemplate, baseCloneRoots, baseBranch })
+
+/** The GitHub Source a deployment's startup notice reads its watched repositories from, as the real registry reports it. */
+const githubSource = (config: Record<string, unknown>) => ({ instance: () => ({ id: 'github', kind: 'github', enabled: true, config }) })
+
+describe('resolving a base clone for a Ticket repository (#317)', () => {
+  const settings = templateSettings('/home/me/src/{repo}')
+  it('expands {repo} with the repository name, and never with its owner or a path fragment', () => {
+    expect(baseCloneFor('agent-federation/dsh-plugins', settings)).toMatchObject({ kind: 'base', base: { directory: '/home/me/src/dsh-plugins', branch: 'main' }, repository: 'agent-federation/dsh-plugins', source: 'template' })
+    // The same template names a different clone for every repository: that is the whole point of the template.
+    expect(baseCloneFor('agent-federation/contract-builder', settings)).toMatchObject({ base: { directory: '/home/me/src/contract-builder' } })
+    // A template may write the name more than once, and a name with dots or underscores is a name like any other.
+    expect(baseCloneFor('acme/my.repo_v2', templateSettings('/srv/{repo}/work/{repo}'))).toMatchObject({ base: { directory: '/srv/my.repo_v2/work/my.repo_v2' } })
+    // A name a directory may not be named is not a repository name a template can expand.
+    for (const repository of ['acme/..', 'acme/.', 'acme/.git', 'acme/GIT', 'acme/a/../../b', '../acme/widgets', 'acme', '']) {
+      expect(repositoryDirectoryName(repository), repository).toBeUndefined()
+      expect(baseCloneFor(repository, settings), repository).toMatchObject({ miss: { reason: expect.stringMatching(/^(invalid|unlisted)$/) } })
+    }
+  })
+  it('reads a Ticket repository only from a value that is owner/name, and reads nothing otherwise', () => {
+    expect(repositoryOf({ DSH_SUPERAGENT_GITHUB_REPOSITORY: 'agent-federation/dsh-plugins' })).toBe('agent-federation/dsh-plugins')
+    // A Ticket that did not start on a GitHub thread has the empty variable, and is not a repository.
+    expect(repositoryOf({ DSH_SUPERAGENT_GITHUB_REPOSITORY: '' })).toBeUndefined()
+    expect(repositoryOf({})).toBeUndefined()
+    // A value that is not owner/name is not turned into a path: the ticket is unguarded rather than compared with a guess.
+    expect(repositoryOf({ DSH_SUPERAGENT_GITHUB_REPOSITORY: '../../etc' })).toBeUndefined()
+    expect(repositoryOf({ DSH_SUPERAGENT_GITHUB_REPOSITORY: 'owner/name/extra' })).toBeUndefined()
+    expect(baseCloneFor(undefined, settings)).toMatchObject({ miss: { reason: 'unlisted' } })
+  })
+  it('covers no repository when nothing is configured, and says which setting to set', () => {
+    const unset = templateSettings('')
+    expect(baseCloneFor('acme/widgets', unset)).toEqual({ kind: 'miss', miss: { reason: 'unset', detail: expect.stringContaining('executor.baseCloneTemplate') } })
+  })
+  it('refuses a template whose expansion leaves every configured root, and one that is not absolute', () => {
+    const rooted = templateSettings('/home/me/src/{repo}', ['/home/me/src'])
+    expect(baseCloneFor('acme/widgets', rooted)).toMatchObject({ base: { directory: '/home/me/src/widgets' } })
+    // A clone directory below the root is still inside it.
+    expect(baseCloneFor('acme/widgets', templateSettings('/home/me/src/{repo}/clone', ['/home/me/src']))).toMatchObject({ base: { directory: '/home/me/src/widgets/clone' } })
+    // The filesystem root contains everything, including paths far below it and paths under it that are not siblings.
+    for (const roots of [['/'], ['/home/me/src', '/']]) {
+      expect(baseCloneFor('acme/widgets', templateSettings('/home/me/src/{repo}', roots)), JSON.stringify(roots))
+        .toMatchObject({ kind: 'base', base: { directory: '/home/me/src/widgets' } })
+    }
+    expect(baseCloneFor('acme/widgets', templateSettings('/{repo}', ['/'])), 'root template').toMatchObject({ kind: 'base', base: { directory: '/widgets' } })
+    // A root is matched by path components: `/home/me/srcish` is not `/home/me/src`.
+    const escaped = baseCloneFor('acme/widgets', templateSettings('/home/me/srcish/{repo}', ['/home/me/src']))
+    expect(escaped).toMatchObject({ miss: { reason: 'invalid' } })
+    expect(escaped.kind === 'miss' ? escaped.miss.detail : '').toContain('executor.baseCloneRoots')
+    expect(baseCloneFor('acme/widgets', templateSettings('/home/me/../other/{repo}', ['/home/me/src']))).toMatchObject({ miss: { reason: 'invalid' } })
+    // The schema refuses a relative template, so a hand-written settings file is the only way one gets this far.
+    expect(baseCloneFor('acme/widgets', templateSettings('src/{repo}'))).toMatchObject({ miss: { reason: 'invalid' } })
+    expect(() => SettingsSchema.parse({ executor: { baseCloneTemplate: `src/{repo}` } })).toThrow()
+  })
+  it('matches the single base clone only to its own repository, and reports every other repository as unguarded', () => {
+    const single = { ...templateSettings('/home/me/src/widgets'), baseClone: '/home/me/src/widgets' }
+    expect(baseCloneFor('acme/widgets', single)).toMatchObject({ base: { directory: '/home/me/src/widgets' }, source: 'baseClone' })
+    // The clone belongs to the repository whose name closes its path: another repository, or none, is not guarded by it.
+    expect(baseCloneFor('acme/gadgets', single)).toMatchObject({ miss: { reason: 'unlisted' } })
+    expect(baseCloneFor(undefined, single)).toMatchObject({ miss: { reason: 'unlisted' } })
+    expect(baseCloneFor('acme/widgets-v2', single)).toMatchObject({ miss: { reason: 'unlisted' } })
+    // A base clone wins over a template, as the single clone every Ticket is prepared from.
+    expect(baseCloneFor('acme/gadgets', { ...single, baseCloneTemplate: '/home/me/src/{repo}' })).toMatchObject({ miss: { reason: 'unlisted' } })
+  })
+  it('names the covered and uncovered repositories in the one startup notice', () => {
+    const notice = staleBaseGuardNotice({ settings: templateSettings('/home/me/src/{repo}'), branch: 'main',
+      watched: ['agent-federation/dsh-plugins', 'agent-federation/fer-poc'] })
+    expect(notice).toContain('executor.baseCloneTemplate (/home/me/src/{repo})')
+    expect(notice).toContain('agent-federation/dsh-plugins (/home/me/src/dsh-plugins)')
+    expect(notice).toContain('agent-federation/fer-poc (/home/me/src/fer-poc)')
+    // Any other repository is stated to be uncovered, not left to implication.
+    expect(notice).toContain('Every other repository is not covered')
+    expect(notice).toContain('refs/remotes/origin/main')
+    expect(notice).toContain(WORKSPACE_BASE_STALE)
+    const single = staleBaseGuardNotice({ settings: { ...templateSettings(''), baseClone: '/home/me/src/widgets' }, branch: 'main',
+      watched: ['acme/widgets', 'acme/other'] })
+    expect(single).toContain('executor.baseClone (/home/me/src/widgets)')
+    expect(single).toContain('acme/widgets (/home/me/src/widgets)')
+    expect(single).toContain('acme/other (not guarded: executor.baseClone is not the clone of acme/other)')
+    expect(staleBaseGuardNotice({ settings: templateSettings(''), branch: 'main', watched: [] }))
+      .toContain('no repository (the deployment has not named one yet)')
+  })
+  it('says that a template it cannot expand is a configuration error, with the reason and the setting', () => {
+    const choice = baseCloneFor('acme/.git', templateSettings('/home/me/src/{repo}'))
+    expect(choice).toMatchObject({ miss: { reason: 'invalid' } })
+    const message = unresolvableBaseMessage(choice.kind === 'miss' ? choice.miss.detail : '', 'main')
+    expect(message).toContain(`(${BASE_CLONE_UNUSABLE})`)
+    expect(message).toContain('executor.baseCloneTemplate')
+    expect(message).toContain('executor.baseBranch is main')
+  })
+})
+
+describe('the guard a Ticket launches under names that Ticket\'s repository', () => {
+  /** A base clone at `directory` (`~/src/<name>`) whose checkout is behind its own remote, and the environment of a Clone. */
+  async function cloneAt(name: string): Promise<{ clone: string; remote: string }> {
+    const remote = join(root, `remote-${name}.git`)
+    const seed = join(root, `seed-${name}`)
+    mkdirSync(seed)
+    await git(root, ['init', '-q', '--bare', '-b', 'main', remote])
+    await git(seed, ['init', '-q', '-b', 'main'])
+    writeFileSync(join(seed, 'README.md'), `${name}\n`)
+    await git(seed, ['add', '.'])
+    await git(seed, ['-c', 'user.name=Seed', '-c', 'user.email=seed@example.com', 'commit', '-qm', 'one'])
+    await git(seed, ['remote', 'add', 'origin', remote])
+    await git(seed, ['push', '-q', 'origin', 'main'])
+    const clone = join(root, 'src', name)
+    mkdirSync(join(root, 'src'), { recursive: true })
+    await git(root, ['clone', '-q', remote, clone])
+    return { clone, remote }
+  }
+  /** The rejection a preparation produced, or a failure when it produced none. */
+  const rejection = async (run: Promise<void>): Promise<{ name?: string; message: string }> => {
+    try { await run } catch (error) { return error as { name?: string; message: string } }
+    throw new Error('the preparation was not refused')
+  }
+  /** The executor settings of this deployment: a template over `root/src`, no prepare command, so the guard is all that runs. */
+  const template = () => ({ executor: { baseClone: '', baseCloneTemplate: `${join(root, 'src')}/{repo}`, baseCloneRoots: [join(root, 'src')] }, prepare: '' })
+
+  it('refuses a Ticket in repository A for A\'s stale clone, and names that path, that branch and the commits behind', async () => {
+    const a = await cloneAt('widgets')
+    const tip = await advanceRemote(a.remote)
+    await git(a.clone, ['fetch', '-q', 'origin'])
+    const behind = await head(a.clone)
+    const lines: string[] = []
+    const ticket = { ...testTicket('t-a', join(root, 'state', 'work', 't-a')),
+      execution: { name: 't-a', directory: join(root, 'state', 'work', 't-a'), assignment: 'x' } }
+    environment.current = { DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets' }
+    const error = await rejection(prepareDirectory(executorWith(lines, '', 'main', template()), ticket, environment.current))
+    expect(error.name).toBe('StaleBaseError')
+    expect(error.message).toContain(WORKSPACE_BASE_STALE)
+    expect(error.message).toContain(a.clone)
+    expect(error.message).toContain('branch main')
+    expect(error.message).toContain('1 commit behind')
+    expect(error.message).toContain(tip)
+    expect(error.message).toContain(`git -C ${a.clone} fetch --prune origin main`)
+    expect(behind).not.toBe(tip)
+    // The refusal kept nothing: the Ticket directory is not left behind for a retry to treat as prepared.
+    expect(existsSync(ticket.execution.directory)).toBe(false)
+  })
+  it('never compares a Ticket in repository A with repository B\'s clone, even when B is the stale one', async () => {
+    const a = await cloneAt('widgets')
+    const b = await cloneAt('gadgets')
+    // B's clone is behind its remote and A's is current: a guard that read one clone would refuse A for B's base.
+    await advanceRemote(b.remote)
+    await git(b.clone, ['fetch', '-q', 'origin'])
+    const exec = executorWith([], '', 'main', template())
+    // A is prepared normally, with no clone of B consulted.
+    environment.current = { DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets' }
+    await prepareDirectory(exec, { ...testTicket('t-a2', join(root, 'state', 'work', 't-a2')),
+      execution: { name: 't-a2', directory: join(root, 'state', 'work', 't-a2'), assignment: 'x' } }, environment.current)
+    expect(existsSync(join(root, 'state', 'work', 't-a2'))).toBe(true)
+    // B is refused, and the message names B's clone, never A's.
+    environment.current = { DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/gadgets' }
+    const error = await rejection(prepareDirectory(exec, { ...testTicket('t-b', join(root, 'state', 'work', 't-b')),
+      execution: { name: 't-b', directory: join(root, 'state', 'work', 't-b'), assignment: 'x' } }, environment.current))
+    expect(error.message).toContain(b.clone)
+    expect(error.message).not.toContain(a.clone)
+  })
+  it('prepares a Ticket whose repository has no configured clone exactly as before the guard existed', async () => {
+    const b = await cloneAt('gadgets')
+    await advanceRemote(b.remote)
+    await git(b.clone, ['fetch', '-q', 'origin'])
+    const lines: string[] = []
+    // A single clone for another repository, and a Ticket in B: unguarded, so B's stale clone is never read.
+    const exec = executorWith(lines, b.clone, 'main', { prepare: '', executor: { baseCloneTemplate: '' } })
+    const ticket = { ...testTicket('t-c', join(root, 'state', 'work', 't-c')), execution: { name: 't-c', directory: join(root, 'state', 'work', 't-c'), assignment: 'x' } }
+    environment.current = { DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/elsewhere' }
+    await prepareDirectory(exec, ticket, environment.current)
+    expect(existsSync(ticket.execution.directory)).toBe(true)
+    // A Ticket with no repository at all is unguarded too: nothing in the template can name a clone for it.
+    const nonGithub = { ...testTicket('t-d', join(root, 'state', 'work', 't-d')), execution: { name: 't-d', directory: join(root, 'state', 'work', 't-d'), assignment: 'x' } }
+    environment.current = { DSH_SUPERAGENT_GITHUB_REPOSITORY: '' }
+    await prepareDirectory(executorWith([], '', 'main', template()), nonGithub, environment.current)
+    expect(existsSync(nonGithub.execution.directory)).toBe(true)
+  })
+  it('refuses a template that cannot name a clone for the Ticket repository rather than comparing it with a guess', async () => {
+    const outside = await cloneAt('widgets')
+    // A root that does not contain the expansion is a configuration error, with its own reason.
+    const exec = executorWith([], '', 'main', { executor: { baseCloneTemplate: `${join(root, 'src')}/{repo}`, baseCloneRoots: [join(root, 'elsewhere')] }, prepare: '' })
+    const ticket = { ...testTicket('t-e', join(root, 'state', 'work', 't-e')), execution: { name: 't-e', directory: join(root, 'state', 'work', 't-e'), assignment: 'x' } }
+    environment.current = { DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets' }
+    const error = await rejection(prepareDirectory(exec, ticket, environment.current))
+    expect(error.name).toBe('StaleBaseError')
+    expect(error.message).toContain(BASE_CLONE_UNUSABLE)
+    expect(error.message).toContain('executor.baseCloneRoots')
+    expect(error.message).not.toContain(String(outside.remote))
+  })
+  it('reports a clone the template names that is not a repository, naming the template as the setting to fix', async () => {
+    const exec = executorWith([], '', 'main', template())
+    const ticket = { ...testTicket('t-f', join(root, 'state', 'work', 't-f')), execution: { name: 't-f', directory: join(root, 'state', 'work', 't-f'), assignment: 'x' } }
+    environment.current = { DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/absent' }
+    const error = await rejection(prepareDirectory(exec, ticket, environment.current))
+    expect(error.message).toContain(BASE_CLONE_UNUSABLE)
+    expect(error.message).toContain(`there is no directory at ${join(root, 'src', 'absent')}`)
+    expect(error.message).toContain('executor.baseCloneTemplate')
+  })
+  it('logs one startup notice naming which watched repositories the guard covers', async () => {
+    const lines: string[] = []
+    await executorWith(lines, '', 'main', { ...template(),
+      sources: githubSource({ repository: '', organization: 'acme', repositories: [{ repository: 'acme/widgets' }, { repository: 'acme/gadgets' }],
+        excludedRepositories: [{ repository: 'acme/widgets' }] }) }).resume()
+    const guard = lines.filter(line => line.includes('stale-base guard'))
+    expect(guard).toHaveLength(1)
+    // The allow-list minus the deny-list is what the Source reads, and the notice names it with its clone.
+    expect(guard[0]).toContain('acme/gadgets')
+    expect(guard[0]).not.toContain('acme/widgets')
+    expect(guard[0]).toContain(join(root, 'src', 'gadgets'))
+    expect(guard[0]).not.toContain('is inactive')
+    // In repository mode the single watched repository is what the notice names.
+    const single: string[] = []
+    await executorWith(single, '', 'main', { ...template(), sources: githubSource({ repository: 'acme/widgets' }) }).resume()
+    expect(single.filter(line => line.includes('stale-base guard'))).toHaveLength(1)
+    expect(single[0]).toContain('acme/widgets')
   })
 })

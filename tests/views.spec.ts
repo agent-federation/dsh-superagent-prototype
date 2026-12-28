@@ -223,6 +223,20 @@ it('words each settings save by what it changed from the one before, and nothing
   expect(changes(revision + 1)).toBeNull()
 })
 
+it('reports a change to a field a stored revision predates instead of swallowing the whole comparison', () => {
+  const host = views()
+  const first = store.settings()
+  store.saveSettings({ ...first, executor: { ...first.executor, baseCloneRoots: ['/srv/src'] } })
+  const revision = store.get(KV.settings.revision)!
+  // A revision saved before `baseCloneRoots` existed has no such field: the change it introduces must still be reported,
+  // not throw inside the comparison and leave the panel saying nothing changed.
+  const older = store.get(KV.settings.version(revision - 1))!
+  const { baseCloneTemplate: _template, baseCloneRoots: _roots, ...legacyExecutor } = older.settings.executor
+  store.set(KV.settings.version(revision - 1), { ...older, settings: { ...older.settings, executor: legacyExecutor as never } })
+  const changes = policyHistory(store, host.sources, 'v').items.find(item => item.revision === revision)!.changes
+  expect(changes).toEqual([{ code: 'baseCloneRoots', from: '', to: '/srv/src' }])
+})
+
 it('names a listed bot as the Policy lists it, and gives a bot\'s Mandate a basis fact of its own', () => {
   store.saveSettings(SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [], bots: [{ id: 'cli_review', name: '评审机器人' }] } } } }))
   const sources = new SourceRegistry(() => store.settings())

@@ -123,18 +123,25 @@ Each Ticket workspace here is a `git worktree` of the shared base clone `~/src/<
 command. That clone is never refreshed by the runtime: whatever it was left at is what the Ticket starts from. To keep a
 Worker from being handed a tree older than the change it was dispatched for, name the clone in the Execution settings:
 
+This instance serves an organization, so no single clone can be named: each Ticket belongs to its own repository. Name the
+clones by template instead (#317), one expansion per repository:
+
 | Key | Value here | Meaning |
 | --- | --- | --- |
-| `executor.baseClone` | `~/src/<repo>` as an absolute path | The base clone `executor.prepare` adds worktrees to |
+| `executor.baseCloneTemplate` | `/home/agent/src/{repo}` | `{repo}` is the Ticket repository's name without its owner, so each Ticket is compared with its own repository's clone |
+| `executor.baseCloneRoots` | `/home/agent/src` | The directory every expansion must stay inside; an expansion outside it fails with `base_clone_unusable` |
 | `executor.baseBranch` | `main` | The branch whose `refs/remotes/origin/<branch>` the clone's `HEAD` is compared with |
 
-Before the prepare command runs, the Executor compares the clone's `HEAD` with `refs/remotes/origin/<branch>`. When the
+`executor.baseClone` stays empty: a single clone would be the clone of exactly one repository, and this instance prepares
+every repository from its own.
+
+Before the prepare command runs, the Executor compares that Ticket's clone's `HEAD` with `refs/remotes/origin/<branch>`. When the
 `HEAD` is an ancestor of it, the Ticket fails with the reason `workspace_base_stale`, naming the clone, the branch and how
 many commits behind it is; the message carries the two commands that fix it:
 
 ```sh
-git -C ~/src/<repo> fetch --prune origin main
-git -C ~/src/<repo> merge --ff-only origin/main
+git -C /home/agent/src/<repo> fetch --prune origin main
+git -C /home/agent/src/<repo> merge --ff-only origin/main
 ```
 
 A base at the remote tip, ahead of it, or on a commit neither contains is not refused, because a commit made in the clone
@@ -142,11 +149,18 @@ is deliberate. Nothing is refused when the clone has no such remote-tracking ref
 missing or is not itself a Git repository fails the Ticket with `base_clone_unusable`, since that is a configuration error
 rather than a stale base.
 
-**With `executor.baseClone` empty the guard is off**, which is how every deployment behaves until it opts in: preparation
-runs exactly as the prepare command says. The instance logs one warning at startup — `the stale-base guard is inactive
-because executor.baseClone is not set` — and then says nothing more. While it is off, a stale base clone silently produces
-workspaces that predate the fix their Ticket was dispatched for; refreshing the clone by hand, or setting `baseClone` and
-letting the refusal speak, is the only protection.
+With the guard on, the one startup line names what it covers: for this instance, the repositories on the Source's
+allow-list, each with the clone path the template expands to for it, and the statement that any other repository is not
+covered. A Ticket in a repository the guard cannot name a clone for — one the template cannot expand, such as a name that is
+not one directory name, or an expansion outside `executor.baseCloneRoots` — fails with `base_clone_unusable` instead of
+being compared with some other repository's clone.
+
+**With both `executor.baseClone` and `executor.baseCloneTemplate` empty the guard is off**, which is how every deployment
+behaves until it opts in: preparation runs exactly as the prepare command says. The instance logs one warning at startup —
+`the stale-base guard is inactive because neither executor.baseClone nor executor.baseCloneTemplate is set` — and then says
+nothing more. While it is off, a stale base clone silently produces workspaces that predate the fix their Ticket was
+dispatched for; refreshing the clones by hand, or setting the template and letting the refusal speak, is the only
+protection.
 
 ## Sandbox status
 
