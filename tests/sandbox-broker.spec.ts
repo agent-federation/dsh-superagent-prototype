@@ -8,7 +8,8 @@ import { Readable } from 'node:stream'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { BrokerLayout } from '../src/sandbox/layout.ts'
 import { BrokerAudit, OperationRecords } from '../src/sandbox/records.ts'
-import { cgroupNamesContainer, parseHelperHeader, SandboxBroker, verifyPeerIdentity, type AssignmentServices } from '../src/sandbox/broker.ts'
+import { cgroupNamesContainer, parseHelperHeader, PEER_DIAGNOSTIC_VARIABLE, SandboxBroker, tracePeerVerification, verifyPeerIdentity,
+  type AssignmentServices } from '../src/sandbox/broker.ts'
 import { ghRequestScope, parsePullRequestView,
   SandboxClis, validateGhArgv, validateLarkArgv, SandboxCommandError, type HostCommandRunner } from '../src/sandbox/commands.ts'
 import { brokerRequest } from '../src/sandbox/client.ts'
@@ -17,6 +18,7 @@ import { GrantAuthorityStore, GrantReplayCache, grantRecordFor, type AssignmentG
 import { DispatchAuthority, DispatchRefusal, WatermarkFileProbe, type DispatchLedgerEntry } from '../src/sandbox/dispatch.ts'
 import type { SandboxGit } from '../src/sandbox/git.ts'
 import { runWorkerGh } from '../src/sandbox/worker-cli.ts'
+import { helperStartFailure, MAX_SOCKET_PATH_BYTES } from '../src/sandbox/peer-helper-guard.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const CONTAINER = 'a'.repeat(64)
@@ -31,6 +33,24 @@ const statLine = (pid: number, state: string, starttime: string): string => {
   return `${pid} (node) ${fields.join(' ')}`
 }
 const ENOENT = (path: string): never => { const error = new Error(`ENOENT ${path}`) as NodeJS.ErrnoException; error.code = 'ENOENT'; throw error }
+
+describe('a peer helper that never published its socket', () => {
+  const base = { socketPath: '/run/user/1003/dsh-broker/a1/socket/broker.sock', internalSocket: '/run/user/1003/dsh-broker/a1/internal.sock',
+    socketDirectory: '/run/user/1003/dsh-broker/a1/socket', code: null, stderr: '' }
+  it('names a Unix socket path above the kernel limit, whichever of the two it is', () => {
+    expect(MAX_SOCKET_PATH_BYTES).toBe(107)
+    const long = `/run/user/1003/dsh-broker/${'a'.repeat(90)}/broker.sock`
+    expect(helperStartFailure({ ...base, socketPath: long })).toMatch(/listen socket path is \d+ bytes/)
+    expect(helperStartFailure({ ...base, internalSocket: long })).toMatch(/internal socket path is \d+ bytes/)
+    // At the limit it is not the cause.
+    expect(helperStartFailure({ ...base, socketPath: `/${'a'.repeat(MAX_SOCKET_PATH_BYTES - 1)}`, code: 3 })).toBeUndefined()
+  })
+  it('names a signal as a setup failure on the socket directory, and keeps the helper\'s own message when it has one', () => {
+    expect(helperStartFailure(base)).toMatch(/was stopped by a signal.*Check that .*\/socket exists/)
+    expect(helperStartFailure({ ...base, stderr: 'cannot bind the listen socket' })).toContain('cannot bind the listen socket')
+    expect(helperStartFailure({ ...base, code: 3 })).toBeUndefined()
+  })
+})
 
 describe('helper header and peer identity', () => {
   it('parses the helper header and refuses malformed ones', () => {
@@ -47,6 +67,50 @@ describe('helper header and peer identity', () => {
     expect(cgroupNamesContainer(`0::/user.slice/user-1003.slice/user@1003.service/user.slice/docker-${'b'.repeat(64)}.scope\n`, CONTAINER)).toBe(false)
     expect(cgroupNamesContainer('0::/\n', CONTAINER)).toBe(false)
     expect(cgroupNamesContainer(`0::/x/docker-${CONTAINER}.scope\n`, 'short')).toBe(false)
+  })
+
+  it('records the branch a refusal took and every /proc step of one pass, for the diagnostic', () => {
+    expect(PEER_DIAGNOSTIC_VARIABLE).toBe('DSH_BROKER_PEER_DIAGNOSTIC')
+    const containerId = 'a'.repeat(64)
+    const base = { uid: 1003, gid: 1003, expectedHostUid: 1003, containerId }
+    const trace = (pid: number, readFile: (path: string) => string) =>
+      tracePeerVerification(() => verifyPeerIdentity({ ...base, pid, readFile })).steps
+    // Not a positive pid: decided before /proc is touched.
+    expect(trace(0, () => { throw new Error('must not read /proc for pid 0') })).toEqual([expect.objectContaining({
+      verdict: 'peer_not_found', rule: 'pid not positive', peerPid: 0 })])
+    // The stat read itself was ENOENT -- "already gone", not "gone after the cgroup read".
+    expect(trace(4242, path => ENOENT(path))).toEqual([expect.objectContaining({
+      verdict: 'peer_not_found', rule: 'stat before: gone', stat: 'gone', errno: 'ENOENT' })])
+    // The stat was readable and the cgroup read failed: a different branch, and the trace says which.
+    const cgroupGone = (path: string): string => path.endsWith('/stat') ? statLine(4242, 'S', '9') : ENOENT(path)
+    expect(trace(4242, cgroupGone)).toEqual([expect.objectContaining({
+      verdict: 'peer_not_found', rule: 'cgroup read failed', stat: 'read', starttime: '9', cgroupRead: 'error ENOENT' })])
+    // A cgroup that does not name the container is reported with its text.
+    const outside = (path: string): string => path.endsWith('/stat') ? statLine(4242, 'S', '9')
+      : '0::/user.slice/user-1003.slice/user@1003.service/app.slice/x.scope\n'
+    expect(trace(4242, outside)).toEqual([expect.objectContaining({ verdict: 'peer_not_in_container', cgroupRead: 'ok',
+      procCgroup: '0::/user.slice/user-1003.slice/user@1003.service/app.slice/x.scope', cgroupNamesContainer: false })])
+    // A peer that passes is recorded as accepted, with the cgroup that named the container.
+    const inside = (path: string): string => path.endsWith('/stat') ? statLine(4242, 'S', '9')
+      : `0::/user.slice/docker-${containerId}.scope\n`
+    expect(trace(4242, inside)).toEqual([expect.objectContaining({ verdict: 'ok', cgroupNamesContainer: true })])
+  })
+
+  it('gives the helper the peer diagnostic only when the broker was told to run with it', async () => {
+    // The helper's environment is fixed, not inherited: the diagnostic has to be passed through deliberately, or the
+    // helper's own measurement is unreachable (that is why an earlier run on the deployment host printed nothing).
+    let withDiagnostic: Record<string, string> | undefined
+    const on = await harness({ peerDiagnostic: true, helperEnvironment: environment => { withDiagnostic = environment } })
+    await on.broker.stop()
+    expect(withDiagnostic?.DSH_BROKER_PEER_DIAGNOSTIC).toBe('1')
+    expect(Object.keys(withDiagnostic ?? {}).sort()).toEqual(['DSH_BROKER_PEER_DIAGNOSTIC', 'HOME', 'LANG', 'LC_ALL', 'PATH'].sort())
+    // Off by default: production's helper environment carries only what it needs to run.
+    let withoutDiagnostic: Record<string, string> | undefined
+    const off = await harness({ helperEnvironment: environment => { withoutDiagnostic = environment } })
+    await off.broker.stop()
+    expect(withoutDiagnostic).toBeDefined()
+    expect(withoutDiagnostic!.DSH_BROKER_PEER_DIAGNOSTIC).toBeUndefined()
+    expect(Object.keys(withoutDiagnostic!).sort()).toEqual(['HOME', 'LANG', 'LC_ALL', 'PATH'])
   })
 
   it('accepts a peer inside the attested container and refuses hosts, zombies, races and uid mismatches', () => {
@@ -347,7 +411,10 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
    * response back. The broker's own peer verification is in force either way (the /proc reader is
    * what makes this pid look attested).
    */
-  const fakeHelper = (argv: string[], secretHex: string, pid: number): import('../src/sandbox/broker.ts').HelperProcess => {
+  // The attestation field of the header, as the C helper writes it: starttime and cgroup, or the reason it could not.
+  const attestationField = (options: { attestation?: string }): string =>
+    options.attestation ?? `starttime:12345;cgroup:0::/user.slice/user-1003.slice/user@1003.service/user.slice/docker-${CONTAINER}.scope`
+  const fakeHelper = (argv: string[], secretHex: string, pid: number, options: { attestation?: string } = {}): import('../src/sandbox/broker.ts').HelperProcess => {
     const [, socketPath, internalPath] = argv as [string, string, string]
     const server = net.createServer({ allowHalfOpen: true }, client => {
       const upstream = net.connect(internalPath)
@@ -355,7 +422,7 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
       const forwardHeader = (): void => {
         if (forwarded) return
         forwarded = true
-        upstream.write(`DSHBHELPER1 ${secretHex} ${pid} ${process.getuid?.() ?? 0} ${process.getgid?.() ?? 0}\n`)
+        upstream.write(`DSHBHELPER1 ${secretHex} ${pid} ${process.getuid?.() ?? 0} ${process.getgid?.() ?? 0} ${attestationField(options)}\n`)
         client.pipe(upstream, { end: false })
         client.on('end', () => upstream.end())
         client.on('close', () => upstream.destroy())
@@ -387,7 +454,9 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
   async function harness(options: { readFile?: (path: string) => string; fakeGit?: Partial<SandboxGit>; containerId?: string; expireInMs?: number
     ticket?: { assignments?: number; ended?: boolean }; revokeBeforeStart?: boolean; repository?: string
     grantRecord?: ReturnType<typeof grantRecordFor>; clock?: () => number; mode?: 'worker' | 'control-plane'
-    helperPid?: number; replay?: GrantReplayCache; watermark?: Buffer; dispatch?: (grants: GrantAuthorityStore) => { authority: DispatchAuthority; ledger: DispatchLedgerEntry[] } } = {}): Promise<Harness> {
+    helperPid?: number; replay?: GrantReplayCache; watermark?: Buffer; dispatch?: (grants: GrantAuthorityStore) => { authority: DispatchAuthority; ledger: DispatchLedgerEntry[] }
+    peerDiagnostic?: boolean; helperEnvironment?: (environment: Record<string, string>) => void
+    helperAttestation?: string } = {}): Promise<Harness> {
     const root = mkdtempSync(join(tmpdir(), 'sandbox-broker-'))
     tempDirs.push(root)
     const brokerFs = join(root, 'broker-fs')
@@ -442,9 +511,14 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
     const broker = new SandboxBroker({ layout, instanceId: 'instance-1', secret: SECRET, helperPath: join(root, 'dsh-peer-helper'),
       host: { assignment: id => id === 'assignment-1' ? assignment : undefined, audit, grants, replay: options.replay ?? new GrantReplayCache(),
         dispatch: () => dispatch.authority,
-        ...options.mode ? { mode: options.mode } : {}, readFile: options.readFile ?? defaultReadFile },
+        ...options.mode ? { mode: options.mode } : {}, readFile: options.readFile ?? defaultReadFile,
+        ...options.peerDiagnostic !== undefined ? { peerDiagnostic: options.peerDiagnostic } : {} },
       // A Node stand-in for the C peer helper: same argv, same header format, forwarding both directions.
-      spawnHelper: (argv) => fakeHelper(argv, SECRET.toString('hex'), options.helperPid ?? process.pid) })
+      spawnHelper: (argv, environment) => {
+        options.helperEnvironment?.(environment)
+        return fakeHelper(argv, SECRET.toString('hex'), options.helperPid ?? process.pid,
+          options.helperAttestation !== undefined ? { attestation: options.helperAttestation } : {})
+      } })
     await broker.start()
     const capability = broker.issueCapability({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1, containerId,
       expiresAt: Date.now() + (options.expireInMs ?? 3600_000), grant: { grantId: grant.grantId, grantGeneration: grant.grantGeneration } })
@@ -1067,16 +1141,29 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
     } finally { await foreign.broker.stop() }
   })
 
-  it('refuses a request through the real helper path whose peer is outside the container cgroup', async () => {
-    const h = await harness({ readFile: (path: string) => {
-      if (path.endsWith('/stat')) return statLine(process.pid, 'S', '1')
-      if (path.endsWith('/cgroup')) return `0::/user.slice/user-1003.slice/user@1003.service/app.slice/x.scope\n`
-      return ENOENT(path)
-    } })
+  it('decides on the helper attestation, refusing a peer outside the container and an unattestable one', async () => {
+    // The broker no longer reads /proc for the peer: the helper attests at accept(), so a request is decided by the
+    // cgroup the helper put in the header. A peer outside the container is refused with its text in the trace.
+    const outside = `starttime:12345;cgroup:0::/user.slice/user-1003.slice/user@1003.service/app.slice/x.scope`
+    const h = await harness({ helperAttestation: outside, peerDiagnostic: true })
     try {
       expect(await h.request(GH)).toMatchObject({ ok: false, error: { code: 'peer_not_in_container' } })
       expect(h.calls.gh).toHaveLength(0)
+      expect(auditRows(h).at(-1)).toMatchObject({ result: 'deny', code: 'peer_not_in_container' })
     } finally { await h.broker.stop() }
+    // A helper that could not attest at accept refuses too, naming what the helper reported, and is never retried by
+    // a later /proc read that would race a client which has already exited.
+    const unattested = await harness({ helperAttestation: 'unavailable:cgroup:ENOENT' })
+    try {
+      expect(await unattested.request(GH)).toMatchObject({ ok: false, error: { code: 'peer_identity_unreadable' } })
+      expect(unattested.calls.gh).toHaveLength(0)
+    } finally { await unattested.broker.stop() }
+    // A header without any attestation did not come from the helper this broker started.
+    const headerless = await harness({ helperAttestation: '' })
+    try {
+      // An empty field is a malformed attestation, which fails closed like an absent one.
+      expect(await headerless.request(GH)).toMatchObject({ ok: false, error: { code: 'peer_identity_unreadable' } })
+    } finally { await headerless.broker.stop() }
   })
   })
 

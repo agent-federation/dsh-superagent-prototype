@@ -18,8 +18,10 @@ import type { Variable } from './execution-environment.ts'
 import type { Store } from './store.ts'
 import { SandboxLedger, sandboxId, type SandboxGeneration } from './sandbox.ts'
 import { DockerSandbox, NodeRunner, within, type SandboxRunner, type SandboxSpec } from './sandbox-docker.ts'
-import { CAPABILITY_PATH, BrokerLayout, safeSegment, type AssignmentLayout } from '../sandbox/layout.ts'
-import { DEFAULT_CAPABILITY_TTL_SECONDS, SandboxBroker, type AssignmentServices } from '../sandbox/broker.ts'
+import { containerExecArgv, shellQuote } from '../sandbox/worker-shell.ts'
+import { verifySandboxWorkspace, type SandboxWorkspacePlan, type WorkspaceMode } from '../sandbox/workspace.ts'
+import { CAPABILITY_PATH, BrokerLayout, MIRROR_DESTINATION, MIRROR_NAME, safeSegment, type AssignmentLayout } from '../sandbox/layout.ts'
+import { DEFAULT_CAPABILITY_TTL_SECONDS, PEER_DIAGNOSTIC_VARIABLE, SandboxBroker, type AssignmentServices } from '../sandbox/broker.ts'
 import { SandboxCapacity, CAPACITY } from '../sandbox/capacity.ts'
 import { BrokerAudit, OperationRecords, sweepOperations } from '../sandbox/records.ts'
 import { readProcessState, ScopeRunner, systemdUserScopeAvailable, type TerminationVerdict } from '../sandbox/gate.ts'
@@ -31,6 +33,9 @@ import { GrantAuthorityStore, GrantReplayCache, grantRecordFor, type AssignmentG
 import { ABSENT, DispatchAuthority, WatermarkFileProbe, type FreshnessProbe } from '../sandbox/dispatch.ts'
 import type { SandboxConfig } from '../sandbox/config.ts'
 import type { HostCredentials } from '../sandbox/environment.ts'
+
+/** Longest a workspace preparation command, or one workspace check inside a container, may run. */
+const WORKSPACE_COMMAND_TIMEOUT_MS = 10 * 60_000
 
 /** Operations the Executor needs from the Worker sandbox runtime. */
 export interface WorkerSandboxOperations {
@@ -142,6 +147,8 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
   private readonly capacity: SandboxCapacity
   private readonly defaultReport: (message: string) => void
   private readonly active = new Map<string, ActiveAssignment>()
+  /** The grant issued for each Assignment while it is live, so its preparation and its container share one. */
+  private readonly liveGrants = new Map<string, string>()
   private readonly byTicket = new Map<string, string>()
   private gate: ScopeRunner | undefined
   private brokerStarttime = '0'
@@ -202,6 +209,12 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
 
   /** Whether the Worker sandbox is enabled by configuration. */
   get enabled(): boolean { return this.options.machine.sandbox.enabled }
+
+  /**
+   * How the Executor prepares each workspace: the sandbox path whenever the sandbox is enabled, so the two
+   * never disagree about who owns the checkout (#304).
+   */
+  get workspaceMode(): WorkspaceMode { return this.enabled ? 'sandbox' : 'host' }
   /** Why the sandbox is in degraded mode (no new Git operations or sandboxes), if it is. */
   get degradedReason(): string | undefined { return this.capacity.blockedReason }
   /** The configured plugin configuration (for diagnostics and tests). */
@@ -372,6 +385,9 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     if (!ticket || !assignment || !ticket.execution) throw new Error(`No Ticket Assignment to sandbox: ${generation.ticketId}`)
     const directory = ticket.execution.directory
     if (!directory || !existsSync(directory)) throw new Error(`The Ticket directory does not exist: ${directory}`)
+    // Fail closed at provisioning (#304): a workspace whose .git resolves outside the Assignment directory the
+    // container mounts can never run Git inside it, so it is refused here rather than at the Worker's first command.
+    verifySandboxWorkspace(directory)
     const config = this.options.machine.sandbox
     const layout = this.layout.forAssignment(generation.assignmentId)
     for (const path of [layout.root, layout.gitDirectory, layout.work, layout.control, layout.tmp, layout.mirror, join(layout.control, 'cli-cwd')]) {
@@ -380,14 +396,12 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     const secret = randomBytes(32)
     const environment = allowlistedWorkerEnvironment(this.options.environment(ticket))
     // The Ticket/Assignment grant of this container (K-11.1): derived from the same facts that bound the
-    // Assignment's Git pipeline, its gh repository pin and its lark connector. It is issued before the
-    // capability that names it and stored by the host grant authority, never in the container.
-    const grant = grantRecordFor(this.grantPolicyOf(ticket, generation, environment, config.branchPrefix, deploymentRepositoryOf(this.options, ticket)),
-      Date.now(), { instanceId: this.instanceId, capabilityExpiresAt: Date.now() + (config.capabilityTtlSeconds ?? DEFAULT_CAPABILITY_TTL_SECONDS) * 1000 })
-    this.grants.issue(grant)
-    // A new Assignment generation is an event that matters (ADR §6.2.2): advance the authorization
-    // revision and publish the watermark before the container's first request can be decided.
-    this.advanceAuthorization(grant)
+    // Assignment's Git pipeline, its gh repository pin and its lark connector. The sandbox workspace preparation
+    // already issued it to refresh the Assignment mirror before this container existed; issuing it once keeps
+    // that fetch and every later request under the grant the capability names.
+    // Issued here when the preparation already issued it, and `grantRecord` advances the authorization revision and
+    // publishes the watermark before the container's first request can be decided (ADR §6.2.2).
+    const grant = this.grantRecord(generation, environment)
     const broker = new SandboxBroker({
       layout, instanceId: this.instanceId, secret, helperPath: config.helperPath,
       host: {
@@ -397,6 +411,8 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
         replay: this.replay,
         dispatch: () => this.dispatch,
         report: message => this.report(message),
+        // Read once, so the broker and the helper it starts agree on whether a refused peer is explained.
+        peerDiagnostic: process.env[PEER_DIAGNOSTIC_VARIABLE] === '1',
       },
     })
     try {
@@ -536,6 +552,7 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     // used again, so the nonces recorded for its generations and the capability binding are dropped too.
     this.replay.forgetAssignment(assignmentId)
     this.grants.forgetAssignmentCapabilities(assignmentId)
+    this.liveGrants.delete(assignmentId)
     this.removeBrokerRoot(assignmentId)
   }
 
@@ -551,24 +568,10 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     const config = this.options.machine.sandbox
     const repository = active.environment.DSH_SUPERAGENT_GITHUB_REPOSITORY || deployment.repository
     if (!repository) return undefined
-    const headBranch = ticket.execution.name ? `${config.branchPrefix}${ticket.execution.name}` : undefined
-    const grant: SandboxGitGrant = {
-      ticketId: ticket.id, generation: active.generation.generation, repository, baseBranch: config.baseBranch,
-      ...headBranch ? { headBranch } : {},
-      ...active.environment.DSH_SUPERAGENT_GITHUB_PR_HEAD ? { pullRef: active.environment.DSH_SUPERAGENT_GITHUB_PR_HEAD } : {},
-    }
-    const hostCredentials: HostCredentials = { hostHome: this.options.hostHome ?? homedir(),
-      ...process.env.GH_CONFIG_DIR ? { ghConfigDir: process.env.GH_CONFIG_DIR } : {} }
-    const git = new SandboxGit({
-      layout: active.layout, brokerFs: this.layout.brokerFs, grant, gitPath: config.gitPath, gate: this.gate,
-      capacity: this.capacity, records: this.records, instanceId: this.instanceId, brokerPid: process.pid,
-      brokerStarttime: this.brokerStarttime, githubCli: deployment.github.cli,
-      // The host Git child's HOME is a temp dir: the credential helper must be told where the CLI's config lives.
-      host: hostCredentials,
-      // With systemd user scopes configured, the credential probe runs in a scope of its own so the OS reaps it.
-      ...this.gate ? { scopeRoot: config.socketRoot } : {},
-      report: message => this.report(message),
-    })
+    // The container acts under the grant the preparation issued and its capability names.
+    const grant = this.grantRecord(active.generation, active.environment)
+    const git = this.gitPipeline(active.layout, ticket, active.generation, active.environment)!
+    const hostCredentials: HostCredentials = this.hostCredentials()
     const cwd = join(active.layout.control, 'cli-cwd')
     if (!existsSync(cwd)) mkdirSync(cwd, { recursive: true, mode: 0o700 })
     const clis = new SandboxClis({
@@ -585,6 +588,66 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
     }
     active.services = services
     return services
+  }
+
+  /**
+   * The Ticket/Assignment grant of one generation (K-11.1), derived from the same facts that bound the
+   * Assignment's Git pipeline, its gh repository pin and its lark connector, and issued before anything that
+   * needs it. A generation is issued once: the preparation's mirror refresh and the container's capability must
+   * act under the very same grant, and a second record would give the capability a grant id no store entry
+   * matches. A retired grant is issued afresh when the Assignment runs again.
+   */
+  private grantRecord(generation: SandboxGeneration, environment: Record<string, string>): GrantRecord {
+    const ticket = this.options.store.tickets.get(generation.ticketId)
+    if (!ticket?.execution) throw new Error(`No Ticket Assignment to issue a grant for: ${generation.ticketId}`)
+    const existing = this.liveGrants.get(generation.assignmentId)
+    const held = existing && this.grants.grant(existing)
+    if (held && held.grantGeneration === generation.generation && held.expiresAt > Date.now()) return held
+    const config = this.options.machine.sandbox
+    const grant = grantRecordFor(this.grantPolicyOf(ticket, generation, environment, config.branchPrefix, deploymentRepositoryOf(this.options, ticket)),
+      Date.now(), { instanceId: this.instanceId, capabilityExpiresAt: Date.now() + (config.capabilityTtlSeconds ?? DEFAULT_CAPABILITY_TTL_SECONDS) * 1000 })
+    this.grants.issue(grant)
+    this.liveGrants.set(generation.assignmentId, grant.grantId)
+    // A new Assignment generation is an event that matters (ADR §6.2.2): advance the authorization
+    // revision and publish the watermark before the container's first request can be decided.
+    this.advanceAuthorization(grant)
+    return grant
+  }
+
+  /** Where the deployment's host CLI credentials live, for host Git and `gh` children. */
+  private hostCredentials(): HostCredentials {
+    return { hostHome: this.options.hostHome ?? homedir(),
+      ...process.env.GH_CONFIG_DIR ? { ghConfigDir: process.env.GH_CONFIG_DIR } : {} }
+  }
+
+  /**
+   * The host-side Git pipeline of one Assignment, which both the container's broker requests and the workspace
+   * preparation's mirror refresh use. `undefined` when the Ticket has no repository to mirror.
+   */
+  private gitPipeline(layout: AssignmentLayout, ticket: Ticket, generation: SandboxGeneration,
+    environment: Record<string, string>): SandboxGit | undefined {
+    if (!this.gate) return undefined
+    let deployment: Deployment
+    try { deployment = this.options.deployment() } catch { return undefined }
+    const config = this.options.machine.sandbox
+    const repository = environment.DSH_SUPERAGENT_GITHUB_REPOSITORY || deployment.repository
+    if (!repository) return undefined
+    const headBranch = ticket.execution?.name ? `${config.branchPrefix}${ticket.execution.name}` : undefined
+    const gitGrant: SandboxGitGrant = {
+      ticketId: ticket.id, generation: generation.generation, repository, baseBranch: config.baseBranch,
+      ...headBranch ? { headBranch } : {},
+      ...environment.DSH_SUPERAGENT_GITHUB_PR_HEAD ? { pullRef: environment.DSH_SUPERAGENT_GITHUB_PR_HEAD } : {},
+    }
+    return new SandboxGit({
+      layout, brokerFs: this.layout.brokerFs, grant: gitGrant, gitPath: config.gitPath, gate: this.gate,
+      capacity: this.capacity, records: this.records, instanceId: this.instanceId, brokerPid: process.pid,
+      brokerStarttime: this.brokerStarttime, githubCli: deployment.github.cli,
+      // The host Git child's HOME is a temp dir: the credential helper must be told where the CLI's config lives.
+      host: this.hostCredentials(),
+      // With systemd user scopes configured, the credential probe runs in a scope of its own so the OS reaps it.
+      ...this.gate ? { scopeRoot: config.socketRoot } : {},
+      report: message => this.report(message),
+    })
   }
 
   /** The Ticket/Assignment grant policy of a container, derived from the same facts its broker services use. */
@@ -606,6 +669,80 @@ export class WorkerSandboxes extends Service implements WorkerSandboxOperations,
       ttlSeconds: (this.options.machine.sandbox.capabilityTtlSeconds ?? DEFAULT_CAPABILITY_TTL_SECONDS),
       // The Policy generation the grant derives from, so an audit row can reconstruct why it existed.
       basis: { policyVersion: ticket.mandate.policyVersion },
+    }
+  }
+
+  /**
+   * The host-side command runner for the sandbox workspace preparation (#304). It is not the Worker's `prepare`
+   * command: it builds the self-contained checkout the container uses, from the Assignment mirror
+   * (`refreshMirror`), so a sandbox-enabled deployment prepares a workspace this way and never falls back to the
+   * host-mode worktree.
+   */
+  workspaceRunner(environment: Record<string, string>): (argv: string[], cwd: string) => Promise<string> {
+    return async (argv, cwd) => {
+      // The variables are the ticket's declared execution environment, not this process's: the parent environment is
+      // never inherited, so an operator's GIT_* overrides cannot reach the preparation's Git.
+      // The runner spawns from its own working directory, so the preparation's directory is entered by the shell command.
+      const result = await this.runner.run(['/bin/sh', '-c', `cd ${shellQuote(cwd)} || exit 1\nexec "$@"`, 'sh', ...argv],
+        { timeoutMs: WORKSPACE_COMMAND_TIMEOUT_MS, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: homedir(), ...environment } })
+      if (result.code === 0) return result.stdout
+      const detail = result.stderr.trim().split('\n').map(line => line.trim()).find(line => line.length > 0)
+      throw new Error(detail || `${argv.join(' ')} exited with ${result.code}`)
+    }
+  }
+
+  /**
+   * Refreshes the Assignment's broker-managed mirror through the Git pipeline the container's `git fetch` uses,
+   * before the container exists. The mirror directory the container mounts is created with it, because only a
+   * fetch creates it and the mount must exist when the container starts.
+   */
+  async refreshMirror(generation: SandboxGeneration, refs: readonly string[]): Promise<void> {
+    if (!this.enabled) throw new Error('The Worker sandbox is disabled, so the Assignment mirror cannot be refreshed')
+    if (!this.started || !this.gate) throw new Error('The Worker sandbox is not initialized')
+    if (this.capacity.blockedReason) throw new Error(`The Worker sandbox is degraded: ${this.capacity.blockedReason}`)
+    const ticket = this.options.store.tickets.get(generation.ticketId)
+    const assignment = ticket?.assignments.find(item => item.id === generation.assignmentId)
+    if (!ticket || !assignment || !ticket.execution) throw new Error(`No Ticket Assignment to prepare a mirror for: ${generation.ticketId}`)
+    const layout = this.layout.forAssignment(generation.assignmentId)
+    if (!existsSync(layout.root)) mkdirSync(layout.root, { recursive: true, mode: 0o700 })
+    // The grant is issued here (not only by `ensure`) because the fetch below is decided against it; `ensure`
+    // adopts this record instead of issuing a second one for the same generation.
+    const environment = allowlistedWorkerEnvironment(this.options.environment(ticket))
+    const grant = this.grantRecord(generation, environment)
+    const git = this.gitPipeline(layout, ticket, generation, environment)
+    if (!git) throw new Error(`No deployment repository to refresh the Assignment mirror of ${generation.assignmentId} from`)
+    // `mount` creates the directory the container mounts at /run/dsh-git, which only a fetch creates.
+    await git.fetch([...refs], { mount: true })
+  }
+
+  /**
+   * Runs one shell script inside the Assignment's started container, in `workdir`, with the Worker's allowlisted
+   * environment (`containerExecArgv`), and returns its result uninterpreted.
+   */
+  async runInContainer(generation: SandboxGeneration, script: string, workdir: string): Promise<{ code: number; stdout: string; stderr: string }> {
+    const active = this.active.get(generation.assignmentId)
+    if (!active) throw new Error(`The sandbox of ${generation.ticketId} is not running`)
+    const config = this.options.machine.sandbox
+    const target: Extract<ShellTarget, { mode: 'container' }> = { mode: 'container', containerId: active.containerId,
+      assignmentId: generation.assignmentId, ticketId: generation.ticketId, generation: generation.generation,
+      environment: active.environment, docker: { binary: config.dockerBinary, host: config.dockerHost }, hostCwd: active.layout.control }
+    return this.runner.run(containerExecArgv(target, workdir, script, false), { timeoutMs: WORKSPACE_COMMAND_TIMEOUT_MS })
+  }
+
+  /** The mirror and directory paths a Ticket's sandbox workspace is prepared from. */
+  workspaceTable(generation: SandboxGeneration): {
+    plan: Omit<SandboxWorkspacePlan, 'branch'>
+    /** The Ticket branch the checkout is created on, when the Ticket has one. */
+    branch?: string
+  } {
+    const ticket = this.options.store.tickets.get(generation.ticketId)
+    if (!ticket?.execution) throw new Error(`No Ticket Execution to prepare a workspace for: ${generation.ticketId}`)
+    const config = this.options.machine.sandbox
+    const layout = this.layout.forAssignment(generation.assignmentId)
+    return {
+      plan: { directory: ticket.execution.directory, base: { branch: config.baseBranch },
+        mirror: { host: layout.mirror, container: `${MIRROR_DESTINATION}/${MIRROR_NAME}` } },
+      ...ticket.execution.name ? { branch: `${config.branchPrefix}${ticket.execution.name}` } : {},
     }
   }
 

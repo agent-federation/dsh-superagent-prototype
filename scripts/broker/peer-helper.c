@@ -36,6 +36,109 @@
 static volatile sig_atomic_t stopping = 0;
 static int listen_fd = -1;
 
+/*
+ * What /proc says about one peer, read at accept() in the same tick the kernel attached the credentials. The broker
+ * cannot read this itself: it sees the connection only after the helper relayed it, and a client that writes its
+ * request and exits is already gone by then. `starttime` identifies the process instance (so a reused pid cannot be
+ * substituted), and `cgroup` is the text the broker matches against the attested container.
+ */
+typedef struct {
+  long starttime;      /* field 22 of /proc/<pid>/stat, or -1 */
+  char cgroup[2048];   /* the cgroup text, empty when it could not be read */
+  const char *error;   /* NULL when everything was read, else the stage and errno that failed */
+} peer_attestation;
+
+/* Reads the peer's /proc entries. Must be called immediately after accept(), before any other work. */
+static void read_peer_attestation(long pid, peer_attestation *out) {
+  char path[64], text[sizeof(out->cgroup)];
+  out->starttime = -1;
+  out->cgroup[0] = '\0';
+  out->error = NULL;
+  if (pid <= 0) {
+    out->error = "stat:not_positive";
+    return;
+  }
+  snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    out->error = errno == ENOENT ? "stat:ENOENT" : errno == ESRCH ? "stat:ESRCH" : errno == EACCES ? "stat:EACCES" : "stat:EOTHER";
+    return;
+  }
+  ssize_t used = read(fd, text, sizeof(text) - 1);
+  int read_errno = errno;
+  close(fd);
+  if (used <= 0) {
+    out->error = used < 0 ? (read_errno == ENOENT ? "stat:ENOENT" : read_errno == EACCES ? "stat:EACCES" : "stat:EOTHER") : "stat:EEMPTY";
+    return;
+  }
+  text[used] = '\0';
+  /* The command name may contain spaces and parentheses: the fields after the last ')' are fixed, and starttime is
+   * field 22 overall, i.e. the 20th of that tail. */
+  char *close_paren = strrchr(text, ')');
+  if (close_paren == NULL) {
+    out->error = "stat:EFORMAT";
+    return;
+  }
+  char *cursor = close_paren + 1;
+  for (int field = 1; field <= 20 && cursor != NULL; field++) {
+    while (*cursor == ' ') cursor++;
+    char *field_end = cursor;
+    while (*field_end != '\0' && *field_end != ' ') field_end++;
+    char saved = *field_end;
+    *field_end = '\0';
+    if (field == 20) out->starttime = strtol(cursor, NULL, 10);
+    *field_end = saved;
+    cursor = saved == '\0' ? NULL : field_end + 1;
+  }
+  if (out->starttime <= 0) {
+    out->error = "stat:EFORMAT";
+    return;
+  }
+  snprintf(path, sizeof(path), "/proc/%ld/cgroup", pid);
+  fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    out->error = errno == ENOENT ? "cgroup:ENOENT" : errno == ESRCH ? "cgroup:ESRCH" : errno == EACCES ? "cgroup:EACCES" : "cgroup:EOTHER";
+    return;
+  }
+  ssize_t cgroup_used = read(fd, out->cgroup, sizeof(out->cgroup) - 1);
+  read_errno = errno;
+  close(fd);
+  if (cgroup_used <= 0) {
+    out->cgroup[0] = '\0';
+    out->error = cgroup_used < 0 ? (read_errno == ENOENT ? "cgroup:ENOENT" : "cgroup:EACCES" ? "cgroup:EACCES" : "cgroup:EOTHER") : "cgroup:EEMPTY";
+    return;
+  }
+  /* The text is carried inside one header line, so its newlines (one per hierarchy) are dropped: every path stays
+   * intact for the broker's segment match, which a substituting separator would break at the end of the line. */
+  size_t kept = 0;
+  for (ssize_t index = 0; index < cgroup_used; index++)
+    if (out->cgroup[index] != '\n') out->cgroup[kept++] = out->cgroup[index];
+  out->cgroup[kept] = '\0';
+  if (kept == 0) {
+    out->error = "cgroup:EEMPTY";
+    return;
+  }
+}
+
+/* The attestation as it travels in the helper header: present, or the reason it could not be read. */
+static void attestation_field(const peer_attestation *attestation, char *field, size_t size) {
+  if (attestation->error != NULL) {
+    snprintf(field, size, "unavailable:%s", attestation->error);
+    return;
+  }
+  snprintf(field, size, "starttime:%ld;cgroup:%s", attestation->starttime, attestation->cgroup);
+}
+
+/*
+ * Measurement only (DSH_BROKER_PEER_DIAGNOSTIC=1): print the attestation the broker will decide on. Silent unless the
+ * variable is set; it changes no decision.
+ */
+static void report_attestation(long pid, const peer_attestation *attestation) {
+  if (getenv("DSH_BROKER_PEER_DIAGNOSTIC") == NULL) return;
+  fprintf(stderr, "dsh-peer-helper attest pid=%ld %s\n", pid,
+          attestation->error != NULL ? attestation->error : attestation->cgroup);
+}
+
 static void on_signal(int number) {
   (void)number;
   stopping = 1;
@@ -108,7 +211,11 @@ static void relay(int client_fd, int internal_fd) {
     if (i2c_off > 0) { memmove(i2c, i2c + i2c_off, i2c_len - i2c_off); i2c_len -= i2c_off; i2c_off = 0; }
     size_t c2i_pending = c2i_len;
     size_t i2c_pending = i2c_len;
-    if (internal_eof) { client_eof = 1; c2i_len = c2i_off = 0; c2i_pending = 0; }
+    /* A broker that half-closes after its response has said nothing about the client: the client still has to see
+     * that EOF (it reads until then), and anything the client is still sending must still be forwarded. Treating the
+     * internal EOF as a client EOF dropped the client's bytes and ended the relay before the client was told, so a
+     * client that keeps its write side open -- as the Worker CLI does -- waited until its own timeout. */
+    if (client_eof && internal_eof) { c2i_len = c2i_off = 0; c2i_pending = 0; }
     if (client_eof && c2i_pending == 0 && !internal_shut) { shutdown(internal_fd, SHUT_WR); internal_shut = 1; }
     if (internal_eof && i2c_pending == 0 && !client_shut) { shutdown(client_fd, SHUT_WR); client_shut = 1; }
     if (client_eof && internal_eof && c2i_pending == 0 && i2c_pending == 0) break;
@@ -233,9 +340,15 @@ int main(int argc, char **argv) {
       close(client_fd);
       continue;
     }
-    char header[1024];
-    int length = snprintf(header, sizeof(header), "DSHBHELPER1 %s %ld %u %u\n", secret,
-                           (long)credentials.pid, (unsigned)credentials.uid, (unsigned)credentials.gid);
+    /* Attest the peer now, in the same tick as accept(): the broker sees the connection only after the relay, and a
+     * client that writes its request and exits is gone by then. The result travels in the header below. */
+    peer_attestation attestation;
+    read_peer_attestation((long)credentials.pid, &attestation);
+    report_attestation((long)credentials.pid, &attestation);
+    char field[sizeof(attestation.cgroup) + 64], header[sizeof(field) + 1024];
+    attestation_field(&attestation, field, sizeof(field));
+    int length = snprintf(header, sizeof(header), "DSHBHELPER1 %s %ld %u %u %s\n", secret,
+                           (long)credentials.pid, (unsigned)credentials.uid, (unsigned)credentials.gid, field);
     if (length <= 0 || (size_t)length >= sizeof(header) || write_all(internal_fd, header, (size_t)length) != 0) {
       close(internal_fd);
       close(client_fd);

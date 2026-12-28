@@ -93,6 +93,8 @@ export interface ExpectedSandbox {
   user?: string
   /** Broker mount sources when the sandbox mounts the broker socket and mirror directories. */
   broker?: { socketDirectory: string; gitDirectory: string }
+  /** Further mounts the container was created with, as recorded when it was created (test fixtures only). */
+  extraMounts?: { source: string; target: string; rw: boolean }[]
 }
 
 /** Where the release FIFO directory is mounted in the container. */
@@ -203,6 +205,7 @@ export function attestationRefusal({ inspect, process, probe, expected, held, ho
       [BROKER_DESTINATION, { source: expected.broker.socketDirectory, rw: false }] as const,
       [MIRROR_DESTINATION, { source: expected.broker.gitDirectory, rw: false }] as const,
     ] : [],
+    ...(expected.extraMounts ?? []).map(mount => [mount.target, { source: mount.source, rw: mount.rw }] as const),
   ])
   /** Mounts Docker itself adds; anything else must be one of the expected three. */
   const standardMounts = new Set(['/proc', '/dev', '/sys', '/etc/resolv.conf', '/etc/hostname', '/etc/hosts',
@@ -325,6 +328,11 @@ export interface DockerSandboxOptions {
    * line, through `docker exec -i` stdin. Required when the spec mounts the broker directories.
    */
   capability?: { token: string | ((containerId: string) => string); path?: string; writer?: string }
+  /**
+   * Mounts a caller adds at creation, for a test fixture that stands up an environment the production start
+   * assumes (such as the directory behind the mirror's container path). Never used by the runtime.
+   */
+  extraMounts?: { source: string; target: string; readOnly?: boolean }[]
 }
 
 const LABEL = 'dsh-superagent.sandbox'
@@ -411,6 +419,8 @@ export class DockerSandbox {
       '--mount', `type=bind,source=${assignment},target=${assignment}`,
       '--mount', `type=bind,source=${releaseDirectory},target=/run/dsh-release,readonly`,
       '--mount', `type=bind,source=${this.options.spec.bootstrapPath},target=/run/dsh-bootstrap/bootstrap,readonly`,
+      ...(this.options.extraMounts ?? []).flatMap(mount => ['--mount',
+        `type=bind,source=${mount.source},target=${mount.target}${mount.readOnly ? ',readonly' : ''}`]),
       ...broker ? [
         '--mount', `type=bind,source=${broker.socketDirectory},target=${BROKER_DESTINATION},readonly`,
         '--mount', `type=bind,source=${broker.gitDirectory},target=${MIRROR_DESTINATION},readonly`,
@@ -419,6 +429,9 @@ export class DockerSandbox {
       '/run/dsh-release/release', generation.ticketId, generation.assignmentId, String(generation.generation), nonce,
       String(this.options.spec.releaseTimeoutSeconds), ...capability ? [this.capabilityPath()] : []]
     let containerId: string | undefined
+    // The mounts a caller adds are recorded with the container, so attestation can expect exactly them.
+    const extraMounts = (this.options.extraMounts ?? []).map(mount => ({ source: canonicalOrResolved(mount.source), target: mount.target,
+      rw: mount.readOnly !== true }))
     try {
       const created = await this.docker(args)
       if (created.code !== 0) throw new SandboxStateError(`docker run failed: ${created.stderr.trim()}`)
@@ -426,7 +439,8 @@ export class DockerSandbox {
       // Record the container before any generation-dependent step. If the generation is
       // already stale, the catch path and later reconciliation still have a durable
       // locator; a record kept for cleanup is not an authority for the stale generation.
-      record = this.options.ledger.advance(record.id, 'created', { containerId, configDigest: sha256(args.join('\0')) },
+      record = this.options.ledger.advance(record.id, 'created', { containerId, configDigest: sha256(args.join('\0')),
+        ...extraMounts.length ? { extraMounts } : {} },
         { revision: record.revision })
       this.fence(generation)
       const started = await this.docker(['start', containerId])
@@ -503,6 +517,7 @@ export class DockerSandbox {
         args: ['/run/dsh-release/release', record.generation.ticketId, record.generation.assignmentId, String(record.generation.generation), record.nonce,
           String(this.options.spec.releaseTimeoutSeconds), ...this.options.capability ? [this.capabilityPath()] : []],
         ...this.options.spec.broker ? { broker: this.options.spec.broker } : {},
+        ...record.extraMounts ? { extraMounts: record.extraMounts } : {},
         labels: { [`${LABEL}.ticket`]: record.generation.ticketId, [`${LABEL}.assignment`]: record.generation.assignmentId,
           [`${LABEL}.generation`]: String(record.generation.generation), [`${LABEL}.nonce`]: record.nonce },
         assignmentDirectory: this.options.spec.assignmentDirectory, releaseDirectory: record.releaseDirectory,
