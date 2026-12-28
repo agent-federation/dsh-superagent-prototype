@@ -40,6 +40,7 @@ import { BrokerAudit, ensurePrivateDirectory } from './records.ts'
 import type { SandboxGit } from './git.ts'
 import { HOST_PATH } from './environment.ts'
 import { operationDigestOf, type DispatchAuthority, type DispatchTicketRecord } from './dispatch.ts'
+import { helperStartFailure } from './peer-helper-guard.ts'
 
 export const HELPER_MAGIC = 'DSHBHELPER1'
 export const DEFAULT_CAPABILITY_TTL_SECONDS = 12 * 3600
@@ -125,6 +126,32 @@ export function verifyPeerIdentity(input: PeerIdentityInput): PeerVerification {
   if (after.starttime !== before.starttime) return { ok: false, code: 'peer_changed', message: 'The peer process changed during identity verification' }
   if (input.uid !== input.expectedHostUid) return { ok: false, code: 'peer_uid_mismatch', message: 'The peer process runs as an unexpected host user' }
   return { ok: true, starttime: before.starttime, cgroup }
+}
+
+/**
+ * The variable that makes the broker log why it refused a Worker's connection, naming the peer facts it received.
+ * It is unset in production: a diagnostic that is always on would put per-connection identity data in the service log.
+ */
+export const PEER_DIAGNOSTIC_VARIABLE = 'DSH_BROKER_PEER_DIAGNOSTIC'
+
+/**
+ * What the broker received about one refused peer, for `PEER_DIAGNOSTIC_VARIABLE`: the pid, uid and gid the helper
+ * reported, whether `/proc/<pid>/cgroup` exists, the cgroup text when it does and whether it names the attested
+ * container. Never a request payload, a capability or a path outside `/proc`.
+ */
+export function peerDiagnostic(input: PeerIdentityInput): Record<string, unknown> {
+  const verdict = verifyPeerIdentity(input)
+  const report: Record<string, unknown> = {
+    code: verdict.ok ? 'peer_ok' : verdict.code,
+    peerPid: input.pid, peerUid: input.uid, peerGid: input.gid, expectedHostUid: input.expectedHostUid,
+    containerId: input.containerId, pidIsPositive: Number.isInteger(input.pid) && input.pid > 0,
+  }
+  if (!report.pidIsPositive) return report
+  let cgroup: string | undefined
+  try { cgroup = (input.readFile ?? (path => readFileSync(path, 'utf8')))(`/proc/${input.pid}/cgroup`) } catch {
+    return { ...report, procCgroup: 'absent' }
+  }
+  return { ...report, procCgroup: cgroup.trim(), cgroupNamesContainer: cgroupNamesContainer(cgroup, input.containerId) }
 }
 
 /** Host-side services of one active Assignment that the broker may invoke. */
@@ -323,7 +350,10 @@ export class SandboxBroker {
     while (!existsSync(this.layout.socketPath)) {
       if (exited !== undefined) {
         await this.stop()
-        throw new Error(`The peer helper exited before creating its socket (code ${exited.code ?? 'null'}): ${this.helper?.stderrText?.() ?? ''}`)
+        const failure = { socketPath: this.layout.socketPath, internalSocket: this.layout.internalSocket,
+          socketDirectory: this.layout.socketDirectory, code: exited.code, stderr: this.helper?.stderrText?.() ?? '' }
+        throw new Error(helperStartFailure(failure)
+          ?? `The peer helper exited before creating its socket (code ${failure.code ?? 'null'}): ${failure.stderr}`)
       }
       if (Date.now() > deadline) {
         await this.stop()
@@ -438,13 +468,18 @@ export class SandboxBroker {
       if (helper.pid !== process.pid) return { ok: false, code: 'principal_unknown', message: 'The host plane caller is not the broker process' }
       return { ok: true, assignment, claims, principal: { kind: 'coordinator', instanceId: this.options.instanceId, accountId: assignment.accountId } }
     }
-    const peer = verifyPeerIdentity({
+    const peerInput: PeerIdentityInput = {
       pid: helper.pid, uid: helper.uid, gid: helper.gid,
       expectedHostUid: assignment.expectedHostUid ?? (process.getuid?.() ?? 0),
       containerId: assignment.containerId,
       ...this.options.host.readFile ? { readFile: this.options.host.readFile } : {},
-    })
-    if (!peer.ok) return { ok: false, code: peer.code, message: peer.message }
+    }
+    const peer = verifyPeerIdentity(peerInput)
+    if (!peer.ok) {
+      if (process.env[PEER_DIAGNOSTIC_VARIABLE] === '1')
+        try { process.stderr.write(`dsh-broker peer refusal ${JSON.stringify(peerDiagnostic(peerInput))}\n`) } catch { /* never mask */ }
+      return { ok: false, code: peer.code, message: peer.message }
+    }
     return { ok: true, assignment, claims, principal: { kind: 'worker', instanceId: this.options.instanceId, accountId: assignment.accountId } }
   }
 

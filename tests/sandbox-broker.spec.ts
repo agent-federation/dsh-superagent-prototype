@@ -8,7 +8,8 @@ import { Readable } from 'node:stream'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { BrokerLayout } from '../src/sandbox/layout.ts'
 import { BrokerAudit, OperationRecords } from '../src/sandbox/records.ts'
-import { cgroupNamesContainer, parseHelperHeader, SandboxBroker, verifyPeerIdentity, type AssignmentServices } from '../src/sandbox/broker.ts'
+import { cgroupNamesContainer, parseHelperHeader, peerDiagnostic, PEER_DIAGNOSTIC_VARIABLE, SandboxBroker, verifyPeerIdentity,
+  type AssignmentServices } from '../src/sandbox/broker.ts'
 import { ghRequestScope, parsePullRequestView,
   SandboxClis, validateGhArgv, validateLarkArgv, SandboxCommandError, type HostCommandRunner } from '../src/sandbox/commands.ts'
 import { brokerRequest } from '../src/sandbox/client.ts'
@@ -17,6 +18,7 @@ import { GrantAuthorityStore, GrantReplayCache, grantRecordFor, type AssignmentG
 import { DispatchAuthority, DispatchRefusal, WatermarkFileProbe, type DispatchLedgerEntry } from '../src/sandbox/dispatch.ts'
 import type { SandboxGit } from '../src/sandbox/git.ts'
 import { runWorkerGh } from '../src/sandbox/worker-cli.ts'
+import { helperStartFailure, MAX_SOCKET_PATH_BYTES } from '../src/sandbox/peer-helper-guard.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const CONTAINER = 'a'.repeat(64)
@@ -31,6 +33,24 @@ const statLine = (pid: number, state: string, starttime: string): string => {
   return `${pid} (node) ${fields.join(' ')}`
 }
 const ENOENT = (path: string): never => { const error = new Error(`ENOENT ${path}`) as NodeJS.ErrnoException; error.code = 'ENOENT'; throw error }
+
+describe('a peer helper that never published its socket', () => {
+  const base = { socketPath: '/run/user/1003/dsh-broker/a1/socket/broker.sock', internalSocket: '/run/user/1003/dsh-broker/a1/internal.sock',
+    socketDirectory: '/run/user/1003/dsh-broker/a1/socket', code: null, stderr: '' }
+  it('names a Unix socket path above the kernel limit, whichever of the two it is', () => {
+    expect(MAX_SOCKET_PATH_BYTES).toBe(107)
+    const long = `/run/user/1003/dsh-broker/${'a'.repeat(90)}/broker.sock`
+    expect(helperStartFailure({ ...base, socketPath: long })).toMatch(/listen socket path is \d+ bytes/)
+    expect(helperStartFailure({ ...base, internalSocket: long })).toMatch(/internal socket path is \d+ bytes/)
+    // At the limit it is not the cause.
+    expect(helperStartFailure({ ...base, socketPath: `/${'a'.repeat(MAX_SOCKET_PATH_BYTES - 1)}`, code: 3 })).toBeUndefined()
+  })
+  it('names a signal as a setup failure on the socket directory, and keeps the helper\'s own message when it has one', () => {
+    expect(helperStartFailure(base)).toMatch(/was stopped by a signal.*Check that .*\/socket exists/)
+    expect(helperStartFailure({ ...base, stderr: 'cannot bind the listen socket' })).toContain('cannot bind the listen socket')
+    expect(helperStartFailure({ ...base, code: 3 })).toBeUndefined()
+  })
+})
 
 describe('helper header and peer identity', () => {
   it('parses the helper header and refuses malformed ones', () => {
@@ -47,6 +67,30 @@ describe('helper header and peer identity', () => {
     expect(cgroupNamesContainer(`0::/user.slice/user-1003.slice/user@1003.service/user.slice/docker-${'b'.repeat(64)}.scope\n`, CONTAINER)).toBe(false)
     expect(cgroupNamesContainer('0::/\n', CONTAINER)).toBe(false)
     expect(cgroupNamesContainer(`0::/x/docker-${CONTAINER}.scope\n`, 'short')).toBe(false)
+  })
+
+  it('names the branch a peer refusal took, and what /proc shows for the pid, for the diagnostic', () => {
+    // The diagnostic is opt-in by environment variable and writes to stderr only on a refusal.
+    expect(PEER_DIAGNOSTIC_VARIABLE).toBe('DSH_BROKER_PEER_DIAGNOSTIC')
+    const containerId = 'a'.repeat(64)
+    const base = { uid: 1003, gid: 1003, expectedHostUid: 1003, containerId }
+    // A pid no process has: the refusal is decided before /proc is read.
+    expect(peerDiagnostic({ ...base, pid: 0, readFile: () => { throw new Error('must not read /proc for pid 0') } }))
+      .toMatchObject({ code: 'peer_not_found', peerPid: 0, pidIsPositive: false })
+    // A positive pid with no /proc entry: the process is gone in the broker's namespace.
+    const gone = (path: string): string => ENOENT(path)
+    expect(peerDiagnostic({ ...base, pid: 4242, readFile: gone })).toMatchObject({ code: 'peer_not_found', pidIsPositive: true, procCgroup: 'absent' })
+    // A process outside the container: its cgroup text is reported and does not name the container.
+    const outside = (path: string): string => path.endsWith('/stat') ? statLine(4242, 'S', '9')
+      : path.endsWith('/cgroup') ? '0::/user.slice/user-1003.slice/user@1003.service/app.slice/x.scope\n' : ENOENT(path)
+    expect(peerDiagnostic({ ...base, pid: 4242, readFile: outside })).toMatchObject({
+      code: 'peer_not_in_container', procCgroup: '0::/user.slice/user-1003.slice/user@1003.service/app.slice/x.scope',
+      cgroupNamesContainer: false,
+    })
+    // A process inside the container passes, and the diagnostic says so.
+    expect(peerDiagnostic({ ...base, pid: 4242, readFile: path => path.endsWith('/cgroup')
+      ? `0::/user.slice/docker-${containerId}.scope\n` : path.endsWith('/stat') ? statLine(4242, 'S', '9') : ENOENT(path) }))
+      .toMatchObject({ code: 'peer_ok', cgroupNamesContainer: true })
   })
 
   it('accepts a peer inside the attested container and refuses hosts, zombies, races and uid mismatches', () => {

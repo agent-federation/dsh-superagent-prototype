@@ -309,7 +309,8 @@ describe.skipIf(skipped !== undefined)(`#304 sandbox workspace over the real con
       // The Worker CLI in the image asks the broker to refresh the Assignment mirror, then fetches from the mount.
       const fetched = docker(['exec', '-w', directory, id, 'sh', '-c', 'timeout 30 git fetch origin'], { timeout: 60_000 })
       // The refusal names what the broker decided, so a failure here says which side refused (the broker's peer
-      // verification reports `dsh-broker: peer_not_found: …` where the kernel reports no host-visible peer).
+      // verification reports `dsh-broker: peer_not_found: …` where the kernel reports no host-visible peer). With
+      // `DSH_BROKER_PEER_DIAGNOSTIC=1` the broker also logs the peer facts it received (pid, uid, cgroup).
       expect(fetched.stderr, fetched.stdout).toBe('')
       expect(fetched.code).toBe(0)
       expect(docker(['exec', '-w', directory, id, 'sh', '-c', 'git rev-parse --verify refs/remotes/origin/main']).code).toBe(0)
