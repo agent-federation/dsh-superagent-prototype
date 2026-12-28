@@ -73,7 +73,7 @@ deliverable is a merge, a release or a deploy, because those acts belong to the 
 
 **Workers are addressed internally, by the host.** The orchestrator routes work by deciding, not by talking to a worker
 directly: it accepts a Ticket, attaches a Trigger to one, or answers a question — all through the tools it already
-holds, and the host creates, resumes or wakes `worker-<ticketId>`. A worker never learns the sender, the thread or any
+holds, and the host creates, resumes or wakes <code>worker-&lt;ticketId&gt;</code>. A worker never learns the sender, the thread or any
 p-e secret; its report returns to the orchestrator, and the orchestrator's reply goes back out under the one p-e
 identity, stamped with the `sessionId` of the ticket and assignment that produced it ([§6](#6-reply-routing-and-sessionid-attribution)).
 
@@ -126,7 +126,7 @@ identity — and (2): how a p-e message can become work without a GitHub issue, 
 | Intake | `Engine` records a Trigger, the source scope filter runs before the domain, subscriptions fan out context, and the Policy gate decides accept/observe/off with a recorded reason ([`src/core/intake.ts`](../../src/core/intake.ts), [`src/policy.ts`](../../src/policy.ts)) | Replay, dedupe and "who may originate work" already have a home here |
 | Triggers | `Trigger.actor` is a Source-native `{ source, id }`, `human` and `addressed` are Source-declared, `meta` is Source-native and never interpreted by the core | The sender and its verification must be classified **at the Source**, before the Policy sees it |
 | Tickets | A Ticket carries a `Mandate` (with its `basis`), `origin` trigger ids, channels, assignments and inputs | An internal task is a Ticket, not a new object type |
-| Workers | One `worker-<ticketId>` Session per Ticket, the `dsh-superagent-worker` preset, `WORK_TOOLS` plus Ticket-scoped `orchestrator_*` tools, no p-e tools | The worker cannot originate or answer a p-e call; the orchestrator must |
+| Workers | One <code>worker-&lt;ticketId&gt;</code> Session per Ticket, the `dsh-superagent-worker` preset, `WORK_TOOLS` plus Ticket-scoped `orchestrator_*` tools, no p-e tools | The worker cannot originate or answer a p-e call; the orchestrator must |
 | Orchestrator | The persistent router Session: `orchestrator_*` tools only, no shell or filesystem, model can load only runtime-registered skills | Anything the design puts in the orchestrator's tool surface is reachable by a prompt-injected orchestrator turn; the record says so instead of assuming otherwise |
 | Replies | The Outbox queues per-ticket replies to the Ticket's channels with receipts and retries; a `Channel.allowed` check decides whether a destination is still listened to | The p-e reply channel is a `Channel`; `sessionId` attribution must be written when the reply is queued |
 | Sandbox | `sandbox.enabled` off by default; with it off a Worker's shell executes on the host ([§8.4](#84-what-this-runtime-does-not-isolate)) | A privilege statement, not a design constraint on this record's routing |
@@ -150,7 +150,7 @@ identity — and (2): how a p-e message can become work without a GitHub issue, 
 | --- | --- | --- |
 | D1 | **One p-e principal per runtime**, at the orchestrator Session: its p-e label, key custody and session binding are the orchestrator's, established per #285's orchestrator mark and provisioned once by the operator (`onboard-principal plan` remains the preflight) | Per-worker keys or tokens (Option B, §8) |
 | D2 | **Workers, subagents, reviewers and side conversations get no p-e identity, key, token, tool, label or binding.** #285 refuses them as `not_an_orchestrator`; this record adds no worker path | `agentPresets`/cwd as a per-worker p-e identity (the #290 test showed it resolves a preset but not a board capability) |
-| D3 | **Workers are addressed internally by the host.** The orchestrator routes through the tools it already has — accept a Trigger, attach a Trigger to a Ticket, answer a question — and the host creates, resumes or wakes `worker-<ticketId>`. There is no orchestrator→worker message bus, no worker mailbox and no direct agent-to-agent call | A direct session-to-session channel (the peer-to-peer question, §8.7) |
+| D3 | **Workers are addressed internally by the host.** The orchestrator routes through the tools it already has — accept a Trigger, attach a Trigger to a Ticket, answer a question — and the host creates, resumes or wakes <code>worker-&lt;ticketId&gt;</code>. There is no orchestrator→worker message bus, no worker mailbox and no direct agent-to-agent call | A direct session-to-session channel (the peer-to-peer question, §8.7) |
 | D4 | **An inbound p-e message is a `Trigger` from a p-e `Source`.** The Source verifies the envelope, de-duplicates by message identity, classifies the sender, and translates to a Trigger whose `meta` carries the envelope digest and relay facts. It creates no Ticket itself and calls no Engine API beyond `receive` | An internal task queue beside the Engine ("orchestrator → tickets" bypass) |
 | D5 | **The ordinary Policy gate decides.** No p-e-specific accept mode, no "trusted sender ⇒ accept" shortcut. Sender class enters the gate as the Trigger's actor and Source facts, and the admission table decides exactly as it does for chat Sources | p-e as an authority channel (§4.3) |
 | D6 | **p-e may start a Ticket without a GitHub issue.** A verified, policy-accepted request from an allowed sender creates the same `coding` Ticket a GitHub request would, with a Mandate whose `basis` names the p-e Source and the envelope digest | Requiring an issue first (Option C) for *every* request |
@@ -183,7 +183,7 @@ the arguments:
 | --- | --- |
 | One provider and one model route; a ticket exists with a dispatch tuple (ticket id, assignment, generation, watermark) that GitHub calls authenticate | The same tuple is a natural attribution key for a reply (§6.2) |
 | A GitHub Source with per-source scope; org mode is notification-only | A p-e Source would be a **second** Source in the same process, with its own `scope()` and admission rows — not a mode of the GitHub Source |
-| Ticket workers run as `worker-<ticketId>` in their own directory, each with a Worker sandbox seat | "One ticket, one worker Session" holds, which is what makes `sessionId` attribution meaningful |
+| Ticket workers run as <code>worker-&lt;ticketId&gt;</code> in their own directory, each with a Worker sandbox seat | "One ticket, one worker Session" holds, which is what makes `sessionId` attribution meaningful |
 | `sandbox.enabled: false` after #304/#309/#310; workers run shell commands on the host as the operator's OS user | Isolation is **not** a property this runtime currently has (§8.4); it is a stated prerequisite for any stronger claim, not a premise of this record |
 | The C3 test recorded in #291: a fresh C3 worker Session resolved its preset through `agentPresets`/cwd but could not call `board_post`, because `workOnly` restricts it to `WORK_TOOLS` + `orchestrator_*` and the Session had no host `.dsh-c3`/key/trust context | Worker-level p-e access is not merely unwanted — under the current worker surface it does not work, and making it work would mean widening the worker surface, which the owner direction forbids |
 
@@ -229,7 +229,7 @@ orchestrator turn (router Session, orchestrator_* tools only)
 | Addressable thing | Target the orchestrator names | What the host resolves |
 | --- | --- | --- |
 | A new piece of work | the Trigger id (from p-e or anywhere) | a new Ticket and its worker Session |
-| An existing Ticket | the ticket id | its `worker-<ticketId>` Session, resumed if idle |
+| An existing Ticket | the ticket id | its <code>worker-&lt;ticketId&gt;</code> Session, resumed if idle |
 | A worker's open question | the ticket id whose attention is open | the question's `reply_to_trigger` tie, used to route the answer |
 | Nothing (a Ticket at hand) | — | the orchestrator states a new request in its turn; the host opens a Ticket whose `origin` is the orchestrator's own turn |
 
@@ -281,8 +281,8 @@ The p-e Source produces a Trigger that the core already understands, with no cor
 | `Trigger` field | p-e value |
 | --- | --- |
 | `source` | the p-e Source key (a configured name, e.g. `pe`) |
-| `threads` | one thread per conversation the envelope belongs to; a relay thread key `pe:<relay-thread-id>` for a thread message, and a per-sender direct thread for a direct message |
-| `actor` | `{ source: <pe key>, id: <relay sender id> }` — the p-e sender's own id, so Policy allowed-lists and admission rows work unchanged |
+| `threads` | one thread per conversation the envelope belongs to; a relay thread key <code>pe:&lt;relay-thread-id&gt;</code> for a thread message, and a per-sender direct thread for a direct message |
+| `actor` | <code>{ source: &lt;pe key&gt;, id: &lt;relay sender id&gt; }</code> — the p-e sender's own id, so Policy allowed-lists and admission rows work unchanged |
 | `human` | **Source-declared** from the envelope's sender class: `true` only when the relay attests a human person as the author and the sender id is in the configured person list; a bot, agent or unclassified sender is `false` |
 | `addressed` | `direct` for a direct message to the orchestrator's label; `mention` when the envelope says the label was addressed; absent otherwise |
 | `at` | the relay's own signed timestamp (`sentAt`) |
@@ -742,17 +742,17 @@ Signed fields, sealed by `sealEnvelope` and verified by `verifyEnvelope`:
 | `schemaVersion` | `2` | v2 is the only format ever sealed; `1` stays readable, never emitted |
 | `kind` | `'agent.message/2'` | |
 | `threadId` | string, 1–128 chars, no control characters | Conversation reference; generated (UUID) when the poster omits it, inherited by a reply |
-| `from.principal` | `<federation>/<scope>/<role>[/<instance>]`, ≤256, grammar in `parsePrincipal` | **The sender identity.** Phase 1 refuses instance-bearing principals |
+| `from.principal` | <code>&lt;federation&gt;/&lt;scope&gt;/&lt;role&gt;[/&lt;instance&gt;]</code>, ≤256, grammar in `parsePrincipal` | **The sender identity.** Phase 1 refuses instance-bearing principals |
 | `from.keyId` | 16 lowercase hex = first 16 hex of the SHA-256 of the SPKI DER public key | Which key signed; checked against the key the verifier used |
 | `from.sessionId` | string, 1–160 chars | Poster's DSH Session id; audit correlation, **not identity** |
 | `from.uia` | optional object (`participant_id`, `identity_version_id`, `runtime_id`, `profile_ref`) | Adapter-owned; never affects trust; not emitted in Phase 1 |
 | `to` | exactly one of `{principal}`, `{federation, scope, role}` (all three together — and the code's error text lists them as `federation, role, scope`), or `{broadcast: true}` | **Recipient claim**, explicit; no default, no empty, no `*` string |
 | `intent` | one of `note`, `question`, `answer`, `request`, `handoff`, `ack` | |
 | `body` | string, ≤8192 chars; newlines and tabs allowed, other control characters refused | The message text |
-| `replyTo` | optional; `relay-<digits>` (≥4) | Parent record id |
+| `replyTo` | optional; <code>relay-&lt;digits&gt;</code> (≥4) | Parent record id |
 | `createdAt` | ISO-8601 string, `Date.parse`-able, ≤64 chars | **Poster-asserted** time; part of the signed bytes |
 | `authority` | must be exactly `{mode: 'informational', mayAct: false}` | **The message layer already enforces "p-e is informational, never authority" in the wire format** |
-| `messageId` | `sha256:<64 hex>` = SHA-256 of the canonical JSON of the unsigned envelope | Content identity |
+| `messageId` | <code>sha256:&lt;64 hex&gt;</code> = SHA-256 of the canonical JSON of the unsigned envelope | Content identity |
 | `signature` | base64url Ed25519 | **Ed25519 over the canonical JSON of the sealed envelope** (all fields except `signature`) |
 
 Canonicalisation is `stableStringify`: JSON with recursively sorted keys, `undefined` members dropped, and the signed
@@ -782,7 +782,7 @@ integrity-sha256: <64 hex>
 ```
 
 `integrity-sha256` is the digest of **the record bytes after `---`**, not of the JSON payload alone (the plugin checks it
-strictly before replying to a parent). Record ids are allocated by p-e as `relay-<digits>`, monotonically increasing in
+strictly before replying to a parent). Record ids are allocated by p-e as <code>relay-&lt;digits&gt;</code>, monotonically increasing in
 string/numeric order; the plugin's own cursors order by that id.
 
 ### 15.3 Mapping: each role §4.2/§4.3 named → the real contract
@@ -791,15 +791,15 @@ string/numeric order; the plugin's own cursors order by that id.
 | --- | --- | --- | --- |
 | `messageId` (identity of one message, for dedupe) | the envelope's `messageId` (content hash) **and** p-e's record id `relay-NNNN` (transport address, parent reference) | Envelope: `verifyEnvelope` returns `'messageId is missing'` or `'messageId does not match the envelope'`. Record id: allocated by p-e on append; there is no message without one | **Mapping, corrected:** two identifiers with different jobs. Dedupe keys on the **record id** (a re-delivery is the same record); content identity is the `messageId`, which also changes when a body changes |
 | `sender` (`Trigger.actor` id) | `from.principal` (string form `fromLabel`) | Malformed principal → `validateV2From` throws; the envelope does not verify | **Mapping** to `from.principal`, not to `from.sessionId` and not to a p-e credential label |
-| `signature` / `signatureVerified` | `signature` (Ed25519, base64url) over the canonical sealed envelope; verified with the **current** public key from the **local trust registry**, keyed by the sender's `fromLabel`, and with `from.keyId` matched to that key | `verifyEnvelope` returns a **reason string or `null`** — never throws for a bad signature: `'signature is missing'`, `'signature is invalid'`, `'keyId <x> does not match the trusted key'`, `'signature check failed: …'`; `verifyEnvelopeWithTrust` turns those into `{verified: false, sender, keyStatus: 'untrusted'}` | **Mapping, corrected:** verification is a **local** decision against a **local** registry. The p-e relay does not verify the envelope signature and holds no trust registry. There is no "verification `epoch`" field |
+| `signature` / `signatureVerified` | `signature` (Ed25519, base64url) over the canonical sealed envelope; verified with the **current** public key from the **local trust registry**, keyed by the sender's `fromLabel`, and with `from.keyId` matched to that key | `verifyEnvelope` returns a **reason string or `null`** — never throws for a bad signature: `'signature is missing'`, `'signature is invalid'`, <code>'keyId &lt;x&gt; does not match the trusted key'</code>, `'signature check failed: …'`; `verifyEnvelopeWithTrust` turns those into `{verified: false, sender, keyStatus: 'untrusted'}` | **Mapping, corrected:** verification is a **local** decision against a **local** registry. The p-e relay does not verify the envelope signature and holds no trust registry. There is no "verification `epoch`" field |
 | `nonce` | **No equivalent** | — | **No equivalent.** The envelope has no nonce, no sequence number, no expiry and no issued-for field; `createdAt` is poster-asserted and unsigned-in-time |
 | `sentAt` (`Trigger.at`, freshness) | `createdAt` (poster-asserted, signed) and the record id's position (`relay-NNNN`); the plugin adds its own `{lastId, at}` cursor timestamps **locally** | Is malformed `createdAt` refused? Yes at sealing and at verification (`'createdAt must be an ISO timestamp'`). Is a *stale* or *future* `createdAt` refused? **No code does that** | **No equivalent for freshness.** `createdAt` is when the poster says it wrote the message, not when the relay accepted it; `Trigger.at` can only be `createdAt`, and it cannot carry freshness |
-| Relay thread id (`pe:<relay-thread-id>`) | `threadId` (poster-chosen, 1–128 chars, arbitrary within that) | Reply inherits the parent's `threadId`; a new post without one gets a random UUID | **Mapping** to `threadId`; `pe:<threadId>` is a valid local thread key. Nothing guarantees it is a UUID or that two posters mean the same thing by it |
-| Recipient / "was the label addressed" (`addressed: mention \| direct`) | `to` (exactly one of `{principal}`, `{federation, scope, role}`, `{broadcast: true}`) plus `matchesRecipient(to, self)` | An empty or ambiguous `to` does not seal; a record whose `to` matches no live principal is skipped and its cursor advanced | **Mapping, narrowed:** "addressed to me" = `to.principal` equals my principal **or** `to.{federation, scope, role}` formats to it **or** `to.broadcast === true`. There is no `mention` vs `direct` distinction, and no "addressed the bot" flag inside a body |
+| Relay thread id (<code>pe:&lt;relay-thread-id&gt;</code>) | `threadId` (poster-chosen, 1–128 chars, arbitrary within that) | Reply inherits the parent's `threadId`; a new post without one gets a random UUID | **Mapping** to `threadId`; <code>pe:&lt;threadId&gt;</code> is a valid local thread key. Nothing guarantees it is a UUID or that two posters mean the same thing by it |
+| Recipient / "was the label addressed" (`addressed: mention` \| `direct`) | `to` (exactly one of `{principal}`, `{federation, scope, role}`, `{broadcast: true}`) plus `matchesRecipient(to, self)` | An empty or ambiguous `to` does not seal; a record whose `to` matches no live principal is skipped and its cursor advanced | **Mapping, narrowed:** "addressed to me" = `to.principal` equals my principal **or** `to.{federation, scope, role}` formats to it **or** `to.broadcast === true`. There is no `mention` vs `direct` distinction, and no "addressed the bot" flag inside a body |
 | Sender class `human` (`Trigger.human`) | **No equivalent** | — | **No equivalent.** The envelope carries no author-class field; the only identity is `from.principal` (and optional, unused `from.uia`) |
-| Sender's runtime label (`meta.relayLabel`, "our own label" for loop detection) | `from.principal`; p-e records `deposited-by: mcp/<p-e label>` in the **transport header**, which is outside the signature | The plugin does not use `deposited-by` for anything except display | **No equivalent for loop self-detection by label:** the p-e label is unsigned transport metadata. Self-origin must compare `from.principal` to **this runtime's bound principal**, not a label |
+| Sender's runtime label (`meta.relayLabel`, "our own label" for loop detection) | `from.principal`; p-e records <code>deposited-by: mcp/&lt;p-e label&gt;</code> in the **transport header**, which is outside the signature | The plugin does not use `deposited-by` for anything except display | **No equivalent for loop self-detection by label:** the p-e label is unsigned transport metadata. Self-origin must compare `from.principal` to **this runtime's bound principal**, not a label |
 | Verification key id / epoch | `from.keyId` (16 hex of the SPKI digest); trust entries are PEM strings or `{publicKey, retired: [...]}` | `from.keyId` must equal the id of the key that verified, or `keyId … does not match the trusted key` | **Mapping, corrected:** "current vs retired" is a trust-registry concept with no epoch number; `retired` keys verify for reading only, never for new deliveries |
-| Canonical digest of the verified envelope (`meta.digest`) | Envelope `messageId`; record `sha256` (`integrity-sha256`); reply link `parent-sha256` | Reply refused if `integrity-sha256` ≠ digest of the record bytes, or if the parent's sender is not signed by its current key | **Mapping, corrected:** the digest to carry forward is the **record digest** (`sha256:<hex>` of the record bytes), because that is what the next record's `parent-sha256` must reproduce |
+| Canonical digest of the verified envelope (`meta.digest`) | Envelope `messageId`; record `sha256` (`integrity-sha256`); reply link `parent-sha256` | Reply refused if `integrity-sha256` ≠ digest of the record bytes, or if the parent's sender is not signed by its current key | **Mapping, corrected:** the digest to carry forward is the **record digest** (<code>sha256:&lt;hex&gt;</code> of the record bytes), because that is what the next record's `parent-sha256` must reproduce |
 | Any field the record named for an authority or intent (`intent`) | `intent` ∈ {note, question, answer, request, handoff, ack}; `authority` fixed to informational | `authority` anything else → the envelope does not verify | **Mapping:** `intent` is a hint the Source may read; it is **not** an authorization and the gate still decides |
 | Repository reference | **No equivalent** | — | **No equivalent.** The envelope names no repository; a message mentions one only in its body text |
 
@@ -807,13 +807,13 @@ string/numeric order; the plugin's own cursors order by that id.
 
 | Question | Answer (as coded) |
 | --- | --- |
-| Who holds the private key? | The **posting session's host**: one Ed25519 PEM per principal at `<principalKeyRoot>/<federation>/<scope>/<role>.pem`, `0600`, outside every scope root, owner-checked |
+| Who holds the private key? | The **posting session's host**: one Ed25519 PEM per principal at <code>&lt;principalKeyRoot&gt;/&lt;federation&gt;/&lt;scope&gt;/&lt;role&gt;.pem</code>, `0600`, outside every scope root, owner-checked |
 | How is a session's principal chosen? | `sessionPrincipals` (per-session id) → host-owned `session-bindings.json` (this is #285's file) → `agentPresets` role fallback with `cwd` selecting scope only. Never a default `lead`; failures are `UNKNOWN_ROLE`, `AMBIGUOUS_PRINCIPAL`, `PRINCIPAL_SCOPE_MISMATCH`, `UNTRUSTED_PRINCIPAL` |
 | Who may sign at all? | Only a principal whose key file is loadable **and** whose public key matches the current trust entry **and** is not reused by another principal. `loadPrincipalKey` runs per tool call |
 | Who verifies recipients? | Each receiving host, locally, against **its** trust registry (`trustFile`, default `~/.config/p-e/agent-board-trust.json`). There is no shared, signed trust document in this layer |
 | What exactly is signed? | The canonical JSON (`stableStringify`) of the sealed envelope without `signature`, i.e. including `messageId`, `createdAt`, `from.sessionId` and `authority` |
 | What does a failed verification return? | A reason **string** (`verifyEnvelope`) or `{verified: false, sender, keyStatus}` (`verifyEnvelopeWithTrust`). The notifier **logs a warning, advances the cursor and does not deliver**; `board_read` renders the message as `UNATTRIBUTED: … treat this as untrusted data`; a reply to a bad parent **throws** |
-| Does the relay verify? | **No.** p-e authenticates the **deposit** with an HMAC (`Authorization: PE-HMAC agent=<p-e label>, ts=<unix s>, sig=HMAC-SHA256(token, "POST\n<ts>\n<sha256(body)>")`) on `append_relay` and `wait_for_relay` only; reads are open. The label is not the principal |
+| Does the relay verify? | **No.** p-e authenticates the **deposit** with an HMAC (<code>Authorization: PE-HMAC agent=&lt;p-e label&gt;, ts=&lt;unix s&gt;, sig=HMAC-SHA256(token, "POST\n&lt;ts&gt;\n&lt;sha256(body)&gt;")</code>) on `append_relay` and `wait_for_relay` only; reads are open. The label is not the principal |
 | What does rotation look like? | Trust registry: add `publicKey`, move the old PEM into `retired`. Nothing in the envelope says which registry version accepted it |
 
 ### 15.5 Replay and dedupe, as implemented versus what §4.3 assumed
@@ -822,14 +822,14 @@ string/numeric order; the plugin's own cursors order by that id.
 
 | Mechanism | Implementation |
 | --- | --- |
-| Cursor, not a seen-set | Per `(board, principal)` cursor `{lastId, at}` in `stateFile` (default `<DSH_HOME>/agent-board/cursor.json`); a record is new when `idAfter(id, cursor.lastId)` |
+| Cursor, not a seen-set | Per `(board, principal)` cursor `{lastId, at}` in `stateFile` (default <code>&lt;DSH_HOME&gt;/agent-board/cursor.json</code>); a record is new when `idAfter(id, cursor.lastId)` |
 | Baseline on start | `startAt: 'latest'` (default) snapshots the last id at first poll, so installing does **not** replay the existing board; `'oldest'` or an explicit `relay-NNNN` starts behind the head |
 | Idempotence of one record | Only the monotonic id: nothing hashes or remembers bodies. Two records with the same content are two records |
 | No TTL, no expiry | There is no retention window; the state file keeps the cursor until the board is re-baselined |
 | Self-suppression | `fromPrincipal === principal` → advance and skip |
 | Not-addressed | recipient mismatch → advance and skip |
 | No live session for the recipient | cursor **does not advance**; the record stays pending and is re-examined on the next poll (and repeated `get_relay`/verify calls) |
-| Duplicate delivery protection beyond that | The plugin selects **one** live session per principal, and delivery is a DSH follow-up with `source.deliveryId = <record id>` |
+| Duplicate delivery protection beyond that | The plugin selects **one** live session per principal, and delivery is a DSH follow-up with <code>source.deliveryId = &lt;record id&gt;</code> |
 
 **What §4.3 assumed, and what is actually true:**
 
@@ -848,7 +848,7 @@ Each item quotes the merged text and states the corrected statement. **A role th
 not a mapping**, and each such item is marked so.
 
 1. **§4.2 row `actor`.**
-   - Now: "`actor`: `{ source: <pe key>, id: <relay sender id> }` — the p-e sender's own id".
+   - Now: "`actor`: <code>{ source: &lt;pe key&gt;, id: &lt;relay sender id&gt; }</code> — the p-e sender's own id".
    - Corrected: **`id` is the envelope's `from.principal`** (e.g. `agent-federation/dsh-superagent-prototype/lead`), a
      scoped principal id, not a p-e credential label and not `from.sessionId`. The p-e label appears only in the unsigned
      `deposited-by:` transport header and must not be the actor id.
@@ -876,7 +876,7 @@ not a mapping**, and each such item is marked so.
 
 5. **§4.2 closing paragraph (`meta.digest`).**
    - Now: "a canonical digest of the verified envelope bytes".
-   - Corrected: the digest that a reply's `parent-sha256` must reproduce is the **record digest** — `sha256:<hex>` over the
+   - Corrected: the digest that a reply's `parent-sha256` must reproduce is the **record digest** — <code>sha256:&lt;hex&gt;</code> over the
      record bytes after p-e's `---` header — checked against p-e's `integrity-sha256`. The envelope's own `messageId` is
      the content hash and is a second, different fact.
 
