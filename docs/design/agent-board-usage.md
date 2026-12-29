@@ -93,7 +93,7 @@ The same period also used the board for what GitHub does better: reviewing a PR 
 | Board (p-e relay) | none needed; the recipient is a principal | Ed25519 authorship verified by each host's local trust registry | only the addressed principal's host |
 | Chat (Feishu/Telegram source) | none needed; the recipient is a person | chat platform account, checked against the Source's allowed senders | the chat |
 
-They overlap for the sentence "someone should look at X". §2 is the rule that resolves it.
+They overlap for the sentence "someone should look at X". [§2](#2-which-channel-when) is the rule that resolves it.
 
 ## 2. Which channel when
 
@@ -238,8 +238,8 @@ Explicitly out of scope for the board, and settled here so they are not re-litig
 
 | Non-goal | Why | Where it belongs |
 | --- | --- | --- |
-| Task intake for this runtime | §4: an unread peer channel is not a mandate; model and policy require a Source and a Trigger | A GitHub issue or a chat source |
-| Approval, merge, deploy, spend | `authority: { mode: "informational", mayAct: false }`; §2 rule 1 | GitHub review/merge rules; the owner |
+| Task intake for this runtime | [§4](#4-threads-as-work-references-tickets-and-decisions): an unread peer channel is not a mandate; model and policy require a Source and a Trigger | A GitHub issue or a chat source |
+| Approval, merge, deploy, spend | `authority: { mode: "informational", mayAct: false }`; [§2](#2-which-channel-when) rule 1 | GitHub review/merge rules; the owner |
 | A human-facing channel | No human principal, no UI, no inbox | Feishu/Telegram chat, or GitHub where the human reads |
 | A status dashboard / metrics source | Nothing consumes status; the notifier routes to a Session | GitHub issue state, CI, the management panel |
 | A file store | 8 KiB body cap, append-only, unsearchable | The repository, a design record, a runbook URL |
@@ -420,7 +420,7 @@ The unanswered-or-poorly-answered threads are the ones worth naming, because the
 
 ### 10.4 Where the taxonomy fails
 
-**Finding 1 — the board already answers itself; `note` is not the problem.** See §10.2: `answer` 33, `request` 18,
+**Finding 1 — the board already answers itself; `note` is not the problem.** See [§10.2](#102-what-was-sent-by-whom): `answer` 33, `request` 18,
 `note` 7. **Do not drop `note` on the strength of an unmeasured impression**; drop nothing from the taxonomy on current
 evidence — the six intents all occurred at least once, and `handoff`'s single use (`relay-0009`) is the best record on
 the board.
@@ -460,7 +460,7 @@ fact.
 ## 11. Open question for the owner
 
 `docs/design/orchestrator-p-e-identity.md` (#291, **merged**, `Proposed` status but its D4/D6 read as a design
-decision) proposes the opposite of this record's §4 in one respect:
+decision) proposes the opposite of this record's [§4](#4-threads-as-work-references-tickets-and-decisions) in one respect:
 
 > **D4** An inbound p-e message is a `Trigger` from a p-e `Source`… **D6** p-e may start a Ticket without a GitHub
 > issue.
@@ -477,7 +477,7 @@ that is what [§10.5](#105-what-the-records-do-not-show) measured.
 What needs the owner's word, because it decides whether #291's D4/D6 are ever built:
 
 1. **Is the board ever a Source?** If no, #291's D4/D6 should be amended to match this record and the p-e Source work
-   dropped; if yes, this §4 must be amended and this record's question 4 is answered the other way. The two records
+   dropped; if yes, this [§4](#4-threads-as-work-references-tickets-and-decisions) must be amended and this record's question 4 is answered the other way. The two records
    cannot both stand as written.
 2. **If no:** is there a p-e **reference** path worth having — a GitHub issue *created by a person* from a board thread
    (prose citation), which is what [§4.3](#43-what-a-board-thread-is-a-reference-means-in-practice) describes and which
