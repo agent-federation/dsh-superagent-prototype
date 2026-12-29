@@ -255,6 +255,16 @@ export class Store implements Repositories {
     get: (id: string): Decision | undefined => { const row = this.db.prepare('SELECT value FROM decision WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Decision : undefined },
     save: (decision: Decision): void => { this.db.prepare('INSERT INTO decision VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, thread=excluded.thread').run(decision.id, decision.threadKey, JSON.stringify(decision)) },
     byThread: (threadKeyValue: string): Decision[] => this.db.prepare('SELECT value FROM decision WHERE thread=? ORDER BY rowid').all(threadKeyValue).map(row => JSON.parse(String(row.value)) as Decision),
+    /**
+     * The Decision an answer's delivery settled under `receipt` was recorded on, the one its settlement updates: the answer's own
+     * Decision. An assessment's ignore keeps the receipt of the answer it stands beside, so the Decision recorded with the
+     * message under that receipt comes first — and is the only kind for a card, which no assessment decided.
+     */
+    answerDecisionOf: (receipt: string): Decision | undefined => {
+      const row = this.db.prepare(`SELECT value FROM decision WHERE json_extract(value, '$.audit.answer.receipt.id') = ?
+        ORDER BY (json_extract(value, '$.kind') = 'answer') DESC, rowid DESC LIMIT 1`).get(receipt)
+      return row ? JSON.parse(String(row.value)) as Decision : undefined
+    },
     /** The Trigger the answer settled under `receipt` answered, so its delivery's outcome is recorded on that same Decision. */
     answerTrigger: (receipt: string): Trigger | undefined => {
       const row = this.db.prepare(`SELECT value FROM decision WHERE json_extract(value, '$.audit.answer.receipt.id') = ? ORDER BY rowid LIMIT 1`).get(receipt)

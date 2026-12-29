@@ -40,7 +40,7 @@ function setup(strength: 'explicit' | 'inferred' = 'inferred', bodies = Array.fr
   const host: AssessorHost = {
     get engine() { return engine }, commands, deployment: testDeployment(), settings: () => SettingsSchema.parse({}),
     threadContext: threadContext ?? (trigger => sources.threadContext(trigger)),
-    effects: { enqueue: () => {}, handle: () => {} }, paused: () => false, deliver: async () => {}, candidateCard: async candidate => ({ eval_id: candidate.evalId }),
+    effects: { enqueue: () => {}, handle: () => {} }, paused: () => false, thread: () => undefined, deliver: async () => {}, candidateCard: async candidate => ({ eval_id: candidate.evalId }),
     delivered: () => {},
     status: () => ({ open: () => [], settings: () => SettingsSchema.parse({}), health: () => ({}), now: () => new Date().toISOString() }),
     decisions: () => [], sleep: async () => {}, store: { receipts: { get: () => undefined }, decisions: { byThread: () => [] } } as unknown as AssessorHost['store'],

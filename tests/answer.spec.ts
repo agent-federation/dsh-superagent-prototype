@@ -154,6 +154,22 @@ it('answers two questions inside the window once, and records the second as thro
   expect(h.runtime.store.read.recentDecisions().find(item => item.triggerIds.includes(third!.id))).toMatchObject({ kind: 'answer' })
 })
 
+it('keeps one answer per message, and counts the window from it once its delivery settled', async () => {
+  const first = ownerMessage('status?')
+  await intake(first, 'sent')
+  // Settling restates the Decision that answered the message — the same id, its receipt now `sent` — rather than recording a
+  // second answer for the same message.
+  await vi.waitFor(() => expect(h.runtime.store.read.recentDecisions().filter(item => item.kind === 'answer' && item.triggerIds.includes(first.id))
+    .map(item => (item.audit as { answer?: { receipt?: { status?: string } } }).answer?.receipt?.status)).toEqual(['sent']), { timeout: 3000 })
+  const second = ownerMessage('what is the status now')
+  await intake(second, 'throttled')
+  // The restart of the first answer's receipt after a restart of the runtime does not count as a new answer, which would leave
+  // the chat throttled for a second window it never used.
+  const answered = h.runtime.store.read.recentDecisions().filter(item => item.kind === 'answer' && item.triggerIds.includes(first.id))
+  expect(answered).toHaveLength(1)
+  expect((answered[0]!.audit as { answer: { receipt: { status: string } } }).answer.receipt.status).toBe('sent')
+})
+
 it('settles a gone chat as failed in the trail, and sends the undelivered line once', async () => {
   // The Bot API refuses the chat for good: 403 means the bot may not write there.
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }), { status: 403 })))

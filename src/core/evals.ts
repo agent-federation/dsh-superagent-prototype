@@ -10,6 +10,11 @@ import type { Tickets } from './tickets.ts'
 
 /** An outcome for the Eval that holds a Trigger; `evalId` names the Eval it was judged for, so a later Eval refuses it. */
 export type Outcome = Exclude<AssessmentOutcome, { kind: 'answer' } | { kind: 'operate' }> & { evalId?: string }
+/**
+ * What an answer records beside its text and report, which a settlement keeps: the reason code its answer takes, so the
+ * Decision restated after delivery still says what answered the message — a status card, or `#354`'s fallback line.
+ */
+export const ANSWER_CODE = 'answerCode'
 /** What an Eval ends with, as its Decision records it. */
 interface Finished { kind: DecisionKind; reason: Reason[]; audit?: Record<string, unknown>; ticketId?: string; mandate?: Mandate }
 /** An outcome's reason: a code it carries, else the words its assessor or person wrote. */
@@ -365,7 +370,7 @@ export class Evals extends EnginePart {
       const own = held?.evaluating && thread.key === held.key ? held.evaluating : undefined
       const evaluation = own ?? this.directEval(thread, trigger, 'answer')
       const finished = { kind: 'answer' as const, reason: [outcome.reason],
-        audit: { answer: { text: outcome.text, receipt: outcome.receipt, report: outcome.report } } }
+        audit: { answer: { text: outcome.text, receipt: outcome.receipt, report: outcome.report, [ANSWER_CODE]: (outcome.reason as Reason).code } } }
       const alone = receipt.status === 'throttled' || !own || own.triggerIds.length > 1
       const decisionId = alone ? key('decision', evaluation.id, 'answer', trigger.id) : key('decision', evaluation.id)
       const existing = this.repo.decisions.get(decisionId)

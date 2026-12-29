@@ -94,8 +94,11 @@ const answeredWith = (trigger: Trigger) => {
   const audit = decisionsOf(trigger).find(item => item.kind === 'answer')?.audit as { answer?: { receipt?: { status?: string } } } | undefined
   return audit?.answer?.receipt?.status
 }
-/** The answer Decision `trigger` got, which the fallback records in place of the assessment's ignore. */
-const fallbackOf = (trigger: Trigger) => decisionsOf(trigger).filter(item => item.kind === 'answer').at(-1)!
+/**
+ * The answer Decision the store holds for `trigger` *now*, which is the record the trail keeps: a settlement restates that
+ * Decision, so an object read before it settles is not what the trail holds afterwards.
+ */
+const answerOf = (trigger: Trigger) => decisionsOf(trigger).filter(item => item.kind === 'answer').at(-1)!
 /**
  * Route one message through the Source's intake and the runtime's passes, and drain every effect, until its answer settles at
  * `answered` when the test names one.
@@ -123,11 +126,18 @@ async function ignored(trigger: Trigger) {
   await h.route({ kind: 'ignore', trigger_id: trigger.id, reason: 'nothing to do' })
   await h.runtime.idle()
 }
-/** Ask one message past the chat's answering window, and answer it as the main Session's assessment does, with an `ignore`. */
-async function asked(trigger: Trigger) {
-  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ANSWER_WINDOW_MS + 1000 })
-  try { await ignored(trigger) } finally { vi.useRealTimers() }
+/**
+ * Do `work` with the clock moved past the chat's answering window, so its message is asked after the answer before it. A test
+ * cannot wait thirty seconds, and the window reads the runtime's clock, which this moves as the runtime will see it.
+ */
+async function later<T>(work: () => Promise<T>): Promise<T> {
+  // A whole window past the latest reading in the store, so the answers written meanwhile do not fade it back.
+  const written = h.runtime.store.read.recentDecisions().map(item => Date.parse(item.at))
+  vi.useFakeTimers({ toFake: ['Date'], now: Math.max(Date.now(), ...written) + ANSWER_WINDOW_MS + 1000 })
+  try { return await work() } finally { vi.useRealTimers() }
 }
+/** Ask one message past the chat's answering window, and answer it as the main Session's assessment does, with an `ignore`. */
+async function asked(trigger: Trigger) { await later(() => ignored(trigger)) }
 
 it('states both sentences verbatim, and the verbs one names only the verbs that exist', () => {
   expect(FALLBACK).toEqual({
@@ -149,7 +159,7 @@ it('answers the owner\'s real message, a plan, with the generic sentence and sta
   expect(sent.map(item => item.text)).toEqual([FALLBACK.ru])
   // The receipt settled: the Decision states what the chat got, the line and not a status card another settlement would write.
   await vi.waitFor(() => expect(answeredWith(asked)).toBe('sent'), { timeout: 3000 })
-  const decision = fallbackOf(asked)
+  const decision = answerOf(asked)
   expect(decision.kind).toBe('answer')
   expect(decision.reason[0]!.code).toBe('answeredFallback')
   expect((decision.audit as { answer: { text: string; report: unknown } }).answer.text).toBe(FALLBACK.ru)
@@ -173,34 +183,30 @@ it('answers a question about a subject with the generic sentence, a question the
 })
 
 it('answers an unknown slash command with the verbs that exist, and a command of another bot with the generic sentence', { timeout: 60_000 }, async () => {
-  // The chat's window reads the runtime's clock, so each of these is sent by moving the clock past the answer before it, the way
-  // `answer.spec.ts` drives its own messages in time.
-  const later = async <T>(work: () => Promise<T>): Promise<T> => {
-    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ANSWER_WINDOW_MS + 1000 })
-    try { return await work() } finally { vi.useRealTimers() }
-  }
+  // The chat's window reads the runtime's clock, so each of these is sent with the clock moved past the answer before it.
   const marks = sent.length
   for (const text of ['/costs', '/help', '/passport', '/plan', '/tickets', '/open', '/jobs', '/summary']) {
     const command = message(text)
     await later(() => intake(command))
     expect(sent.at(-1)!.text, text).toBe(UNKNOWN_VERB)
-    expect((fallbackOf(command).audit as { answer: { report: unknown } }).answer.report, text).toEqual({ fallback: 'unknownCommand',
+    expect((answerOf(command).audit as { answer: { report: unknown } }).answer.report, text).toEqual({ fallback: 'unknownCommand',
       language: 'en', workStarted: false })
     expect(decisionsOf(command).filter(item => item.kind === 'ignore'), `${text} was also ignored`).toEqual([])
   }
   // A command addressed to another bot is not ours (`#350`'s rule): it is neither a verb to act on nor an unknown one, so it is
   // left for its own assessment, which a person's message here reaches with an `ignore`, and the generic sentence answers it.
-  const addressed = message('/costs@other_bot')
-  // The loop above answered at the test's clock, which moved on by half a minute each time; this message is asked after
-  // another window, from the clock the runtime reads.
-  await later(async () => {
-    vi.setSystemTime(Date.now() + ANSWER_WINDOW_MS + 1000)
-    await asked(addressed)
-  })
-  expect(sent.at(-1)!.text).toBe(FALLBACK.en)
+  const before = sent.length
+  // A message on the same topic a moment after its answer is outside the window when it arrives, which still measures from its
+  // own arrival: the runtime's clock, not the message's date.
+  const template = message('')
+  const askedAt = Date.now()
+  const addressed: Trigger = { ...template, text: '/costs@other_bot', threads: [{ source: 'telegram', id: `${CHAT}:other` }],
+    at: new Date(askedAt).toISOString(), id: key('trigger', 'telegram-other-bot', String(++messageId)) }
+  await later(() => ignored(addressed))
+  expect(sent.slice(before).map(item => item.text)).toEqual([FALLBACK.en])
   // The ignore records the assessment of the message, and the answer stands as its reply: neither alone is what the chat sees.
   expect(decisionsOf(addressed).map(item => item.kind)).toEqual(['ignore', 'answer'])
-  expect(fallbackOf(addressed).reason[0]!.code).toBe('answeredFallback')
+  expect(answerOf(addressed).reason[0]!.code).toBe('answeredFallback')
   expect(h.runtime.store.settings().paused).toBe(false)
   expect(h.runtime.store.tickets.list()).toEqual([])
 })
@@ -210,8 +216,8 @@ it('answers the owner\'s follow-up with the same sentence', async () => {
   await ignored(followup)
   expect(sent.map(item => item.text)).toEqual([FALLBACK.ru])
   await vi.waitFor(() => expect(answeredWith(followup)).toBe('sent'), { timeout: 3000 })
-  expect(fallbackOf(followup).reason[0]!.code).toBe('answeredFallback')
-  expect((fallbackOf(followup).audit as { answer: { text: string } }).answer.text).toBe(FALLBACK.ru)
+  expect(answerOf(followup).reason[0]!.code).toBe('answeredFallback')
+  expect((answerOf(followup).audit as { answer: { text: string } }).answer.text).toBe(FALLBACK.ru)
   expect(h.runtime.store.tickets.list()).toEqual([])
 })
 
@@ -222,8 +228,8 @@ it('sends nothing twice inside the answering window, and records the later messa
   const second = message('и что теперь?')
   await ignored(second)
   expect(sent.slice(marks), 'the chat got a second answer inside the window').toEqual([])
-  expect(fallbackOf(second).reason[0]!.code).toBe('answerThrottled')
-  expect((fallbackOf(second).audit as { answer: { receipt: { status: string } } }).answer.receipt.status).toBe('throttled')
+  expect(answerOf(second).reason[0]!.code).toBe('answerThrottled')
+  expect((answerOf(second).audit as { answer: { receipt: { status: string } } }).answer.receipt.status).toBe('throttled')
   // An unknown command shares the same window: it is no way around it either.
   const third = message('/help')
   await intake(third)
@@ -235,11 +241,13 @@ it('keeps a status question on the card and a work request a Ticket with no fall
   // A status question still gets the card from `#346`, and never the fallback.
   const question = message('что в работе сейчас?')
   await intake(question, 'sent')
+  const answered = await settledAnswer(question)
   expect(sent.map(item => item.text)).toHaveLength(1)
   expect(sent[0]!.text).toContain('Runtime status')
   expect(sent[0]!.text).not.toContain(FALLBACK.ru)
-  expect(decisionsOf(question).map(item => item.kind)).toEqual(['answer', 'answer'])
-  expect(decisionsOf(question).map(item => item.reason[0]!.code)).toEqual(['answeredStatus', 'answeredStatus'])
+  // The card was answered and settled as the card: its Decision states the text the chat got, not a fallback line.
+  expect([answered.reasonCode, answered.answer.text]).toEqual(['answeredStatus', sent[0]!.text])
+  expect(decisionsOf(question).filter(item => item.kind !== 'answer'), 'the card needed no assessment').toEqual([])
   // A work request still becomes a Ticket and gets its acknowledgement, and no fallback line of its own.
   const request = message('please fix the typo in the README', { date: Math.floor(Date.now() / 1000) + ANSWER_WINDOW_MS / 1000 + 1 })
   await intake(request, undefined, true)
@@ -275,6 +283,76 @@ it('gives a stranger silence and no reply record, and never answers a bot', asyn
     expect(h.runtime.store.receipts.get(receiptOf(from)), `a receipt was queued for ${label}`).toBeUndefined()
     expect(decisionsOf(from).filter(item => item.kind === 'answer'), `${label} got a fallback`).toEqual([])
   }
+})
+
+/**
+ * How the store reads a Decision's reason back: an object, `{ code, values }`, where the Engine recorded the object; a plain
+ * string where a score kept one. `values` and `code` read both without guessing.
+ */
+const values = (reason: unknown): Record<string, string> =>
+  reason !== null && typeof reason === 'object' && 'values' in reason ? (reason as { values: Record<string, string> }).values : {}
+/** A reason object's code, or undefined for a reason stored as plain text. */
+const code = (reason: unknown): string | undefined => reason !== null && typeof reason === 'object' && 'code' in reason
+  ? String((reason as { code: string }).code) : undefined
+/**
+ * The answer the trail holds for `trigger` once its delivery settled, read from the store at that moment: the Decision, its
+ * text, its report and its reason. A settlement restates the Decision that answered the message — the same id, with the
+ * receipt's state — so this waits for that restatement and reads it, never the object a test captured before it.
+ */
+async function settledAnswer(trigger: Trigger) {
+  const receipt = receiptOf(trigger)
+  // The one record an answer keeps, oldest first: a settlement restates it, while a Decision that names the same receipt and is
+  // recorded later is another answer's (an assessment's ignore beside it, which keeps that receipt too).
+  const records = () => decisionsOf(trigger).filter(item => (item.audit as { answer?: { receipt?: { id?: string } } } | undefined)
+    ?.answer?.receipt?.id === receipt).reverse()
+  // Settled: the answer's records now state the receipt as it left `pending`, rather than as it was queued.
+  const status = () => {
+    const answered = records().map(item => (item.audit as { answer?: { receipt?: { status?: string } } } | undefined)?.answer?.receipt?.status)
+    return answered.includes('sent') ? 'sent' : answered.includes('failed') ? 'failed' : 'pending'
+  }
+  await vi.waitFor(() => expect(status()).not.toBe('pending'), { timeout: 3000 })
+  await h.runtime.idle()
+  const decision = records().at(-1)!
+  return { decision, answer: (decision.audit as { answer: { text: string; report: unknown } }).answer, reason: decision.reason[0]!,
+    reasonCode: code(decision.reason[0]) }
+}
+
+it('settles every answer as what it sent: the card, the fallback line, and the verbs, never one as another', { timeout: 60_000 }, async () => {
+  // A status question: the settled Decision states the card it sent, with the receipt's state.
+  const question = message('что в работе сейчас?')
+  await later(() => intake(question, 'sent'))
+  const card = await settledAnswer(question)
+  expect([card.answer.text, values(card.reason).state]).toEqual([sent.at(-1)!.text, 'sent'])
+  expect(card.answer.text).toContain('Runtime status')
+  expect([card.reasonCode, values(card.reason).receipt]).toEqual(['answeredStatus', receiptOf(question)])
+
+  // A fallback line: settled, it is still the line, never the card a settlement would compose now. The message is asked past
+  // the card's answered window, on the clock the runtime reads.
+  const plan = message('давай спланируем, что делать дальше')
+  await later(() => intake(plan))
+  const line = await settledAnswer(plan)
+  expect(line.answer.text).toBe(FALLBACK.ru)
+  expect(line.answer.text).not.toContain('Runtime status')
+  expect(line.answer.report).toEqual({ fallback: 'message', language: 'ru', workStarted: false })
+  expect([line.reasonCode, values(line.reason).receipt, values(line.reason).state]).toEqual(['answeredFallback', receiptOf(plan), 'sent'])
+
+  // An unknown slash command: its own line, settled too.
+  const verb = message('/costs')
+  await later(() => intake(verb))
+  const verbs = await settledAnswer(verb)
+  expect(verbs.answer.text).toBe(UNKNOWN_VERB)
+  expect(verbs.answer.text).not.toContain('Runtime status')
+  expect([verbs.reasonCode, values(verbs.reason).receipt, values(verbs.reason).state]).toEqual(['answeredFallback', receiptOf(verb), 'sent'])
+
+  // A fallback line whose chat can never receive it: failed, and still the line that was meant for the chat.
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }), { status: 403 })))
+  const gone = message('хмм, интересно')
+  await later(() => intake(gone))
+  const failed = await settledAnswer(gone)
+  expect(failed.answer.text).toBe(FALLBACK.ru)
+  expect(failed.answer.text).not.toContain('Runtime status')
+  expect([failed.reasonCode, values(failed.reason).receipt]).toEqual(['fallbackGone', receiptOf(gone)])
+  expect(values(failed.reason).reason).toBe('the conversation can never receive it')
 })
 
 it('answers a chat with nothing to act on in its own language, and in English for anything else', { timeout: 60_000 }, async () => {

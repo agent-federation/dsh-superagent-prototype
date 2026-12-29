@@ -15,7 +15,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, reasonText, threadKey, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { WEBHOOK_HEALTH } from '../sources/github-webhook.ts'
@@ -309,7 +309,8 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         sandbox: this.sandboxes, repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
-        settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
+        settings: () => store.settings(), paused: () => this.paused(),
+        thread: trigger => store.threads.get(threadKey(trigger.threads[0]!)), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text, delivered) => sessions.prompt(masterId, id, text, 'steer', undefined, delivered),
         delivered: (triggerId, delivery) => this.requests.record(triggerId, delivery), candidateCard: candidate => candidateCard(links, candidate),
         // A chat status question is answered from this runtime's own state, read as it stands when the answer is composed.
