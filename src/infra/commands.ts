@@ -5,7 +5,13 @@ import { promisify } from 'node:util'
 import { z } from 'zod'
 import type { Deployment } from '../deployment.ts'
 
-const exec = promisify(execFile)
+/**
+ * `execFile` promisified per call, not at module load (#357): a top-level `promisify(execFile)` is a module side effect, so a bundler
+ * cannot drop this module from the browser bundle, and the panel imports `WORKER_COMMANDS` from `infra/environment.ts`, which imports
+ * `CliError` from here. With no side effect at load, the panel's bundle holds the constant and none of the Node transport, and the panel
+ * loads again instead of failing on `require("node:child_process")`.
+ */
+const execFileAsync = (): typeof execFile.__promisify__ => promisify(execFile)
 const TIMEOUT_MS = 90_000
 /**
  * Error thrown by Commands when a CLI invocation fails, capturing stderr diagnostics, API error codes, and exit status without echoing command arguments.
@@ -115,7 +121,7 @@ export class Commands {
   }
   async run(program: string, args: string[], cwd?: string): Promise<string> {
     try {
-      const { stdout } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
+      const { stdout } = await execFileAsync()(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
         env: { ...process.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
       return stdout
     } catch (error) { throw commandError(error, program) }
