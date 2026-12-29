@@ -298,9 +298,22 @@ function withWrapper(wrapper: Wrapper, entries: BindingEntry[]): string {
   return JSON.stringify({ ...wrapper.document, [wrapper.key]: entries }, null, 2)
 }
 
-/** Whether the existing entry carries the same identity fields as the resolved one (§4.3). */
+/**
+ * The identity an existing entry names, with a field it omits taken from its `principal` — which is what the consumer does
+ * (`principalFromBinding` parses `principal` and cross-checks the fields only when they are present). A file written by
+ * `onboard-principal` carries no `federation` field; comparing raw fields would call that entry a conflict with the very
+ * identity it names, and the first bind on such a host would refuse instead of being idempotent (§4.3).
+ */
+function identityOf(entry: BindingEntry): Identity | undefined {
+  const parts = entry.principal.split('/')
+  if (parts.length !== 3 || parts.some(part => part === '')) return undefined
+  return { principal: entry.principal, federation: entry.federation ?? parts[0], scope: entry.scope ?? parts[1], role: entry.role ?? parts[2] }
+}
+
+/** Whether the existing entry carries the same identity fields as the resolved one, omitting nothing that it derives (§4.3). */
 function sameIdentity(entry: BindingEntry, identity: Identity): boolean {
-  return IDENTITY_FIELDS.every(field => entry[field] === identity[field])
+  const existing = identityOf(entry)
+  return existing !== undefined && IDENTITY_FIELDS.every(field => existing[field] === identity[field])
 }
 
 /**
