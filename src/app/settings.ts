@@ -43,7 +43,7 @@ interface Block {
   merge(settings: SettingsValue, value: unknown, id: string): SettingsValue
   guard?(current: SettingsValue, candidate: SettingsValue, origin: SettingsOrigin): void
 }
-const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
+export const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
   policy: {
     parse: (value, sources) => {
       const policy = PolicyConfigSchema.parse(value)
@@ -55,10 +55,13 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
   executor: {
     parse: value => ExecutorConfigSchema.parse(value),
     merge: (settings, value) => ({ ...settings, executor: value as SettingsValue['executor'] }),
-    // Only the management panel may modify shell execution paths or commands, or task routing.
+    // Shell execution paths and commands move only on the management route, and there only with the approval reason those
+    // fields already require: an approval origin is that save, so the reason carries the control, not a panel name inferred
+    // from the absence of a request field (#342). Task routing needs no reason, so it stays the panel's alone.
     guard: (current, candidate, origin) => {
+      const approved = recordedApproval(origin) !== undefined
       if (origin === 'panel') return
-      if (environment(current) !== environment(candidate)) throw new UserError('panelOnlyEnvironment')
+      if (environment(current) !== environment(candidate) && !approved) throw new UserError('panelOnlyEnvironment')
       if (routing(current) !== routing(candidate)) throw new UserError('panelOnlyRouting')
     },
   },
@@ -198,7 +201,9 @@ export class Settings {
    * Validates and saves one settings block against its `revision`; a no-op save records no new revision, a changed policy
    * version notifies affected open tickets, and changing a setup-read field (`SETUP_FIELDS`, such as an account CLI) or any
    * change saved while waiting for setup (`!this.host.setup.configured()`) restarts `dsh-superagent` so setup runs again.
-   * @param origin - Caller origin; restricts execution-environment and account-CLI changes to `'panel'` (a guardrail against prompt-injected tool calls, not an OS security boundary, since agents run shell commands; `origin` has no default so no caller receives panel privileges implicitly).
+   * @param origin - Caller origin; restricts execution-environment and account-CLI changes to `'panel'` or a save that recorded
+   * an approval reason (a guardrail against prompt-injected tool calls, not an OS security boundary, since agents run shell
+   * commands; `origin` has no default so no caller receives panel privileges implicitly).
    * @returns Save outcome with the block's current `revision`, whether `policy_changed`, whether `restarting`, and `context_delivery` status (`'injected'` or `'pending'`).
    * @throws SettingsConflict when `block`'s revision changed before or during validation checks.
    * @throws UserError | z.ZodError when `block` is unknown, the source is not installed, `value` is invalid (such as an `executor` block carrying `paused`, which only `pause` sets), a non-panel `origin` changes panel-only fields, or a role-model or account check fails.
