@@ -1,7 +1,7 @@
 /** The answers a chat gets from the runtime's own state, as one value: what it says, why, and where its delivery stands. */
 import { key } from './ids.ts'
 import type { ThreadRef, Trigger } from './model.ts'
-import type { AnswerReceipt } from './ports.ts'
+import type { AnswerReceipt, OperateOutcome } from './ports.ts'
 import type { Reason, ReasonCode } from './reasons.ts'
 
 /**
@@ -20,8 +20,17 @@ const SAYS: Readonly<Record<AnswerFlavour, { sent: ReasonCode; gone: ReasonCode;
   // A verbs line is the fallback's own sentence in its other shape: a person asking for a command learns what this runtime does.
   verb: { sent: 'answeredFallback', gone: 'fallbackGone', failed: 'fallbackFailed' },
   // A command's reply stands whatever its delivery settles as: what it did is the `operate` Decision's to say, and its own
-  // reason says that from the start, in each state.
+  // reason says that from the start, in each state. These describe only the delivery; the code a command's own effect takes is
+  // `OPERATED`'s, and the reason is the effect's, never overwritten by how the reply travelled.
   operate: { sent: 'operatedChat', gone: 'operatedChat', failed: 'operatedChat' },
+}
+/**
+ * The reason a command's own effect takes: `applied` what it did, `already` nothing, because the runtime stood where the command
+ * would put it, and `refused` nothing, for the `why` that answer carries. What the reply's delivery then did is kept beside it,
+ * in the reason's `values` and in `audit.operate`, and never replaces it.
+ */
+const OPERATED: Readonly<Record<OperateOutcome['outcome'], ReasonCode>> = {
+  applied: 'operatedChat', already: 'operatedAlready', refused: 'operatedRefused',
 }
 /**
  * Where an answer goes, which only a Trigger whose own Thread ends with it needs to say, such as a direct message: the chat it
@@ -59,13 +68,24 @@ export const answerCodes = (flavour: AnswerFlavour): (typeof SAYS)[AnswerFlavour
 export const WINDOW_MS = 30_000
 /** A throttled answer's window: its length in milliseconds, as the Policy states it. */
 export interface AnswerWindow { windowMs: number }
+/** What a command did, which its Decision's reason names: who sent it, which command, and what `did` says of it. */
+export interface Effect { outcome: OperateOutcome['outcome']; who: string; what: string; did: string }
+/**
+ * Why a command's own effect stands as it does: what it did, or — for an `already` or a `refused` one — that nothing changed and,
+ * when refused, `why`. The code comes from `OPERATED`, and the delivery's state is nowhere in it.
+ */
+const operatedReason = (effect: Effect): Reason => ({ code: OPERATED[effect.outcome],
+  values: effect.outcome === 'refused' ? { what: effect.what, who: effect.who, why: effect.did }
+    : { what: effect.what, who: effect.who, did: effect.did } })
 /**
  * Why an answer of `flavour` ended as `receipt` says, in the words that flavour's code has: the receipt it names and its state,
  * or how far off a throttled answer was from the one before it. It reads the answer's flavour, its receipt and the window it was
  * answered in, nothing else, so a settlement states what an answer took rather than composing another one.
  */
-export function answerReason(flavour: AnswerFlavour, receipt: AnswerReceipt, now: number, window?: AnswerWindow): Reason {
+export function answerReason(flavour: AnswerFlavour, receipt: AnswerReceipt, now: number, window?: AnswerWindow, effect?: Effect): Reason {
   const says = answerCodes(flavour)
+  // A command's effect is its own: what it did is the reason, and the delivery's state goes beside it, never over it.
+  if (effect) return operatedReason(effect)
   if (receipt.status === 'throttled') return { code: 'answerThrottled', values: { seconds: `${Math.round((now - receipt.last) / 1000)}`,
     at: new Date(receipt.last).toISOString(), window: `${(window?.windowMs ?? WINDOW_MS) / 1000}` } }
   if (receipt.status === 'sent' || receipt.status === 'pending') return { code: says.sent,

@@ -4,7 +4,7 @@ import { UserError } from './errors.ts'
 import { liveTicket, threadKey } from './model.ts'
 import type { Decision, DecisionKind, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger } from './model.ts'
 import type { AssessmentOutcome, AnswerReceipt, Candidate, OperateOutcome, Policy } from './ports.ts'
-import { answerReason, answerReceipt, isAnswerFlavour, type Answer, type AnswerFlavour, type AnswerRecord } from './answers.ts'
+import { answerReason, answerReceipt, isAnswerFlavour, type Answer, type AnswerFlavour, type AnswerRecord, type Effect } from './answers.ts'
 import { said, type Reason } from './reasons.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
@@ -433,7 +433,7 @@ export class Evals extends EnginePart {
       const recorded = this.thread(answer.thread ?? trigger.threads[0]!)
       const held = this.holding(trigger.id)
       const own = held?.evaluating && recorded.key === held.key ? held.evaluating : undefined
-      const finished = completed({ kind: 'operate' as const, reason: [this.settledReason(answer)],
+      const finished = completed({ kind: 'operate' as const, reason: [this.settledReason(answer, outcome)],
         audit: { operate: { who: outcome.who, what: outcome.what, did: outcome.did, outcome: outcome.outcome, text: answer.text,
           receipt: answer.receipt, ...outcome.audit ?? {} } } }, key('decision', 'operate', trigger.id))
       const decision = this.answerAlone(held ?? recorded, trigger, finished, recorded)
@@ -489,8 +489,8 @@ export class Evals extends EnginePart {
     return record[ANSWER_CODE] === 'answeredFallback' ? 'fallback' : 'status'
   }
   /** Why the answer reached the state its receipt names: read from the answer, never composed for it. */
-  private settledReason(answer: { flavour: AnswerFlavour; receipt: AnswerReceipt }): Reason {
-    return answerReason(answer.flavour, answer.receipt, Date.parse(this.now()), this.policy().answerWindow)
+  private settledReason(answer: { flavour: AnswerFlavour; receipt: AnswerReceipt }, effect?: Effect): Reason {
+    return answerReason(answer.flavour, answer.receipt, Date.parse(this.now()), this.policy().answerWindow, effect)
   }
   /** What the Decision that records `answer` keeps of it: the value as it was built, minus where it goes rather than what it says. */
   private answerRecord({ flavour, text, report, receipt }: Answer): AnswerRecord {
