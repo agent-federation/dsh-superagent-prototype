@@ -380,6 +380,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/capability-denials.ts` | Bounded per-Ticket Worker capability-denial counters: tool name and fixed refusal class counts, overflow past the per-Ticket tool bound, the compact aggregate record that keeps `GET state` polling to one key, and the summary the aggregate export reads |
 | `src/app/routing.ts` | Task routing: the task class the host derives from a settled direction (`coding` when implementation was requested, else `other`), the route a class resolves to, the route a Ticket stores at acceptance, and the route its Executor Session is created from. The class is never taken from a model |
 | `src/app/settings.ts` | Settings |
+| `src/app/prepare-syntax.ts` | The save-time syntax check of `executor.prepare` (#345): `prepareParseFailure` hands a script to `sh -n` on stdin, the shell the Executor itself runs it with, and reports its message without running any of it; `checkPrepareSyntax` turns that into the save's `400 prepareSyntax` refusal |
 | `src/app/settings-history.ts` | `policyHistory`: each saved settings revision with what it changed from the one before |
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
 | `src/packs/jcs.ts` | RFC 8785 canonical JSON: keys by UTF-16 code unit, ECMAScript numbers, no BOM or trailing newline; a lone surrogate or a cycle is refused |

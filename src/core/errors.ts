@@ -41,6 +41,8 @@ export const USER_ERRORS = {
   setupComplete: ['refused', 'Setup is complete'],
   modelUnavailable: ['refused', 'The model set at {block} is not available: {error}'],
   promptTooLong: ['refused', 'Prompt configuration exceeds {limit} characters'],
+  prepareSyntax: ['refused', 'The prepare command is not valid shell, so no Ticket could be prepared with it, and nothing was saved: {error}'],
+  blockedCommandName: ['refused', '“{name}” is not a command name: {rule}, so no command would be blocked by it, and nothing was saved'],
   promptPlaceholders: ['refused', 'The “{part}” template must keep {placeholders}, which the system fills in'],
   promptPartEmpty: ['refused', 'The “{part}” part cannot be empty; reset it to follow its built-in text'],
   sourceNotInstalled: ['refused', 'The {source} Source kind is not installed'],

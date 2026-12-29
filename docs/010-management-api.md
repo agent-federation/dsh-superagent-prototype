@@ -494,6 +494,13 @@ belong beside the routes above:
   principal or a main-Session tool never reaches this route and cannot move these fields at all. Task
   routing (`executor.routing`) needs no reason and stays the panel save's alone, refused
   `panelOnlyRouting` for any other origin.
+- **A prepare command that does not parse is refused at save time** (#345). Before a save of the
+  `executor` block stores anything, the candidate `executor.prepare` is handed to `sh -n`, the shell the
+  Executor itself runs it with, and a script the parser rejects is answered `400`
+  `{ "code": "prepareSyntax", "values": { "error": "sh rejects it: …" } }` with nothing stored. This is
+  a syntax check, not a sandbox: none of the script runs. `blockedCommands` entries are names, not
+  programs, and the block's schema is what refuses one holding whitespace, a shell metacharacter or a
+  path. The check is server-side, so the panel is one client of it rather than the rule.
 - **A record says how the change was authorized.** A management record's `authorization` names the
   principal (`operator`), the scopes the path required and, for an approved save, the reason's digest; a
   main-Session tool's record names `main-session`, the Trigger of the explicit request it cited, that

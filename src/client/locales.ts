@@ -794,6 +794,9 @@ const TEXT = {
   'userError.noChannel': ['这个工单或触发没有可以回复的渠道。', USER_ERRORS.noChannel[1]],
   'userError.panelOnlyEnvironment': ['执行环境（执行目录、准备命令、禁止调用的命令）只能在管理页修改，或通过注明批准理由的保存修改。', USER_ERRORS.panelOnlyEnvironment[1]],
   'userError.panelOnlyRouting': ['任务路由（每个任务类别使用哪个模型）只能在管理页修改。', USER_ERRORS.panelOnlyRouting[1]],
+  // The parser's own message is part of the refusal, so the operator reads where the script breaks, not only that it did (#345).
+  'userError.prepareSyntax': ['准备命令不是有效的 shell，用它准备的工单都会失败，本次没有保存。{error}', USER_ERRORS.prepareSyntax[1]],
+  'userError.blockedCommandName': ['“{name}”不是命令名：{rule}。按这个名字什么也拦不住，本次没有保存。', USER_ERRORS.blockedCommandName[1]],
   'userError.panelOnlyAccounts': ['部署检查读取的来源字段（例如账号 CLI）只能在管理页修改。', USER_ERRORS.panelOnlyAccounts[1]],
   'userError.setupComplete': ['部署检查已通过。', USER_ERRORS.setupComplete[1]],
   'userError.modelUnavailable': ['{block} 设置的模型不可用：{error}', USER_ERRORS.modelUnavailable[1]],
