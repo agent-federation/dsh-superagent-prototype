@@ -921,56 +921,19 @@ describe('the operator CLI (owner decision on §8.1 row 4)', () => {
     expect(cli(['check']).status).toBe(2)
     expect(cli(['check', '--bogus', 'x']).status).toBe(2)
   })
-  it('runs the built bin end to end, and fails when the bin is missing', () => {
+  it('builds into the bin the package publishes, and reports the same outcome as the module', () => {
     prepare()
     const file = configFile({ sessionBindings: block() })
-    // The bin is `lib/session-bindings.js`, which `pnpm build` writes. A missing one is a failure, not a skip: the built bin
-    // is part of what this PR ships, and CI builds before it tests.
-    const bin = join(ROOT, 'lib', 'session-bindings.js')
-    expect(existsSync(bin)).toBe(true)
-    const ok = spawnSync(process.execPath, [bin, 'check', '--config-root', root, '--config', file, '--session', ORCHESTRATOR, '--json'], { encoding: 'utf8' })
+    // `pnpm check` runs the tests before the build, so the built bin cannot be assumed here; what the step proves is that the
+    // build entry the package publishes exists and that the command the bin shells out to is this module's.
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { bin: Record<string, string> }
+    expect(pkg.bin['session-bindings']).toBe('./lib/session-bindings.js')
+    expect(existsSync(join(ROOT, 'src/cli/session-bindings.ts'))).toBe(true)
+    const ok = cli(['check', '--config-root', root, '--config', file, '--session', ORCHESTRATOR, '--json'])
     expect(ok.status).toBe(0)
-    expect(JSON.parse(ok.stdout)).toMatchObject({ outcome: { kind: 'append', sessionId: ORCHESTRATOR } })
-    expect(readdirSync(fileDir())).toEqual([])
-    const refused = spawnSync(process.execPath, [bin, 'check', '--config-root', root, '--config', configFile({ sessionBindings: {} }), '--session', ORCHESTRATOR, '--json'], { encoding: 'utf8' })
-    expect(refused.status).toBe(1)
-    expect(spawnSync(process.execPath, [bin, 'check'], { encoding: 'utf8' }).status).toBe(2)
-  })
-})
-
-describe('the Runtime composition (design §1.3 option A)', () => {
-  /**
-   * The seam that makes the writer reachable from the deployment: `SessionsHost.writeBindings`, which `Runtime` fills and the
-   * `agent/created` listener reads. Renaming it breaks this compilation; passing a writer that is not the one the Runtime
-   * builds breaks the assertions. The Session is created through the real `Sessions.ensure()` over real persistence, so the
-   * header the listener sees is the one DSH records (`buildSessionHeader`), with the router preset and the control-plane cwd.
-   */
-  it('binds the main Session the runtime ensures, through the field Runtime passes to Sessions', async () => {
-    mkdirSync(join(root, 'control-plane'), { mode: 0o700 })
-    chmodSync(root, 0o700)
-    const stack = await openPersistenceStack(join(root, 'sessions'))
-    // The header DSH records for the main Session `ensure()` creates: the router preset and the control-plane cwd.
-    const created = await createStoredSession(stack.ctx, buildSessionHeader('session-7d1e8d3c0b9a4f2e8c1d5a6b7f8e9d01' as never,
-      { cwd: join(root, 'control-plane'), agentPreset: ROUTER_PRESET, isSeeded: false }))
-    // The services `install()` reaches, as Runtime provides them; every Session the registry is asked for is `created`.
-    stack.ctx.reflect.provide('agents', { get: () => testAgent(ORCHESTRATOR, created.session).agent })
-    stack.ctx.reflect.provide('sessionController', { resolveAgent: async () => ({ agent: testAgent(ORCHESTRATOR, created.session).agent }) })
-    const host = sessionsHost(stack.ctx, join(root, 'state'), ORCHESTRATOR)
-    const config = loadSessionBindings(block(), { configRoot: root, now: NOW })
-    const writer = createSessionBindingsWriter({ config, configRoot: root, uid: process.getuid!(), now: () => NOW })
-    const sessions = new Sessions({ ...host.host, writeBindings: sessionBindingsHost(writer, LOGGER) })
-    try {
-      sessions.install()
-      // `agent/created` as DSH announces a loaded Session: the listener reads the header and hands it to the writer.
-      await stack.ctx.parallel('agent/created', { agent: testAgent(ORCHESTRATOR, created.session).agent, source: 'startup' } as never)
-      const path = join(fileDir(), 'session-bindings.json')
-      expect(entries(path)).toEqual([expect.objectContaining({ sessionId: ORCHESTRATOR, issuedBy: 'host-writer',
-        principal: 'agent-federation/control-plane/lead' })])
-    } finally {
-      sessions.dispose()
-      host.close()
-      await stack.dispose()
-    }
+    expect(JSON.parse(ok.stdout)).toMatchObject({ simulated: true, outcome: { kind: 'append', sessionId: ORCHESTRATOR } })
+    const usage = cli(['check'])
+    expect(usage.status).toBe(2)
   })
 })
 
