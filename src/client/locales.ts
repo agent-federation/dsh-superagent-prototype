@@ -68,6 +68,7 @@ const TEXT = {
   'decision.stop': ['停止', 'Stop'],
   'decision.ignore': ['忽略', 'Ignore'],
   'decision.unavailable': ['未完成', 'Unavailable'],
+  'decision.answer': ['已回答', 'Answered'],
   'strength.explicit': ['明确', 'Explicit'],
   'strength.inferred': ['推断', 'Inferred'],
   'mode.off': ['关闭', 'Off'],
@@ -709,6 +710,11 @@ const TEXT = {
   'reason.directionUnsettled': ['实现意图或目标未确定，或还要产品或设计决定', 'Intent or target not settled, or a product or design decision is still open'],
   'reason.noRuleMatched': ['没有启用的准入规则匹配', 'No enabled admission rule matched'],
   'reason.ignoredFromCard': ['仅凭候选卡片忽略，未经规则研判', 'Ignored from its card, without a rule assessment'],
+  'reason.answeredStatus': ['已按运行时自身状态回答状态问题：凭据 {receipt} 为 {state}', 'Answered the status question from the runtime\'s own state: receipt {receipt} is {state}'],
+  'reason.answerGone': ['对话已无法接收回答（{reason}），已改发无法送达的一行说明', 'The conversation can never receive the answer ({reason}); the chat got the undelivered line'],
+  'reason.answerFailed': ['回答未能送达：{reason}', 'The answer could not be sent: {reason}'],
+  'reason.answerThrottled': ['未再回答：该会话在 {at} 的回答后 {seconds} 秒内再次提问，落在 {window} 秒窗口内，记为已限流', 'Not answered: the same Thread got an answer {seconds}s after one at {at}, inside the {window}s window, so the question is recorded as throttled'],
+  'reason.answerWithdrawn': ['未回答：回答组合之前问题已离开评估', 'Not answered: the question left the Eval before its answer was composed'],
   'reason.observed': ['观察模式：本会接单（{text}）', 'Observe mode: would accept ({text})'],
   'reason.explicitRouted': ['名单里的人明确请求，由主 Session 接单', 'Explicit request from someone on the list, accepted by the main Session'],
   'reason.legacyImport': ['从旧版工单记录导入', 'Imported from a legacy Ticket record'],
@@ -811,6 +817,7 @@ const TEXT = {
   'userError.assignmentEnded': ['这个派工已结束，工单已由较新的派工接手。', USER_ERRORS.assignmentEnded[1]],
   'userError.evalFinished': ['评估 {eval} 已结束，或已被之后的评估取代；请对这个触发当前的评估做决定。', USER_ERRORS.evalFinished[1]],
   'userError.notAdmissible': ['这个触发未通过准入：{reason}', USER_ERRORS.notAdmissible[1]],
+  'userError.answerReceipt': ['凭据 {receipt} 不是这条消息回答的送达凭据', 'The receipt {receipt} is not the one this message\'s answer is delivered under'],
   'userError.notExplicit': ['通过 orchestrator_route 接单只用于名单内发送者的明确请求；主动接单的候选请用 orchestrator_eval 和 orchestrator_eval_decide 研判。', USER_ERRORS.notExplicit[1]],
   'userError.ticketStopped': ['有人停止了这个工单；新工作需要通过 orchestrator_route 接单。', USER_ERRORS.ticketStopped[1]],
   'userError.mandateRevoked': ['按当前策略，这个工单的授权已失效；新工作需要通过 orchestrator_route 接单。', USER_ERRORS.mandateRevoked[1]],
@@ -892,7 +899,7 @@ export const GLOSSARY = {
   execution: ['executor', 'environment', 'ticket', 'assignment', 'input', 'report', 'attention'],
 } as const
 export const GLOSSARY_VALUES = {
-  decision: ['decision.accept', 'decision.reopen', 'decision.stop', 'decision.ignore', 'decision.unavailable'], strength: ['strength.explicit', 'strength.inferred'],
+  decision: ['decision.accept', 'decision.reopen', 'decision.stop', 'decision.ignore', 'decision.unavailable', 'decision.answer'], strength: ['strength.explicit', 'strength.inferred'],
   ticket: ['stage.answer', 'stage.review', 'stage.blocked', 'stage.failed', 'stage.delivery', 'stage.queued', 'stage.working', 'stage.idle', 'ticket.ended'],
   assignment: ['assignment.pending', 'assignment.running', 'assignment.ended'], report: ['report.progress', 'report.waiting', 'report.ready', 'report.blocked', 'report.failed', 'report.dropped'],
 } as const

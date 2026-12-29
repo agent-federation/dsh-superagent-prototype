@@ -2,8 +2,8 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Thread, type ThreadFact,
-  type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
+import { key, threadKey, type ChannelRef, type Decision, type DropReason, type OutboundMessage, type ReplyStatus, type Repositories, type Thread,
+  type ThreadFact, type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { KV, type Family, type Key } from '../kv.ts'
 import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave } from '../policy.ts'
 import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, migrateTo12, migrateTo13, tooOld } from './migration.ts'
@@ -13,7 +13,7 @@ import { storeReads } from './store-read.ts'
 /** A Trigger's position on its thread timeline, ordered by timestamp and then `id` as tie-breaker. */
 export interface TimelinePlace { at: string; id: string }
 /** Why a message was dropped: its conversation can never receive it (`channelGone`), or its Source no longer listens to it (`channelIgnored`). */
-export type DropReason = 'channelGone' | 'channelIgnored'
+export type { DropReason }
 /** Outbound message receipt tracked in the outbox from the moment it is queued (`pending`, `sent`, or `dropped`); delivery attempt counts live on its `reply` effect. */
 export interface Receipt extends OutboundMessage { status: ReplyStatus; dropped?: { at: string; reason: DropReason } }
 /** A dropped outbound message receipt, with the timestamp and reason it was dropped. */
@@ -255,6 +255,13 @@ export class Store implements Repositories {
     get: (id: string): Decision | undefined => { const row = this.db.prepare('SELECT value FROM decision WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Decision : undefined },
     save: (decision: Decision): void => { this.db.prepare('INSERT INTO decision VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, thread=excluded.thread').run(decision.id, decision.threadKey, JSON.stringify(decision)) },
     byThread: (threadKeyValue: string): Decision[] => this.db.prepare('SELECT value FROM decision WHERE thread=? ORDER BY rowid').all(threadKeyValue).map(row => JSON.parse(String(row.value)) as Decision),
+    /** The Trigger the answer settled under `receipt` answered, so its delivery's outcome is recorded on that same Decision. */
+    answerTrigger: (receipt: string): Trigger | undefined => {
+      const row = this.db.prepare(`SELECT value FROM decision WHERE json_extract(value, '$.audit.answer.receipt.id') = ? ORDER BY rowid LIMIT 1`).get(receipt)
+      const triggerId = row ? (JSON.parse(String(row.value)) as Decision).triggerIds[0] : undefined
+      const stored = triggerId ? this.db.prepare('SELECT value FROM trigger WHERE id = ?').get(triggerId) : undefined
+      return stored ? JSON.parse(String(stored.value)) as Trigger : undefined
+    },
   }
   /** Read-only queries for management views, orchestrator tools, and source polling (see `storeReads`). */
   readonly read: ReturnType<typeof storeReads>
@@ -275,8 +282,14 @@ export class Store implements Repositories {
      * @returns Whether the message ID was newly recorded.
      */
     add: (message: OutboundMessage): boolean => {
-      const receipt: Receipt = { ...message, status: 'pending' }
-      return Number(this.db.prepare('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)').run(message.id, JSON.stringify(receipt)).changes) > 0
+      // The marker of the line that replaces a dropped answer is kept only on that line, never as a missing JSON key.
+      const { undelivered, ...rest } = message
+      const receipt: Receipt = { ...rest, status: 'pending', ...undelivered ? { undelivered } : {} }
+      // A receipt that exists is left as it is, except that the line replacing a dropped answer takes its slot and is queued anew.
+      const changed = Number(this.db.prepare(`INSERT INTO outbox (id, value) VALUES (?, ?)
+        ON CONFLICT(id) DO UPDATE SET value = excluded.value WHERE ? = 1 AND json_extract(outbox.value, '$.status') = 'dropped'`)
+        .run(message.id, JSON.stringify(receipt), undelivered ? 1 : 0).changes) > 0
+      return changed
     },
     /**
      * Marks a pending receipt as sent or dropped (with drop reason and timestamp), recreating the receipt if the message
@@ -284,11 +297,14 @@ export class Store implements Repositories {
      */
     settle: (message: OutboundMessage, outcome: 'sent' | DropReason): void => {
       const settled = outcome === 'sent' ? { status: 'sent' } : { status: 'dropped', dropped: { at: new Date().toISOString(), reason: outcome } }
-      const { id, channel, text, kind, ticketId } = message
-      const updated = this.db.prepare("UPDATE outbox SET value = json_patch(value, ?) WHERE id = ? AND value ->> '$.status' = 'pending'")
-        .run(JSON.stringify(settled), id)
+      const { id, channel, text, kind, ticketId, decisionId, undelivered } = message
+      // The row is the stored receipt, unchanged in every part but its outcome: an update elsewhere is never lost to a stale
+      // copy, and a withdrawn one is recreated as it was, so its ID cannot be queued again.
+      const updated = this.db.prepare(`UPDATE outbox SET value = json_set(json_patch(value, ?), '$.text', ?)
+        WHERE id = ? AND value ->> '$.status' = 'pending'`).run(JSON.stringify(settled), text, id)
       if (!Number(updated.changes)) this.db.prepare('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)')
-        .run(id, JSON.stringify({ id, channel, text, kind, ...ticketId ? { ticketId } : {}, ...settled }))
+        .run(id, JSON.stringify({ id, channel, text, kind, ...ticketId ? { ticketId } : {}, ...decisionId ? { decisionId } : {},
+          ...undelivered ? { undelivered } : {}, ...settled }))
     },
     /**
      * Withdraws a pending message that has not yet been sent.

@@ -44,8 +44,12 @@ export class Passes {
       health.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
     }, (error: unknown) => { health.set({ state: 'error', detail: `A pass failed: ${String(error)}`, at: now() }) })
   }
-  /** Wait until no pass or effect that can start now is running. */
+  /**
+   * Wait until no pass or effect that can start now is running. A pass requested earlier in this turn starts before the drain
+   * decides nothing waits, so the effects such a pass queues are drained in the same call.
+   */
   async idle(): Promise<void> {
+    await Promise.resolve()
     for (;;) {
       await Promise.allSettled([this.pumping, this.pumpAgain])
       await this.host.effects.idle()

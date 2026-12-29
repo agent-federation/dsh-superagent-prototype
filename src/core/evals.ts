@@ -3,18 +3,20 @@ import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { liveTicket, threadKey } from './model.ts'
 import type { Decision, DecisionKind, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger } from './model.ts'
-import type { AssessmentOutcome, Candidate, Policy } from './ports.ts'
+import type { AssessmentOutcome, AnswerOutcome, Candidate, Policy } from './ports.ts'
 import { said, type Reason } from './reasons.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
 
 /** An outcome for the Eval that holds a Trigger; `evalId` names the Eval it was judged for, so a later Eval refuses it. */
-export type Outcome = AssessmentOutcome & { evalId?: string }
+export type Outcome = Exclude<AssessmentOutcome, { kind: 'answer' }> & { evalId?: string }
 /** What an Eval ends with, as its Decision records it. */
 interface Finished { kind: DecisionKind; reason: Reason[]; audit?: Record<string, unknown>; ticketId?: string; mandate?: Mandate }
 /** An outcome's reason: a code it carries, else the words its assessor or person wrote. */
 const reasonOf = (reason: string | Reason): Reason[] => [typeof reason === 'string' ? said(reason) : reason]
 const stronger = (a: Strength, b: Strength): Strength => a === 'explicit' || b === 'explicit' ? 'explicit' : 'inferred'
+/** A finished Eval's outcome with the id its Decision takes, which an answer names before it is recorded. */
+const completed = <T extends { kind: DecisionKind }>(outcome: T, id?: string): T & { id?: string } => id ? { ...outcome, id } : outcome
 /** How many times in a row an expired Eval queues its Triggers again before it is recorded unavailable. */
 const REQUEUES = 2
 
@@ -67,7 +69,10 @@ export class Evals extends EnginePart {
     this.repo.threads.save(thread)
     this.options.assessor.release?.(id)
   }
-  /** Start one Eval of the Triggers queued on a Thread, judged by the gate, and ask the assessor for it. */
+  /**
+   * Start one Eval of the Triggers queued on a Thread, judged by the gate, and ask the host whether it answers one of them in its
+   * chat from the runtime's own state: if it does, that ends the Eval and its card never reaches the assessor.
+   */
   start(threadKeyValue: string, policy: Policy): void {
     const thread = this.repo.threads.get(threadKeyValue)!
     const at = this.now()
@@ -115,7 +120,11 @@ export class Evals extends EnginePart {
       this.repo.triggers.saveDisposition(trigger.id, { ...(this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at }), evalId })
     }
     this.emit('eval.started', { evalId, threadKey: thread.key, triggerIds: thread.evaluating.triggerIds, strength: strongest.strength })
-    this.options.assessor.request(this.candidateOf(thread))
+    const candidate = this.candidateOf(thread)
+    this.options.assessor.answered?.(candidate)
+    // An answer ends the Eval at once, with its Decision; a Eval still held here keeps its card for the assessor, as it always did.
+    if (!this.holding(candidate.triggers[0]!.id)) return
+    this.options.assessor.request(candidate)
   }
   /** The candidate of the Eval that holds `triggerId`, or undefined while no Eval holds it. */
   candidate(triggerId: string): Candidate | undefined {
@@ -279,7 +288,7 @@ export class Evals extends EnginePart {
       strength: gate.strength, actor: trigger.actor, basis: gate.basis, policyVersion: policy.version, startedAt: at, deadline: at }
   }
   /** Apply an outcome to an Eval of a Thread: the one in progress, or a gate-only one. */
-  private decideEval(thread: Thread, evaluation: Evaluation, outcome: AssessmentOutcome): Decision {
+  private decideEval(thread: Thread, evaluation: Evaluation, outcome: Exclude<AssessmentOutcome, { kind: 'answer' }>): Decision {
     const audit = outcome.audit ? { audit: outcome.audit } : {}
     // Requeue if Policy changed without a live policyChanged call (such as across an upgrade or restart).
     if (this.policy().version !== evaluation.policyVersion) {
@@ -290,6 +299,7 @@ export class Evals extends EnginePart {
     const unassessed = outcome.kind === 'ignore' && evaluation.strength !== 'explicit' && !outcome.audit ? [{ code: 'ignoredFromCard' }] : []
     if (outcome.kind === 'ignore' || outcome.kind === 'unavailable') return this.finish(thread, evaluation, { kind: outcome.kind,
       reason: [...unassessed, ...reasonOf(outcome.reason)], ...audit })
+
     if (outcome.kind === 'stop') {
       const ticket = this.repo.tickets.get(outcome.ticketId)
       if (!ticket || !liveTicket(ticket)) return this.finish(thread, evaluation, { kind: 'ignore', reason: [{ code: 'stopUnknown' }],
@@ -301,6 +311,90 @@ export class Evals extends EnginePart {
       return decision
     }
     return this.accept(thread, evaluation, outcome)
+  }
+  /**
+   * The host's composed answer to a person's message: an `answer` Decision that keeps the text and its receipt, and, when the
+   * receipt is not `throttled`, the message sent to the Trigger's Channel under one id per answered message. The host composes
+   * it only where it decided the answer is due; this holds the delivery to the Trigger: only a message the gate admits from a
+   * listed sender who addresses the instance is answered, its Channel is where the answer goes, and a Trigger a ticket's worker
+   * still decides is not answered.
+   * @throws UserError when the Trigger is unknown, `outcome.receipt.id` is not this message's receipt, the gate refuses it, no
+   * ticket's worker decides it, or its Thread is unknown.
+   */
+  answer(outcome: AnswerOutcome): Decision {
+    return this.repo.atomic(() => {
+      const trigger = this.repo.triggers.get(outcome.trigger_id)
+      if (!trigger) throw new UserError('unknownTrigger')
+      const { receipt } = outcome
+      const messageId = key('answer', trigger.id)
+      if (receipt.status !== 'throttled' && receipt.id !== messageId) throw new UserError('answerReceipt', { receipt: receipt.id })
+      this.leftToWorkers(trigger)
+      const held = this.holding(trigger.id)
+      const gate = this.policy().gate(trigger, this.thread(trigger.threads[0]!), this.ticketsOnThread(held ?? this.thread(trigger.threads[0]!)))
+      if (!gate.admissible || gate.strength !== 'explicit') throw new UserError('notExplicit')
+      // An answer is recorded where the chat reads its Decisions, which is not the Eval's Thread when the chat spans its messages:
+      // that answer stands alone, and the Eval the batch is in goes on without it.
+      const thread = held?.evaluating && !outcome.thread ? held : this.thread(outcome.thread ?? trigger.threads[0]!)
+      const own = held?.evaluating && thread.key === held.key ? held.evaluating : undefined
+      const evaluation = own ?? this.directEval(thread, trigger, 'answer')
+      const finished = { kind: 'answer' as const, reason: [outcome.reason],
+        audit: { answer: { text: outcome.text, receipt: outcome.receipt, report: outcome.report } } }
+      const alone = receipt.status === 'throttled' || !own || own.triggerIds.length > 1
+      const decisionId = alone ? key('decision', evaluation.id, 'answer', trigger.id) : key('decision', evaluation.id)
+      const existing = this.repo.decisions.get(decisionId)
+      if (existing) {
+        // A later settlement of the same answer updates what it recorded, and never replaces it with another answer.
+        const previous = (existing.audit as { answer?: { receipt?: { id?: string } } } | undefined)?.answer?.receipt?.id
+        if (previous !== undefined && receipt.status !== 'throttled' && previous !== receipt.id) throw new UserError('answerReceipt', { receipt: receipt.id })
+        if (previous !== undefined || receipt.status === 'throttled') return this.restate(existing, finished)
+      }
+      // Alone: answered in place of the Eval its Thread has in progress, or of none at all.
+      const decision = alone ? this.answerAlone(held ?? thread, trigger, completed(finished, decisionId), thread) : this.finish(thread, evaluation, completed(finished))
+      if (receipt.status !== 'throttled') {
+        const channel = trigger.channel
+        if (!channel) throw new UserError('noChannel')
+        this.options.outbox.send({ id: messageId, channel, text: outcome.text, kind: 'answer', decisionId: decision.id })
+      }
+      return decision
+    })
+  }
+  /**
+   * Record what an answer later learned about its delivery on the Decision that already records it: the receipt it settled
+   * with and the reason that now says so. A throttled answer is only recorded once, at composition, so it is left as it is.
+   */
+  private restate(decision: Decision, finished: Finished): Decision {
+    if (finished.kind !== 'answer' || !finished.audit) return decision
+    decision.reason = finished.reason
+    decision.audit = finished.audit
+    this.repo.decisions.save(decision)
+    this.emit('decision.recorded', { decisionId: decision.id, kind: decision.kind, threadKey: decision.threadKey })
+    return decision
+  }
+  /**
+   * Record `finished` for `trigger` alone, in place of the Eval `thread` has in progress, and queue that Eval's other Triggers
+   * for a fresh Eval ahead of the ones already waiting.
+   */
+  private answerAlone(held: Thread, trigger: Trigger, finished: Finished & { id?: string }, recorded: Thread): Decision {
+    const current = held.evaluating
+    const others = current?.triggerIds.filter(id => id !== trigger.id) ?? []
+    const at = this.now()
+    const decision: Decision = { id: finished.id ?? (current ? key('decision', current.id, 'answer', trigger.id) : key('decision', 'answer', trigger.id)),
+      evalId: current?.id ?? key('eval', recorded.key, 'direct', trigger.id, 'answer'), threadKey: recorded.key, triggerIds: [trigger.id],
+      policyVersion: current?.policyVersion ?? this.policy().version, at, kind: finished.kind, reason: finished.reason, strength: current?.strength ?? 'explicit',
+      ...(finished.audit ? { audit: finished.audit } : {}) }
+    this.repo.decisions.save(decision)
+    const disposition = this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at }
+    this.repo.triggers.saveDisposition(trigger.id, { ...disposition, evalId: decision.evalId, decisionId: decision.id })
+    this.emit('decision.recorded', { decisionId: decision.id, kind: decision.kind, threadKey: decision.threadKey })
+    // An Eval that held the answered Trigger goes on with its others; one that held nothing is not touched.
+    if (current) {
+      delete held.evaluating
+      delete held.expired
+      held.pending = [...others, ...held.pending.filter(id => !others.includes(id))]
+      this.repo.threads.save(held)
+      this.options.assessor.release?.(current.id)
+    }
+    return decision
   }
   /** Record an accept with the Mandate the Eval gives, and have Tickets create its ticket. */
   private accept(thread: Thread, evaluation: Evaluation, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Decision {
@@ -315,7 +409,7 @@ export class Evals extends EnginePart {
     return decision
   }
   /** Record an Eval's Decision; the Thread's own Eval ends with it, while a gate-only one leaves the Thread's Eval going. */
-  private finish(thread: Thread, evaluation: Evaluation, outcome: Finished): Decision {
+  private finish(thread: Thread, evaluation: Evaluation, outcome: Finished & { id?: string }): Decision {
     const decision = this.record(thread, evaluation, outcome)
     // Direct (gate-only) evaluations do not clear the thread's active evaluation.
     if (thread.evaluating?.id !== evaluation.id) return decision
@@ -324,9 +418,9 @@ export class Evals extends EnginePart {
     this.options.assessor.release?.(evaluation.id)
     return decision
   }
-  private record(thread: Thread, evaluation: Evaluation, outcome: Finished): Decision {
+  private record(thread: Thread, evaluation: Evaluation, outcome: Finished & { id?: string }): Decision {
     const at = this.now()
-    const decision: Decision = { id: key('decision', evaluation.id), evalId: evaluation.id, threadKey: thread.key, triggerIds: evaluation.triggerIds,
+    const decision: Decision = { id: outcome.id ?? key('decision', evaluation.id), evalId: evaluation.id, threadKey: thread.key, triggerIds: evaluation.triggerIds,
       policyVersion: evaluation.policyVersion, at, kind: outcome.kind, reason: outcome.reason, strength: evaluation.strength,
       ...(outcome.ticketId ? { ticketId: outcome.ticketId } : {}), ...(outcome.mandate ? { mandate: outcome.mandate } : {}), ...(outcome.audit ? { audit: outcome.audit } : {}) }
     this.repo.decisions.save(decision)

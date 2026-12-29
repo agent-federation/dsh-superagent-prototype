@@ -217,6 +217,8 @@ Its `context`, `read` and `decide` methods serve `orchestrator_eval`, `orchestra
 
 `assessmentOutcome` converts the model's answer for `Engine.decide`. Evals checks inferred acceptance against the current Policy again.
 
+`answered` is the one decision made in code rather than in the main Session: when a candidate's Trigger is a direct status question from a sender Policy's `answersStatus` admits, `src/app/answer.ts` composes the card from the Store, `Engine.answer` records it as an `answer` Decision and queues it on the Source's Channel, and the Question never reaches the Session or a Ticket. `settle` then waits for the receipt and restates the same Decision with what the delivery settled as (`sent`, or `failed` with the reason). A chat whose last answer is inside the 30-second window is recorded as `throttled` instead of being sent to.
+
 ### Settings
 
 `Settings` (`src/app/settings.ts`) reads and writes revisioned settings blocks. `current` and `view` read them; `save(block, value, revision, origin)` validates a save; `pause(paused, origin)` changes the separate `paused` setting.
@@ -407,7 +409,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
-| `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
+| `src/app/assessment.ts` | The MasterAssessor, the assessment schema, the window `orchestrator_eval` answers, and the chat answer a status question gets before its card (`answered`, `settle`) |
+| `src/app/answer.ts` | A direct status question in a chat (#346): recognising it in code, the card composed from the Store, the undelivered line, and the answering window |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
 | `src/app/links.ts` | `sourceLink`, the page of a Trigger's message, and `candidateCard` |
@@ -576,6 +579,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
+| `tests/answer.spec.ts` | A direct status question in a Telegram chat: the card delivered through the Source with its receipt, a work request still a Ticket, an unlisted sender, the answering window, and a gone chat (#346) |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, a host that stops, and stopping the whole tree without closing the worker's admission |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |

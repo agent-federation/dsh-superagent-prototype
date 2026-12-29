@@ -86,9 +86,14 @@ export class Effects {
     this.scheduled = true
     queueMicrotask(() => { this.scheduled = false; this.dispatch() })
   }
-  /** Resolves once no effect of `kind` (or of any kind) is running and none can start because none is due or `limit()` has no room. */
+  /**
+   * Resolves once no effect of `kind` (or of any kind) is running and none can start because none is due or `limit()` has no room.
+   * A waiter resumes when a running attempt finishes, rather than when its next row is dispatched a microtask later.
+   */
   async idle(kind?: EffectKind): Promise<void> {
     for (;;) {
+      // Let a dispatch scheduled earlier in this turn queue its rows before deciding none waits.
+      await Promise.resolve()
       this.dispatch()
       const running = [...this.tasks].filter(task => kind === undefined || task.kind === kind).map(task => task.done)
       if (!running.length) return

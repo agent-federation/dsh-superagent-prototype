@@ -1,6 +1,6 @@
 /** Ports the core depends on. Sources, policies, assessors, executors, and channels are project-specific. */
-import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, Strength, Thread, Ticket, TicketEndBy, TicketOutcome, Trigger }
-  from './model.ts'
+import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, Strength, Thread, ThreadRef, Ticket, TicketEndBy,
+  TicketOutcome, Trigger } from './model.ts'
 import type { Reason } from './reasons.ts'
 
 /** Gate admission result: either inadmissible with a reason code, or admissible with strength and MandateBasis. */
@@ -20,6 +20,12 @@ export interface Policy {
   gate(trigger: Trigger, thread: Thread, tickets: Ticket[]): GateResult
   /** Re-check a mandate's gate-layer basis under this policy, such as before an ended ticket resumes. */
   revalidate(mandate: Mandate): boolean
+  /**
+   * Whether this message may be answered in its chat from the runtime's own state without an assessment: only a direct request
+   * from a listed sender who addresses the instance, in a chat no Ticket is talking in (one whose messages a Ticket decides
+   * are its follow-ups, as they always were).
+   */
+  answersStatus(trigger: Trigger): boolean
   /** Whether an inferred candidate may be accepted on the rules its assessment matched: assessments accept, and each rule is enabled. */
   admitsInferred(rules: readonly string[]): boolean
   /** How long an assessor may take before an eval is recorded as unavailable. */
@@ -47,9 +53,44 @@ export type AssessmentOutcome =
   | { kind: 'accept'; title: string; scope: string; reason: string | Reason; acknowledgement?: string; rules?: string[]; audit?: Record<string, unknown>;
     name?: string; note?: string; direction: { implementation_requested: boolean } }
   | { kind: 'stop'; ticketId: string; reason: string | Reason; audit?: Record<string, unknown> }
+  /**
+   * A composed answer to a person's message, `text` delivered to the Channel the message came from under `receipt.id`; the
+   * audit keeps the receipt and `report` the one line it says about the runtime's state, so the Decision names what went out
+   * instead of claiming an answer. It starts no Ticket.
+   */
+  | { kind: 'answer'; text: string; receipt: AnswerReceipt; report: Record<string, unknown>; reason: string | Reason; audit?: Record<string, unknown> }
+/**
+ * A composed answer the host asks the Engine to record and send: `trigger_id` names the person's message, `text` what the chat
+ * gets, `receipt` where its delivery stands, `report` what the runtime reported, and `reason` why. `thread` is the chat the
+ * answer is written in, where the Source names one for a Trigger whose own Thread ends with it, such as a direct message.
+ */
+export interface AnswerOutcome {
+  trigger_id: string
+  thread?: ThreadRef
+  text: string
+  receipt: AnswerReceipt
+  report: Record<string, unknown>
+  reason: Reason
+}
+/**
+ * Where an answer's delivery stands: queued in the Outbox under `id`, `sent`, or failed. `why` names why the runtime could not
+ * answer, and only an answer with no `why` may record itself as sent.
+ */
+export type AnswerReceipt =
+  | { id: string; status: 'pending' }
+  | { id: string; status: 'sent' }
+  | { id: string; status: 'failed'; why: string }
+  /** Another answer went to the same Thread within the answering window. */
+  | { status: 'throttled'; last: number }
 
 /** Semantic judgement. `request` queues the assessment, idempotently per `evalId`; the outcome returns through `Engine.decide`. */
 export interface Assessor {
+  /**
+   * Answers the candidate's status question in the chat itself, where the host composes such an answer, so that the Eval ends
+   * with the answer and its card never reaches the main Session. It runs inside `Evals.start`, so it records the answer and
+   * queues its delivery without reading what the transaction has not committed; a host without composed answers leaves it out.
+   */
+  answered?(candidate: Candidate): void
   request(candidate: Candidate): void
   /** Called whenever an eval ends, decided or not, so the assessor drops what it kept for it. */
   release?(evalId: string): void
@@ -87,15 +128,29 @@ export type Launchability =
   | { ok: false; code: 'sandbox_not_provisioned'; reason: string }
 
 /** A message for a Channel; `ticketId` names the Ticket it is for, when there is one. */
-export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string }
+export interface OutboundMessage {
+  id: string
+  channel: ChannelRef
+  text: string
+  kind: 'acknowledgement' | 'reply' | 'notice' | 'answer'
+  ticketId?: string
+  /** An answer's Decision, which records its receipt. */
+  decisionId?: string
+  /** Set on an answer's second text, the line that the answer could not be delivered; it is short and never queued twice. */
+  undelivered?: true
+}
 /** A queued message waits (`pending`), went out (`sent`), or was dropped because its conversation can never receive it (`dropped`). */
 export type ReplyStatus = 'pending' | 'sent' | 'dropped'
+/** Why a queued message dropped: `channelGone` when its conversation can never receive it, else the Source no longer listens to it. */
+export type DropReason = 'channelGone' | 'channelIgnored'
 /** The messages queued for Channels; the Engine queues them inside its commands, and a sender delivers them later. */
 export interface Outbox {
   /** Queue a message idempotently; an id queued before keeps its first message. */
   send(message: OutboundMessage): void
   /** Whether a message was queued, and what became of it. */
   status(id: string): ReplyStatus | undefined
+  /** Whether a queued message dropped, and why. */
+  dropped(id: string): DropReason | undefined
   /** Withdraw a message that has not gone out. */
   withdraw(id: string): void
 }

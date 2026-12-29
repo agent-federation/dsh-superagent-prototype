@@ -316,11 +316,32 @@ Mirror Feishu's scope shape:
   fan-out rule) and resumes an ended Ticket unless a person stopped it.
 - A new unrelated message is a new Trigger/Eval, even in the same DM or group, because its
   Thread root is the new message (or the bot result it replies to).
-- A status question written as a brand-new message ("what is the status of task X?")
-  cannot be matched to a Ticket without an explicit reference or a lookup rule. For the PoC,
-  accept it as an ordinary Ticket and let the Worker/orchestrator answer, or attach it
-  explicitly when it references a PR/issue/Ticket. A read-only "ticket status lookup" tool
-  for the orchestrator is a possible follow-up, not required for slice 1.
+- A question about the runtime's own state — "что в работе сейчас?", "what is running?",
+  "status?" — from a sender the Policy admits, addressed directly to the bot, is answered
+  in the chat itself (#346). The question is recognised in code (`src/app/answer.ts`), never
+  by a model: it needs a load or state phrase, no word that asks for work, no named subject
+  ("статус #346", "статус PR 12"), and no other word beyond the question's own filler.
+- The answer is a card composed from the Store at the moment it is composed: whether
+  processing is `paused`, the load (`running`/`queued`/`executor.maxWorkers`), the open
+  Tickets with their titles and ages, the health entries, and the last error. It is sent
+  through the Telegram channel into the same chat, and the Decision of kind `answer` records
+  the text, the report behind it and the delivery's **receipt**: `sent`, `queued, not
+  delivered yet`, or `failed`, never a claim of an answer that did not go out. No Ticket is
+  created; the main Session never sees the question, and its card is not assessed.
+- A chat gets one answer per window: 30 seconds measured from its last answer. A question
+  asked inside the window is still recorded, as an `answer` Decision whose reason
+  (`answerThrottled`) states the window, the earlier answer it counted and how far off it
+  was; nothing is sent to the chat.
+- A conversation that can never receive the answer (the bot was blocked, the chat is gone)
+  settles the receipt as failed, the Decision's reason says why (`answerGone`), and the chat
+  is sent one short line in place of the card once that conversation can take it.
+- A message that asks for work, or that is not such a question, keeps the path it always
+  had: it becomes a candidate and the Ticket path decides it. A follow-up in the same chat
+  as a Ticket's question still reaches that Ticket, as before.
+- A question that references a PR/issue/Ticket ("статус #346") cannot be matched to a Ticket
+  without an explicit reference or a lookup rule: attach it explicitly to the Ticket when it
+  belongs there. A read-only "ticket status lookup" tool for the orchestrator remains a
+  possible follow-up.
 
 ### Files and artifacts (later slice)
 

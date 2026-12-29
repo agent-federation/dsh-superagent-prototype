@@ -49,7 +49,8 @@ function makeHost(options: { empty?: boolean; configured?: () => boolean; receiv
   const deployment = options.deployment ?? testDeployment()
   const assessor: Assessor = { request: vi.fn(async () => {}) }
   const executor: Executor = { start: vi.fn(async () => {}), deliver: vi.fn(async () => {}), stop: vi.fn(async () => {}) }
-  const outbox = { send: (item: OutboundMessage) => { store.receipts.add(item) }, status: () => undefined, withdraw: () => {} }
+  const outbox = { send: (item: OutboundMessage) => { store.receipts.add(item) }, status: () => undefined,
+    dropped: () => undefined, withdraw: () => {} }
   const engine = new Engine({ repo: store, scope: sources, policy: () => settingsPolicy(store.settings(), sources), assessor, executor, outbox })
   const commands = new Commands(() => deployment, {}, new AbortController().signal, undefined,
     async ref => ref === 'TELEGRAM_BOT_TOKEN' ? TEST_TOKEN : undefined)

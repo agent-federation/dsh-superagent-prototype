@@ -36,6 +36,7 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, l
     gate: (t, thread) => !t.human ? { admissible: false, reason: 'not human' } : t.actor.id === 'alice' ? { admissible: true, strength: 'explicit', basis: { via: 'listed' } } : thread.subscriptions.length ? { admissible: true, strength: 'inferred', basis: { via: 'followup' } } : { admissible: false, reason: 'not a member' },
     revalidate: () => version !== 'revoked',
     admitsInferred: rules => rules.length > 0,
+    answersStatus: () => false,
     ...policyOverrides,
   }
   let clock = 0
@@ -43,6 +44,7 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, l
   const queued: EngineOptions['outbox'] = {
     send: message => { if (!outbox.some(item => item.id === message.id)) outbox.push(message) },
     status: id => outbox.some(item => item.id === id) ? 'pending' : undefined,
+    dropped: () => undefined,
     withdraw: id => { withdrawn.push(id) },
   }
   const engine = new Engine({ repo, scope, policy: () => policy, assessor, executor, outbox: queued,

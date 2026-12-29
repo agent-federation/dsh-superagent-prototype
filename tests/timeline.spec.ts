@@ -23,7 +23,7 @@ sources.register(githubKind)
 const host = () => ({ store, sources, links: (channel: ChannelRef) => githubLink(channel.address, {}) })
 const engine = () => new Engine({ repo: store, scope: sources, policy: () => settingsPolicy(SettingsSchema.parse({}), sources),
   assessor: { request: () => {} }, executor: { start: async () => {}, deliver: async () => {}, stop: async () => {} },
-  outbox: { send: () => {}, status: () => undefined, withdraw: () => {} } })
+  outbox: { send: () => {}, status: () => undefined, dropped: () => undefined, withdraw: () => {} } })
 const comment = (id: string, at: string): Trigger => ({ id, source: 'github', threads: [{ source: 'github', id: 'acme/widgets#7' }], actor: { source: 'github', id: 'alice' },
   human: true, at, text: `comment ${id}`, meta: {} })
 const saveThread = () => store.threads.save({ key: 'github:acme/widgets#7', ref: { source: 'github', id: 'acme/widgets#7' }, createdAt: '', subscriptions: [], correlated: [], pending: [],
