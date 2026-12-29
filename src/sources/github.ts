@@ -679,15 +679,18 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal, steps?
   // A webhook wake only brings the families its event can add work to forward; every other step still runs in this
   // round, so a wake never skips a read — it decides the order, never which Triggers exist.
   const ordered = (steps ?? ROUND_STEPS).filter(step => step.family && wake.includes(step.family)).concat((steps ?? ROUND_STEPS).filter(step => !step.family || !wake.includes(step.family)))
-  for (const step of ordered) {
-    if (stopped(ctx, round)) break
-    if (step.family === 'notifications') notified = await step.run(ctx, round).then(value => ({ value: value as { count: number; interval: number } }), (error: unknown) => ({ error }))
-    else await step.run(ctx, round)
+  try {
+    for (const step of ordered) {
+      if (stopped(ctx, round)) break
+      if (step.family === 'notifications') notified = await step.run(ctx, round).then(value => ({ value: value as { count: number; interval: number } }), (error: unknown) => ({ error }))
+      else await step.run(ctx, round)
+    }
+  } finally {
+    // Both follow the round however it ends, a read that threw included: the budget it observed, and the Webhook entry,
+    // which says the ingress is not loaded here or nothing while the ingress owns it.
+    if (round.remaining !== undefined) ctx.state.set(KV.github.budget, round.remaining)
+    reportIngress(ctx)
   }
-  if (round.remaining !== undefined) ctx.state.set(KV.github.budget, round.remaining)
-  // The Webhook entry follows the profile's plugin rows at the end of every round, including one a failed read ends: it
-  // says the ingress is not loaded here, or nothing while the ingress owns it.
-  reportIngress(ctx)
   if ('error' in notified) throw notified.error
   const { count, interval } = notified.value
   if (signal?.aborted) return interval

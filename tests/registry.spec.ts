@@ -108,9 +108,11 @@ describe('Source registry', () => {
     let reads = 0
     const declared = () => { reads++; return ['github', 'webhook'] }
     sources.register({ ...githubKind, health: declared })
-    // One read claims the entries, so a claim and the reports it admits cannot disagree.
+    // One read claims the entries, and `entryNames` reads back the very list the registration claimed, so a claim and the
+    // reports it admits cannot disagree.
     expect(reads).toBe(1)
-    expect(sources.entryNames(githubKind)).toContain('webhook')
+    expect(sources.entryNames(githubKind)).toEqual(['github', 'webhook'])
+    expect(reads).toBe(1)
     expect(Object.keys(board.all).sort()).toEqual(['github', 'webhook'])
     expect(board.all.webhook).toEqual({ state: 'starting', detail: '' })
     const context = sourceContextOf({ sources } as unknown as SourceContextDeps, { kind: 'github', health: sources.entryNames(githubKind) })
