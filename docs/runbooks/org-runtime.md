@@ -196,8 +196,8 @@ What an operator therefore sees:
 
 | | |
 | --- | --- |
-| `systemctl --user status <unit>` | `activating (auto-restart)` / `failed` with `code=exited, status=n` — never `active` while the orchestrator is absent |
-| `journalctl --user -u <unit>` | `error dsh-superagent could not start, so the process exits non-zero to be restarted: Error: Lock file is already being held` |
+| `systemctl --user status <unit>` | `activating (auto-restart)` / `failed` with `code=exited, status=1` — never `active` while the orchestrator is absent |
+| `journalctl --user -u <unit>` | the plugin's own line, `error dsh-superagent could not start, so the process exits non-zero to be restarted: Error: Lock file is already being held`, followed by the plugin loader's `Error: Lock file is already being held` |
 | A restart that keeps losing the race | A restart cycle of a few seconds until the lock is stale; no action needed if it settles within ~30 s |
 
 Do **not** raise `RestartSec` for this: the backoff is the wait, and a unit that serves only after a Long

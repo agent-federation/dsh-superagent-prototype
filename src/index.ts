@@ -41,10 +41,13 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
     // database and the timers the failed start took; then the failure ends the process, which Restart=on-failure retries.
     await runtime.stop()
     await logSink
-    // Exported for the host's supervisor: this process started nothing, so it must be restarted rather than left serving.
-    process.exitCode = 1
     logger.error('dsh-superagent could not start, so the process exits non-zero to be restarted: %s', String(error))
-    throw error
+    // The loader swallows a rejected `apply`: on the startup path it catches the failure, logs it and keeps the process —
+    // and with it the web server — running (cordis-plugin-loader, `loader.update`), so this start ends the process itself,
+    // non-zero, for `Restart=on-failure` to retry. A process that cannot mount its orchestrator is not a runtime, and a
+    // supervisor that sees `active` supervises nothing. Ending here, after the sink wrote its line synchronously, keeps the
+    // sentence that says why from being lost with the process.
+    process.exit(1)
   }
   await logSink
   logger.info(runtime.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel' : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)

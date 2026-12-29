@@ -101,30 +101,42 @@ it('refuses to start when the running DSH is outside engines.dsh, naming the ran
   }
 })
 
-it('ends a start whose orchestrator does not mount, instead of serving a web UI without one (#332)', async () => {
-  // A start whose orchestrator never mounts, as when a state lock another process holds is refused: `apply` rejects with the
-  // failure, so the process is not loaded and nothing serves a web UI with no management API, Source or worker behind it.
+/** The process ended where an operator could no longer have read why: a start that fails ends the process itself. */
+class Exit extends Error {}
+
+it('ends the process when a start cannot mount the orchestrator, after the log says why (#332)', async () => {
+  // A start whose orchestrator never mounts, as when a state lock another process holds is refused.
   const failure = new Error('Lock file is already being held')
   const unmounted = Promise.reject(failure)
   unmounted.catch(() => {})
   readyAtStart.value = unmounted
   const { ctx } = context()
-  const before = process.exitCode
   const plugin = (ctx.logger as unknown as (name: string) => { info: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn> })('dsh-superagent')
-  await expect(apply(ctx as never, Config({ stateDir: '/srv/state' }))).rejects.toBe(failure)
-  // It leaves the process failing, so a plugin loader that merely logged the refusal could not let it go on serving; the
-  // `process.exitCode` teardown DSH's own start runner sets is unchanged by a start that mounts.
-  expect(process.exitCode).toBe(1)
-  // It releases what it took first, so the lock it could not mount behind is free for the retry a supervisor makes next.
-  expect(runtimes.at(-1)!.stop).toHaveBeenCalledExactlyOnceWith()
-  // The failure is stated in the process log, and the ready line a serving start writes is not.
-  expect(plugin.error.mock.calls[0]![0]).toContain('the process exits non-zero')
-  expect(String(plugin.error.mock.calls[0]![1])).toContain('Lock file is already being held')
-  expect(plugin.info.mock.calls.map(([format]) => format)).not.toContain('dsh-superagent ready; the Superagent sidebar entry opens the management panel')
-  // A start that mounts releases nothing before the plugin's disposal, so it keeps serving until then.
-  readyAtStart.value = Promise.resolve()
-  await apply(ctx as never, Config({ stateDir: '/srv/state' }))
-  expect(runtimes.at(-1)!.stop).not.toHaveBeenCalled()
-  expect(process.exitCode).toBe(1)
-  process.exitCode = before
+  // The test's logger holds no records, so the sink's self-check writes `LOG_SINK_UNPROVEN` and not the plugin's notices:
+  // this keeps that one line, and with it the fact that the notice went nowhere, out of the way of reading what follows.
+  const silence = vi.spyOn(process.stdout, 'write').mockImplementation((() => true) as never)
+  // The start ends the process, and a test does not: the spy answers the call instead of leaving the runner.
+  const exit = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => { throw new Exit(String(code)) }) as never)
+  try {
+    // DSH's plugin loader logs a rejected `apply` and keeps the process serving (`@deepseek-ai/cordis-plugin-loader`,
+    // `loader.update`'s `.catch` on the startup path: `this.ctx.logger.error(error)`), so a start that only threw would
+    // still answer the web UI with no orchestrator and `systemctl is-active` would still say active. It must end the
+    // process, non-zero, which is what this test fails on when the exit is missing (#332).
+    await expect(apply(ctx as never, Config({ stateDir: '/srv/state' }))).rejects.toBeInstanceOf(Exit)
+    expect(exit.mock.calls).toEqual([[1]])
+    // The sentence that says why was recorded for the process log before the process ended; `tests/log-sink.spec.ts`
+    // proves the sink writes a record like it, through DSH's own logger.
+    expect(plugin.error.mock.calls[0]![0]).toContain('could not start')
+    expect(String(plugin.error.mock.calls[0]![1])).toContain('Lock file is already being held')
+    // It released what it took first, so the lock it could not mount behind is free for the retry a supervisor makes next.
+    expect(runtimes.at(-1)!.stop).toHaveBeenCalledExactlyOnceWith()
+    expect(runtimes.at(-1)!.stop.mock.invocationCallOrder[0]).toBeLessThan(exit.mock.invocationCallOrder[0]!)
+    // The ready line of a start that mounted is not written.
+    expect(plugin.info.mock.calls.map(([format]) => format)).not.toContain('dsh-superagent ready; the Superagent sidebar entry opens the management panel')
+    // A start that mounts ends nothing and keeps serving until the plugin's disposal.
+    readyAtStart.value = Promise.resolve()
+    await apply(ctx as never, Config({ stateDir: '/srv/state' }))
+    expect(exit).toHaveBeenCalledTimes(1)
+    expect(runtimes.at(-1)!.stop).not.toHaveBeenCalled()
+  } finally { silence.mockRestore(); exit.mockRestore() }
 })
