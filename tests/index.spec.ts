@@ -5,13 +5,15 @@ import { expect, it, vi } from 'vitest'
 import { Config, type Machine } from '../src/deployment.ts'
 import { apply } from '../src/index.ts'
 
-// Stub Runtime to capture the resolved Machine settings and restart callback.
-const runtimes = vi.hoisted(() => [] as { machine: Machine; restart: () => void }[])
+// Stub Runtime to capture the resolved Machine settings, restart callback and the release of a start.
+const runtimes = vi.hoisted(() => [] as { machine: Machine; restart: () => void; ready: Promise<void>; stop: ReturnType<typeof vi.fn> }[])
+// What the next start's `ready` is: a mounted orchestrator, or a start whose orchestrator does not mount.
+const readyAtStart = vi.hoisted(() => ({ value: Promise.resolve() as Promise<void> }))
 vi.mock('../src/app/runtime.ts', () => ({ Runtime: class {
-  ready = Promise.resolve()
+  ready = readyAtStart.value
+  stop = vi.fn(async () => {})
   constructor(_ctx: unknown, readonly machine: Machine, readonly restart: () => void) { runtimes.push(this) }
   configured() { return true }
-  async stop() {}
 } }))
 /** Simulate the Cordis loader updating a volatile configuration reference in place. */
 const commit = (reference: unknown, value: unknown) => { (reference as Record<symbol, (value: unknown) => void>)[Symbol.for('cosmokit.volatile.write')]!(value) }
@@ -29,7 +31,7 @@ function context() {
     fiber: { restart: vi.fn(async () => {}) },
     get: vi.fn((name: string): unknown => name === 'settings' ? { describe } : undefined),
     // DSH's logger service: callable for a named logger, with the exporter registration the log sink makes.
-    logger: Object.assign(vi.fn((_name?: string) => ({ info: named.info, warn: named.warn, error: named.error })),
+    logger: Object.assign(vi.fn((_name?: string) => named),
       { info: vi.fn(), warn: vi.fn(), error: vi.fn(), exporter: vi.fn(() => vi.fn()), buffer: [] as unknown[] }),
   }
   return { ctx, handlers, configure, describe }
@@ -97,4 +99,32 @@ it('refuses to start when the running DSH is outside engines.dsh, naming the ran
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+it('ends a start whose orchestrator does not mount, instead of serving a web UI without one (#332)', async () => {
+  // A start whose orchestrator never mounts, as when a state lock another process holds is refused: `apply` rejects with the
+  // failure, so the process is not loaded and nothing serves a web UI with no management API, Source or worker behind it.
+  const failure = new Error('Lock file is already being held')
+  const unmounted = Promise.reject(failure)
+  unmounted.catch(() => {})
+  readyAtStart.value = unmounted
+  const { ctx } = context()
+  const before = process.exitCode
+  const plugin = (ctx.logger as unknown as (name: string) => { info: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn> })('dsh-superagent')
+  await expect(apply(ctx as never, Config({ stateDir: '/srv/state' }))).rejects.toBe(failure)
+  // It leaves the process failing, so a plugin loader that merely logged the refusal could not let it go on serving; the
+  // `process.exitCode` teardown DSH's own start runner sets is unchanged by a start that mounts.
+  expect(process.exitCode).toBe(1)
+  // It releases what it took first, so the lock it could not mount behind is free for the retry a supervisor makes next.
+  expect(runtimes.at(-1)!.stop).toHaveBeenCalledExactlyOnceWith()
+  // The failure is stated in the process log, and the ready line a serving start writes is not.
+  expect(plugin.error.mock.calls[0]![0]).toContain('the process exits non-zero')
+  expect(String(plugin.error.mock.calls[0]![1])).toContain('Lock file is already being held')
+  expect(plugin.info.mock.calls.map(([format]) => format)).not.toContain('dsh-superagent ready; the Superagent sidebar entry opens the management panel')
+  // A start that mounts releases nothing before the plugin's disposal, so it keeps serving until then.
+  readyAtStart.value = Promise.resolve()
+  await apply(ctx as never, Config({ stateDir: '/srv/state' }))
+  expect(runtimes.at(-1)!.stop).not.toHaveBeenCalled()
+  expect(process.exitCode).toBe(1)
+  process.exitCode = before
 })
