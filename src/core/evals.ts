@@ -441,6 +441,22 @@ export class Evals extends EnginePart {
     })
   }
   /**
+   * Record what became of an answer's delivery on the Decision that already records it (`#354`): its receipt takes the state it
+   * settled as, and the text, the report and the code the answer took stay as the chat received them. A settlement composes
+   * nothing, so a status card cannot be written over a fallback line, nor a line over a card, and the message keeps the one
+   * answer its chat's window counts.
+   */
+  settleAnswer(decision: Decision, receipt: AnswerOutcome['receipt'], reason: Reason): Decision {
+    return this.repo.atomic(() => {
+      const audit = decision.audit as { answer?: Record<string, unknown> } | undefined
+      if (decision.kind !== 'answer' || !audit?.answer) return decision
+      // Only the receipt changes: the text, the report and the code the answer took stay as the chat received them, so the trail
+      // keeps naming what was sent however long the delivery took to settle.
+      return this.restate(decision, { kind: 'answer', reason: [reason],
+        audit: { ...decision.audit, answer: { ...audit.answer, receipt } } })
+    })
+  }
+  /**
    * Record what an answer later learned about its delivery on the Decision that already records it: the receipt it settled
    * with and the reason that now says so. A throttled answer is only recorded once, at composition, so it is left as it is.
    */

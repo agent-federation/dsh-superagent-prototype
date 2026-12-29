@@ -3,6 +3,7 @@ import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
 import type { ChannelRef, Decision, PolicyEffect, Regret, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { AnswerOutcome, Candidate, DropReason, OperateOutcome, Policy, Repositories, ReplyStatus } from './ports.ts'
+import type { Reason } from './reasons.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
@@ -120,6 +121,14 @@ export class Engine {
    * Eval holds another Trigger of the answered message's batch with it.
    */
   answer(outcome: AnswerOutcome): Decision { return this.repo.atomic(() => this.evals.answer(outcome)) }
+
+  /**
+   * Record what became of an answer's delivery on the Decision that answered the message, keeping the text and the code it sent
+   * (`#354`): a settlement states the receipt, never a freshly composed answer.
+   */
+  settleAnswer(decision: Decision, receipt: AnswerOutcome['receipt'], reason: Reason): Decision {
+    return this.evals.settleAnswer(decision, receipt, reason)
+  }
 
   /** Whether `id` was queued with the Outbox, and what became of it; a delivery's receipt is settled by the sender later. */
   replyStatus(id: string): ReplyStatus | undefined { return this.options.outbox.status(id) }
@@ -321,7 +330,7 @@ export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadCl
 /** What the main Session asks of the Engine. */
 /** What the main Session and its assessor ask of the Engine: the Evals, routing, replies, and a chat status answer's delivery. */
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'
-  | 'answer' | 'operate' | 'replyStatus' | 'replyDropped'>
+  | 'answer' | 'settleAnswer' | 'operate' | 'replyStatus' | 'replyDropped'>
 /** What people ask of the Engine, through the panel, the main Session or a chat's operator command. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss' | 'operate'>
 /** What Settings tells the Engine. */

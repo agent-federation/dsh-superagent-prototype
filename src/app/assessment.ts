@@ -55,7 +55,7 @@ const NO_CONTEXT = 'This Source gives no Thread context; assess the Trigger\'s o
 /** Host dependencies used by `MasterAssessor`. */
 export interface AssessorHost {
   /** Active evaluations in `Engine` that the assessor reads and decides. */
-  readonly engine: Pick<EngineForMainSession, 'candidate' | 'candidateDelivered' | 'decide' | 'answer' | 'operate' | 'replyStatus' | 'replyDropped'>
+  readonly engine: Pick<EngineForMainSession, 'candidate' | 'candidateDelivered' | 'decide' | 'answer' | 'settleAnswer' | 'operate' | 'replyStatus' | 'replyDropped'>
   readonly commands: Commands
   readonly deployment: Deployment
   /** Durable effect queue through which candidate assessments are delivered. */
@@ -522,13 +522,14 @@ export class MasterAssessor implements Assessor {
       if (trigger && isReply(this.host.store.decisions.byThread(threadKey(trigger.threads[0]!)), receipt)) return
       // The Decision that answered the message keeps what it sent, and settles only the receipt: no answer is composed here, so
       // a card cannot be written over `#354`'s fallback line, nor the line over a card the question got.
-      // Settled on the Decision that answered the message, restated in place, so the chat keeps one answer and its window counts
-      // that one answer rather than a new one per settlement.
+      // Settled in place on that Decision, so the chat keeps one answer and its window counts that one answer rather than a new
+      // one per settlement.
       const answered = this.host.store.decisions.answerDecisionOf(receipt)
       const record = answered && answerAudit(answered)
-      // A Decision that records no code of its own (one written before it was kept) settles as the card it came from.
-      if (trigger && record) this.host.engine.answer(outcomeOf(trigger, this.host, delivered,
-        { code: record.answerCode ?? 'answeredStatus', text: record.text, report: record.report }))
+      // The reason follows the delivery, and the code it takes is the one the answer already recorded, so a fallback line settles
+      // as a fallback in every state: sent, failed, or a chat that can never receive it.
+      if (answered && record) this.host.engine.settleAnswer(answered, delivered,
+        answerReason(delivered, this.host, record.answerCode ?? 'answeredStatus'))
     }, error => { this.host.stopping() || console.warn('dsh-superagent could not record an answer\'s delivery: %s', String(error)) })
   }
   /** Wait for `receipt` to leave `pending`, and say what it settled as; one still queued when the runtime stops is recorded as such. */

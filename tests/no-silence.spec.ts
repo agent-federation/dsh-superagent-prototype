@@ -167,10 +167,14 @@ it('answers the owner\'s real message, a plan, with the generic sentence and sta
   // The Decision says which line answered the message and that no work was started; no Decision is an ignore alone, and no
   // Ticket exists.
   expect((decision.audit as { answer: { report: unknown } }).answer.report).toEqual({ fallback: 'message', language: 'ru', workStarted: false })
-  // The answer is recorded once more as its delivery settles — never a card or an ignore of its own — beside the ignore the
-  // assessment had decided: every Decision for the message is an answer or that ignore.
-  expect(decisionsOf(asked).map(item => item.kind)).toEqual(['answer', 'ignore', 'answer'])
-  expect(decisionsOf(asked)[1]!.reason[0]!.code, 'the assessment\'s own reason is kept beside the answer').toBe('said')
+  // The answer stands beside the ignore the assessment decided for the same message, and settling its delivery restated that one
+  // answer rather than recording a second: the message has one answer, which is the one its chat's window counts, and the
+  // assessment's own reason is still readable beside it.
+  const kinds = decisionsOf(asked).map(item => item.kind)
+  expect(kinds.filter(kind => kind === 'answer')).toHaveLength(1)
+  expect([...kinds].sort()).toEqual(['answer', 'ignore'])
+  const ignore = decisionsOf(asked).find(item => item.kind === 'ignore')!
+  expect(ignore.reason[0]!.code, 'the assessment\'s own reason is kept beside the answer').toBe('said')
   // The card reached the main Session, and the assessment of it became the answer: no Ticket exists.
   expect(h.candidates()).toContain(asked.id)
   expect(h.runtime.store.tickets.list()).toEqual([])
@@ -342,6 +346,11 @@ it('settles every answer as what it sent: the card, the fallback line, and the v
       h.runtime.engine.evaluateDue()
     }
     await h.runtime.idle()
+    // A message the runtime takes for work is delivered to the main Session before the Eval answers it, and an Eval whose
+    // Triggers the main Session holds is dismissed as a follow-up with no Decision of its own — so the assessment is the one that
+    // decides nothing to do here, and `#354`'s line is composed where that Decision is recorded.
+    if (h.candidates().includes(trigger.id)) await h.route({ kind: 'ignore', trigger_id: trigger.id, reason: 'nothing to do' })
+    await h.runtime.idle()
     return trigger
   })
 
@@ -364,6 +373,11 @@ it('settles a fallback line, a verbs line and a gone chat as what they sent, nev
       await new Promise(resolve => setTimeout(resolve, 20))
       h.runtime.engine.evaluateDue()
     }
+    await h.runtime.idle()
+    // A message the runtime takes for work is delivered to the main Session before the Eval answers it, and an Eval whose
+    // Triggers the main Session holds is dismissed as a follow-up with no Decision of its own — so the assessment is the one that
+    // decides nothing to do here, and `#354`'s line is composed where that Decision is recorded.
+    if (h.candidates().includes(trigger.id)) await h.route({ kind: 'ignore', trigger_id: trigger.id, reason: 'nothing to do' })
     await h.runtime.idle()
     return trigger
   })
