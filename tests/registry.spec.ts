@@ -86,7 +86,8 @@ describe('Source registry', () => {
     for (const name of ['runtime', 'reply', 'sync:github']) expect(() => sources.register({ ...probe, health: ['probe', name] })).toThrow(name)
     expect(sources.kind('probe')).toBeUndefined()
     sources.register({ ...probe, health: ['probe'] })
-    const context = (kind: { kind: string; health: readonly string[] }) => sourceContextOf({ sources } as unknown as SourceContextDeps, kind)
+    const context = (kind: { kind: string; health: readonly string[] | (() => string[]) }) =>
+      sourceContextOf({ sources } as unknown as SourceContextDeps, { kind: kind.kind, health: typeof kind.health === 'function' ? kind.health() : kind.health })
     const first = context(githubKind)
     first.report('github', { state: 'ready', detail: 'ok' })
     expect(board.all.github).toEqual({ state: 'ready', detail: 'ok' })
@@ -100,6 +101,25 @@ describe('Source registry', () => {
     expect(board.all.github).toEqual({ state: 'starting', detail: '' })
     context(githubKind).report('github', { state: 'ready', detail: 'again' })
     expect(board.all.github).toEqual({ state: 'ready', detail: 'again' })
+  })
+  it('claims and admits the entries a kind declares through a function, reading them once per registration', () => {
+    const board = new HealthBoard()
+    const sources = new SourceRegistry(() => SettingsSchema.parse({}), board)
+    let reads = 0
+    const declared = () => { reads++; return ['github', 'webhook'] }
+    sources.register({ ...githubKind, health: declared })
+    // One read claims the entries, so a claim and the reports it admits cannot disagree.
+    expect(reads).toBe(1)
+    expect(sources.entryNames(githubKind)).toContain('webhook')
+    expect(Object.keys(board.all).sort()).toEqual(['github', 'webhook'])
+    expect(board.all.webhook).toEqual({ state: 'starting', detail: '' })
+    const context = sourceContextOf({ sources } as unknown as SourceContextDeps, { kind: 'github', health: sources.entryNames(githubKind) })
+    context.report('webhook', { state: 'absent', detail: 'Not loaded here: this profile has no dsh-superagent-github-webhook row' })
+    expect(board.all.webhook).toMatchObject({ state: 'absent' })
+    // A name the function leaves out is neither claimed nor reportable, exactly as for a fixed list.
+    sources.register({ ...probe, health: () => ['probe'] })
+    expect(() => sourceContextOf({ sources } as unknown as SourceContextDeps, { kind: 'probe', health: sources.entryNames(probe) })
+      .report('webhook', { state: 'ready', detail: '' })).toThrow('has no health entry webhook')
   })
   it('names the Trigger whose message a Trigger\'s message answers, where its kind can', () => {
     const sources = new SourceRegistry(() => SettingsSchema.parse({}))

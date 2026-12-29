@@ -20,11 +20,12 @@ export class SourceRegistry implements SourceScope {
   register<C extends Record<string, unknown>>(kind: SourceKind<C>): () => void {
     if (this.kinds.has(kind.kind)) throw new Error(`Source kind already registered: ${kind.kind}`)
     const refused = (name: string) => new Error(`Source kind ${kind.kind} declares the health entry ${name}, which another part reports`)
-    const synced = kind.health.find(name => name.startsWith('sync:'))
+    const declared = this.declared(kind)
+    const synced = declared.find(name => name.startsWith('sync:'))
     if (synced) throw refused(synced)
     const entries = new Map<string, HealthEntry>()
     const release = () => { for (const [name, entry] of entries) { entry.release(); this.health.delete(name) } }
-    for (const name of kind.health) {
+    for (const name of declared) {
       try { entries.set(name, this.board.claim(name, { state: 'starting', detail: '' })) }
       catch { release(); throw refused(name) }
     }
@@ -33,6 +34,10 @@ export class SourceRegistry implements SourceScope {
     const unregistered = this.registered(kind as unknown as SourceKind)
     return () => { this.kinds.delete(kind.kind); release(); unregistered() }
   }
+  /** The entries a kind declares in this host's profile, as registration claims them. */
+  entryNames(kind: SourceKind): string[] { return this.declared(kind) }
+  /** The names a kind declares; a function is read once on registration, so a claim and the reports it admits never disagree. */
+  private declared(kind: SourceKind): string[] { return typeof kind.health === 'function' ? kind.health() : [...kind.health] }
   /**
    * Returns the active health entries for `names`. A Source context writes through the entries it received when built,
    * so reports sent after that registration ended do nothing even if the kind registers again.

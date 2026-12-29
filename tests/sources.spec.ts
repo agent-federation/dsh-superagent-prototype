@@ -12,6 +12,7 @@ import { apply as applyGithub, githubKind, pollFailure, pollRound, REVERT_BOOTST
 import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
 import { revertReferences } from '../src/sources/github-regret.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
+import type { SourceKind } from '../src/sources/kind.ts'
 import { ACTIVE_POLL_MS, ACTIVE_WINDOW_MS, cursorAt, DORMANT_POLL_MS, POLL_CONCURRENCY, POLL_HORIZON_MS } from '../src/sources/poll.ts'
 import { deferred } from './fixtures/async.ts'
 import { Store } from '../src/app/store.ts'
@@ -48,7 +49,7 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
   const parts: SourceContextDeps = { store, engine, outbox: { send: message => { store.receipts.add(message) } }, commands, sources, deployment,
     ready: Promise.resolve(), configured: () => true, receive, ...overrides }
   // The Sources' functions take the context; plugin entries and kind callbacks take the host, which builds each kind's context.
-  const value = { ...parts, context: (kind: { kind: string; health: readonly string[] }) => sourceContextOf(parts, kind) }
+  const value = { ...parts, context: (kind: SourceKind) => sourceContextOf(parts, { kind: kind.kind, health: sources.entryNames(kind) }) }
   const context = sourceContextOf(parts, { kind: 'feishu', health: ['github', 'feishu', 'history'] })
   const health = overrides.sources ? healthOf.get(overrides.sources)!.all : board.all
   return { ...value, ...context, health, store, engine, commands: parts.commands, receive, executor }
@@ -2210,7 +2211,7 @@ describe('source context', () => {
     const h = host({ feishuProblem: feishu, setupProblem: github })
     expect(h.context(feishuKind).problem).toBe(feishu)
     expect(h.context(githubKind).problem).toBe(github)
-    expect(h.context({ kind: 'probe', health: [] }).problem).toBeUndefined()
+    expect(sourceContextOf(h, { kind: 'probe', health: [] }).problem).toBeUndefined()
     h.store.close()
   })
   it('lets a kind report only its own health entries', () => {
@@ -2323,7 +2324,7 @@ describe('feishu event consumer', () => {
     const deps: SourceContextDeps = { store, engine, outbox: { send: () => {} }, commands, sources, deployment, ready: Promise.resolve(), configured: () => true,
       receive: (trigger: Trigger) => engine.receive(trigger) }
     const turnOff = () => store.saveSettings(SettingsSchema.parse({ sources: { feishu: { enabled: false, config: { chats: [] } } } }))
-    return { ctx: sourceContextOf(deps, feishuKind), health, store, turnOff }
+    return { ctx: sourceContextOf(deps, { kind: feishuKind.kind, health: sources.entryNames(feishuKind) }), health, store, turnOff }
   }
 
   /** A message event line as `event consume` prints it; a group message mentions the bot. */

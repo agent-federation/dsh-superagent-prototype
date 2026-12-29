@@ -124,6 +124,14 @@ export function ingressHealth(state: IngressState, detail: string, values: Recor
   if (state === 'secretUnset') return health('error', 'webhookSecretUnset', values)
   return { state: state === 'bound' ? 'ready' : state === 'awaiting' ? 'starting' : 'paused', detail }
 }
+/**
+ * Whether this process loaded the ingress for the store behind `ctx`: the Webhook entry is then the ingress's, and the
+ * GitHub Source that declares it reports nothing there. The mark is set before the row binds and cleared after it stops,
+ * so a pass that races a load reads `starting` and one that races an unload reads `absent`, never an entry no part updates.
+ */
+export const ingressLoaded = (ctx: SourceContext): boolean => webhookOwned.has(storeOf(ctx))
+/** The state stores whose process loaded the ingress, marked while its row lives. */
+const webhookOwned = new WeakSet<object>()
 /** The plugin's context by the store it reads, so the settings save path finds the save rule of the loaded row. */
 const webhookSaveRules = new WeakMap<object, SourceContext>()
 /** The store behind a context, as its state reads through to it; a context's `state` object is its only handle on it. */
@@ -152,6 +160,9 @@ export function serve(ctx: Context): () => Promise<void> {
   // the ingress is disabled or its credential reference is temporarily unresolved.
   const initialSource = ctx.orchestrator.webhookContext?.()
   if (initialSource) webhookSaveRules.set(storeOf(initialSource), initialSource)
+  // The Webhook entry is this row's while it lives: the GitHub Source declares the entry and reports it only as `absent`,
+  // so marking the row as loaded before anything binds keeps the Source's pass out of the entry the ingress writes (#333).
+  if (initialSource) webhookOwned.add(storeOf(initialSource))
   const controller = new AbortController()
   let serving: Listener | undefined
   // The admission is built from the port, path and both credential references; a save that changes any of them
@@ -230,7 +241,10 @@ export function serve(ctx: Context): () => Promise<void> {
     controller.abort()
     await running
     await stopListener()
-    if (initialSource) webhookSaveRules.delete(storeOf(initialSource))
+    if (initialSource) {
+      webhookSaveRules.delete(storeOf(initialSource))
+      webhookOwned.delete(storeOf(initialSource))
+    }
   }
 }
 export { DEFAULT_WEBHOOK_PORT, DELIVERY_MAX_RECORDS, DELIVERY_RETENTION_MS, MAX_BODY_BYTES, ROTATION_GRACE_MS, WebhookBlockSchema as WebhookSettingsSchema }

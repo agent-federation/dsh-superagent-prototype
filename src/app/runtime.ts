@@ -51,7 +51,7 @@ import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
-import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
+import { health, type Health, type KindDeclaration, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
 import { WorkerSandboxes } from './worker-sandbox.ts'
 import { Settings } from './settings.ts'
@@ -324,11 +324,19 @@ export class Runtime extends Service implements SourceHost {
   get health(): Readonly<Record<string, Health>> { return this.board.all }
   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
   get lifetime(): AbortSignal { return this.stopped.signal }
-  context(kind: { kind: string; health: readonly string[] }): SourceContext { return sourceContextOf(this.sourceDeps, kind) }
-  // The webhook ingress plugin claims its own health entry on each load, so it gets a fresh context over the same state
-  // whose reports go to the Webhook entry; the GitHub Source's own entries stay with the GitHub Source plugin.
+  /**
+   * The context for one Source kind, and the host's `SourceHost` implementation: it declares the health entries the kind's
+   * registration claimed, whatever form the kind declares them in, so a report reaches an entry that exists. A kind no
+   * registration holds gets `github`'s entries, the scope the management tools read the Source through.
+   */
+  context(kind: KindDeclaration): SourceContext {
+    const registered = this.sources.kind(kind.kind)
+    return sourceContextOf(this.sourceDeps, { kind: kind.kind, health: registered ? this.sources.entryNames(registered) : ['github'] })
+  }
   onWake(listener: () => void): () => void { this.wakeListeners.add(listener); return () => { this.wakeListeners.delete(listener) } }
   onWebhookSettings(listener: () => void): () => void { this.webhookSettingsListeners.add(listener); return () => { this.webhookSettingsListeners.delete(listener) } }
+  // The Webhook health entry belongs to the GitHub Source's kind, so this context reports it while the ingress plugin is
+  // loaded; without that row the Source itself reports the entry as absent (#333).
   webhookContext(): SourceContext {
     return sourceContextOf(this.sourceDeps, { kind: 'github', health: [WEBHOOK_HEALTH] })
   }
