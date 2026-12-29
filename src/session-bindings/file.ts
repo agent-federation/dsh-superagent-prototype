@@ -204,6 +204,11 @@ function openParent(context: FileContext, create: boolean): Walked {
     const home = fs.fstat(current)
     if (!home.isDirectory) throw new Refusal('notRegularFile')
     if (home.uid !== context.uid) throw new Refusal('wrongOwner')
+    // §4.1 puts the `0700` requirement on the directory that holds the file, which is the last component of the walk. The
+    // components above it are checked for what the walk is for — a directory this uid owns, opened `O_NOFOLLOW`, so a
+    // planted symlink is refused — but not for their mode: `~/.config` is conventionally `0755`, and requiring `0700` of
+    // every ancestor refused every bind on a real host (#331, found by running the CLI against the host's own file).
+    const last = components.parents.length - 1
     for (const [at, component] of components.parents.entries()) {
       const path = `/proc/self/fd/${current}/${component}`
       let info: FileStat
@@ -215,7 +220,7 @@ function openParent(context: FileContext, create: boolean): Walked {
       }
       if (!info.isDirectory) throw new Refusal('notRegularFile')
       if (info.uid !== context.uid) throw new Refusal('wrongOwner')
-      if ((info.mode & 0o777) !== 0o700) throw new Refusal('wrongMode')
+      if (at === last && (info.mode & 0o777) !== 0o700) throw new Refusal('wrongMode')
       const next = fs.open(path, DIRECTORY)
       fs.close(current)
       current = next
