@@ -19,11 +19,24 @@ export interface MarkedIdentity {
   readonly principal: string
 }
 
+/**
+ * `parsePrincipal`'s grammar for each component, copied from `dsh-plugins/packages/agent-board/lib.mjs:parsePrincipal`: a
+ * federation and a role are `[a-z][a-z0-9-]{0,31}`, a scope is `[a-z][a-z0-9._-]{0,63}`. The schema (`config.ts`) applies the
+ * same three patterns to the mark's fields, so a value the cross-check accepts here is one the consumer admits.
+ */
+export const PRINCIPAL_GRAMMAR: Readonly<Record<'federation' | 'scope' | 'role', RegExp>> = {
+  federation: /^[a-z][a-z0-9-]{0,31}$/, scope: /^[a-z][a-z0-9._-]{0,63}$/, role: /^[a-z][a-z0-9-]{0,31}$/,
+}
+
 /** The cross-check result: `undefined` when the four values agree, otherwise a sentence naming the disagreement. */
 export function identityDisagreement(identity: MarkedIdentity): string | undefined {
   const parts = identity.principal.split('/')
   if (parts.length !== 3 || parts.some(part => part === '')) return `principal ${quote(identity.principal)} is not <federation>/<scope>/<role>`
   const [federation, scope, role] = parts as [string, string, string]
+  for (const [field, value] of [['federation', federation], ['scope', scope], ['role', role]] as const)
+    if (!PRINCIPAL_GRAMMAR[field].test(value)) return `principal component ${field} ${quote(value)} is not admissible to agent-board`
+  for (const [field, value] of [['federation', identity.federation], ['scope', identity.scope], ['role', identity.role]] as const)
+    if (!PRINCIPAL_GRAMMAR[field].test(value)) return `${field} ${quote(value)} is not admissible to agent-board`
   for (const [field, value, expected] of [['federation', identity.federation, federation], ['scope', identity.scope, scope], ['role', identity.role, role]] as const)
     if (value !== expected) return `${field} ${quote(value)} disagrees with principal ${quote(identity.principal)} (expects ${field} ${quote(expected)})`
   return undefined

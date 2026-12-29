@@ -19,14 +19,18 @@ import type { SessionBindingsWriter } from '../session-bindings/index.ts'
 export function bindingLogLine(outcome: BindingOutcome): string {
   const session = outcome.sessionId === '' ? '-' : outcome.sessionId
   switch (outcome.kind) {
-    case 'written': return `dsh-superagent session bindings written ${session}`
+    // §2.5: a used exact override is reported with its fixed marker.
+    case 'written': return `dsh-superagent session bindings written ${session}${outcome.override ? ' exactOverride' : ''}`
     case 'idempotent': return `dsh-superagent session bindings idempotent ${session}`
+    // §4.4: a directory fsync that failed after the rename is committed, and says so with a durability warning.
+    case 'committed': return `dsh-superagent session bindings committed ${session} writeFailed: the entry is written but the directory was not synced`
     default: return `dsh-superagent session bindings refused ${session} ${outcome.reason}`
   }
 }
 
-/** Whether a line is reported at warning level; the expected refusals are debug only. */
-export const bindingIsWarning = (outcome: BindingOutcome): boolean => outcome.kind === 'refused' && !EXPECTED_REASONS.has(outcome.reason)
+/** Whether a line is reported at warning level; the expected refusals are debug only, and a committed-but-unsynced entry warns. */
+export const bindingIsWarning = (outcome: BindingOutcome): boolean =>
+  outcome.kind === 'committed' || (outcome.kind === 'refused' && !EXPECTED_REASONS.has(outcome.reason))
 
 /** The logger surface the adapter uses, which is `ctx.logger` of a DSH context. */
 export interface BindingLogger {

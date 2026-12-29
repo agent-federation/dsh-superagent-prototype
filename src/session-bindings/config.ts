@@ -15,15 +15,18 @@
  */
 import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
-import { identityDisagreement } from './principal.ts'
+import { identityDisagreement, PRINCIPAL_GRAMMAR } from './principal.ts'
 
 /** The one kind of mark that exists, and therefore the only way a Session can become the orchestrator (§2.3). */
 export const ORCHESTRATOR_KIND = 'orchestrator'
-/** The host config root when the deployment does not name one: the DSH home, then the user's home (§1.4). */
+/**
+ * The host config root when the deployment does not name one: the user's home, the "host config root (the directory that
+ * holds `agent-federation/`)" of §4.1, so the default file is the `~/.config/agent-federation/session-bindings.json` the
+ * consumer reads. `DSH_HOME` is not used: it names DSH's own state, which is not where the consumer looks.
+ */
 export function defaultConfigRoot(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.DSH_HOME && isAbsolute(env.DSH_HOME)) return env.DSH_HOME
   return env.HOME && isAbsolute(env.HOME) ? env.HOME : homedir()
 }
 
@@ -36,14 +39,32 @@ export function canonicalRoot(directory: string): string {
   try { return realpathSync(directory) } catch { return directory }
 }
 
-/** The parent directory, under the host config root, the design names for the bindings file (§1.4). */
+/** The directory under the consumer's configuration directory that holds the bindings file (§1.4). */
 export const BINDINGS_DIRECTORY = 'agent-federation'
+
+/** The directory that holds a bindings file: its own parent. */
+export function bindingsDirectory(path: string): string {
+  return dirname(path)
+}
+
 /** The file name, under `BINDINGS_DIRECTORY`, the writer maintains. */
 export const BINDINGS_FILE = 'session-bindings.json'
+/** The default file, under the host config root: the consumer's own location (§1.4, `~/.config/agent-federation/`). */
+export const BINDINGS_DEFAULT_PATH = `.config/${BINDINGS_DIRECTORY}/${BINDINGS_FILE}`
 /** The `issuedBy` value the writer may write on its own (§2.6). */
 export const HOST_WRITER = 'host-writer'
 /** The largest existing file the writer will read and rewrite (§4.1); beyond it the file is refused as `malformedFile`. */
 export const MAX_BINDINGS_BYTES = 1024 * 1024
+
+/**
+ * The consumer's principal grammar, copied from `agent-board`'s `parsePrincipal` (`dsh-plugins/packages/agent-board/lib.mjs`),
+ * which this repository cannot import: a federation and a role are `[a-z][a-z0-9-]{0,31}`, and a scope is
+ * `[a-z][a-z0-9._-]{0,63}`. A field outside it makes every later consumer call for that Session throw `UNTRUSTED_PRINCIPAL`,
+ * so the writer refuses the mark instead of writing an entry that can never be trusted. Where the consumer's grammar changes,
+ * the consumer wins; a value this code accepts and the consumer does not fails closed on the consumer side, and a value the
+ * consumer accepts and this code refuses is a configuration the operator fixes.
+ */
+const { federation: FEDERATION, role: ROLE, scope: SCOPE } = PRINCIPAL_GRAMMAR
 
 /** How long the input keys may be: an identity, a path or a date is never longer than this, and a longer one is refused. */
 const MAX_FIELD = 256
@@ -60,9 +81,12 @@ function field(what: string, max = MAX_FIELD): z.ZodString {
 }
 
 const IdentityShape = {
-  federation: field('federation').describe('The federation the orchestrator belongs to; must agree with its principal.'),
-  scope: field('scope').describe('The scope the orchestrator speaks for; must agree with its principal.'),
-  role: field('role').describe('The orchestrator role in that scope; must agree with its principal.'),
+  federation: field('federation').refine(value => FEDERATION.test(value), "federation must match [a-z][a-z0-9-]{0,31}, as agent-board's principal grammar requires")
+    .describe('The federation the orchestrator belongs to; must agree with its principal.'),
+  scope: field('scope').refine(value => SCOPE.test(value), "scope must match [a-z][a-z0-9._-]{0,63}, as agent-board's principal grammar requires")
+    .describe('The scope the orchestrator speaks for; must agree with its principal.'),
+  role: field('role').refine(value => ROLE.test(value), "role must match [a-z][a-z0-9-]{0,31}, as agent-board's principal grammar requires")
+    .describe('The orchestrator role in that scope; must agree with its principal.'),
   principal: field('principal').describe('The orchestrator principal as <federation>/<scope>/<role>, as agent-board reads it.'),
 }
 
@@ -173,13 +197,13 @@ export function loadSessionBindings(block: unknown, context: LoadContext): Loade
   if ((mark as { kind?: unknown }).kind !== ORCHESTRATOR_KIND) problems.push(`sessionBindings.orchestrator.kind must be ${ORCHESTRATOR_KIND}`)
   const disagreement = identityDisagreement(mark)
   if (disagreement) problems.push(`sessionBindings.orchestrator: ${disagreement}; the binding would be rejected as AMBIGUOUS_PRINCIPAL`)
-  if (parsed.orchestratorSession) problems.push(...overrideProblems(parsed.orchestratorSession, mark, context.now))
+  if (parsed.orchestratorSession) problems.push(...overrideProblems(parsed.orchestratorSession, mark))
   const path = resolvePath(parsed.path, context.configRoot)
   if (problems.length) throw new Error(`sessionBindings is invalid: ${problems.join('; ')}`)
   const root = resolveRoot('sessionBindings.orchestrator.root', mark.root)
   const orchestrator: OrchestratorMark = { preset: mark.preset, configuredRoot: mark.root, root,
     federation: mark.federation, scope: mark.scope, role: mark.role, principal: mark.principal }
-  const override = parsed.orchestratorSession ? resolveOverride(parsed.orchestratorSession, context.now) : undefined
+  const override = parsed.orchestratorSession ? resolveOverride(parsed.orchestratorSession) : undefined
   return { enabled: true, path, mark: orchestrator, override }
 }
 
@@ -210,7 +234,7 @@ function resolveRoot(what: string, configured: string): string {
 function resolvePath(configured: string, configRoot: string): string {
   const root = resolve(configRoot)
   if (configured !== '' && !isAbsolute(configured)) throw new Error(`sessionBindings.path ${configured} must be an absolute path`)
-  const path = configured === '' ? join(root, BINDINGS_DIRECTORY, BINDINGS_FILE) : resolve(configured)
+  const path = configured === '' ? join(root, BINDINGS_DEFAULT_PATH) : resolve(configured)
   if (path !== root && !path.startsWith(root.endsWith('/') ? root : `${root}/`))
     throw new Error(`sessionBindings.path ${path} is outside the host config root ${root}`)
   if (path === root) throw new Error(`sessionBindings.path names the host config root ${root} itself`)
@@ -221,20 +245,19 @@ function resolvePath(configured: string, configRoot: string): string {
  * The static problems of an exact override against the mark it stands in for (§2.5, owner decision on §8.1 row 7): it must
  * replace the mark's preset, carry the mark's identity, name a date, and not already be past it.
  */
-function overrideProblems(raw: z.output<typeof ExactOverrideShape>, mark: z.output<typeof OrchestratorMarkShape>, now: number): string[] {
+function overrideProblems(raw: z.output<typeof ExactOverrideShape>, mark: z.output<typeof OrchestratorMarkShape>): string[] {
   const problems: string[] = []
   if (raw.replacesPreset !== mark.preset) problems.push(`sessionBindings.orchestratorSession.replacesPreset ${JSON.stringify(raw.replacesPreset)} is not the orchestrator mark's preset ${JSON.stringify(mark.preset)}`)
   for (const name of ['federation', 'scope', 'role', 'principal'] as const)
     if (raw[name] !== mark[name]) problems.push(`sessionBindings.orchestratorSession.${name} ${JSON.stringify(raw[name])} disagrees with the orchestrator mark's ${JSON.stringify(mark[name])}`)
-  // The owner's decision on §8.1 row 7: an override stops applying at its date, and one already past it is refused at load.
-  const expiresAt = expiryOf(raw.expiresAt)
-  if (expiresAt === undefined) problems.push(`sessionBindings.orchestratorSession.expiresAt ${JSON.stringify(raw.expiresAt)} is not a date`)
-  else if (now >= expiresAt) problems.push(`sessionBindings.orchestratorSession.expiresAt ${JSON.stringify(raw.expiresAt)} has passed; remove the override`)
+  // The owner's decision on §8.1 row 7: an override without a date is refused at load; one past its date is not applied (the
+  // mark keeps working), which `resolveSession` decides against the attempt's clock.
+  if (expiryOf(raw.expiresAt) === undefined) problems.push(`sessionBindings.orchestratorSession.expiresAt ${JSON.stringify(raw.expiresAt)} is not a date`)
   return problems
 }
 
 /** The validated override in memory, with the root resolved once (§3.3). Callers run `overrideProblems` first. */
-function resolveOverride(raw: z.output<typeof ExactOverrideShape>, now: number): ExactOverride {
+function resolveOverride(raw: z.output<typeof ExactOverrideShape>): ExactOverride {
   const root = resolveRoot('sessionBindings.orchestratorSession.root', raw.root)
   return { sessionId: raw.sessionId, replacesPreset: raw.replacesPreset, configuredRoot: raw.root, root, expiresAt: expiryOf(raw.expiresAt)!,
     federation: raw.federation, scope: raw.scope, role: raw.role, principal: raw.principal }

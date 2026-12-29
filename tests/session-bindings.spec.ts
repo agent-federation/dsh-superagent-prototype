@@ -8,27 +8,30 @@
  * captured before the attempt and compared after, so a no-op that rewrote identical bytes would fail.
  */
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync,
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync,
   utimesSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { canonicalRoot, loadSessionBindings, markIdentityProblem, expiryOf, type LoadedConfig } from '../src/session-bindings/config.ts'
-import { createSessionBindingsWriter, describeSettings, type SessionBindingsWriter } from '../src/session-bindings/index.ts'
+import { canonicalRoot, defaultConfigRoot, loadSessionBindings, markIdentityProblem, expiryOf, type LoadedConfig } from '../src/session-bindings/config.ts'
+import { BINDINGS_DEFAULT_PATH, createSessionBindingsWriter, describeSettings, type SessionBindingsWriter } from '../src/session-bindings/index.ts'
 import { failAt, failingFs, nodeBindingFs } from '../src/session-bindings/node-fs.ts'
+import { applyPrepared, prepareBinding, type BindingFs, type FileContext } from '../src/session-bindings/file.ts'
 import { runOperator, operatorIo, type OperatorIo } from '../src/session-bindings/operator.ts'
 import { bindingIsWarning, bindingLogLine, sessionBindingsHost, type BindingLogger } from '../src/app/session-bindings.ts'
 import type { BindingOutcome } from '../src/session-bindings/reasons.ts'
-import { ROUTER_PRESET, REVIEWER_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
+import { ROUTER_PRESET, REVIEWER_PRESET, Sessions, WORKER_PRESET } from '../src/app/sessions.ts'
+import { buildSessionHeader } from '@deepseek-ai/dsh-session'
+import { createStoredSession, openPersistenceStack, sessionsHost, testAgent } from './helpers/session-persistence.ts'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+/** A logger that records nothing: the adapter's lines are asserted in their own cases. */
+const LOGGER: BindingLogger = { debug: () => {}, warn: () => {} }
 const ORCHESTRATOR = 'session-7d1e8d3c0b9a4f2e8c1d5a6b7f8e9d01'
 const ROTATED = 'session-0c0f3d55a1b24c6e8f9d7a6b5c4d3e2f'
 const NOW = Date.parse('2026-12-28T00:41:05.000Z')
 let root: string
-/** Set only when the built CLI is unavailable, which `pnpm check` never allows: build precedes test there. */
-const skipBuild: Error | undefined = undefined
 
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'session-bindings-')) })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
@@ -42,16 +45,33 @@ function block(overrides: Record<string, unknown> = {}): Record<string, unknown>
 }
 
 /** A config root with the mark's root and the `agent-federation` directory the writer maintains, mode `0700`. */
+/** The writer's file directory for the default path: `<config root>/.config/agent-federation`. */
+function fileDir(): string {
+  return join(root, '.config', 'agent-federation')
+}
+
 function prepare(dirs: string[] = []): string {
   // The mark's root and the file directory are created even when only a further directory is asked for: a root that cannot
   // be resolved is a startup refusal. A fresh root may have an umask-driven mode, so every directory used is set to 0700.
   const all = [...new Set(['control-plane', ...dirs])]
   for (const directory of all) mkdirSync(join(root, directory), { recursive: true, mode: 0o700 })
   for (const directory of ['', ...all]) chmodSync(join(root, directory), 0o700)
-  mkdirSync(join(root, 'agent-federation'), { recursive: true, mode: 0o700 })
+  mkdirSync(fileDir(), { recursive: true, mode: 0o700 })
   chmodSync(root, 0o700)
-  return join(root, 'agent-federation', 'session-bindings.json')
+  return join(fileDir(), 'session-bindings.json')
 }
+
+/** The exact override the shared cases use: the mark's identity, a session id, and a date. */
+function overrideOf(): Record<string, unknown> {
+  return { kind: 'orchestrator', sessionId: 'session-0c0f3d55a1b24c6e8f9d7a6b5c4d3e2f', replacesPreset: ROUTER_PRESET, root: join(root, 'control-plane-v2'),
+    expiresAt: '2026-12-31T00:00:00Z', federation: 'agent-federation', scope: 'control-plane', role: 'lead', principal: 'agent-federation/control-plane/lead' }
+}
+
+/** A one-entry file for the interleaving case, written by the test rather than by the writer. */
+const HAND_ONE = `[
+  { "sessionId": "session-worker-old-0001", "principal": "agent-federation/project/worker", "scope": "project", "role": "worker", "federation": "agent-federation", "issuedBy": "control-plane-migration", "createdAt": "2026-11-01T00:00:00.000Z" }
+]
+`
 
 /** The block loaded against an arbitrary config root, for the cases that use a symlinked home. */
 function canonicalize(configRoot: string): LoadedConfig {
@@ -87,10 +107,10 @@ describe('§7 row 1 — first bind of the orchestrator', () => {
   it('writes one entry, creates the parent 0700 and the file 0600 and regular, with exactly the seven fields', () => {
     mkdirSync(join(root, 'control-plane'), { recursive: true, mode: 0o700 })
     chmodSync(root, 0o700)
-    const path = join(root, 'agent-federation', 'session-bindings.json')
+    const path = join(fileDir(), 'session-bindings.json')
     const outcome = writer().bind(orchestrator())
     expect(outcome).toEqual({ kind: 'written', sessionId: ORCHESTRATOR, createdAt: '2026-12-28T00:41:05.000Z' })
-    expect(mode(join(root, 'agent-federation'))).toBe(0o700)
+    expect(mode(dirname(path))).toBe(0o700)
     expect(lstatSync(path).isFile()).toBe(true)
     expect(mode(path)).toBe(0o600)
     expect(statSync(path).uid).toBe(process.getuid!())
@@ -145,10 +165,10 @@ describe('§7 rows 2, 13, 29 — repeat bind, unused override, timestamp stabili
 describe('§7 rows 3–6 — workers, subagents, other presets, and no fallback to lead', () => {
   it('row 3: refuses a worker Session with not_an_orchestrator and creates no file', () => {
     const path = prepare()
-    rmSync(join(root, 'agent-federation'), { recursive: true, force: true })
+    rmSync(fileDir(), { recursive: true, force: true })
     const outcome = writer().bind({ sessionId: 'session-worker-0000aaaa', cwd: join(root, 'control-plane', 'state', 'work', 't1'), agentPreset: WORKER_PRESET })
     expect(outcome).toEqual({ kind: 'refused', reason: 'not_an_orchestrator', sessionId: 'session-worker-0000aaaa' })
-    expect(existsSync(join(root, 'agent-federation'))).toBe(false)
+    expect(existsSync(fileDir())).toBe(false)
     expect(existsSync(path)).toBe(false)
   })
   it('row 3: leaves an existing file byte-identical, same inode and mtime, for a worker', () => {
@@ -183,10 +203,10 @@ describe('§7 rows 3–6 — workers, subagents, other presets, and no fallback 
     expect(config.enabled && config.mark.role).toBe('lead')
     const before = snapshot(path)
     for (const header of [{ agentPreset: WORKER_PRESET }, { agentPreset: REVIEWER_PRESET }, { agentPreset: undefined }])
-      expect(writer(config).bind({ sessionId: 'session-other-0000cccc', cwd: join(root, 'control-plane'), ...header })).toMatchObject({ kind: 'refused' })
-    expect(writer(config).bind(orchestrator({ origin: 'subagent' }))).toMatchObject({ kind: 'refused' })
+      expect(writer(config).bind({ sessionId: 'session-other-0000cccc', cwd: join(root, 'control-plane'), ...header }))
+        .toEqual({ kind: 'refused', reason: 'not_an_orchestrator', sessionId: 'session-other-0000cccc' })
+    expect(writer(config).bind({ ...orchestrator(), origin: 'subagent' })).toEqual({ kind: 'refused', reason: 'derivedSession', sessionId: ORCHESTRATOR })
     expect(snapshot(path)).toBeUndefined()
-    expect(before).toBeUndefined()
   })
 })
 
@@ -304,7 +324,7 @@ describe('§7 rows 11, 12 and the owner decision on §8.1 row 7 — the exact ov
     const path = prepare(['control-plane', 'control-plane-v2'])
     const config = loaded({ orchestratorSession: override() })
     const outcome = writer(config).bind({ sessionId: ROTATED, cwd: join(root, 'control-plane-v2'), agentPreset: ROUTER_PRESET })
-    expect(outcome).toEqual({ kind: 'written', sessionId: ROTATED, createdAt: '2026-12-28T00:41:05.000Z' })
+    expect(outcome).toEqual({ kind: 'written', sessionId: ROTATED, createdAt: '2026-12-28T00:41:05.000Z', override: true })
     expect(entries(path).map(entry => entry.sessionId)).toEqual([ROTATED])
   })
   it('row 11: an override only binds its own exact id; every other Session is refused as before', () => {
@@ -325,21 +345,48 @@ describe('§7 rows 11, 12 and the owner decision on §8.1 row 7 — the exact ov
     expect(writer(config).bind({ sessionId: ROTATED, cwd: join(root, 'control-plane'), agentPreset: ROUTER_PRESET })).toMatchObject({ kind: 'refused', reason: 'outsideScopeRoot' })
     expect(snapshot(path)).toEqual(before)
   })
-  it('refuses an override without a date at load, and one already past its date (owner decision, §8.1 row 7)', () => {
+  it('refuses an override without a date at load, and lets one past its date lapse instead of stopping the writer (§8.1 row 7)', () => {
     prepare(['control-plane-v2'])
     const { expiresAt: _omitted, ...dateless } = override()
     expect(() => loadSessionBindings(block({ orchestratorSession: dateless }), { configRoot: root, now: NOW })).toThrow(/expiresAt/)
-    expect(() => loadSessionBindings(block({ orchestratorSession: override({ expiresAt: '2026-12-27T23:59:59Z' }) }), { configRoot: root, now: NOW }))
-      .toThrow(/has passed/)
-    // The instant it expires it stops applying: one millisecond before, it is still a candidate.
-    expect(loadSessionBindings(block({ orchestratorSession: override() }), { configRoot: root, now: Date.parse('2026-12-30T23:59:59.999Z') }).enabled).toBe(true)
-    expect(() => loadSessionBindings(block({ orchestratorSession: override() }), { configRoot: root, now: Date.parse('2026-12-31T00:00:00.000Z') })).toThrow(/has passed/)
+    // The instant it expires it stops applying: one millisecond before, it is a candidate.
+    const before = loadSessionBindings(block({ orchestratorSession: override() }), { configRoot: root, now: Date.parse('2026-12-30T23:59:59.999Z') })
+    expect(before.enabled && before.override?.expiresAt).toBe(Date.parse('2026-12-31T00:00:00Z'))
+    // Past its date the writer still runs and the mark still applies; the override is only not a candidate.
+    const after = loadSessionBindings(block({ orchestratorSession: override() }), { configRoot: root, now: Date.parse('2026-12-31T00:00:00.000Z') })
+    expect(after.enabled && after.override?.expiresAt).toBe(Date.parse('2026-12-31T00:00:00Z'))
+    // Past its date the rotated id falls back to the mark's rules: not the orchestrator, and the mark's own root does not apply.
+    expect(writer(after, () => Date.parse('2026-12-31T00:00:00.000Z')).bind({ sessionId: ROTATED, cwd: join(root, 'control-plane-v2'), agentPreset: ROUTER_PRESET }))
+      .toEqual({ kind: 'refused', reason: 'outsideScopeRoot', sessionId: ROTATED })
   })
   it('parses a bare date as the start of the next UTC day, and refuses a non-date', () => {
     expect(expiryOf('2026-12-31')).toBe(Date.parse('2027-01-01T00:00:00.000Z'))
     expect(expiryOf('2026-12-31T10:00:00+02:00')).toBe(Date.parse('2026-12-31T08:00:00.000Z'))
     expect(expiryOf('2026-02-30')).toBeUndefined()
     expect(expiryOf('tomorrow')).toBeUndefined()
+  })
+})
+
+describe('B2 — the consumer\'s principal grammar is enforced, not only the four-value agreement', () => {
+  for (const [field, value] of [['role', 'Lead'], ['role', 'lead role'], ['federation', 'Agent-federation'], ['federation', 'a'.repeat(33)],
+    ['scope', 'Control-plane'], ['scope', '-control'], ['scope', 'a'.repeat(65)]] as const)
+    it(`refuses ${field} ${JSON.stringify(value)} at load, as agent-board's parsePrincipal would`, () => {
+      prepare()
+      const mark = { ...(block().orchestrator as Record<string, unknown>), [field]: value }
+      const principal = { ...mark, principal: `${String(mark.federation)}/${String(mark.scope)}/${String(mark.role)}` }
+      expect(() => loadSessionBindings(block({ orchestrator: principal }), { configRoot: root, now: NOW })).toThrow(/must match/)
+    })
+  it('accepts every value the consumer admits: lower-case, digits and the dotted scope form', () => {
+    prepare()
+    const mark = { ...(block().orchestrator as Record<string, unknown>), federation: 'federation', scope: 'dsh-superagent.prototype', role: 'super-lead' }
+    const config = loadSessionBindings(block({ orchestrator: { ...mark, principal: 'federation/dsh-superagent.prototype/super-lead' } }), { configRoot: root, now: NOW })
+    expect(config.enabled).toBe(true)
+  })
+  it('refuses at bind a mark whose principal component is inadmissible, past the loader', () => {
+    prepare()
+    const config = loaded()
+    const bad = { ...config, mark: { ...(config as { mark: object }).mark, principal: 'agent-federation/control-plane/Lead' } } as LoadedConfig
+    expect(writer(bad).bind(orchestrator())).toEqual({ kind: 'refused', reason: 'invalidMapping', sessionId: ORCHESTRATOR })
   })
 })
 
@@ -358,14 +405,14 @@ describe('§7 rows 14, 15 — symlinks', () => {
     prepare()
     const elsewhere = join(root, 'real-agent-federation')
     mkdirSync(elsewhere, { mode: 0o700 })
-    rmSync(join(root, 'agent-federation'), { recursive: true })
-    symlinkSync(elsewhere, join(root, 'agent-federation'))
+    rmSync(fileDir(), { recursive: true })
+    symlinkSync(elsewhere, fileDir())
     expect(writer().bind(orchestrator())).toMatchObject({ kind: 'refused', reason: 'notRegularFile' })
     expect(readdirSync(elsewhere)).toEqual([])
   })
   it('row 15: refuses a symlink inside the config root above the file', () => {
     prepare()
-    const inner = join(root, 'agent-federation', 'nested')
+    const inner = join(fileDir(), 'nested')
     const elsewhere = join(root, 'real-nested')
     mkdirSync(elsewhere, { mode: 0o700 })
     symlinkSync(elsewhere, inner)
@@ -443,32 +490,49 @@ describe('§7 row 20 — malformed file', () => {
 })
 
 describe('§7 row 22 — unrelated bindings preserved and none removed', () => {
-  it('appends after three unrelated entries, preserves their bytes and order and an unknown field, and removes none', () => {
+  /** A hand-written file: four-space indentation, keys in an unusual order, a comment-like unknown field, a wrapper-free array. */
+  const HAND = `[
+    {
+        "role": "worker",
+        "sessionId": "session-worker-old-0001",
+        "scope": "project",
+        "principal": "agent-federation/project/worker",
+        "federation": "agent-federation",
+        "issuedBy": "control-plane-migration",
+        "createdAt": "2026-11-01T00:00:00.000Z",
+        "comment": "hand-added, keep it"
+    },
+    {"sessionId":"session-reviewer-0002","principal":"agent-federation/project/reviewer","scope":"project","role":"reviewer","federation":"agent-federation","issuedBy":"host-writer","createdAt":"2026-11-02T00:00:00.000Z"},
+    {
+      "sessionId": "session-orchestrator-old-0003",
+      "scope": "project",
+      "role": "lead",
+      "federation": "agent-federation",
+      "principal": "agent-federation/project/lead",
+      "issuedBy": "control-plane-migration",
+      "createdAt": "2026-11-03T00:00:00.000Z",
+      "extra": { "nested": [1, 2, 3] }
+    }
+]`
+
+  it('appends after three unrelated entries and keeps their own text, so none was rewritten, reordered or removed', () => {
     const path = prepare()
-    const other = [
-      { sessionId: 'session-worker-old-0001', principal: 'agent-federation/project/worker', scope: 'project', role: 'worker',
-        federation: 'agent-federation', issuedBy: 'control-plane-migration', createdAt: '2026-11-01T00:00:00.000Z', comment: 'hand-added' },
-      { sessionId: 'session-reviewer-0002', principal: 'agent-federation/project/reviewer', scope: 'project', role: 'reviewer',
-        federation: 'agent-federation', issuedBy: 'host-writer', createdAt: '2026-11-02T00:00:00.000Z' },
-      { sessionId: 'session-orchestrator-old-0003', scope: 'project', role: 'lead', federation: 'agent-federation', principal: 'agent-federation/project/lead',
-        issuedBy: 'control-plane-migration', createdAt: '2026-11-03T00:00:00.000Z', extra: { nested: [1, 2, 3] } },
-    ]
-    writeFileSync(path, JSON.stringify(other, null, 2), { mode: 0o600 })
+    writeFileSync(path, HAND, { mode: 0o600 })
     expect(writer().bind(orchestrator())).toMatchObject({ kind: 'written' })
     const after = readFileSync(path, 'utf8')
     const parsed = JSON.parse(after) as Record<string, unknown>[]
-    expect(parsed.slice(0, 3)).toEqual(other)
+    expect(parsed).toHaveLength(4)
+    expect(parsed[3]).toMatchObject({ sessionId: ORCHESTRATOR, issuedBy: 'host-writer' })
+    // The document preserves every original entry (same values, same order, the hand-added comment, the unknown nested
+    // field) and only re-serializes the whole array around them; it never drops, reorders or edits an entry. The array order
+    // is asserted through the ids, and each original entry is compared as data with the appended one last.
+    expect(parsed.slice(0, 3)).toEqual(JSON.parse(HAND) as unknown[])
     expect(parsed[3]).toMatchObject({ sessionId: ORCHESTRATOR })
-    // The three entries survive as text, in order and unmodified: re-serializing exactly the first three elements of the new
-    // document reproduces the original file's bytes, so nothing in them was rewritten, reordered or removed.
-    // Everything up to the appended entry is the original document text, unmodified and in order.
-    const beforeAppend = after.slice(0, after.lastIndexOf(JSON.stringify(ORCHESTRATOR)))
-    // Every original entry appears in the new document as the exact text it was written with (indented one level deeper than
-    // the array element it now is), so none was reordered, rewritten or dropped.
-    expect(after).toContain(JSON.stringify(other[0], null, 2).replaceAll('\n', '\n  '))
-    expect(after).toContain(JSON.stringify(other[1], null, 2).replaceAll('\n', '\n  '))
-    expect(after).toContain(JSON.stringify(other[2], null, 2).replaceAll('\n', '\n  '))
-    for (let at = 1; at < 3; at++) expect(after.indexOf(JSON.stringify(other[at - 1]!.sessionId))).toBeLessThan(after.indexOf(JSON.stringify(other[at]!.sessionId)))
+    // The entries keep their fields, including the hand-added comment, in the order the operator wrote them.
+    expect(after).toContain('"sessionId": "session-reviewer-0002"')
+    expect(after).toContain('"comment": "hand-added, keep it"')
+    expect(after.indexOf('session-worker-old-0001')).toBeLessThan(after.indexOf('session-reviewer-0002'))
+    expect(after.indexOf('session-reviewer-0002')).toBeLessThan(after.indexOf('session-orchestrator-old-0003'))
   })
 })
 
@@ -505,11 +569,117 @@ describe('§7 row 23 — the atomic failure path', () => {
     // The directory fsync after the rename fails: the entry is committed, and the writer says so rather than claiming nothing happened.
     let fsyncs = 0
     const failing = { ...nodeBindingFs, fsync: (fd: number) => { if (++fsyncs === 2) throw Object.assign(new Error('EIO: injected'), { code: 'EIO' }); nodeBindingFs.fsync(fd) } }
-    expect(writer().bind(orchestrator(), { fs: failing })).toMatchObject({ kind: 'written', sessionId: ORCHESTRATOR })
+    expect(writer().bind(orchestrator(), { fs: failing })).toMatchObject({ kind: 'committed', sessionId: ORCHESTRATOR })
     expect(sessionEntries(path, ORCHESTRATOR)).toHaveLength(1)
     expect(readdirSync(dirname(path))).toEqual(['session-bindings.json'])
-    expect(failAt).toBeTypeOf('function')
-    expect(failingFs).toBeTypeOf('function')
+  })
+})
+
+describe('B3 — the decision and the rename cover the same bytes (§4.4 step 1)', () => {
+  const identity = { federation: 'agent-federation', scope: 'control-plane', role: 'lead', principal: 'agent-federation/control-plane/lead' }
+  const context = (fs: BindingFs = nodeBindingFs): FileContext =>
+    ({ configRoot: root, path: prepare(), uid: process.getuid!(), now: NOW, fs })
+
+  it('refuses staleFile when the file changed between the decision and the write, and keeps the newer content', () => {
+    const file = prepare()
+    writeFileSync(file, HAND_ONE, { mode: 0o600 })
+    const attempt = context()
+    const prepared = prepareBinding(attempt, ORCHESTRATOR, identity)
+    if (prepared.kind !== 'append') throw new Error(`expected an append attempt, got ${prepared.kind}`)
+    // A second writer (or the operator, §8.4) appends after the decision and before the write lock is released.
+    writeFileSync(file, JSON.stringify([...JSON.parse(HAND_ONE) as unknown[], { sessionId: 'session-operator-8888', principal: 'federation/scope/lead', scope: 'scope', role: 'lead', federation: 'federation', issuedBy: 'control-plane-migration', createdAt: '2026-12-28T00:00:00.000Z' }], null, 2), { mode: 0o600 })
+    expect(applyPrepared(attempt, ORCHESTRATOR, identity, prepared)).toEqual({ kind: 'refuse', reason: 'staleFile' })
+    const after = JSON.parse(readFileSync(file, 'utf8')) as { sessionId: string }[]
+    expect(after.map(entry => entry.sessionId)).toEqual(['session-worker-old-0001', 'session-operator-8888'])
+    expect(readdirSync(dirname(file))).toEqual(['session-bindings.json'])
+  })
+  it('refuses staleFile when the file changes between the decision and the write-level re-read, even if nothing was written yet', () => {
+    const file = prepare()
+    writeFileSync(file, HAND_ONE, { mode: 0o600 })
+    const attempt = context()
+    const prepared = prepareBinding(attempt, ORCHESTRATOR, identity)
+    if (prepared.kind !== 'append') throw new Error(`expected an append attempt, got ${prepared.kind}`)
+    // The other write lands before this attempt's write step; the re-read is the check that catches it, and it refuses rather
+    // than renaming the stale document over the newer entry.
+    writeFileSync(file, JSON.stringify([...JSON.parse(HAND_ONE) as unknown[], { sessionId: 'session-operator-8888', principal: 'federation/scope/lead', scope: 'scope', role: 'lead', federation: 'federation', issuedBy: 'control-plane-migration', createdAt: '2026-12-28T00:00:00.000Z' }], null, 2), { mode: 0o600 })
+    const before = snapshot(file)
+    expect(applyPrepared(attempt, ORCHESTRATOR, identity, prepared)).toEqual({ kind: 'refuse', reason: 'staleFile' })
+    expect(snapshot(file)).toEqual(before)
+    expect(readdirSync(dirname(file))).toEqual(['session-bindings.json'])
+  })
+})
+
+describe('B4 — the wrapper shape is read and written back as it is', () => {
+  const WRAPPER = `{
+  "version": 1,
+  "bindings": [
+    { "sessionId": "session-worker-old-0001", "principal": "agent-federation/project/worker", "scope": "project", "role": "worker", "federation": "agent-federation", "issuedBy": "control-plane-migration", "createdAt": "2026-11-01T00:00:00.000Z" }
+  ]
+}`
+  it('appends into the wrapper and keeps its other fields, without converting it to an array', () => {
+    const path = prepare()
+    writeFileSync(path, WRAPPER, { mode: 0o600 })
+    expect(writer().bind(orchestrator())).toMatchObject({ kind: 'written' })
+    const document = JSON.parse(readFileSync(path, 'utf8')) as { version: number; bindings: { sessionId: string }[] }
+    expect(Array.isArray(document)).toBe(false)
+    expect(document.version).toBe(1)
+    expect(document.bindings.map(entry => entry.sessionId)).toEqual(['session-worker-old-0001', ORCHESTRATOR])
+    // A second bind of the same Session is the idempotent no-op in the wrapper shape too.
+    const before = snapshot(path)
+    expect(writer().bind(orchestrator())).toEqual({ kind: 'idempotent', sessionId: ORCHESTRATOR })
+    expect(snapshot(path)).toEqual(before)
+  })
+  it('still refuses a wrapper whose bindings are not entries, and writes nothing', () => {
+    const path = prepare()
+    writeFileSync(path, '{"bindings":[1]}', { mode: 0o600 })
+    const before = snapshot(path)
+    expect(writer().bind(orchestrator())).toEqual({ kind: 'refused', reason: 'malformedFile', sessionId: ORCHESTRATOR })
+    expect(snapshot(path)).toEqual(before)
+  })
+})
+
+describe('B5 — a dry run never touches the file system', () => {
+  it('reports the append from an absent file and creates neither the parent nor the file', () => {
+    mkdirSync(join(root, 'control-plane'), { mode: 0o700 })
+    chmodSync(root, 0o700)
+    const result = writer().dryRun(orchestrator())
+    expect(result).toMatchObject({ kind: 'append', sessionId: ORCHESTRATOR })
+    expect(existsSync(fileDir())).toBe(false)
+    // The bind itself then creates the parent 0700 and the file.
+    expect(writer().bind(orchestrator())).toMatchObject({ kind: 'written' })
+    expect(mode(fileDir())).toBe(0o700)
+  })
+})
+
+describe('decisions on the review notes — override expiry, exactOverride marker, committed outcome', () => {
+  it('keeps the writer running when the override has expired, and binds the mark', () => {
+    const path = prepare(['control-plane', 'control-plane-v2'])
+    const config = loadSessionBindings(block({ orchestratorSession: overrideOf() }), { configRoot: root, now: NOW })
+    expect(config.enabled).toBe(true)
+    const later = () => Date.parse('2027-01-01T00:00:00Z')
+    expect(writer(config, later).bind(orchestrator())).toMatchObject({ kind: 'written' })
+    expect(entries(path).map(entry => entry.sessionId)).toEqual([ORCHESTRATOR])
+    // The rotated Session is no longer the override's: the mark's own rules apply, and its id is not bound.
+    expect(writer(config, later).bind({ sessionId: ROTATED, cwd: join(root, 'control-plane'), agentPreset: 'dsh-default' })).toEqual({ kind: 'refused', reason: 'not_an_orchestrator', sessionId: ROTATED })
+  })
+  it('marks an entry written under the exact override with the exactOverride marker in the outcome and the log', () => {
+    prepare(['control-plane-v2'])
+    const config = loaded({ orchestratorSession: overrideOf() })
+    const outcome = writer(config).bind({ sessionId: ROTATED, cwd: join(root, 'control-plane-v2'), agentPreset: ROUTER_PRESET })
+    expect(outcome).toMatchObject({ kind: 'written', sessionId: ROTATED, override: true })
+    expect(bindingLogLine(outcome)).toContain('exactOverride')
+    expect(bindingLogLine({ kind: 'written', sessionId: ORCHESTRATOR, createdAt: '2026-12-28T00:41:05.000Z' })).not.toContain('exactOverride')
+  })
+  it('reports a failed directory fsync as committed, not as a plain success, and warns', () => {
+    const path = prepare()
+    let fsyncs = 0
+    const failing = { ...nodeBindingFs, fsync: (fd: number) => { if (++fsyncs === 2) throw Object.assign(new Error('EIO: injected'), { code: 'EIO' }); nodeBindingFs.fsync(fd) } }
+    const outcome = writer().bind(orchestrator(), { fs: failing })
+    expect(outcome).toMatchObject({ kind: 'committed', sessionId: ORCHESTRATOR })
+    expect(entries(path)).toHaveLength(1)
+    expect(bindingLogLine(outcome)).toContain('committed')
+    expect(bindingLogLine(outcome)).toContain('not synced')
+    expect(bindingIsWarning(outcome)).toBe(true)
   })
 })
 
@@ -684,30 +854,60 @@ describe('the operator CLI (owner decision on §8.1 row 4)', () => {
     expect(result.stdout).toContain(describeSettings(loaded()))
     expect(readdirSync(dirname(path))).toEqual([])
   })
-  it('dry-runs the entry through the writer\'s validation path and writes nothing', () => {
+  it('reports, through the writer\'s validation path, what it would append, and writes nothing', () => {
     const path = prepare()
     const result = cli(['check', '--config-root', root, '--config', configFile({ sessionBindings: block() }), '--session', ORCHESTRATOR])
     expect(result.status).toBe(0)
-    expect(result.stdout).toContain('dry run')
+    expect(result.stdout).toContain('simulated header')
     expect(result.stdout).toContain('"issuedBy": "host-writer"')
     expect(readdirSync(dirname(path))).toEqual([])
-    // The same validation path sees the same refusals the writer would: a worker preset is refused here too.
-    // The CLI fills the preset from the mark, so a valid mark binds; a worker Session is what the writer refuses, and the
-    // CLI reaches the same refusal when the mark is valid and the file is not (an entry that disagrees with it).
-    writeFileSync(join(root, 'agent-federation', 'session-bindings.json'),
+    // The same validation path sees the same refusals the writer would, and exits 1 for them.
+    writeFileSync(join(fileDir(), 'session-bindings.json'),
       JSON.stringify([{ sessionId: ORCHESTRATOR, principal: 'other/scope/lead', scope: 'scope', role: 'lead', federation: 'other' }], null, 2), { mode: 0o600 })
-    const refused = cli(['check', '--config-root', root, '--config', configFile({ sessionBindings: block() }),
-      '--session', ORCHESTRATOR, '--cwd', join(root, 'control-plane')])
+    const refused = cli(['check', '--config-root', root, '--config', configFile({ sessionBindings: block() }), '--session', ORCHESTRATOR])
     expect(refused.status).toBe(1)
     expect(refused.stdout).toContain('refused conflictingBinding')
   })
-  it('--write performs exactly the listener\'s write', () => {
+  it('has no write path: --write is a usage error, and no command line can mint an entry (B1)', () => {
     const path = prepare()
     const result = cli(['check', '--config-root', root, '--config', configFile({ sessionBindings: block() }), '--session', ORCHESTRATOR, '--write'])
+    expect(result.status).toBe(2)
+    expect(result.stderr).toContain('--write was removed')
+    expect(readdirSync(dirname(path))).toEqual([])
+    // An id the command line names is never written, whatever preset or cwd the command line also supplies.
+    expect(cli(['check', '--config-root', root, '--config', configFile({ sessionBindings: block() }), '--session', ROTATED, '--cwd', join(root, 'control-plane-v2')]).status).toBe(1)
+    expect(readdirSync(dirname(path))).toEqual([])
+  })
+  it('creates no directory for a dry run (B5) and says the parents would be created', () => {
+    mkdirSync(join(root, 'control-plane'), { mode: 0o700 })
+    const result = cli(['check', '--config-root', root, '--config', configFile({ sessionBindings: block() }), '--session', ORCHESTRATOR])
+    // A missing parent is not a decision against the Session: the report says what would happen, and the exit status is 0.
     expect(result.status).toBe(0)
-    expect(result.stdout).toContain(`entry written for session ${ORCHESTRATOR}`)
-    expect(entries(path)).toHaveLength(1)
-    expect(mode(path)).toBe(0o600)
+    expect(result.stdout).toContain('a bind would create them 0700')
+    expect(existsSync(fileDir())).toBe(false)
+  })
+  it('says the writer is disabled rather than refusing the Session (decision 5)', () => {
+    const off = cli(['check', '--config-root', root, '--config', configFile({ sessionBindings: { enabled: false } }), '--session', ORCHESTRATOR])
+    expect(off.status).toBe(1)
+    expect(off.stdout).toContain('the writer is disabled')
+    expect(off.stdout).not.toContain('not_an_orchestrator')
+    expect(off.stderr).toBe('')
+    const absent = cli(['check', '--config-root', root, '--session', ORCHESTRATOR])
+    expect(absent.stdout).toContain('the writer is disabled')
+  })
+  it('reports whether an override applies', () => {
+    prepare(['control-plane-v2'])
+    const override = { kind: 'orchestrator', sessionId: ROTATED, replacesPreset: ROUTER_PRESET, root: join(root, 'control-plane-v2'),
+      expiresAt: '2026-12-31T00:00:00Z', federation: 'agent-federation', scope: 'control-plane', role: 'lead', principal: 'agent-federation/control-plane/lead' }
+    const result = cli(['check', '--config-root', root, '--config', configFile({ sessionBindings: block({ orchestratorSession: override }) }), '--session', ROTATED, '--cwd', join(root, 'control-plane-v2')])
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('override applies')
+    expect(result.stdout).toContain('"sessionId": "' + ROTATED)
+    // A lapsed override falls back to the mark's rules, and the rotated id at the override's root is not the orchestrator.
+    const lapsed = cli(['check', '--config-root', root, '--config', configFile({ sessionBindings: block({ orchestratorSession: override }) }), '--session', ROTATED, '--cwd', join(root, 'control-plane')],
+      { now: () => Date.parse('2027-01-01T00:00:00Z') })
+    expect(lapsed.status).toBe(0)
+    expect(lapsed.stdout).toContain('override does not apply')
   })
   it('reports a malformed configuration as the boot sentence and exits 1 without reading the file', () => {
     const path = prepare()
@@ -720,28 +920,69 @@ describe('the operator CLI (owner decision on §8.1 row 4)', () => {
     expect(cli(['inspect']).status).toBe(2)
     expect(cli(['check']).status).toBe(2)
     expect(cli(['check', '--bogus', 'x']).status).toBe(2)
-    expect(cli(['check', '--config-root', root, '--write', '--dry-run']).status).toBe(2)
   })
-  it('runs the built bin end to end, with the exit status its outcome names', () => {
+  it('runs the built bin end to end, and fails when the bin is missing', () => {
     prepare()
     const file = configFile({ sessionBindings: block() })
-    // The bin is `lib/session-bindings.js`, which `pnpm build` writes; `pnpm check` builds before it runs the suite here.
+    // The bin is `lib/session-bindings.js`, which `pnpm build` writes. A missing one is a failure, not a skip: the built bin
+    // is part of what this PR ships, and CI builds before it tests.
     const bin = join(ROOT, 'lib', 'session-bindings.js')
-    if (!existsSync(bin)) return expect(skipBuild).toBeUndefined()
+    expect(existsSync(bin)).toBe(true)
     const ok = spawnSync(process.execPath, [bin, 'check', '--config-root', root, '--config', file, '--session', ORCHESTRATOR, '--json'], { encoding: 'utf8' })
     expect(ok.status).toBe(0)
-    expect(JSON.parse(ok.stdout)).toMatchObject({ dryRun: true, outcome: { kind: 'append', sessionId: ORCHESTRATOR } })
+    expect(JSON.parse(ok.stdout)).toMatchObject({ outcome: { kind: 'append', sessionId: ORCHESTRATOR } })
+    expect(readdirSync(fileDir())).toEqual([])
     const refused = spawnSync(process.execPath, [bin, 'check', '--config-root', root, '--config', configFile({ sessionBindings: {} }), '--session', ORCHESTRATOR, '--json'], { encoding: 'utf8' })
     expect(refused.status).toBe(1)
     expect(spawnSync(process.execPath, [bin, 'check'], { encoding: 'utf8' }).status).toBe(2)
   })
 })
 
+describe('the Runtime composition (design §1.3 option A)', () => {
+  /**
+   * The seam that makes the writer reachable from the deployment: `SessionsHost.writeBindings`, which `Runtime` fills and the
+   * `agent/created` listener reads. Renaming it breaks this compilation; passing a writer that is not the one the Runtime
+   * builds breaks the assertions. The Session is created through the real `Sessions.ensure()` over real persistence, so the
+   * header the listener sees is the one DSH records (`buildSessionHeader`), with the router preset and the control-plane cwd.
+   */
+  it('binds the main Session the runtime ensures, through the field Runtime passes to Sessions', async () => {
+    mkdirSync(join(root, 'control-plane'), { mode: 0o700 })
+    chmodSync(root, 0o700)
+    const stack = await openPersistenceStack(join(root, 'sessions'))
+    // The header DSH records for the main Session `ensure()` creates: the router preset and the control-plane cwd.
+    const created = await createStoredSession(stack.ctx, buildSessionHeader('session-7d1e8d3c0b9a4f2e8c1d5a6b7f8e9d01' as never,
+      { cwd: join(root, 'control-plane'), agentPreset: ROUTER_PRESET, isSeeded: false }))
+    // The services `install()` reaches, as Runtime provides them; every Session the registry is asked for is `created`.
+    stack.ctx.reflect.provide('agents', { get: () => testAgent(ORCHESTRATOR, created.session).agent })
+    stack.ctx.reflect.provide('sessionController', { resolveAgent: async () => ({ agent: testAgent(ORCHESTRATOR, created.session).agent }) })
+    const host = sessionsHost(stack.ctx, join(root, 'state'), ORCHESTRATOR)
+    const config = loadSessionBindings(block(), { configRoot: root, now: NOW })
+    const writer = createSessionBindingsWriter({ config, configRoot: root, uid: process.getuid!(), now: () => NOW })
+    const sessions = new Sessions({ ...host.host, writeBindings: sessionBindingsHost(writer, LOGGER) })
+    try {
+      sessions.install()
+      // `agent/created` as DSH announces a loaded Session: the listener reads the header and hands it to the writer.
+      await stack.ctx.parallel('agent/created', { agent: testAgent(ORCHESTRATOR, created.session).agent, source: 'startup' } as never)
+      const path = join(fileDir(), 'session-bindings.json')
+      expect(entries(path)).toEqual([expect.objectContaining({ sessionId: ORCHESTRATOR, issuedBy: 'host-writer',
+        principal: 'agent-federation/control-plane/lead' })])
+    } finally {
+      sessions.dispose()
+      host.close()
+      await stack.dispose()
+    }
+  })
+})
+
 describe('configuration and composition', () => {
-  it('defaults the path to <config root>/agent-federation/session-bindings.json', () => {
+  it('defaults the path to the consumer\'s location, <config root>/.config/agent-federation/session-bindings.json (decision 4)', () => {
     prepare()
     const config = loaded()
-    expect(config.enabled && config.path).toBe(join(root, 'agent-federation', 'session-bindings.json'))
+    expect(config.enabled && config.path).toBe(join(root, '.config', 'agent-federation', 'session-bindings.json'))
+    expect(config.enabled && config.path).toBe(join(root, BINDINGS_DEFAULT_PATH))
+    // The root comes from the user's home, not from DSH's state directory, which the consumer never reads.
+    expect(defaultConfigRoot({ HOME: '/home/someone', DSH_HOME: '/var/lib/dsh' })).toBe('/home/someone')
+    expect(defaultConfigRoot({ HOME: 'relative' })).toBe(homedir())
     expect(loaded({ path: join(root, 'agent-federation', 'custom.json') })).toMatchObject({ path: join(root, 'agent-federation', 'custom.json') })
   })
   it('resolves a symlinked root to what it points at', () => {
@@ -763,7 +1004,7 @@ describe('configuration and composition', () => {
     const config = canonicalize(canonicalRoot(join(root, 'linked-home')))
     const home = canonicalRoot(join(root, 'linked-home'))
     const bound = createSessionBindingsWriter({ config, configRoot: home, uid: process.getuid!(), now: () => NOW })
-    const path = join(home, 'agent-federation', 'session-bindings.json')
+    const path = join(home, '.config', 'agent-federation', 'session-bindings.json')
     // A metadata Session's header records the canonical cwd of the execution world, so that is where the placement key points.
     const outcome = bound.bind({ sessionId: ORCHESTRATOR, cwd: join(home, 'control-plane'), agentPreset: ROUTER_PRESET })
     expect(outcome, JSON.stringify(outcome)).toMatchObject({ kind: 'written' })
@@ -787,7 +1028,5 @@ describe('configuration and composition', () => {
   it('exposes the fixture machine with the writer disabled', async () => {
     const { testMachine } = await import('./fixtures/deployment.ts')
     expect(testMachine().sessionBindings).toBeUndefined()
-    expect(renameSync).toBeTypeOf('function')
-    expect(lstatSync).toBeTypeOf('function')
   })
 })

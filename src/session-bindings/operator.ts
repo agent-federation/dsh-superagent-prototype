@@ -40,18 +40,20 @@ export function operatorIo(argv: readonly string[]): OperatorIo {
     err: (text: string) => process.stderr.write(text) }
 }
 
-/** The flags the command knows, and whether each takes a value. `--dry-run` is accepted and is what omitting `--write` means. */
+/** The flags the command knows, and whether each takes a value. `--dry-run` is the only mode there is; it is accepted for clarity. */
 const FLAGS: Readonly<Record<string, 'value' | 'switch'>> = { '--config-root': 'value', '--config': 'value', '--session': 'value',
-  '--cwd': 'value', '--json': 'switch', '--write': 'switch', '--dry-run': 'switch' }
+  '--cwd': 'value', '--json': 'switch', '--dry-run': 'switch' }
 
 /** A usage error: no configuration is read and no file is touched. */
 class UsageError extends Error {}
 
-const USAGE = 'usage: session-bindings check --config-root <dir> [--config <file>] [--session <id>] [--cwd <dir>] [--json] [--write]\n'
+const USAGE = `usage: session-bindings check --config-root <dir> [--config <file>] [--session <id>] [--cwd <dir>] [--json]\n`
 
 /** Parse the command line; an unknown flag, a missing value or a stray argument is a usage error (exit 2). */
 function parse(argv: readonly string[]): Map<string, string | true> {
   if (argv[0] !== 'check') throw new UsageError(`expected the "check" command, got ${argv[0] ?? 'nothing'}`)
+  // `--write` was removed on review: a command line has no Session header, and identity comes from the host's own header (§1.2).
+  if (argv.includes('--write')) throw new UsageError('--write was removed: the CLI reports what a bind would do and never writes; edit the file to write (design §8.4)')
   const flags = new Map<string, string | true>()
   for (let at = 1; at < argv.length; at++) {
     const arg = argv[at]!
@@ -67,13 +69,16 @@ function parse(argv: readonly string[]): Map<string, string | true> {
     throw new UsageError('--config names the deployment file and needs --config-root')
   if (typeof flags.get('--config') !== 'string' && typeof flags.get('--config-root') !== 'string')
     throw new UsageError('--config-root (or --config with --config-root) is required')
-  if (flags.has('--write') && flags.has('--dry-run')) throw new UsageError('--write and --dry-run are exclusive')
   return flags
 }
 
 /**
  * Run the operator command and return its exit status. It never throws: a configuration error is reported as the sentence
  * the deployment reports at boot, and is exit 1.
+ *
+ * The command reports; it never writes. `--session` (with an optional `--cwd`) *simulates* a Session header so the operator
+ * can see what the writer would decide for it, and the output says so. A real write needs the host's own header, which a
+ * command line does not have (§1.2), and the write path stays the operator editing the file (§8.4).
  */
 export function runOperator(io: OperatorIo): number {
   let flags: Map<string, string | true>
@@ -81,7 +86,6 @@ export function runOperator(io: OperatorIo): number {
     io.err(`${error instanceof Error ? error.message : String(error)}\n${USAGE}`)
     return 2
   }
-  // The root is resolved exactly as the writer's loader resolves it, so a symlinked home does not change what "inside" means.
   const configRoot = canonicalRoot(value(flags, '--config-root') ?? io.configRoot)
   const configFile = value(flags, '--config')
   let block: unknown
@@ -104,17 +108,18 @@ export function runOperator(io: OperatorIo): number {
     return 0
   }
   if (!loaded.enabled) {
-    const outcome: BindingOutcome = { kind: 'refused', reason: 'not_an_orchestrator', sessionId: session }
-    io.out(flags.has('--json') ? `${JSON.stringify({ config: boot, outcome })}\n` : `${boot}: refused ${outcome.reason}\n`)
+    // A disabled writer is not "some other Session": it is off, and saying `not_an_orchestrator` would misplace the cause.
+    const outcome: PreparedWrite & { readonly sessionId?: string } = { kind: 'refuse', reason: 'disabled' }
+    io.out(flags.has('--json') ? `${JSON.stringify({ config: boot, simulated: true, outcome })}\n` : `${boot}: the writer is disabled; nothing would be written\n`)
     return 1
   }
+  // A simulated header: only the fields resolution reads, labelled as a simulation in the output (§3.1, §8.1 row 4).
   const header: BindingHeader = { sessionId: session, cwd: value(flags, '--cwd') ?? loaded.mark.root, agentPreset: loaded.mark.preset }
-  // The same writer the `agent/created` listener builds, over the operator's own clock and file system calls.
   const writer = createSessionBindingsWriter({ config: loaded, configRoot, uid: io.uid, now: io.now })
-  const dryRun = !flags.has('--write')
-  const outcome: PreparedWrite & { readonly sessionId?: string } | BindingOutcome =
-    dryRun ? writer.dryRun(header) : writer.bind(header, { fs: io.fs })
-  io.out(flags.has('--json') ? `${JSON.stringify({ config: boot, dryRun, outcome })}\n` : `${dryRun ? 'dry run: ' : ''}${describeOutcome(boot, outcome)}\n`)
+  const outcome = writer.dryRun(header)
+  const override = loaded.override === undefined ? undefined
+    : { sessionId: loaded.override.sessionId, replacesPreset: loaded.override.replacesPreset, expiresAt: new Date(loaded.override.expiresAt).toISOString(), used: outcome.override === true }
+  io.out(flags.has('--json') ? `${JSON.stringify({ config: boot, simulated: true, override, outcome })}\n` : `${describeOutcome(boot, outcome, override)}\n`)
   return outcome.kind === 'refuse' ? 1 : 0
 }
 
@@ -132,14 +137,21 @@ function blockOf(text: string): unknown {
   throw new Error('expected an object with a sessionBindings block')
 }
 
-/** One human-readable line for an outcome, naming only the static reason and the entry's own fields. */
-function describeOutcome(boot: string, outcome: { kind: string; reason?: string; sessionId?: string; text?: string; entry?: unknown }): string {
+/** One human-readable report for a simulated outcome, naming only the static reason and the entry's own fields. */
+function describeOutcome(boot: string, outcome: PreparedWrite & { readonly sessionId?: string },
+  override: { sessionId: string; replacesPreset: string; expiresAt: string; used: boolean } | undefined): string {
+  const lines = [boot, `simulated header: session ${outcome.sessionId ?? '-'}${override ? ` (override ${override.used ? 'applies' : 'does not apply'}; expires ${override.expiresAt})` : ''}`]
   switch (outcome.kind) {
-    case 'refuse': return `${boot}: refused ${outcome.reason}${outcome.sessionId ? ` (session ${outcome.sessionId})` : ''}`
-    case 'noop': case 'idempotent': return `${boot}: the identical entry is already present; nothing to write`
-    case 'written': return `${boot}: entry written for session ${outcome.sessionId}`
-    default: return `${boot}: nothing written; it would append\n${JSON.stringify(outcome.entry, null, 2)}`
+    case 'refuse':
+      lines.push(outcome.reason === 'notRegularFile'
+        ? 'refused notRegularFile: the file or one of its parent directories does not exist yet; a bind would create the parents 0700'
+        : `would be refused ${outcome.reason}`)
+      break
+    case 'noop': lines.push('the identical entry is already present; a bind would write nothing'); break
+    default: lines.push(`nothing written; it would append\n${JSON.stringify(outcome.entry, null, 2)}`)
+      if (outcome.missingParent !== undefined) lines.push('note: the file\'s parent directories do not exist yet; a bind would create them 0700')
   }
+  return lines.join('\n')
 }
 
 function value(flags: ReadonlyMap<string, string | true>, name: string): string | undefined {

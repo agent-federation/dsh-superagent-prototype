@@ -168,28 +168,32 @@ with `not_an_orchestrator` (or `derivedSession`) and get no entry. Disabled unle
 | Key | Required | Meaning |
 | --- | --- | --- |
 | `enabled` | no | `true` runs the writer. Default `false`, which reads and writes nothing |
-| `path` | no | Absolute path of the bindings file, inside the host config root (`$DSH_HOME`, else `$HOME`); it must be a regular file, `0600`, in a `0700` directory this user owns. Default `<config root>/agent-federation/session-bindings.json` |
+| `path` | no | Absolute path of the bindings file, inside the host config root (the user's home); it must be a regular file, `0600`, in a `0700` directory this user owns (the parents are created `0700` on the first bind). Default `~/.config/agent-federation/session-bindings.json`, where the consumer reads it |
 | `orchestrator.kind` | yes | Exactly `orchestrator`; any other value is a configuration error |
 | `orchestrator.preset`, `orchestrator.root` | yes | The orchestrator Session's preset and its scope root, compared by path components |
-| `orchestrator.federation`, `scope`, `role`, `principal` | yes | The identity written; `principal` is `<federation>/<scope>/<role>` and the other three must agree with it, or the writer refuses to start |
-| `orchestratorSession` | no | The exact-session override for rotating the orchestrator: `kind`, `sessionId`, `replacesPreset` (the mark's preset), `root`, the mark's identity, and **`expiresAt`** (an ISO date or date-time). An override without a date is refused at load, and one past its date is refused too |
+| `orchestrator.federation`, `scope`, `role`, `principal` | yes | The identity written; `principal` is `<federation>/<scope>/<role>` and the other three must agree with it, or the writer refuses to start. The components must also match agent-board's principal grammar (`[a-z][a-z0-9-]{0,31}` for federation and role, `[a-z][a-z0-9._-]{0,63}` for scope), or every consumer call would reject the entry as `UNTRUSTED_PRINCIPAL` |
+| `orchestratorSession` | no | The exact-session override for rotating the orchestrator: `kind`, `sessionId`, `replacesPreset` (the mark's preset), `root`, the mark's identity, and **`expiresAt`** (an ISO date or date-time). An override without a date is refused at load; once its date passes it is simply not applied (the orchestrator mark keeps working) and the host says so once at boot. An override cannot widen the mark: it must replace the mark's preset and carry the mark's identity |
 
 A malformed block, a root that cannot be resolved, a path outside the host config root, an identity that disagrees with
-its `principal`, or an override without a date (or already expired) leaves the writer **unstarted** and is reported once at
-boot; nothing else changes, so the host behaves exactly as without it. A refused bind is one log line naming a static reason
-(`not_an_orchestrator`, `outsideScopeRoot`, `conflictingBinding`, `wrongMode`, `writeFailed`, …); the file is left untouched.
+its `principal` or falls outside the consumer's grammar, or an override without a date leaves the writer **unstarted** and is
+reported once at boot; nothing else changes, so the host behaves exactly as without it. A refused bind is one log line naming
+a static reason (`not_an_orchestrator`, `outsideScopeRoot`, `conflictingBinding`, `staleFile`, `wrongMode`, `writeFailed`, …);
+the file is left untouched. Bindings are retained: when a Session ends nothing is removed, and the only delete path is the
+operator editing the file.
 
 The operator command validates the configuration and prints, without writing, what a bind would do — through the same
-validation path the writer uses. `--write` performs the write the listener would make:
+validation path the writer uses. **It never writes**: a command line has no Session header, and the writer's identity has to
+come from the host's own header. Writing stays the operator's edit of the file.
 
 ```sh
-session-bindings check --config-root "$HOME" --config /path/to/sessionBindings.json --session <session-id>
-session-bindings check --config-root "$HOME" --dry-run --session <session-id> --json
+pnpm exec session-bindings check --config-root "$HOME" --config /path/to/sessionBindings.json
+pnpm exec session-bindings check --config-root "$HOME" --config /path/to/sessionBindings.json --session <session-id> [--cwd <dir>] --json
 ```
 
-`--config` names a JSON file holding the `sessionBindings` block (the JSON form, not the profile's YAML); without it the writer
-is disabled and a `--session` check reports that. Exit status is 0 when
-the attempt would succeed, 1 for an invalid configuration or a refusal, and 2 for a usage error.
+`--session` simulates a Session header (the mark's preset at `--cwd`, default the mark's root) and the output labels it as a
+simulation; without it the command reports the configuration alone and touches no file. `--config` names a JSON file holding
+the `sessionBindings` block (the JSON form, not the profile's YAML). Exit status is 0 when the configuration is valid and the
+simulated attempt would succeed, 1 for an invalid configuration or a refusal, and 2 for a usage error.
 
 ### PR-Agent review backend (optional, #198)
 

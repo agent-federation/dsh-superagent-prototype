@@ -13,19 +13,18 @@
  * Its dependencies are the Session header, the mark and the path, so it is tested with a temp directory and no DSH context
  * (§1.3 option A). The `agent/created` adapter lives in `src/app/session-bindings.ts`.
  */
-import { markIdentityProblem, type LoadedConfig, type WriterConfig } from './config.ts'
+import { markIdentityProblem, type ExactOverride, type LoadedConfig, type WriterConfig } from './config.ts'
 import { applyBinding, prepareBinding, type BindingEntry, type FileContext, type PreparedWrite } from './file.ts'
 import { nodeBindingFs } from './node-fs.ts'
 import type { BindingOutcome, BindingReason } from './reasons.ts'
 import { resolveSession, type BindingHeader, type Identity } from './resolve.ts'
 
 /**
- * How a decided bind reaches the file. `bind` passes nothing and `applyBinding` writes; its `dryRun` sibling receives exactly
- * what would be written (the owner's `--dry-run` decision on §8.1 row 4) through the same validation path. A test may pass a
- * file system whose write fails (§7 row 23).
+ * How a decided bind reaches the file: `bind` writes, and `dryRun` receives exactly what would be written (the owner's
+ * `--dry-run` decision on §8.1 row 4) through the same validation path. A test may pass a file system whose write fails
+ * (§7 row 23).
  */
 export interface BindOptions {
-  readonly apply?: boolean
   readonly fs?: FileContext['fs']
 }
 
@@ -49,13 +48,15 @@ export interface SessionBindingsWriter {
   readonly enabled: boolean
   /** The validated configuration, or undefined when the writer is disabled. */
   readonly settings: WriterConfig | undefined
+  /** The exact override, when the configuration has one, so the operator can be told whether and until when it applies. */
+  readonly override: ExactOverride | undefined
   /**
-   * One bind attempt for one Session header (§3.2). It never throws and never fails Session creation (§7 row 28); an
+   * One bind attempt for one Session header (§3.2). It never throws and never fails Session creation (§7 row 28): an
    * unexpected failure is reported as `writeFailed`.
    */
   bind(header: BindingHeader, options?: BindOptions): BindingOutcome
   /** What `bind` would do, through the same validation path, with nothing written (§8.1 row 4). */
-  dryRun(header: BindingHeader): PreparedWrite & { readonly sessionId?: string; readonly entry?: BindingEntry }
+  dryRun(header: BindingHeader): PreparedWrite & { readonly sessionId?: string; readonly override?: true }
 }
 
 /**
@@ -69,14 +70,14 @@ export function createSessionBindingsWriter(options: WriterOptions): SessionBind
   const idOf = (header: BindingHeader): string | undefined => { try { return typeof header.sessionId === 'string' ? header.sessionId : undefined } catch { return undefined } }
 
   /** Steps 2–5 and 7 of §3.2: the Session decision, with the identity cross-check that keeps the file readable by its consumer. */
-  const decide = (header: BindingHeader): { readonly kind: 'bind'; readonly sessionId: string; readonly identity: Identity }
+  const decide = (header: BindingHeader): { readonly kind: 'bind'; readonly sessionId: string; readonly identity: Identity; readonly override: boolean }
     | { readonly kind: 'refuse'; readonly reason: BindingReason } => {
     const decision = resolveSession(header, { mark: settings!.mark, override: settings!.override, now: options.now() })
     if (decision.kind === 'refuse') return decision
     // §3.2 step 7 and §5.1 as settled by #331: the writer must not produce a file its own reader rejects as
-    // AMBIGUOUS_PRINCIPAL. The disagreement is a configuration error, refused as `invalidMapping` (§3.4).
+    // AMBIGUOUS_PRINCIPAL, and not one it rejects as UNTRUSTED_PRINCIPAL either. Either is refused as `invalidMapping` (§3.4).
     if (markIdentityProblem(decision.identity)) return { kind: 'refuse', reason: 'invalidMapping' }
-    return { kind: 'bind', sessionId: decision.sessionId, identity: decision.identity }
+    return { kind: 'bind', sessionId: decision.sessionId, identity: decision.identity, override: decision.override }
   }
 
   const context = (now: number, fs: FileContext['fs']): FileContext =>
@@ -85,22 +86,27 @@ export function createSessionBindingsWriter(options: WriterOptions): SessionBind
   return {
     enabled: settings !== undefined,
     get settings() { return settings },
-    bind(header, { apply = true, fs } = {}): BindingOutcome {
+    get override() { return settings?.override },
+    bind(header, { fs } = {}): BindingOutcome {
       try {
-        if (!settings) return { kind: 'refused', reason: 'not_an_orchestrator', sessionId: '' }
+        if (!settings) return { kind: 'refused', reason: 'disabled', sessionId: '' }
         // The id is read inside the try: a header that cannot be read is a failed attempt, not an exception.
         const decided = decide(header)
         if (decided.kind === 'refuse') return { kind: 'refused', reason: decided.reason, sessionId: idOf(header) ?? '' }
         const attempt = context(options.now(), fs ?? nodeBindingFs)
-        const result = apply ? applyBinding(attempt, decided.sessionId, decided.identity)
-          : prepareBinding(attempt, decided.sessionId, decided.identity)
+        // The preparation first, so the explicit override's marker (§2.5) can be part of the outcome a test and the log read.
+        const prepared = prepareBinding(attempt, decided.sessionId, decided.identity)
         const createdAt = new Date(attempt.now).toISOString()
+        const result = prepared.kind === 'append' ? applyBinding(attempt, decided.sessionId, decided.identity) : prepared
+        const override = decided.override ? { override: true as const } : {}
         switch (result.kind) {
-          case 'written': case 'append': return { kind: 'written', sessionId: decided.sessionId, createdAt }
+          case 'written': return { kind: 'written', sessionId: decided.sessionId, createdAt, ...override }
           case 'noop': return { kind: 'idempotent', sessionId: decided.sessionId }
           // The rename committed; the entry is on disk and the writer says so rather than claiming nothing happened (§4.4).
-          case 'committed': return { kind: 'written', sessionId: decided.sessionId, createdAt }
-          default: return { kind: 'refused', reason: result.reason, sessionId: decided.sessionId }
+          case 'committed': return { kind: 'committed', sessionId: decided.sessionId, createdAt, ...override }
+          case 'refuse': return { kind: 'refused', reason: result.reason, sessionId: decided.sessionId }
+          // A prepared attempt is `append`; the file contract's own write result never reaches this switch otherwise.
+          default: return { kind: 'refused', reason: 'writeFailed', sessionId: decided.sessionId }
         }
       } catch {
         // Nothing escapes a bind: the event that called it must resolve (§3.4 `writeFailed`, §7 row 28).
@@ -109,10 +115,11 @@ export function createSessionBindingsWriter(options: WriterOptions): SessionBind
     },
     dryRun(header) {
       try {
-        if (!settings) return { kind: 'refuse', reason: 'not_an_orchestrator' }
+        if (!settings) return { kind: 'refuse', reason: 'disabled' }
         const decided = decide(header)
         if (decided.kind === 'refuse') return { kind: 'refuse', reason: decided.reason }
-        return { ...prepareBinding(context(options.now(), nodeBindingFs), decided.sessionId, decided.identity), sessionId: decided.sessionId }
+        const prepared = prepareBinding(context(options.now(), nodeBindingFs), decided.sessionId, decided.identity)
+        return { ...prepared, sessionId: decided.sessionId, ...(decided.override ? { override: true as const } : {}) }
       } catch {
         return { kind: 'refuse', reason: 'writeFailed' }
       }
@@ -130,8 +137,8 @@ export function describeSettings(config: LoadedConfig): string {
 }
 
 /** The `sessionBindings` block as written in the deployment file or the operator CLI's file. */
-export { SessionBindingsSchema, loadSessionBindings, expiryOf, markIdentityProblem, defaultConfigRoot, canonicalRoot, BINDINGS_DIRECTORY, BINDINGS_FILE,
-  HOST_WRITER, MAX_BINDINGS_BYTES, ORCHESTRATOR_KIND } from './config.ts'
+export { SessionBindingsSchema, loadSessionBindings, expiryOf, markIdentityProblem, defaultConfigRoot, canonicalRoot, bindingsDirectory,
+  BINDINGS_DIRECTORY, BINDINGS_DEFAULT_PATH, BINDINGS_FILE, HOST_WRITER, MAX_BINDINGS_BYTES, ORCHESTRATOR_KIND } from './config.ts'
 export type { ExactOverride, LoadContext, LoadedConfig, OrchestratorMark, SessionBindingsInput, WriterConfig } from './config.ts'
 export { EXPECTED_REASONS } from './reasons.ts'
 export type { BindingOutcome } from './reasons.ts'
@@ -140,4 +147,4 @@ export { contains, resolveSession } from './resolve.ts'
 export type { BindingHeader, Identity, Resolution, ResolutionConfig } from './resolve.ts'
 export { operatorIo, runOperator } from './operator.ts'
 export type { OperatorIo } from './operator.ts'
-export { failAt, failingFs, nodeBindingFs, statOf } from './node-fs.ts'
+export { nodeBindingFs, statOf, failAt, failingFs } from './node-fs.ts'

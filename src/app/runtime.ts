@@ -478,6 +478,9 @@ export class Runtime extends Service implements SourceHost {
     const boot = describeSettings(config)
     if (!config.enabled) { ctx.logger.debug('%s', boot); return undefined }
     ctx.logger.info('%s', boot)
+    // A configured override that is past its date is not applied; the mark keeps working, and the operator is told once.
+    if (config.override && Date.now() >= config.override.expiresAt)
+      ctx.logger.warn('dsh-superagent session bindings: the exact override for %s expired at %s and is not applied; the orchestrator mark still applies', config.override.sessionId, new Date(config.override.expiresAt).toISOString())
     return sessionBindingsHost(createSessionBindingsWriter({ config, configRoot, uid: typeof process.getuid === 'function' ? process.getuid() : -1,
       now: () => Date.now() }), ctx.logger)
   }
