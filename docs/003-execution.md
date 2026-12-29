@@ -99,7 +99,7 @@ The prepare command and Executor instructions receive the same execution variabl
 | `DSH_SUPERAGENT_GITHUB_NUMBER`, `DSH_SUPERAGENT_GITHUB_PR_HEAD` | GitHub | The Issue or pull request that started the Ticket, and its head ref when it is a pull request |
 | `DSH_SUPERAGENT_FEISHU_BOT`, `DSH_SUPERAGENT_FEISHU_CHAT` | Feishu | The bot, and the chat that started the Ticket |
 
-Ticket-specific values come from its directory and originating Trigger. Other values come from the current deployment settings. A Ticket-specific variable can be empty: in organization scope `DSH_SUPERAGENT_GITHUB_REPOSITORY` is empty for a Ticket that did not start on a GitHub thread, so a prepare command must not assume it names a repository. Variables of a Source that is not enabled are absent. Only the panel can change execution environment settings; text sent to the main Session cannot change the configured shell command.
+Ticket-specific values come from its directory and originating Trigger. Other values come from the current deployment settings. A Ticket-specific variable can be empty: in organization scope `DSH_SUPERAGENT_GITHUB_REPOSITORY` is empty for a Ticket that did not start on a GitHub thread, so a prepare command must not assume it names a repository. Variables of a Source that is not enabled are absent. Execution environment settings (the ticket directory, the prepare command and the blocked commands) change only through a management save that cites the approval reason, which is stored with the revision and recorded as its digest; text sent to the main Session cannot change the configured shell command.
 
 Workers reach GitHub through the agent account's `gh` and Feishu through the bot's `lark-cli`. Blocked commands fail when invoked by name.
 

@@ -486,6 +486,14 @@ belong beside the routes above:
   `400` `{ "code": "approvalRequired", "block": … }`. A value carrying its own `approval` field is
   refused: the reason belongs to the request, never to the configuration. The saved revision's
   `origin` records `approval:<reason>`, and the audit records the reason's digest.
+- **The reason is the whole control on the executor's paths and commands.** A save that moves
+  `executor.directory`, `executor.prepare` or `executor.blockedCommands` needs the approval reason, and
+  a save that cites one is admitted for those fields: the save stores the reason in its origin and the
+  audit keeps its digest, so the human's word is what authorizes the change, not which request shape
+  carried it. A save without the reason is refused `approvalRequired`; a save through the service
+  principal or a main-Session tool never reaches this route and cannot move these fields at all. Task
+  routing (`executor.routing`) needs no reason and stays the panel save's alone, refused
+  `panelOnlyRouting` for any other origin.
 - **A record says how the change was authorized.** A management record's `authorization` names the
   principal (`operator`), the scopes the path required and, for an approved save, the reason's digest; a
   main-Session tool's record names `main-session`, the Trigger of the explicit request it cited, that

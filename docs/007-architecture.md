@@ -221,7 +221,7 @@ Its `context`, `read` and `decide` methods serve `orchestrator_eval`, `orchestra
 
 `Settings` (`src/app/settings.ts`) reads and writes revisioned settings blocks. `current` and `view` read them; `save(block, value, revision, origin)` validates a save; `pause(paused, origin)` changes the separate `paused` setting.
 
-Every save declares its origin: `panel`, `tool` or `sync`. Only `panel` can change the execution environment, `executor.routing` (task routing decides which model runs, so it changes spend) or fields listed in `SETUP_FIELDS` (`src/deployment.ts`). Every configured task route is resolved through the live provider on save, the same check `eval.model` and `executor.model` get.
+Every save declares its origin: `panel`, `approval:<reason>`, `tool` or `sync`. The execution environment changes only on a `panel` save or one carrying an approval reason (which the management route requires for those fields); `executor.routing` (task routing decides which model runs, so it changes spend) and fields listed in `SETUP_FIELDS` (`src/deployment.ts`) change only on a `panel` save. Every configured task route is resolved through the live provider on save, the same check `eval.model` and `executor.model` get.
 
 A Policy-version change calculates `policyEffects`, records which Tickets were notified, and calls `Engine.policyChanged`. `syncable` and `sync(id)` refresh a Source's Policy part. `refreshLabels(id)` refreshes display names.
 
