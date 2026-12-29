@@ -75,11 +75,6 @@ const has = (text: string, list: readonly string[]): boolean => {
 /** Whether every word of `text` is one of `known` or begins one of them. */
 const allKnown = (text: string, known: readonly string[]): boolean =>
   words(text).every(word => known.includes(word) || known.some(entry => entry.length >= 4 && word.startsWith(entry)))
-/** Whether a word is a listed word or, from four characters on, begins one, which lets a Russian stem cover its endings. */
-const isKnown = (word: string, known: readonly string[]): boolean => {
-  if (known.includes(word)) return true
-  return word.length >= 4 && known.some(entry => entry.length >= 4 && word.startsWith(entry))
-}
 /**
  * Whether `text` asks the runtime itself for its current state. It needs a word of the load or state lists, must leave out
  * words that ask for work or name a subject ("status of #346", "статус PR 123"), and may use only those and the filler words:

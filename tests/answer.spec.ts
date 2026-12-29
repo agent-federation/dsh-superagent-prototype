@@ -49,6 +49,9 @@ beforeEach(async () => {
 afterEach(async () => {
   if (status !== 200) { status = 200; body = undefined }
   vi.unstubAllGlobals()
+  // One test fakes only `Date` to move past the answering window; a failing assertion before its restore must not leave the
+  // fake clock for the rest of the file.
+  vi.useRealTimers()
   await h.stop()
 })
 let messageId = 100

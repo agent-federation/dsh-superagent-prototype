@@ -11,8 +11,7 @@ import type { Deployment } from '../deployment.ts'
 import { admissionContext } from '../sources/admission-context.ts'
 import { readRepositoryPath } from '../sources/github-read.ts'
 import type { TriggerContext } from '../sources/kind.ts'
-import { ANSWER_WINDOW_MS, answerText, answerThread, asksStatus, languageOf, recentAnswer, statusCard, type AnswerSource,
-  type StatusCard } from './answer.ts'
+import { ANSWER_WINDOW_MS, answerText, answerThread, asksStatus, languageOf, recentAnswer, statusCard, type AnswerSource } from './answer.ts'
 import { relatedTickets } from './cards.ts'
 import { textPage } from './context.ts'
 import { AcknowledgementSchema } from './tools/tool.ts'
@@ -218,7 +217,7 @@ export class MasterAssessor implements Assessor {
   }
   /** Wait for `receipt` to leave `pending`, and say what it settled as; one still queued when the runtime stops is recorded as such. */
   private async settled(receipt: string): Promise<AnswerReceipt> {
-    const { store, engine, stopping } = this.host
+    const { store, stopping } = this.host
     for (let round = 0; round < SETTLE_ROUNDS; round++) {
       if (stopping()) return { id: receipt, status: 'pending' }
       const queued = store.receipts.get(receipt)
