@@ -183,6 +183,31 @@ failure inside the container. The rest of the host provisioning (the filesystem,
 the three binaries and their digests) is already in place, so the switch is the profile's
 `sandbox.enabled` value plus a restart, once #304 lands.
 
+### Losing the state-lock race
+
+A `SIGKILL` leaves `state/state.lock` behind. A restart within the 30 s stale window cannot take that lock,
+and since #332 the runtime **fails closed** instead of serving: it releases whatever it took and exits
+non-zero, and `Restart=on-failure` retries with systemd's backoff until the lock is stale. This is
+deliberate — a runtime that came back without its orchestrator used to answer the panel with a
+`/orchestrator/api/state` 404 while `systemctl is-active` said `active`, which is exactly the state a
+supervisor cannot see.
+
+What an operator therefore sees:
+
+| | |
+| --- | --- |
+| `systemctl --user status <unit>` | `activating (auto-restart)` / `failed` with `code=exited, status=1` — never `active` while the orchestrator is absent |
+| `journalctl --user -u <unit>` | the plugin's own line, `error dsh-superagent could not start, so the process exits non-zero to be restarted: Error: Lock file is already being held`, followed by the plugin loader's `Error: Lock file is already being held` |
+| A restart that keeps losing the race | A restart cycle of a few seconds until the lock is stale; no action needed if it settles within ~30 s |
+
+Do **not** raise `RestartSec` for this: the backoff is the wait, and a unit that serves only after a Long
+`sleep` is a unit whose failure the operator does not get to see. And do not delete `state.lock` by hand —
+it is what keeps a second process off the same state directory. If the restart cycle does not settle, the
+lock still has a live holder, and a stale-by-time lock cannot outlast the window: check that no other
+process is running against this state directory (`systemctl --user list-units 'dsh-superagent*'`,
+`ls -l <stateDir>/state.lock` for its age). A second runtime started by hand on the same directory is the
+conflict to stop; then restart the unit.
+
 ## Fleet registry and supervision
 
 Every runtime on this host is a **systemd user unit**, and has been since 2026-12-29 (#298). The tmux

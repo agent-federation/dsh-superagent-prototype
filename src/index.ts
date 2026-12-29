@@ -13,9 +13,12 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   // DSH's ctx.logger records into memory and writes no process log, so without this sink every notice this plugin
   // records is silent (#319). Registered first, so a failure below is stated through it.
   const { ready: logSink } = installLogSink(ctx)
+  // Every notice of this plugin, a failing start included, is recorded on its own named logger, where the process log
+  // receives it: `ctx.logger.error` calls the service-level logger, which the sink registered for this name does not serve.
+  const logger = ctx.logger('dsh-superagent')
   // Fail here, naming the required range and running version, instead of failing later inside a DSH or Node runtime call.
   const dsh = dshRuntimeVersion(ctx)
-  if (!dsh) ctx.logger.warn('dsh-superagent could not determine the running DSH version; skipping the engines.dsh startup check')
+  if (!dsh) logger.warn('dsh-superagent could not determine the running DSH version; skipping the engines.dsh startup check')
   assertEngines({ dsh, node: process.versions.node, engines: readEngines() })
   const machine = machineOf(config)
   // The management panel provides its own settings UI, so disable DSH's auto-generated settings page.
@@ -25,13 +28,42 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   // after restart to keep open configuration forms editable without a page reload.
   // TODO: drop the read once DSH's settings service rereads an entry whose plugin becomes active again.
   const restart = (): void => {
-    ctx.fiber.restart().then(() => { ctx.get('settings')?.describe() }).catch((error: unknown) => { ctx.logger.error('dsh-superagent restart failed: %s', String(error)) })
+    ctx.fiber.restart().then(() => { ctx.get('settings')?.describe() }).catch((error: unknown) => { logger.error('dsh-superagent restart failed: %s', String(error)) })
   }
   const runtime = new Runtime(ctx, machine, restart)
   ctx.effect(() => async () => { await runtime.stop() })
-  await runtime.ready
+  // Whether the start failed, and why: kept for the lines below, where the handler's `error` is out of scope.
+  let failure: { error: unknown } | undefined
+  try {
+    await runtime.ready
+  } catch (error) {
+    failure = { error }
+  }
+  if (failure) {
+    // This start does not mount the orchestrator, so it must not outlive it: a state lock another process holds is the
+    // common case (a restart that beats the stale window), and a start left serving here answers the web UI with no
+    // management API, no Source and no workers while a supervisor reports it active. Releasing frees the lock, the database
+    // and the timers the failed start took; the process log then says why, and the process ends for `Restart=on-failure`.
+    // Neither the release nor the sink may stop that: nothing the start took is left behind, but a teardown that throws
+    // must not become the reason this start is ending, and a sink that rejects must not stop the exit below.
+    try {
+      await runtime.stop()
+    } catch (stopError) {
+      logger.warn('dsh-superagent could not release a failed start cleanly: %s', String(stopError))
+    }
+    try {
+      await logSink
+    } catch { /* the sink states its own failure on stdout */ }
+    logger.error('dsh-superagent could not start, so the process exits non-zero to be restarted: %s', String(failure.error))
+    // The loader swallows a rejected `apply`: on the startup path it catches the failure, logs it and keeps the process —
+    // and with it the web server — running (cordis-plugin-loader, `loader.update`), so this start ends the process itself,
+    // non-zero, for `Restart=on-failure` to retry. A process that cannot mount its orchestrator is not a runtime, and a
+    // supervisor that sees `active` supervises nothing. Ending here, after the sink wrote its line synchronously, keeps the
+    // sentence that says why from being lost with the process.
+    process.exit(1)
+  }
   await logSink
-  ctx.logger.info(runtime.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel' : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)
+  logger.info(runtime.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel' : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'
 export * from './core/index.ts'
