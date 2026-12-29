@@ -8,15 +8,11 @@
  * the Decision keeps. A message that asks for work, names a subject, or reads as anything else is left to the assessment and
  * the Ticket path exactly as before.
  */
-import { threadKey, type ChannelRef, type DecisionKind, type Thread, type Ticket, type Trigger } from '../core/index.ts'
+import { WINDOW_MS, threadKey, type ChannelRef, type DecisionKind, type Thread, type Ticket, type Trigger } from '../core/index.ts'
 import type { Settings } from '../policy.ts'
 
-/**
- * How long one Thread's chat goes without a second answer after one was composed: a re-ask within half a minute gets none, so a
- * stuck loop or a doubled command cannot turn into a stream of messages, while a person who asks again once the work has moved
- * still hears back promptly.
- */
-export const ANSWER_WINDOW_MS = 30_000
+/** How long one Thread's chat goes without a second answer after one was composed: the window the core's answers read too. */
+export const ANSWER_WINDOW_MS = WINDOW_MS
 
 /**
  * Phrase lists of the languages a person writes a status question in. They are question matchers, not prose: a word here only

@@ -3,7 +3,8 @@ import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { liveTicket, threadKey } from './model.ts'
 import type { Decision, DecisionKind, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger } from './model.ts'
-import type { AssessmentOutcome, AnswerOutcome, Candidate, OperateOutcome, Policy } from './ports.ts'
+import type { AssessmentOutcome, AnswerReceipt, Candidate, OperateOutcome, Policy } from './ports.ts'
+import { answerReason, answerReceipt, isAnswerFlavour, type Answer, type AnswerFlavour, type AnswerRecord } from './answers.ts'
 import { said, type Reason } from './reasons.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
@@ -11,10 +12,14 @@ import type { Tickets } from './tickets.ts'
 /** An outcome for the Eval that holds a Trigger; `evalId` names the Eval it was judged for, so a later Eval refuses it. */
 export type Outcome = Exclude<AssessmentOutcome, { kind: 'answer' } | { kind: 'operate' }> & { evalId?: string }
 /**
- * What an answer records beside its text and report, which a settlement keeps: the reason code its answer takes, so the
- * Decision restated after delivery still says what answered the message — a status card, or `#354`'s fallback line.
+ * The key an answer's record takes in its Decision's audit, before `#361`: the receipt `#354` kept a bare answer code beside.
  */
-export const ANSWER_CODE = 'answerCode'
+const ANSWER_CODE = 'answerCode'
+/**
+ * What an answer records beside its text and report, which a settlement keeps: the flavour its answer took, so the Decision
+ * restated after delivery still says what answered the message — a status card, or `#354`'s fallback line.
+ */
+export const ANSWER_FLAVOUR = 'flavour'
 /** What an Eval ends with, as its Decision records it. */
 interface Finished { kind: DecisionKind; reason: Reason[]; audit?: Record<string, unknown>; ticketId?: string; mandate?: Mandate }
 /** An outcome's reason: a code it carries, else the words its assessor or person wrote. */
@@ -345,20 +350,20 @@ export class Evals extends EnginePart {
     return this.accept(thread, evaluation, outcome)
   }
   /**
-   * The host's composed answer to a person's message: an `answer` Decision that keeps the text and its receipt, and, when the
-   * receipt is not `throttled`, the message sent to the Trigger's Channel under one id per answered message. The host composes
-   * it only where it decided the answer is due; this holds the delivery to the Trigger: only a message the gate admits from a
-   * listed sender who addresses the instance is answered, its Channel is where the answer goes, and a Trigger a ticket's worker
-   * still decides is not answered.
-   * @throws UserError when the Trigger is unknown, `outcome.receipt.id` is not this message's receipt, the gate refuses it, no
+   * The host's composed answer to a person's message, as `answerTo` built it: an `answer` Decision that keeps the `answer` value
+   * with the Decision, and, when its receipt is not `throttled`, the message sent to the Trigger's Channel under that receipt. The
+   * host composes it only where it decided the answer is due; this holds the delivery to the Trigger: only a message the gate
+   * admits from a listed sender who addresses the instance is answered, its Channel is where the answer goes, and a Trigger a
+   * ticket's worker still decides is not answered. The reason is the answer's own, read from its flavour and its receipt here.
+   * @throws UserError when the Trigger is unknown, `answer.receipt.id` is not this message's receipt, the gate refuses it, no
    * ticket's worker decides it, or its Thread is unknown.
    */
-  answer(outcome: AnswerOutcome): Decision {
+  answer(answer: Answer): Decision {
     return this.repo.atomic(() => {
-      const trigger = this.repo.triggers.get(outcome.trigger_id)
+      const trigger = this.repo.triggers.get(answer.trigger_id)
       if (!trigger) throw new UserError('unknownTrigger')
-      const { receipt } = outcome
-      const messageId = key('answer', trigger.id)
+      const { receipt } = answer
+      const messageId = answerReceipt(trigger)
       if (receipt.status !== 'throttled' && receipt.id !== messageId) throw new UserError('answerReceipt', { receipt: receipt.id })
       this.leftToWorkers(trigger)
       const held = this.holding(trigger.id)
@@ -366,11 +371,10 @@ export class Evals extends EnginePart {
       if (!gate.admissible || gate.strength !== 'explicit') throw new UserError('notExplicit')
       // An answer is recorded where the chat reads its Decisions, which is not the Eval's Thread when the chat spans its messages:
       // that answer stands alone, and the Eval the batch is in goes on without it.
-      const thread = held?.evaluating && !outcome.thread ? held : this.thread(outcome.thread ?? trigger.threads[0]!)
+      const thread = held?.evaluating && !answer.thread ? held : this.thread(answer.thread ?? trigger.threads[0]!)
       const own = held?.evaluating && thread.key === held.key ? held.evaluating : undefined
       const evaluation = own ?? this.directEval(thread, trigger, 'answer')
-      const finished = { kind: 'answer' as const, reason: [outcome.reason],
-        audit: { answer: { text: outcome.text, receipt: outcome.receipt, report: outcome.report, [ANSWER_CODE]: (outcome.reason as Reason).code } } }
+      const finished = { kind: 'answer' as const, reason: [this.settledReason(answer)], audit: { answer: this.answerRecord(answer) } }
       const alone = receipt.status === 'throttled' || !own || own.triggerIds.length > 1
       const decisionId = alone ? key('decision', evaluation.id, 'answer', trigger.id) : key('decision', evaluation.id)
       const existing = this.repo.decisions.get(decisionId)
@@ -385,7 +389,7 @@ export class Evals extends EnginePart {
       if (receipt.status !== 'throttled') {
         const channel = trigger.channel
         if (!channel) throw new UserError('noChannel')
-        this.options.outbox.send({ id: messageId, channel, text: outcome.text, kind: 'answer', decisionId: decision.id })
+        this.options.outbox.send({ id: messageId, channel, text: answer.text, kind: 'answer', decisionId: decision.id })
       }
       return decision
     })
@@ -415,45 +419,48 @@ export class Evals extends EnginePart {
    */
   operate(outcome: OperateOutcome): Decision {
     return this.repo.atomic(() => {
-      const trigger = this.repo.triggers.get(outcome.trigger_id)
+      const trigger = this.repo.triggers.get(outcome.answer.trigger_id)
       if (!trigger) throw new UserError('unknownTrigger')
       const channel = trigger.channel
       if (!channel) throw new UserError('noChannel')
       // The reply is queued under the receipt the host composed for this command, which is the command's own reply id.
+      const { answer } = outcome
       const messageId = replyId({ ...trigger, meta: { ...trigger.meta, command: true } })
-      if (outcome.receipt.id !== messageId) throw new UserError('answerReceipt', { receipt: outcome.receipt.id })
+      const { receipt } = answer
+      if (receipt.status !== 'pending' || receipt.id !== messageId) throw new UserError('answerReceipt',
+        { receipt: receipt.status === 'throttled' ? messageId : receipt.id })
       this.leftToWorkers(trigger)
-      const recorded = this.thread(outcome.thread ?? trigger.threads[0]!)
+      const recorded = this.thread(answer.thread ?? trigger.threads[0]!)
       const held = this.holding(trigger.id)
       const own = held?.evaluating && recorded.key === held.key ? held.evaluating : undefined
-      const finished = completed({ kind: 'operate' as const, reason: [outcome.reason],
-        audit: { operate: { who: outcome.who, what: outcome.what, did: outcome.did, outcome: outcome.outcome, text: outcome.text,
-          receipt: outcome.receipt, ...outcome.audit ?? {} } } }, key('decision', 'operate', trigger.id))
+      const finished = completed({ kind: 'operate' as const, reason: [this.settledReason(answer)],
+        audit: { operate: { who: outcome.who, what: outcome.what, did: outcome.did, outcome: outcome.outcome, text: answer.text,
+          receipt: answer.receipt, ...outcome.audit ?? {} } } }, key('decision', 'operate', trigger.id))
       const decision = this.answerAlone(held ?? recorded, trigger, finished, recorded)
       // A refusal with no text is a silence: a sender the Policy does not admit learned nothing, so nothing is queued for it.
-      if (outcome.text !== '') {
+      if (answer.text !== '') {
         // `/stop all` names every Ticket it stopped, which the reply's own inputs keep beside the command it answers.
         const tickets = outcome.audit?.stopped
-        this.options.outbox.send({ id: messageId, channel, text: outcome.text, kind: 'answer', decisionId: decision.id,
+        this.options.outbox.send({ id: messageId, channel, text: answer.text, kind: 'answer', decisionId: decision.id,
           ...Array.isArray(tickets) ? { tickets: tickets.filter((id): id is string => typeof id === 'string') } : {} })
       }
       return decision
     })
   }
   /**
-   * Record what became of an answer's delivery on the Decision that already records it (`#354`): its receipt takes the state it
-   * settled as, and the text, the report and the code the answer took stay as the chat received them. A settlement composes
-   * nothing, so a status card cannot be written over a fallback line, nor a line over a card, and the message keeps the one
-   * answer its chat's window counts.
+   * Record what became of an answer's delivery on the Decision that already records it (`#361`): the receipt takes the state it
+   * settled as, and the text, the report and the flavour the answer took stay as the chat received them. The reason is read from
+   * that stored flavour and `settled`, so this composes nothing: a status card cannot be written over a fallback line, nor a line
+   * over a card, and the message keeps the one answer its chat's window counts.
    */
-  settleAnswer(decision: Decision, receipt: AnswerOutcome['receipt'], reason: Reason): Decision {
+  settleAnswer(decision: Decision, settled: AnswerReceipt): Decision {
     return this.repo.atomic(() => {
-      const audit = decision.audit as { answer?: Record<string, unknown> } | undefined
-      if (decision.kind !== 'answer' || !audit?.answer) return decision
-      // Only the receipt changes: the text, the report and the code the answer took stay as the chat received them, so the trail
+      const record = this.recorded(decision)
+      if (decision.kind !== 'answer' || !record) return decision
+      // Only the receipt changes: the text, the report and the flavour the answer took stay as the chat received them, so the trail
       // keeps naming what was sent however long the delivery took to settle.
-      return this.restate(decision, { kind: 'answer', reason: [reason],
-        audit: { ...decision.audit, answer: { ...audit.answer, receipt } } })
+      return this.restate(decision, { kind: 'answer', reason: [this.settledReason({ flavour: this.flavourOf(record), receipt: settled })],
+        audit: { ...decision.audit, answer: { ...record, receipt: settled } } })
     })
   }
   /**
@@ -467,6 +474,27 @@ export class Evals extends EnginePart {
     this.repo.decisions.save(decision)
     this.emit('decision.recorded', { decisionId: decision.id, kind: decision.kind, threadKey: decision.threadKey })
     return decision
+  }
+  /** The record an `answer` Decision keeps of the answer it sent: its text, its report, its receipt, and its flavour. */
+  private recorded(decision: Decision): Record<string, unknown> | undefined {
+    return decision.kind === 'answer' ? (decision.audit as { answer?: Record<string, unknown> } | undefined)?.answer : undefined
+  }
+  /**
+   * The flavour an answer's record names. A record `#354` kept keeps no flavour but the bare answer code a settlement read back,
+   * which named the card unless it said otherwise; a record of a command's reply has its own.
+   */
+  private flavourOf(record: Record<string, unknown>): AnswerFlavour {
+    const flavour = record[ANSWER_FLAVOUR]
+    if (isAnswerFlavour(flavour)) return flavour
+    return record[ANSWER_CODE] === 'answeredFallback' ? 'fallback' : 'status'
+  }
+  /** Why the answer reached the state its receipt names: read from the answer, never composed for it. */
+  private settledReason(answer: { flavour: AnswerFlavour; receipt: AnswerReceipt }): Reason {
+    return answerReason(answer.flavour, answer.receipt, Date.parse(this.now()), this.policy().answerWindow)
+  }
+  /** What the Decision that records `answer` keeps of it: the value as it was built, minus where it goes rather than what it says. */
+  private answerRecord({ flavour, text, report, receipt }: Answer): AnswerRecord {
+    return { flavour, text, report, receipt }
   }
   /**
    * Record `finished` for `trigger` alone, in place of the Eval `thread` has in progress, and queue that Eval's other Triggers

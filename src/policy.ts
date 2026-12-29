@@ -10,6 +10,7 @@ import { ADMISSION_DEFAULTS, type Admission, type AdmissionCell, type AdmissionR
 // Markdown policy compiler (src/policy-compile.ts, docs/022) imports these schemas, and node runs it with type stripping, which
 // cannot load the core's class modules (src/core/index.ts) for a type-only name.
 import { key } from './core/ids.ts'
+import { WINDOW_MS } from './core/answers.ts'
 import type { ActorRef, Mandate, PolicyEffect, Strength, Thread, Ticket, Trigger } from './core/model.ts'
 import type { AssessmentOutcome, GateResult, Policy, SourceScope } from './core/ports.ts'
 import { sameName } from './infra/text.ts'
@@ -243,7 +244,7 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
     return { admissible: true, strength: 'inferred', basis: { ...recorded, via: 'admission', cell, observation: { mode } } }
   }
   return {
-    version, paused: settings.paused, evalTimeoutMs: settings.eval.timeoutSeconds * 1000,
+    version, paused: settings.paused, evalTimeoutMs: settings.eval.timeoutSeconds * 1000, answerWindow: { windowMs: WINDOW_MS },
     gate(trigger: Trigger, thread, tickets) {
       if (!trigger.human) return machineGate(trigger)
       const allowed = allowedSender(settings, trigger.actor)

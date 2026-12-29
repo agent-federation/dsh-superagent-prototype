@@ -1,8 +1,8 @@
 /** Proactive candidate assessment for the main Session: relays candidate cards, serves bounded context reads, and records outcomes. */
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { key, reasonText, threadKey, UserError, type AnswerOutcome, type AnswerReceipt, type Assessor, type AssessmentOutcome, type Candidate,
-  type Decision, type EngineForMainSession, type Outcome, replyId, type Reason, type Thread, type Trigger } from '../core/index.ts'
+import { answerReceipt, answerTo, reasonText, threadKey, UserError, type Answer, type AnswerReceipt, type AnswerRecord, type Assessor,
+  type AssessmentOutcome, type Candidate, type Decision, type EngineForMainSession, type Outcome, replyId, type Thread, type Trigger } from '../core/index.ts'
 import { AdmissionDirectionSchema, RuleAssessmentSchema, allowedSender, assessmentOutcome, directionAllowed,
   settingsPolicy as policyOf, type Settings } from '../policy.ts'
 import { checkedImText } from '../infra/text.ts'
@@ -12,8 +12,8 @@ import type { Deployment } from '../deployment.ts'
 import { admissionContext } from '../sources/admission-context.ts'
 import { readRepositoryPath } from '../sources/github-read.ts'
 import type { TriggerContext } from '../sources/kind.ts'
-import { ANSWER_WINDOW_MS, answerText, answerThread, asksStatus, fallbackText, languageOf, recentAnswer, statusCard, UNKNOWN_VERB,
-  type AnswerLanguage, type AnswerSource } from './answer.ts'
+import { answerText, answerThread, asksStatus, fallbackText, languageOf, recentAnswer, statusCard, UNKNOWN_VERB, type AnswerLanguage,
+  type AnswerSource } from './answer.ts'
 import { GROUP_REFUSAL, UNAVAILABLE, carryOut, chatCommand, operateOutcome, unknownCommand, type ChatCommand,
   type ChatCommandHost } from './commands-chat.ts'
 import { relatedTickets } from './cards.ts'
@@ -168,18 +168,19 @@ function composeAnswer(candidate: Candidate, host: AssessorHost): boolean {
   // the fallback line answers, which a card would answer by silence.
   if (!trigger || candidate.triggers.some(item => item.id !== trigger.id
     && (!asksStatus(item.text) || chatCommand(item.text) || unknownCommand(item.text)))) return false
-  const now = Date.parse(host.status().now())
-  const window = withinWindow(trigger, host, now)
-  const record = cardRecord(trigger, host)
+  const window = withinWindow(trigger, host, Date.parse(host.status().now()))
+  // The card, read from the Store as the answer is composed, in the question's own language.
+  const card = statusCard(host.status())
+  const text = answerText(card, languageOf(trigger.text))
   if (window) {
     // Inside the window the question is answered, not dropped: the Decision says it was throttled, by which answer, and why.
-    host.engine.answer(outcomeOf(trigger, host, { status: 'throttled', last: window.last }, record))
+    host.engine.answer(answerTo('status', placeOf(trigger), text, card.report, { status: 'throttled', last: window.last }))
     return true
   }
   // The Engine sends the card under the receipt of this message's answer and settles it once the Source has answered.
-  const receipt = key('answer', trigger.id)
+  const receipt = answerReceipt(trigger)
   try {
-    host.engine.answer(outcomeOf(trigger, host, { id: receipt, status: 'pending' }, record))
+    host.engine.answer(answerTo('status', placeOf(trigger), text, card.report, { id: receipt, status: 'pending' }))
   } catch (error) {
     // A question the Engine refuses is the assessment's, which records why it decided nothing.
     if (error instanceof UserError) return false
@@ -188,54 +189,15 @@ function composeAnswer(candidate: Candidate, host: AssessorHost): boolean {
   host.settle(receipt)
   return true
 }
-/** What an answer recorded of itself: the code its reason takes, the text it sent and the report it made. */
-interface AnswerRecord { code: 'answeredStatus' | 'answeredFallback'; text: string; report: Record<string, unknown> }
+/** Where an answer is recorded: the Trigger it replies to, and the chat, where the Trigger's own Thread is not it. */
+const placeOf = (trigger: Trigger) => ({ trigger_id: trigger.id, ...windowed(trigger) ? { thread: chatThread(trigger).ref } : {} })
 /**
- * What the Engine keeps of an answer: `audit.answer`, as the Decision that answered the message recorded it — its text, its
- * report, the receipt as it stood, and the reason code the answer takes, which a settlement states again.
+ * The record a Decision keeps of the answer that answered its message: `audit.answer`, as the Engine built it — the text, the
+ * report, the receipt as it stood, and the flavour the answer took.
  */
-const answerAudit = (decision: Decision): (Omit<AnswerRecord, 'code'> & { receipt: AnswerReceipt; answerCode?: AnswerRecord['code'] })
-  | undefined => (decision.audit as { answer?: Omit<AnswerRecord, 'code'> & { receipt: AnswerReceipt; answerCode?: AnswerRecord['code'] } }
-    | undefined)?.answer
-/**
- * The outcome one answer asks the Engine for: the text and report it sends, and where its delivery stands. Every answer is
- * composed once — the card for a status question, `#354`'s line for a fallback — and recorded with that record, so a settlement
- * later states what was sent rather than composing another answer.
- */
-function outcomeOf(trigger: Trigger, host: AssessorHost, receipt: AnswerReceipt, record: AnswerRecord): AnswerOutcome {
-  return { trigger_id: trigger.id, ...windowed(trigger) ? { thread: chatThread(trigger).ref } : {}, text: record.text, receipt,
-    report: record.report, reason: answerReason(receipt, host, record.code) }
-}
-/** What a status answer records: the card, read from the Store as the answer is composed, in the question's own language. */
-function cardRecord(trigger: Trigger, host: AssessorHost): AnswerRecord {
-  const card = statusCard(host.status())
-  return { code: 'answeredStatus', text: answerText(card, languageOf(trigger.text)), report: card.report }
-}
-/** What a fallback answer records: the line the chat gets, the report that says no work was started, and its reason code. */
-const fallbackRecord = (trigger: Trigger): AnswerRecord => ({ code: 'answeredFallback', text: fallbackLine(trigger.text),
-  report: fallbackReport(trigger.text) })
+const answerAudit = (decision: Decision): AnswerRecord | undefined =>
+  (decision.audit as { answer?: AnswerRecord } | undefined)?.answer
 
-/** Why an answer ended as `receipt` says, for a status answer (`answeredStatus`) or the fallback line (`answeredFallback`). */
-function answerReason(receipt: AnswerReceipt, host: AssessorHost, sent: 'answeredStatus' | 'answeredFallback'): Reason {
-  if (receipt.status === 'throttled') return throttledReason(receipt.last, Date.parse(host.status().now()))
-  if (receipt.status === 'sent' || receipt.status === 'pending') return { code: sent,
-    values: { receipt: receipt.id, state: receipt.status === 'sent' ? 'sent' : 'queued, not delivered yet' } }
-  if (receipt.why === 'gone') return { code: sent === 'answeredStatus' ? 'answerGone' : 'fallbackGone',
-    values: { reason: 'the conversation can never receive it' } }
-  return { code: sent === 'answeredStatus' ? 'answerFailed' : 'fallbackFailed', values: { reason: receipt.why } }
-}
-/** Why an answer was not sent: the earlier answer it counted, how far off it was, and the window both answers share. */
-function throttledReason(last: number, now: number): Reason {
-  return { code: 'answerThrottled', values: { seconds: `${Math.round((now - last) / 1000)}`, at: new Date(last).toISOString(),
-    window: `${ANSWER_WINDOW_MS / 1000}` } }
-}
-
-/**
- * The line a message the fallback answers gets: an unknown slash command gets the verbs this runtime knows, in one sentence that
- * is the same whatever language the person writes (`UNKNOWN_VERB`); every other message gets the generic sentence in its own
- * language (`FALLBACK`). Both are standing text, asserted verbatim by `tests/no-silence.spec.ts`.
- */
-const fallbackLine = (text: string): string => unknownCommand(text) ? UNKNOWN_VERB : fallbackText(text)
 /** The language a fallback line is written in, for the Decision's report: one, English, for the verbs; the message's for the rest. */
 const fallbackLanguage = (text: string): AnswerLanguage => unknownCommand(text) ? 'en' : languageOf(text)
 /** What a fallback answer reports: which line answered the message, in what language, and that no work was started. */
@@ -269,12 +231,14 @@ function fallbackMessage(trigger: Trigger, alone: boolean, host: AssessorHost): 
  * fallback is no way around the window. It creates no Ticket, starts no work and claims none.
  */
 function composeFallback(trigger: Trigger, host: AssessorHost): void {
-  const now = Date.parse(host.status().now())
-  const window = withinWindow(trigger, host, now)
-  const receipt = key('answer', trigger.id)
+  const window = withinWindow(trigger, host, Date.parse(host.status().now()))
+  // An unknown slash command gets the verbs, every other message the generic sentence: two flavours of one line, and the
+  // report names which line the chat got, in which language, and that no work was started.
+  const verb = unknownCommand(trigger.text)
+  const receipt = answerReceipt(trigger)
   // The fallback keeps the receipt every answer takes, so its delivery settles on the same Decision a card's does.
-  host.engine.answer(outcomeOf(trigger, host, window ? { status: 'throttled', last: window.last } : { id: receipt, status: 'pending' },
-    fallbackRecord(trigger)))
+  host.engine.answer(answerTo(verb ? 'verb' : 'fallback', placeOf(trigger), verb ? UNKNOWN_VERB : fallbackText(trigger.text),
+    fallbackReport(trigger.text), window ? { status: 'throttled', last: window.last } : { id: receipt, status: 'pending' }))
   if (!window) host.settle(receipt)
 }
 /**
@@ -338,8 +302,7 @@ function recordCommand(finished: { trigger: Trigger; command: ChatCommand }, car
   const trigger = { ...finished.trigger, meta: { ...finished.trigger.meta, command: true } }
   // The reply is queued under a receipt of its own: the one a status answer uses is an internal key, which this id is not.
   const receipt = { id: replyId(trigger), status: 'pending' as const }
-  host.engine.operate(operateOutcome(trigger, whoOf(host, trigger), command, carried, receipt,
-    windowed(trigger) ? chatThread(trigger).ref : undefined))
+  host.engine.operate(operateOutcome(placeOf(trigger), whoOf(host, trigger), command, carried, receipt))
   if (!silent) host.settle(receipt.id)
 }
 /** The refusal a command's chat gets when carrying it out failed: the route's own reason, in the chat, with nothing changed. */
@@ -525,11 +488,9 @@ export class MasterAssessor implements Assessor {
       // Settled in place on that Decision, so the chat keeps one answer and its window counts that one answer rather than a new
       // one per settlement.
       const answered = this.host.store.decisions.answerDecisionOf(receipt)
-      const record = answered && answerAudit(answered)
-      // The reason follows the delivery, and the code it takes is the one the answer already recorded, so a fallback line settles
+      // The reason follows the delivery, and it is read from the flavour the answer already recorded, so a fallback line settles
       // as a fallback in every state: sent, failed, or a chat that can never receive it.
-      if (answered && record) this.host.engine.settleAnswer(answered, delivered,
-        answerReason(delivered, this.host, record.answerCode ?? 'answeredStatus'))
+      if (answered && answerAudit(answered)) this.host.engine.settleAnswer(answered, delivered)
     }, error => { this.host.stopping() || console.warn('dsh-superagent could not record an answer\'s delivery: %s', String(error)) })
   }
   /** Wait for `receipt` to leave `pending`, and say what it settled as; one still queued when the runtime stops is recorded as such. */

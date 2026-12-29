@@ -1,6 +1,7 @@
 /** Ports the core depends on. Sources, policies, assessors, executors, and channels are project-specific. */
 import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, Strength, Thread, ThreadRef, Ticket, TicketEndBy,
   TicketOutcome, Trigger } from './model.ts'
+import { WINDOW_MS, type Answer, type AnswerWindow } from './answers.ts'
 import type { Reason } from './reasons.ts'
 
 /** Gate admission result: either inadmissible with a reason code, or admissible with strength and MandateBasis. */
@@ -30,6 +31,11 @@ export interface Policy {
   admitsInferred(rules: readonly string[]): boolean
   /** How long an assessor may take before an eval is recorded as unavailable. */
   evalTimeoutMs: number
+  /**
+   * The answering window of a chat, which its answers read when they say why one was throttled: the Policy states its length,
+   * so no answer carries it. One a deployment does not state is the runtime's own default (`WINDOW_MS`).
+   */
+  answerWindow?: AnswerWindow
 }
 
 /** What the assessor receives: bounded facts, never authority. */
@@ -67,34 +73,17 @@ export type AssessmentOutcome =
   | { kind: 'operate'; who: string; what: string; did: string; outcome: 'applied' | 'already' | 'refused'; text: string
     receipt: AnswerReceipt; audit?: Record<string, unknown>; reason: string | Reason }
 /**
- * A composed answer the host asks the Engine to record and send: `trigger_id` names the person's message, `text` what the chat
- * gets, `receipt` where its delivery stands, `report` what the runtime reported, and `reason` why. `thread` is the chat the
- * answer is written in, where the Source names one for a Trigger whose own Thread ends with it, such as a direct message.
- */
-export interface AnswerOutcome {
-  trigger_id: string
-  thread?: ThreadRef
-  text: string
-  receipt: AnswerReceipt
-  report: Record<string, unknown>
-  reason: Reason
-}
-/**
- * An operator command the host carried out and asks the Engine to record and reply to: `trigger_id` names the person's
- * message, `who` and `what` the sender and the command, `did` what was done and to what, `outcome` how it ended, `text` what
- * the chat gets back, `receipt` where that reply stands, and `reason` why the Decision says so.
+ * An operator command the host carried out and asks the Engine to record and reply to: the reply `answer` it gets, `who` and
+ * `what` the sender and the command, `did` what was done and to what, `outcome` how it ended, and `audit` the facts the
+ * Decision keeps beside the command.
  */
 export interface OperateOutcome {
-  trigger_id: string
-  thread?: ThreadRef
+  answer: Answer
   who: string
   what: string
   did: string
   outcome: 'applied' | 'already' | 'refused'
-  text: string
-  receipt: { id: string; status: 'pending' }
   audit?: Record<string, unknown>
-  reason: Reason
 }
 /**
  * Where an answer's delivery stands: queued in the Outbox under `id`, `sent`, or failed. `why` names why the runtime could not

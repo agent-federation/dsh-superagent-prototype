@@ -217,7 +217,7 @@ Its `context`, `read` and `decide` methods serve `orchestrator_eval`, `orchestra
 
 `assessmentOutcome` converts the model's answer for `Engine.decide`. Evals checks inferred acceptance against the current Policy again.
 
-`answered` is the one decision made in code rather than in the main Session: when a candidate's Trigger is a direct status question from a sender Policy's `answersStatus` admits, `src/app/answer.ts` composes the card from the Store, `Engine.answer` records it as an `answer` Decision and queues it on the Source's Channel, and the Question never reaches the Session or a Ticket. `settle` then waits for the receipt and restates the same Decision with what the delivery settled as (`sent`, or `failed` with the reason). A chat whose last answer is inside the 30-second window is recorded as `throttled` instead of being sent to.
+`answered` is the one decision made in code rather than in the main Session: when a candidate's Trigger is a direct status question from a sender Policy's `answersStatus` admits, `src/app/answer.ts` composes the card from the Store, `Engine.answer` records it as an `answer` Decision and queues it on the Source's Channel, and the Question never reaches the Session or a Ticket. Every answer is one `Answer` value built by `answerTo` (`src/core/answers.ts`) and carried whole: the Decision's `audit.answer` keeps its text, report, receipt and `flavour`, and the reason is read from that flavour and the receipt, never composed again. `settle` then waits for the receipt and restates the same Decision with what the delivery settled as (`sent`, or `failed` with the reason the stored flavour takes for it); it composes nothing, and `src/core` reaches no composer. A chat whose last answer is inside the 30-second window is recorded as `throttled` instead of being sent to.
 
 ### Settings
 
@@ -334,6 +334,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/evals.ts` | `Evals`: the Evals of Threads and their Decisions |
 | `src/core/tickets.ts` | `Tickets`: the Ticket lifecycle, the Threads a Ticket follows, Subscriptions and Inputs, and the closed-Thread reconciliation decision (`closedThreadReason`) |
 | `src/core/assignments.ts` | `Assignments`: the Executor's facts and its workers' Reports |
+| `src/core/answers.ts` | `Answer`: the one value an answer to a chat carries (#361), its `AnswerFlavour` (`status`, `fallback`, `verb`, `operate`), the exhaustive table from flavour to the reason codes it takes by delivery state, and `answerTo`, which builds it |
 | `src/core/replies.ts` | `Replies`: the Engine's Channel writes |
 | `src/core/stage.ts` | `ticketStage` and `canRetry`: the Ticket stages of [003 Execution](003-execution.md) |
 | `src/core/errors.ts` | `UserError` and `USER_ERRORS` |

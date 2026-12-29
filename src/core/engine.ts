@@ -2,8 +2,8 @@
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
 import type { ChannelRef, Decision, PolicyEffect, Regret, ThreadRef, Ticket, Trigger } from './model.ts'
-import type { AnswerOutcome, Candidate, DropReason, OperateOutcome, Policy, Repositories, ReplyStatus } from './ports.ts'
-import type { Reason } from './reasons.ts'
+import type { AnswerReceipt, Candidate, DropReason, OperateOutcome, Policy, Repositories, ReplyStatus } from './ports.ts'
+import type { Answer } from './answers.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
@@ -114,20 +114,20 @@ export class Engine {
   // The main Session
 
   /**
-   * A composed answer to a person's message as this host composed it: recorded as an `answer` Decision that keeps the text and
-   * its receipt, and sent to the Channel the message came from. `text` says already what the reason says about a delivery that
-   * could not happen, so a chat learns the failure from this single message and not only from a Decision's reason.
-   * @throws UserError when the Trigger or its Channel is unknown, `outcome.trigger_id` is not what its `receipt` names, or an
-   * Eval holds another Trigger of the answered message's batch with it.
+   * The answer the host built with `answerTo` for a person's message: recorded as an `answer` Decision that keeps that value
+   * and its receipt, and sent to the Channel the message came from. `text` says already what the reason says about a delivery
+   * that could not happen, so a chat learns the failure from this single message and not only from a Decision's reason.
+   * @throws UserError when the Trigger or its Channel is unknown, `answer.receipt.id` is not what the message's answer is
+   * queued under, the gate refuses the message, or an Eval holds another Trigger of its batch with it.
    */
-  answer(outcome: AnswerOutcome): Decision { return this.repo.atomic(() => this.evals.answer(outcome)) }
+  answer(answer: Answer): Decision { return this.repo.atomic(() => this.evals.answer(answer)) }
 
   /**
-   * Record what became of an answer's delivery on the Decision that answered the message, keeping the text and the code it sent
-   * (`#354`): a settlement states the receipt, never a freshly composed answer.
+   * Record what became of an answer's delivery on the Decision that answered the message, stating the receipt and the reason its
+   * stored flavour takes for it (`#361`): a settlement states the receipt, never a freshly composed answer.
    */
-  settleAnswer(decision: Decision, receipt: AnswerOutcome['receipt'], reason: Reason): Decision {
-    return this.evals.settleAnswer(decision, receipt, reason)
+  settleAnswer(decision: Decision, receipt: AnswerReceipt): Decision {
+    return this.evals.settleAnswer(decision, receipt)
   }
 
   /** Whether `id` was queued with the Outbox, and what became of it; a delivery's receipt is settled by the sender later. */
