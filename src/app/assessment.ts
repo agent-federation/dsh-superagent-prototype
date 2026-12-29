@@ -188,9 +188,16 @@ function composeAnswer(candidate: Candidate, host: AssessorHost): boolean {
 function outcomeOf(trigger: Trigger, host: AssessorHost, receipt: AnswerReceipt): AnswerOutcome {
   const card = statusCard(host.status())
   const text = answerText(card, languageOf(trigger.text))
-  // A throttled answer states the rule where the Decision is recorded: the earlier answer it counted, and how far off it was.
   return { trigger_id: trigger.id, ...windowed(trigger) ? { thread: chatThread(trigger).ref } : {}, text, receipt, report: card.report,
     reason: answerReason(receipt, host, 'answeredStatus') }
+}
+/**
+ * The Outcome the fallback line's answer settles as, as `outcomeOf` is the card's: the line the chat got, what the answer
+ * reports, and the reason its receipt gives. Without it the settlement would record the message as a card it never got.
+ */
+function fallbackOutcome(trigger: Trigger, host: AssessorHost, receipt: AnswerReceipt): AnswerOutcome {
+  return { trigger_id: trigger.id, ...windowed(trigger) ? { thread: chatThread(trigger).ref } : {}, text: fallbackLine(trigger.text), receipt,
+    report: fallbackReport(trigger.text), reason: answerReason(receipt, host, 'answeredFallback') }
 }
 /** Why an answer ended as `receipt` says, for a status answer (`answeredStatus`) or the fallback line (`answeredFallback`). */
 function answerReason(receipt: AnswerReceipt, host: AssessorHost, sent: 'answeredStatus' | 'answeredFallback'):
@@ -236,16 +243,16 @@ function fallbackMessage(trigger: Trigger, alone: boolean, host: Pick<AssessorHo
  * then nothing is sent, and the Decision says the message was throttled, so a loop cannot stream messages into a chat and the
  * fallback is no way around the window. It creates no Ticket, starts no work and claims none.
  */
-function composeFallback(trigger: Trigger, host: AssessorHost): void {
+function composeFallback(fallbackReceipts: Set<string>, trigger: Trigger, host: AssessorHost): void {
   const now = Date.parse(host.status().now())
   const window = withinWindow(trigger, host, now)
   const receipt = key('answer', trigger.id)
   // The fallback keeps the receipt every answer takes, so its delivery settles on the same Decision a card's does.
-  host.engine.answer({ trigger_id: trigger.id, text: fallbackLine(trigger.text), report: fallbackReport(trigger.text),
-    ...windowed(trigger) ? { thread: chatThread(trigger).ref } : {},
-    receipt: window ? { status: 'throttled', last: window.last } : { id: receipt, status: 'pending' },
-    reason: window ? throttledReason(window.last, now) : { code: 'answeredFallback', values: { receipt, state: 'sent' } } })
-  if (!window) host.settle(receipt)
+  host.engine.answer(fallbackOutcome(trigger, host, window ? { status: 'throttled', last: window.last } : { id: receipt, status: 'pending' }))
+  if (!window) {
+    fallbackReceipts.add(receipt)
+    host.settle(receipt)
+  }
 }
 /**
  * The refusal a command gets for reasons that need no carrying out — no operator credential, a group, a sender the Policy
@@ -416,6 +423,8 @@ async function commanded(command: { trigger: Trigger; command: ChatCommand }, ho
 export class MasterAssessor implements Assessor {
   /** Per-evaluation read caches and thread contexts, keyed by `evalId`. */
   private readonly evals = new Map<string, EvalReads>()
+  /** The receipts of fallback answers still settling, whose Decision states the line rather than a card. */
+  private readonly fallbackReceipts = new Set<string>()
   private readonly controller = new AbortController()
   /** Registers the handler that relays each Eval's candidate card, which a link lookup may delay for seconds. */
   constructor(private readonly host: AssessorHost) {
@@ -441,7 +450,7 @@ export class MasterAssessor implements Assessor {
     if (candidate.triggers.length !== 1) return
     const trigger = candidate.triggers[0]!
     if (!unknownCommand(trigger.text) || !fallbackMessage(trigger, true, this.host)) return
-    try { composeFallback(trigger, this.host) } catch (error) {
+    try { composeFallback(this.fallbackReceipts, trigger, this.host) } catch (error) {
       if (error instanceof UserError) return
       throw error
     }
@@ -488,7 +497,9 @@ export class MasterAssessor implements Assessor {
       // A replayed receipt another Decision already answered with `answer` (a command's reply a restart settled as one) stays as
       // that Decision recorded it; an `operate` Decision keeps what its command did, whatever its reply's delivery settled as.
       if (trigger && isReply(this.host.store.decisions.byThread(threadKey(trigger.threads[0]!)), receipt)) return
-      if (trigger) this.host.engine.answer(outcomeOf(trigger, this.host, delivered))
+      // The Decision keeps what its answer said: a card reports the card, and `#354`'s fallback line the line the chat got.
+      const fallback = this.fallbackReceipts.delete(receipt)
+      if (trigger) this.host.engine.answer(fallback ? fallbackOutcome(trigger, this.host, delivered) : outcomeOf(trigger, this.host, delivered))
     }, error => { this.host.stopping() || console.warn('dsh-superagent could not record an answer\'s delivery: %s', String(error)) })
   }
   /** Wait for `receipt` to leave `pending`, and say what it settled as; one still queued when the runtime stops is recorded as such. */
@@ -686,7 +697,7 @@ export class MasterAssessor implements Assessor {
     const candidate = this.host.engine.candidate(triggerId)
     const trigger = candidate?.triggers.find(item => item.id === triggerId)
     if (!trigger || unknownCommand(trigger.text) || !fallbackMessage(trigger, candidate!.triggers.length === 1, this.host)) return false
-    try { composeFallback(trigger, this.host) } catch (error) {
+    try { composeFallback(this.fallbackReceipts, trigger, this.host) } catch (error) {
       // A message the Engine refuses is the assessment's, which records why it decided nothing.
       if (error instanceof UserError) return false
       throw error

@@ -147,14 +147,20 @@ it('answers the owner\'s real message, a plan, with the generic sentence and sta
   await ignored(asked)
   // The chat got the runtime's own voice, verbatim, in the language the owner wrote in.
   expect(sent.map(item => item.text)).toEqual([FALLBACK.ru])
+  // The receipt settled: the Decision states what the chat got, the line and not a status card another settlement would write.
+  await vi.waitFor(() => expect(answeredWith(asked)).toBe('sent'), { timeout: 3000 })
   const decision = fallbackOf(asked)
   expect(decision.kind).toBe('answer')
   expect(decision.reason[0]!.code).toBe('answeredFallback')
+  expect((decision.audit as { answer: { text: string; report: unknown } }).answer.text).toBe(FALLBACK.ru)
+  expect((decision.audit as { answer: { report: unknown } }).answer.report).toEqual({ fallback: 'message', language: 'ru', workStarted: false })
   // The Decision says which line answered the message and that no work was started; no Decision is an ignore alone, and no
   // Ticket exists.
   expect((decision.audit as { answer: { report: unknown } }).answer.report).toEqual({ fallback: 'message', language: 'ru', workStarted: false })
-  expect(decisionsOf(asked).map(item => item.kind), 'the answer records the assessment it replaced').toEqual(['ignore', 'answer'])
-  expect(decisionsOf(asked)[0]!.reason[0]!.code, 'the assessment\'s own reason is kept beside the answer').toBe('said')
+  // The answer is recorded once more as its delivery settles — never a card or an ignore of its own — beside the ignore the
+  // assessment had decided: every Decision for the message is an answer or that ignore.
+  expect(decisionsOf(asked).map(item => item.kind)).toEqual(['answer', 'ignore', 'answer'])
+  expect(decisionsOf(asked)[1]!.reason[0]!.code, 'the assessment\'s own reason is kept beside the answer').toBe('said')
   // The card reached the main Session, and the assessment of it became the answer: no Ticket exists.
   expect(h.candidates()).toContain(asked.id)
   expect(h.runtime.store.tickets.list()).toEqual([])
@@ -203,7 +209,9 @@ it('answers the owner\'s follow-up with the same sentence', async () => {
   const followup = message('ну что, какой следующий шаг по плану?')
   await ignored(followup)
   expect(sent.map(item => item.text)).toEqual([FALLBACK.ru])
+  await vi.waitFor(() => expect(answeredWith(followup)).toBe('sent'), { timeout: 3000 })
   expect(fallbackOf(followup).reason[0]!.code).toBe('answeredFallback')
+  expect((fallbackOf(followup).audit as { answer: { text: string } }).answer.text).toBe(FALLBACK.ru)
   expect(h.runtime.store.tickets.list()).toEqual([])
 })
 
