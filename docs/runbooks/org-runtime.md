@@ -144,10 +144,51 @@ git -C /home/agent/src/<repo> fetch --prune origin main
 git -C /home/agent/src/<repo> merge --ff-only origin/main
 ```
 
-A base at the remote tip, ahead of it, or on a commit neither contains is not refused, because a commit made in the clone
-is deliberate. Nothing is refused when the clone has no such remote-tracking ref to be behind. A configured path that is
-missing or is not itself a Git repository fails the Ticket with `base_clone_unusable`, since that is a configuration error
-rather than a stale base.
+Nothing is refused when the clone has no such remote-tracking ref. A configured path that is missing or is not itself a Git
+repository fails the Ticket with `base_clone_unusable`, since that is a configuration error rather than a stale base.
+
+### A base clone that is not the reference
+
+Being *ahead* is refused as well, with its own reason (#339). The prepare command builds the workspace from the base
+clone's `HEAD` (`git worktree add "$DSH_SUPERAGENT_DIR" -b "agent/$NAME"`, with no revision), so a clone that is ahead of
+`origin/main`, checked out on a branch of its own, or detached would start the next Ticket from commits nobody landed —
+silently, because the workspace's branch name is new and its history looks ordinary. The guard therefore refuses any clone
+whose `HEAD` is not exactly `refs/remotes/origin/<branch>`:
+
+| Clone state | Reason | What fixes it |
+| --- | --- | --- |
+| behind `origin/<branch>` | `workspace_base_stale` | fetch, then `merge --ff-only` |
+| ahead of it, or off its history | `base_not_reference` | check the base branch out (if on another one), then fetch and `merge --ff-only` |
+| at it, but on another branch | `base_not_reference` | check the base branch out |
+| detached, exactly at it | — (prepared) | nothing: the workspace starts at the reference's commit |
+| exactly `origin/<branch>` | — (prepared) | nothing |
+| no `origin/<branch>` ref | — (prepared) | nothing: not this guard's business |
+
+The `base_not_reference` message names the branch the clone is on (or that it is detached), its `HEAD`, the branch it
+should be at and the commit that branch is at, and carries the commands that reset the clone:
+
+```sh
+git -C /home/agent/src/<repo> checkout main
+git -C /home/agent/src/<repo> fetch --prune origin main
+git -C /home/agent/src/<repo> merge --ff-only origin/main
+```
+
+Which of them is needed depends on the state: a clone *ahead* of `origin/main` while on `main` needs only
+`git -C <repo> reset --hard origin/main` (`merge --ff-only` would refuse instead of discarding, and discarding is the
+point), while a clone on another branch needs the checkout first. If the checkout or reset refuses because the worktree is
+dirty, decide where those changes belong — a branch of their own, or nowhere — before discarding them: the guard cannot
+know, and resetting is the operator's call.
+
+A contaminated clone is worth a look before it is reset. Everything it carries that `origin/main` does not is
+unlanded work from a Worker that committed in the wrong directory:
+
+```sh
+git -C /home/agent/src/<repo> log --oneline origin/main..HEAD   # what the clone holds that the remote does not
+git -C /home/agent/src/<repo> status --short                   # and any uncommitted leftovers
+```
+
+If the commits are a Worker's real work, land them on a branch of their own (`git -C <clone> push origin HEAD:refs/heads/<branch>`)
+before resetting, and tell the Ticket's owner where they went. Then reset as above and retry the Ticket.
 
 With the guard on, the one startup line names what it covers: for this instance, the repositories on the Source's
 allow-list, each with the clone path the template expands to for it, and the statement that any other repository is not

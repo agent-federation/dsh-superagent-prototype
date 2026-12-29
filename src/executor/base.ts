@@ -1,5 +1,5 @@
 /**
- * The staleness guard of a Ticket workspace's base clone (#311).
+ * The staleness guard of a Ticket workspace's base clone (#311), and its reference check (#339).
  *
  * The prepare command decides what a workspace contains, and the documented command only clones when the directory is
  * missing. A deployment that never refreshed its base clone therefore handed Workers a tree that silently predated the
@@ -8,10 +8,14 @@
  * the Ticket with the reason `workspace_base_stale`.
  *
  * "Behind" is an ancestor check, never equality: a base clone whose `HEAD` is an ancestor of the remote ref is behind and
- * is refused, while a base ahead of the remote, or one on a commit that is neither ancestor nor descendant, is accepted,
- * because an operator who commits in the clone does so deliberately and a divergent branch is not the failure this guard
- * names. The guard never fetches: a fetch inside prepare would make the workspace's provenance implicit, and the remote
- * ref it compares with is whatever the operator's own refresh left there.
+ * is refused with `workspace_base_stale`. A base clone is a *reference* only when its `HEAD` is exactly the commit of
+ * `refs/remotes/origin/<baseBranch>` (#339): a clone that is ahead of it, checked out on another branch, or detached is
+ * not the base a workspace may be prepared from, however deliberate the commits in it were, because preparing a
+ * workspace from "whatever the clone's `HEAD` is" then starts the next Ticket from unlanded work with nothing in the
+ * Ticket, the workspace or the log saying so. Such a clone is refused with the reason `base_not_reference`, whose message
+ * names the branch (or that it is detached), the two commits and the checkout that makes it the reference again. The
+ * guard never fetches: a fetch inside prepare would make the workspace's provenance implicit, and the remote ref it
+ * compares with is whatever the operator's own refresh left there.
  *
  * The guard reads the command and applies to an existing base clone. A prepare command that clones (no base clone yet, or
  * a Ticket repository of its own rather than a worktree of a shared one) has nothing stale to compare and prepares
@@ -29,6 +33,11 @@ import { REPOSITORY_PLACEHOLDER } from '../policy.ts'
 
 /** The named reason a workspace whose base is behind its remote is not prepared; see docs/003-execution.md. */
 export const WORKSPACE_BASE_STALE = 'workspace_base_stale'
+/**
+ * The named reason a base clone that is not at `refs/remotes/origin/<baseBranch>` (ahead of it, on another branch, or
+ * detached) is not used as a reference (#339): the operator resets the clone rather than fetching it.
+ */
+export const BASE_NOT_REFERENCE = 'base_not_reference'
 /** The named reason a configured base clone cannot be read at all: a configuration error, not a stale base. */
 export const BASE_CLONE_UNUSABLE = 'base_clone_unusable'
 
@@ -44,15 +53,30 @@ export interface BaseClone {
 }
 
 /**
+ * Where a clone's `HEAD` is, as the message spells it for an operator: on `branch`, or detached when it is on no branch.
+ */
+export interface HeadPosition {
+  /** The branch `HEAD` is the tip of, when it is on one: named `onBranch` so that it never reads as the base branch. */
+  onBranch?: string
+  /** True when `HEAD` is detached. */
+  detached?: boolean
+}
+
+/**
  * The verdict of the guard on the configured base clone.
  *
  * `unusable` means the setting names a path that does not exist or is not a Git repository: the deployment is misconfigured,
  * which is not the same as a base that exists and is behind. `skipped` is only about the comparison itself: the clone has
- * no commit yet, or no `refs/remotes/origin/<branch>` to be behind, which is nothing to refuse.
+ * no commit yet, or no `refs/remotes/origin/<branch>` to be behind, which is nothing to refuse. `notReference` is a clone
+ * whose `HEAD` is ahead of the commit of `refs/remotes/origin/<branch>` or on a history that does not reach it, or a clone
+ * at that commit checked out on another branch (#339); none of them is what a workspace may be prepared from. `onBranch`
+ * and `detached` say where its `HEAD` is, and `level` that it is at the remote's commit while checked out on another
+ * branch.
  */
 export type BaseCheck =
   | { state: 'current' }
   | { state: 'stale'; branch: string; head: string; remote: string; behind?: number }
+  | { state: 'notReference'; branch: string; head: string; remote: string; ahead?: number; level?: true } & HeadPosition
   | { state: 'unusable'; directory: string; reason: string }
   | { state: 'skipped'; reason: string }
 
@@ -183,19 +207,22 @@ async function git(subprocess: Runner, directory: string, args: string[], signal
 export type AncestorProbe = (head: string, remote: string) => boolean | undefined
 
 /**
- * Whether `head` is behind `remote`: true exactly when `remote` exists, differs from `head`, and `head` is an ancestor of
- * it. A base at the remote tip is not behind; a base ahead of the remote, or on a commit neither contains, is not behind
- * either, because an operator who commits in the clone does so deliberately and a divergent branch is not this defect.
- * The ancestry comes entirely from `isAncestor`, so this decision is a pure function of what the caller measured.
+ * Where `head` is relative to `remote`, the commit of `refs/remotes/origin/<branch>`: `current` when they are equal, so the
+ * clone is exactly the reference a workspace may be prepared from, `behind` when `head` is an ancestor of it, and
+ * `notReference` when it is neither (#339) — ahead of it, or on a commit its history does not reach. The ancestry comes
+ * entirely from `isAncestor`, so this decision is a pure function of what the caller measured.
+ *
+ * Being ahead is not a legitimate state for a base clone: the prepare command builds a workspace from the clone's `HEAD`,
+ * so an unlanded commit in the clone would become the starting point of the next Ticket silently.
  *
  * @param remote - the remote's commit, or `undefined` when the clone has no such remote-tracking ref.
  */
-export function baseIsBehind(head: string, remote: string | undefined, isAncestor: AncestorProbe): 'behind' | 'current' | 'unknown' {
+export function baseIsBehind(head: string, remote: string | undefined, isAncestor: AncestorProbe): 'behind' | 'current' | 'notReference' | 'unknown' {
   if (remote === undefined) return 'unknown'
   if (head === remote) return 'current'
   const ancestor = isAncestor(head, remote)
   if (ancestor === undefined) return 'unknown'
-  return ancestor ? 'behind' : 'current'
+  return ancestor ? 'behind' : 'notReference'
 }
 
 /** True when two host paths name the same directory, allowing for a symbolic link such as macOS's `/tmp`. */
@@ -208,11 +235,23 @@ function samePath(a: string, b: string): boolean {
   }
 }
 
-/** The two commits a base clone is compared by, read through Git as the worker sees it. */
+/** The two commits a base clone is compared by, read through Git as the worker sees it, and where its `HEAD` is. */
 type BaseCommits =
-  | { read: true; head: string; remote: string | undefined }
+  | { read: true; head: string; remote: string | undefined; position: HeadPosition }
   /** Nothing to compare, and why: no repository (a configuration error), no commit, or a history Git could not read. */
   | { read: false; unusable?: string; reason: string }
+
+/**
+ * Where the clone's `HEAD` is, for the message that names it: `git symbolic-ref` answers with the branch it is on and
+ * fails when it is detached, which is the only state a message has to say in words rather than by a name.
+ */
+async function headPosition(subprocess: Runner, directory: string, signal: AbortSignal,
+  env: Record<string, string | undefined>): Promise<HeadPosition> {
+  const ref = await runAsWorker(subprocess, ['git', '--no-pager', 'symbolic-ref', '--quiet', 'HEAD'], directory, signal, env)
+    .then(output => output.trim()).catch(() => undefined)
+  const prefix = 'refs/heads/'
+  return ref !== undefined && ref.startsWith(prefix) ? { onBranch: ref.slice(prefix.length) } : { detached: true }
+}
 
 async function baseCommits(subprocess: Runner, base: BaseClone, signal: AbortSignal, env: Record<string, string | undefined>): Promise<BaseCommits> {
   // Both messages name the configured path itself: a normalised spelling is not what the operator can fix.
@@ -224,16 +263,18 @@ async function baseCommits(subprocess: Runner, base: BaseClone, signal: AbortSig
   if (top === undefined || !samePath(top, base.directory)) return { read: false, unusable: `${base.directory} is not a Git repository`, reason: '' }
   const head = await git(subprocess, base.directory, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], signal, env)
   if (head === undefined) return { read: false, reason: `${base.directory} has no commit yet` }
-  // A clone with no such remote-tracking ref is compared with what it has: nothing is ahead, so nothing is behind.
+  // A clone with no such remote-tracking ref is compared with what it has: nothing is ahead, so nothing is not the reference.
   const remote = await git(subprocess, base.directory, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base.branch}^{commit}`], signal, env)
-  return { read: true, head, remote }
+  // A clone at the reference is read too: it is the reference only when it is checked out on the base branch.
+  const position = await headPosition(subprocess, base.directory, signal, env)
+  return { read: true, head, remote, position }
 }
 
 /**
- * Checks whether `base` is behind `refs/remotes/origin/<branch>`: `stale` when its commit is an ancestor of the remote
- * ref, `unusable` when the configured clone is not a Git repository, `current` when it is at, ahead of or off it, and
- * `skipped` when there is nothing to compare. Only a provably stale base or an unusable configuration refuses an
- * assignment.
+ * Checks whether `base` is `refs/remotes/origin/<branch>`: `current` when its commit is that ref, `stale` when it is an
+ * ancestor of it, `notReference` when it is neither, `unusable` when the configured clone is not a Git repository, and
+ * `skipped` when there is nothing to compare. Only a base that is not the reference, or an unusable configuration,
+ * refuses an assignment.
  */
 export async function checkBaseClone(subprocess: Runner, base: BaseClone, signal: AbortSignal,
   env: Record<string, string | undefined> = {}): Promise<BaseCheck> {
@@ -248,18 +289,39 @@ export async function checkBaseClone(subprocess: Runner, base: BaseClone, signal
       base.directory, signal, env).then(() => true, (error: unknown) => (error as { exitCode?: number }).exitCode === 1 ? false : undefined)
   }
   const verdict = baseIsBehind(commits.head, commits.remote, () => ancestor)
+  // A clone at the remote's commit is the reference only when it is checked out on the base branch: on a branch of its own
+  // at that same commit, the next `git pull` in the clone moves that branch rather than the reference, so nothing is
+  // prepared from it either (#339). A detached clone at that commit is accepted, since a worktree added from it starts at
+  // the commit the reference names, and refusing every detached read-only checkout would refuse more than this defect is.
+  if (verdict === 'current' && commits.position.onBranch !== undefined && commits.position.onBranch !== base.branch) {
+    return { state: 'notReference', branch: base.branch, head: commits.head, remote: commits.remote!, ahead: 0, level: true, onBranch: commits.position.onBranch }
+  }
   if (verdict === 'behind') {
     // How far behind, for the operator: the commits the remote has and the clone does not.
     const count = await git(subprocess, base.directory, ['rev-list', '--count', `${commits.head}..${commits.remote}`], signal, env)
     const behind = count === undefined ? undefined : Number(count)
     return { state: 'stale', branch: base.branch, head: commits.head, remote: commits.remote!, ...behind !== undefined && Number.isFinite(behind) ? { behind } : {} }
   }
+  if (verdict === 'notReference') {
+    // How far ahead, for the operator: the commits the clone has that the remote does not.
+    const count = await git(subprocess, base.directory, ['rev-list', '--count', `${commits.remote}..${commits.head}`], signal, env)
+    const ahead = count === undefined ? undefined : Number(count)
+    // `ahead` is optional because an unreadable count is not a zero; `level` marks the one case a zero means, where the
+    // refusal is about the branch the clone is on rather than about extra commits.
+    const level = ahead === 0 && commits.head === commits.remote
+    return { state: 'notReference', branch: base.branch, head: commits.head, remote: commits.remote!,
+      ...ahead !== undefined && Number.isFinite(ahead) ? { ahead } : {}, ...level ? { level: true as const } : {},
+      ...commits.position.onBranch !== undefined ? { onBranch: commits.position.onBranch } : {}, ...commits.position.detached ? { detached: true as const } : {} }
+  }
   return verdict === 'current' ? { state: 'current' } : { state: 'skipped', reason: `the history of ${base.directory} could not be compared` }
 }
 
-/** A refusal of the stale-base guard, failing the Ticket before its workspace is prepared: stale, or misconfigured. */
+/**
+ * A refusal of the stale-base guard, failing the Ticket before its workspace is prepared: stale, not the reference, or
+ * misconfigured.
+ */
 export class StaleBaseError extends Error {
-  constructor(readonly reason: typeof WORKSPACE_BASE_STALE | typeof BASE_CLONE_UNUSABLE, message: string) {
+  constructor(readonly reason: typeof WORKSPACE_BASE_STALE | typeof BASE_NOT_REFERENCE | typeof BASE_CLONE_UNUSABLE, message: string) {
     super(message)
     this.name = 'StaleBaseError'
   }
@@ -302,6 +364,28 @@ export function staleBaseMessage(stale: Extract<BaseCheck, { state: 'stale' }>, 
 }
 
 /**
+ * The description of a base clone that is not `refs/remotes/origin/<branch>` (#339), naming where its `HEAD` is (its branch,
+ * or that it is detached), both commits, the reason `base_not_reference`, and the two steps that make it the reference
+ * again: checking the base branch out, then fetching and fast-forwarding it. Unlike a stale base, nothing here starts with a
+ * fetch: a clone on another branch or ahead of the remote is *reset* to the reference, and a fetch alone would leave it
+ * ahead. A clone that is merely detached at the reference is not refused, so no message describes one.
+ * @param note - what else that state means for this Ticket, such as a workspace it already prepared.
+ */
+export function notReferenceBaseMessage(check: Extract<BaseCheck, { state: 'notReference' }>, directory: string, note = ''): string {
+  const where = check.detached ? 'is detached' : check.onBranch === undefined ? 'is not on a branch' : `is on branch ${check.onBranch}`
+  // Which of the two facts is the problem: a clone level with the reference is only wrong about the branch it is on.
+  const distance = check.level ? null : check.ahead === undefined ? 'and is not the commit of' : `and is ${commits(check.ahead)} ahead of`
+  const seen = distance === null
+    ? `its HEAD ${check.head} ${where}, which is refs/remotes/origin/${check.branch} ${check.remote} (a reference, but not checked out)`
+    : `its HEAD ${check.head} ${where} ${distance} refs/remotes/origin/${check.branch} ${check.remote}`
+  return `The base clone ${directory} (executor.baseClone, branch ${check.branch}) is not a reference to prepare a workspace from: `
+    + `${seen}. No workspace is prepared from a base clone that is not exactly ${check.branch} at the remote's tip, the branch its `
+    + `Ticket was dispatched for (${BASE_NOT_REFERENCE}). Reset the clone to the reference, for example with "git -C ${directory} `
+    + `checkout ${check.branch}" followed by "git -C ${directory} fetch --prune origin ${check.branch}" and "git -C ${directory} `
+    + `merge --ff-only origin/${check.branch}", and retry the Ticket.${note ? ` ${note}` : ''}`
+}
+
+/**
  * The one line a deployment that leaves the stale-base guard off records at startup: the guard is opt-in by
  * `executor.baseClone`, and a deployment that prepares through `executor.prepare` alone should know the hole exists.
  */
@@ -309,7 +393,7 @@ export const STALE_BASE_GUARD_INACTIVE = 'dsh-superagent: the stale-base guard i
   + 'executor.baseCloneTemplate is set. A workspace may be prepared from a base clone that is behind its remote, whose Worker then reads '
   + 'a tree older than the change its Ticket was dispatched for. Set executor.baseClone to the host path of the clone executor.prepare '
   + 'adds worktrees to (or executor.baseCloneTemplate, such as /home/me/src/{repo}, when it clones each repository by name), and '
-  + 'executor.baseBranch to the branch it tracks, to refuse such a base with workspace_base_stale.'
+  + `executor.baseBranch to the branch it tracks, to refuse such a base with ${WORKSPACE_BASE_STALE} or ${BASE_NOT_REFERENCE}.`
 
 /**
  * The one line a deployment with the guard on records at startup (#316, extended by #317 and #326): which repositories it covers
@@ -333,7 +417,7 @@ export function staleBaseGuardNotice(args: { settings: BaseCloneSettings; watche
     ? `the stale-base guard names the base clone executor.baseClone (${settings.baseClone}), the clone that belongs to one repository`
     : `the stale-base guard names a base clone per repository through executor.baseCloneTemplate (${settings.baseCloneTemplate})${roots}`
   const compares = `compares each Ticket's clone with refs/remotes/origin/${branch}`
-  const trailing = ` A base clone that is behind its remote is refused with ${WORKSPACE_BASE_STALE}.`
+  const trailing = ` A base clone that is behind its remote is refused with ${WORKSPACE_BASE_STALE}, and one that is not ${branch} at exactly refs/remotes/origin/${branch} (ahead of it, off its history, or checked out on another branch) with ${BASE_NOT_REFERENCE}.`
   // A template names a clone for any repository a Ticket can name, so an empty list is not an empty coverage: say what the
   // template does. (A single baseClone with an empty list really does cover nothing, and keeps the fallback below.)
   if (settings.baseCloneTemplate && !settings.baseClone && watched.length === 0) {

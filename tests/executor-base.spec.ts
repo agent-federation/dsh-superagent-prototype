@@ -21,8 +21,8 @@ import { SettingsSchema } from '../src/policy.ts'
 import { DshExecutor } from '../src/executor/dsh.ts'
 import { testTicket } from './fixtures/ticket.ts'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { BASE_CLONE_UNUSABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, baseCloneFor, baseCloneOf, baseIsBehind, checkBaseClone,
-  repositoryDirectoryName, repositoryOf, staleBaseGuardNotice, staleBaseMessage, unresolvableBaseMessage, unusableBaseMessage } from '../src/executor/base.ts'
+import { BASE_CLONE_UNUSABLE, BASE_NOT_REFERENCE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, baseCloneFor, baseCloneOf, baseIsBehind, checkBaseClone,
+  notReferenceBaseMessage, repositoryDirectoryName, repositoryOf, staleBaseGuardNotice, staleBaseMessage, unresolvableBaseMessage, unusableBaseMessage } from '../src/executor/base.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -96,14 +96,15 @@ describe('baseIsBehind', () => {
     expect(baseIsBehind(C, C, linear)).toBe('current')
     expect(baseIsBehind(C, C, () => { throw new Error('an equal commit needs no ancestry probe') })).toBe('current')
   })
-  it('does not report a base ahead of the remote as behind', () => {
-    expect(baseIsBehind(C, B, linear)).toBe('current')
-    expect(baseIsBehind(D, B, linear)).toBe('current')
+  // #339: a clone ahead of its remote is not the reference either, so "not behind" alone no longer means "usable".
+  it('reports a base ahead of the remote as not the reference', () => {
+    expect(baseIsBehind(C, B, linear)).toBe('notReference')
+    expect(baseIsBehind(D, B, linear)).toBe('notReference')
   })
-  it('does not report a base on an unrelated history as behind', () => {
-    expect(baseIsBehind(C, D, linear)).toBe('current')
+  it('reports a base on an unrelated history as not the reference', () => {
+    expect(baseIsBehind(C, D, linear)).toBe('notReference')
     const orphan = graph({ [A]: undefined, [B]: A, [C]: undefined, [D]: C })
-    expect(baseIsBehind(B, D, orphan)).toBe('current')
+    expect(baseIsBehind(B, D, orphan)).toBe('notReference')
   })
   it('reports nothing proven when the remote ref or the probe is missing', () => {
     expect(baseIsBehind(B, undefined, linear)).toBe('unknown')
@@ -200,7 +201,7 @@ describe('the guard is opt-in, and says so when it is off', () => {
 })
 
 describe('stale base guard over Git', () => {
-  it('reads a base one commit behind its remote as stale, and one at, ahead of or off it as current', async () => {
+  it('reads a base one commit behind its remote as stale, one at it as current, and one ahead of it as not the reference', async () => {
     const { remote, clone } = await remoteAndClone()
     const base = { directory: clone, branch: 'main' }
     // The clone's HEAD and its remote-tracking ref agree: the base is current.
@@ -211,9 +212,9 @@ describe('stale base guard over Git', () => {
     await git(clone, ['fetch', '-q', 'origin'])
     expect(await head(clone)).toBe(behind)
     expect(await checkBaseClone(runner, base, signal)).toMatchObject({ state: 'stale', branch: 'main', head: behind, remote: tip, behind: 1 })
-    // A local commit ahead of the remote is legitimate, and is not behind it.
+    // A local commit makes the clone ahead of the remote, which is not the reference a workspace is prepared from (#339).
     await git(clone, ['-c', 'user.name=Local', '-c', 'user.email=local@example.com', 'commit', '-qm', 'local', '--allow-empty'])
-    expect(await checkBaseClone(runner, base, signal)).toEqual({ state: 'current' })
+    expect(await checkBaseClone(runner, base, signal)).toMatchObject({ state: 'notReference', ahead: 1, onBranch: 'main' })
     // A clone with no such remote-tracking ref has nothing ahead of it, so nothing to compare and nothing to refuse.
     expect((await checkBaseClone(runner, { directory: clone, branch: 'no-such-branch' }, signal)).state).toBe('skipped')
   })
@@ -484,6 +485,32 @@ describe('the guard a Ticket launches under names that Ticket\'s repository', ()
     expect(behind).not.toBe(tip)
     // The refusal kept nothing: the Ticket directory is not left behind for a retry to treat as prepared.
     expect(existsSync(ticket.execution.directory)).toBe(false)
+  })
+  it('refuses a Ticket for a clone that is ahead of its remote, names the branch and the commit, and never prepares from it (#339)', async () => {
+    const a = await cloneAt('widgets')
+    // The clone is on the base branch with one commit of its own: exactly the state #339 found in a deployment's clone.
+    const reference = await head(a.clone)
+    writeFileSync(join(a.clone, 'unlanded.txt'), 'wip\n')
+    await git(a.clone, ['add', '.'])
+    await git(a.clone, ['-c', 'user.name=Worker', '-c', 'user.email=worker@example.com', 'commit', '-qm', 'unlanded'])
+    const local = await head(a.clone)
+    // The prepare command is the documented worktree command, so a guard that let this through would prepare a workspace
+    // whose history starts at the worker's commit rather than at the base branch.
+    const ticket = { ...testTicket('t-ahead', join(root, 'state', 'work', 't-ahead')),
+      execution: { name: 't-ahead', directory: join(root, 'state', 'work', 't-ahead'), assignment: 'x' } }
+    environment.current = { DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets' }
+    const error = await rejection(prepareDirectory(executorWith([], '', 'main', template()), ticket, environment.current))
+    expect(error.name).toBe('StaleBaseError')
+    expect(error.message).toContain(BASE_NOT_REFERENCE)
+    expect(error.message).not.toContain(WORKSPACE_BASE_STALE)
+    expect(error.message).toContain(a.clone)
+    expect(error.message).toContain('is on branch main')
+    expect(error.message).toContain(local)
+    expect(error.message).toContain(reference)
+    expect(error.message).toContain(`git -C ${a.clone} checkout main`)
+    // Nothing was prepared: the workspace directory does not exist, and no worktree was added to the clone.
+    expect(existsSync(ticket.execution.directory)).toBe(false)
+    expect((await git(a.clone, ['worktree', 'list'])).stdout.trim().split('\n')).toHaveLength(1)
   })
   it('never compares a Ticket in repository A with repository B\'s clone, even when B is the stale one', async () => {
     const a = await cloneAt('widgets')
