@@ -458,6 +458,22 @@ describe('§7 rows 16, 17, 18 — mode and ownership', () => {
     expect(mode(dirname(path))).toBe(0o755)
     expect(existsSync(path)).toBe(false)
   })
+  // The real host (#331): `~` is 0700 and the file's own directory is 0700, but `~/.config` is the conventional 0755. §4.1
+  // puts the mode requirement on the directory that holds the file, so a conventional ancestor must not refuse the write.
+  it('binds through a conventionally 0755 intermediate directory, which is how a real ~/.config looks', () => {
+    const path = prepare()
+    chmodSync(join(root, '.config'), 0o755)
+    expect(writer().bind(orchestrator())).toMatchObject({ kind: 'written', sessionId: ORCHESTRATOR })
+    expect(existsSync(path)).toBe(true)
+    expect(mode(dirname(path))).toBe(0o700)
+  })
+  // The walk's own guarantee stays: a component this uid does not own is refused wherever it sits.
+  it('refuses a 0755 intermediate component it cannot check, rather than walking through it blindly', () => {
+    prepare()
+    chmodSync(join(root, '.config'), 0o755)
+    const foreign = createSessionBindingsWriter({ config: loaded(), configRoot: root, uid: process.getuid!() + 1, now: () => NOW })
+    expect(foreign.bind(orchestrator())).toMatchObject({ kind: 'refused', reason: 'wrongOwner' })
+  })
 })
 
 describe('§7 row 19 — two writers racing one file', () => {
