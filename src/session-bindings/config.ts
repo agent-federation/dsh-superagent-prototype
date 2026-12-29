@@ -180,9 +180,13 @@ export interface LoadContext {
 
 /**
  * Validate the `sessionBindings` block against `context` (§1.4, §2, §7 row 25).
+ *
+ * An override past its `expiresAt` is not a problem here: it loads, is inactive from that date on, and the mark keeps
+ * binding — the resolver decides per attempt.
  * @throws Error naming every configuration problem, when the block is malformed, when the mark is missing while the writer
  *   is enabled, when the path is relative or outside the host config root, when a root cannot be resolved, when the mark's
- *   identity fields disagree with its principal, or when the override is malformed or already expired.
+ *   identity fields disagree with its principal or fall outside the consumer's grammar, or when the override is malformed —
+ *   including one without a date, which is refused at load.
  */
 export function loadSessionBindings(block: unknown, context: LoadContext): LoadedConfig {
   if (block === undefined || block === null) return { enabled: false }

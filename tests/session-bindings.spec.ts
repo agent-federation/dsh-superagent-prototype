@@ -359,6 +359,12 @@ describe('§7 rows 11, 12 and the owner decision on §8.1 row 7 — the exact ov
     expect(writer(after, () => Date.parse('2026-12-31T00:00:00.000Z')).bind({ sessionId: ROTATED, cwd: join(root, 'control-plane-v2'), agentPreset: ROUTER_PRESET }))
       .toEqual({ kind: 'refused', reason: 'outsideScopeRoot', sessionId: ROTATED })
   })
+  it('documents that a lapsed override loads rather than throws (config module documentation)', () => {
+    const source = readFileSync(join(ROOT, 'src/session-bindings/config.ts'), 'utf8')
+    const doc = source.slice(source.indexOf('/**\n * Validate the `sessionBindings` block'), source.indexOf('export function loadSessionBindings'))
+    expect(doc).toContain('inactive from that date on')
+    expect(doc).not.toContain('already expired')
+  })
   it('parses a bare date as the start of the next UTC day, and refuses a non-date', () => {
     expect(expiryOf('2026-12-31')).toBe(Date.parse('2027-01-01T00:00:00.000Z'))
     expect(expiryOf('2026-12-31T10:00:00+02:00')).toBe(Date.parse('2026-12-31T08:00:00.000Z'))
@@ -894,6 +900,15 @@ describe('the operator CLI (owner decision on §8.1 row 4)', () => {
     expect(off.stderr).toBe('')
     const absent = cli(['check', '--config-root', root, '--session', ORCHESTRATOR])
     expect(absent.stdout).toContain('the writer is disabled')
+  })
+  it('states what it does: it reports a simulated bind and cannot write (operator module documentation)', () => {
+    // The module's doc block is the operator's first instruction; a stale `--write` there would send them to a usage error.
+    const source = readFileSync(join(ROOT, 'src/session-bindings/operator.ts'), 'utf8')
+    const header = source.slice(0, source.indexOf('import'))
+    expect(header).toContain('It cannot write')
+    expect(header).toContain('editing the file on the host is the write path')
+    expect(header).not.toContain('[--write]')
+    expect(header).not.toContain('With `--write`')
   })
   it('reports whether an override applies', () => {
     prepare(['control-plane-v2'])

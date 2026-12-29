@@ -4,14 +4,15 @@
  * run by the host's owner at a shell.
  *
  * It validates the configuration with the writer's own loader and then prints, through the same validation path the writer
- * uses, what a bind would do. Without `--write` nothing is written: `--dry-run` is the default, because the operator asked to
- * see what would happen. With `--write` it is exactly the write the `agent/created` listener would make.
+ * uses, what a bind would do. It cannot write: a command line has no Session header, and identity comes from the host's own
+ * header (§1.2), so editing the file on the host is the write path (§8.4). `--write` is a usage error.
  *
- *   session-bindings check --config-root <dir> [--config <file>] [--session <id>] [--cwd <dir>] [--json] [--write]
+ *   session-bindings check --config-root <dir> [--config <file>] [--session <id>] [--cwd <dir>] [--json]
  *
- * Without `--session` the CLI reports the configuration alone and touches no file. With it, `--cwd` defaults to the mark's
- * root. Exit status: 0 when the configuration is valid and the attempt would succeed, 1 when the configuration is invalid or
- * the attempt would be refused, 2 for a usage error.
+ * Without `--session` the CLI reports the configuration alone and touches no file. With it, `--session`/`--cwd` simulate a
+ * Session header (the mark's preset at `--cwd`, which defaults to the mark's root) and the output labels it as a simulation.
+ * Exit status: 0 when the configuration is valid and the simulated attempt would succeed, 1 when the configuration is invalid
+ * or the attempt would be refused, 2 for a usage error.
  */
 import { readFileSync } from 'node:fs'
 import { canonicalRoot, createSessionBindingsWriter, defaultConfigRoot, describeSettings, loadSessionBindings } from './index.ts'
