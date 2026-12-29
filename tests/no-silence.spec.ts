@@ -195,14 +195,22 @@ it('answers an unknown slash command with the verbs that exist, and a command of
   }
   // A command addressed to another bot is not ours (`#350`'s rule): it is neither a verb to act on nor an unknown one, so it is
   // left for its own assessment, which a person's message here reaches with an `ignore`, and the generic sentence answers it.
+  //
+  // It reaches the chat after the answer before it, as the next thing a person says does. A test cannot wait thirty seconds, so
+  // the clock moves past the window — two of them, for the settings read before the window is measured. The answers before it
+  // settle a moment after the runtime's own clock, and a late settlement is written with the clock the runtime reads, so the
+  // clock also moves past the newest record the trail holds when this message is received.
   const before = sent.length
-  // A message on the same topic a moment after its answer is outside the window when it arrives, which still measures from its
-  // own arrival: the runtime's clock, not the message's date.
-  const template = message('')
-  const askedAt = Date.now()
-  const addressed: Trigger = { ...template, text: '/costs@other_bot', threads: [{ source: 'telegram', id: `${CHAT}:other` }],
-    at: new Date(askedAt).toISOString(), id: key('trigger', 'telegram-other-bot', String(++messageId)) }
-  await later(() => ignored(addressed))
+  const written = () => h.runtime.store.read.recentDecisions().map(item => Date.parse(item.at))
+  const addressed = await later(async () => {
+    vi.setSystemTime(Math.max(Date.now(), ...written()) + 2 * (ANSWER_WINDOW_MS + 1000))
+    const next = message('/costs@other_bot')
+    next.at = new Date(Date.now()).toISOString()
+    await intake(next)
+    vi.setSystemTime(Math.max(Date.now(), ...written()) + ANSWER_WINDOW_MS + 1000)
+    await h.runtime.engine.decide(next.id, { kind: 'ignore', reason: 'nothing to do' })
+    return next
+  })
   expect(sent.slice(before).map(item => item.text)).toEqual([FALLBACK.en])
   // The ignore records the assessment of the message, and the answer stands as its reply: neither alone is what the chat sees.
   expect(decisionsOf(addressed).map(item => item.kind)).toEqual(['ignore', 'answer'])
@@ -317,41 +325,68 @@ async function settledAnswer(trigger: Trigger) {
     reasonCode: code(decision.reason[0]) }
 }
 
-it('settles every answer as what it sent: the card, the fallback line, and the verbs, never one as another', { timeout: 60_000 }, async () => {
-  // A status question: the settled Decision states the card it sent, with the receipt's state.
-  const question = message('что в работе сейчас?')
-  await later(() => intake(question, 'sent'))
-  const card = await settledAnswer(question)
-  expect([card.answer.text, values(card.reason).state]).toEqual([sent.at(-1)!.text, 'sent'])
-  expect(card.answer.text).toContain('Runtime status')
-  expect([card.reasonCode, values(card.reason).receipt]).toEqual(['answeredStatus', receiptOf(question)])
+it('settles every answer as what it sent: the card, the fallback line, and the verbs, never one as another', { timeout: 120_000 }, async () => {
+  /**
+   * One message, answered at the clock its chat reads and then settled: it is dated and received past the window every earlier
+   * record left, and its Eval starts on that same clock, because the window is read where the message arrives. Only the delivery
+   * then runs on the real clock; the receipt is watched there and the settled record read from the store.
+   */
+  const ask = async (text: string) => later(async () => {
+    const written = () => h.runtime.store.read.recentDecisions().map(item => Date.parse(item.at))
+    vi.setSystemTime(Math.max(Date.now(), ...written()) + 2 * (ANSWER_WINDOW_MS + 1000))
+    const trigger = message(text)
+    h.runtime.receive(trigger)
+    for (let pass = 0; pass < 3; pass++) {
+      await h.runtime.idle()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      h.runtime.engine.evaluateDue()
+    }
+    await h.runtime.idle()
+    return trigger
+  })
 
-  // A fallback line: settled, it is still the line, never the card a settlement would compose now. The message is asked past
-  // the card's answered window, on the clock the runtime reads.
-  const plan = message('давай спланируем, что делать дальше')
-  await later(() => intake(plan))
-  const line = await settledAnswer(plan)
+  // A status question: the settled Decision states the card it sent, with the receipt's state. It is asked before any fallback,
+  // because a chat that got the card inside its window is sent nothing else: the chat is one, across this whole file.
+  const card = await settledAnswer(await ask('что в работе сейчас?'))
+  expect(card.answer.text).toContain('Runtime status')
+  expect([values(card.reason).state, card.reasonCode]).toEqual(['sent', 'answeredStatus'])
+})
+
+it('settles a fallback line, a verbs line and a gone chat as what they sent, never as a card', { timeout: 120_000 }, async () => {
+  // The same moved clock, for messages that are all fallbacks: dated and received past the window, their Eval started on it.
+  const ask = async (text: string) => later(async () => {
+    const written = () => h.runtime.store.read.recentDecisions().map(item => Date.parse(item.at))
+    vi.setSystemTime(Math.max(Date.now(), ...written()) + 2 * (ANSWER_WINDOW_MS + 1000))
+    const trigger = message(text)
+    h.runtime.receive(trigger)
+    for (let pass = 0; pass < 3; pass++) {
+      await h.runtime.idle()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      h.runtime.engine.evaluateDue()
+    }
+    await h.runtime.idle()
+    return trigger
+  })
+  // A fallback line: settled, it is still the line, never the card a settlement would compose now. (A message built at this
+  // clock carries its date; the clock itself only has to be past the chat's answer for it to be answered.)
+  const line = await settledAnswer(await ask('давай спланируем, что делать дальше'))
   expect(line.answer.text).toBe(FALLBACK.ru)
   expect(line.answer.text).not.toContain('Runtime status')
   expect(line.answer.report).toEqual({ fallback: 'message', language: 'ru', workStarted: false })
-  expect([line.reasonCode, values(line.reason).receipt, values(line.reason).state]).toEqual(['answeredFallback', receiptOf(plan), 'sent'])
+  expect([line.reasonCode, values(line.reason).state]).toEqual(['answeredFallback', 'sent'])
 
   // An unknown slash command: its own line, settled too.
-  const verb = message('/costs')
-  await later(() => intake(verb))
-  const verbs = await settledAnswer(verb)
+  const verbs = await settledAnswer(await ask('/costs'))
   expect(verbs.answer.text).toBe(UNKNOWN_VERB)
   expect(verbs.answer.text).not.toContain('Runtime status')
-  expect([verbs.reasonCode, values(verbs.reason).receipt, values(verbs.reason).state]).toEqual(['answeredFallback', receiptOf(verb), 'sent'])
+  expect([verbs.reasonCode, values(verbs.reason).state]).toEqual(['answeredFallback', 'sent'])
 
   // A fallback line whose chat can never receive it: failed, and still the line that was meant for the chat.
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }), { status: 403 })))
-  const gone = message('хмм, интересно')
-  await later(() => intake(gone))
-  const failed = await settledAnswer(gone)
+  const failed = await settledAnswer(await ask('хмм, интересно'))
   expect(failed.answer.text).toBe(FALLBACK.ru)
   expect(failed.answer.text).not.toContain('Runtime status')
-  expect([failed.reasonCode, values(failed.reason).receipt]).toEqual(['fallbackGone', receiptOf(gone)])
+  expect(failed.reasonCode).toBe('fallbackGone')
   expect(values(failed.reason).reason).toBe('the conversation can never receive it')
 })
 

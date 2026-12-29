@@ -271,7 +271,6 @@ function fallbackMessage(trigger: Trigger, alone: boolean, host: AssessorHost): 
 function composeFallback(trigger: Trigger, host: AssessorHost): void {
   const now = Date.parse(host.status().now())
   const window = withinWindow(trigger, host, now)
-  console.error('DBGW', Date.parse(host.status().now()), trigger.at, JSON.stringify(withinWindow(trigger, host, Date.parse(host.status().now()))))
   const receipt = key('answer', trigger.id)
   // The fallback keeps the receipt every answer takes, so its delivery settles on the same Decision a card's does.
   host.engine.answer(outcomeOf(trigger, host, window ? { status: 'throttled', last: window.last } : { id: receipt, status: 'pending' },
