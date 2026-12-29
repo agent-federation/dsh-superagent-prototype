@@ -10,6 +10,11 @@ import type { Tickets } from './tickets.ts'
 
 /** An outcome for the Eval that holds a Trigger; `evalId` names the Eval it was judged for, so a later Eval refuses it. */
 export type Outcome = Exclude<AssessmentOutcome, { kind: 'answer' } | { kind: 'operate' }> & { evalId?: string }
+/**
+ * What an answer records beside its text and report, which a settlement keeps: the reason code its answer takes, so the
+ * Decision restated after delivery still says what answered the message — a status card, or `#354`'s fallback line.
+ */
+export const ANSWER_CODE = 'answerCode'
 /** What an Eval ends with, as its Decision records it. */
 interface Finished { kind: DecisionKind; reason: Reason[]; audit?: Record<string, unknown>; ticketId?: string; mandate?: Mandate }
 /** An outcome's reason: a code it carries, else the words its assessor or person wrote. */
@@ -25,6 +30,14 @@ const REQUEUES = 2
  * a command before it records the reply, so this reads one decision rather than a chat's syntax.
  */
 export const replyId = (trigger: Trigger): string => trigger.meta.command === true ? `chat-command-${trigger.id}` : key('answer', trigger.id)
+/**
+ * Whether the host answered an Eval's direct message itself with `#354`'s fallback line, where the assessment would otherwise
+ * have ended it as an `ignore`: a host without a fallback, or a Trigger no Eval holds, answers no.
+ */
+const answered = (options: EngineOptions, triggerId: string): boolean => {
+  if (!options.assessor.answers) return false
+  try { return options.assessor.answers(triggerId) } catch (error) { if (error instanceof UserError) return false; throw error }
+}
 
 /**
  * Evals runs the Evals of Threads: it batches a Thread's queued Triggers into one Eval, takes its strength, actor, and basis
@@ -310,6 +323,12 @@ export class Evals extends EnginePart {
     }
     // An inferred candidate ignored without an assessment, from its card, says so beside the reason given.
     const unassessed = outcome.kind === 'ignore' && evaluation.strength !== 'explicit' && !outcome.audit ? [{ code: 'ignoredFromCard' }] : []
+    // An ignore an assessment would record for a direct message from an admitted sender is the silence `#354` ends: the host
+    // answers that message with the fallback line, which is the message's Decision too. `answers` returns whether the host did,
+    // including the second time the Engine decides the same Eval, so the assessment's own ignore is kept only where it could not.
+    if (outcome.kind === 'ignore' && answered(this.options, evaluation.triggerIds[0]!)) {
+      return this.finish(thread, evaluation, { kind: 'ignore', reason: [...unassessed, ...reasonOf(outcome.reason)], ...audit })
+    }
     if (outcome.kind === 'ignore' || outcome.kind === 'unavailable') return this.finish(thread, evaluation, { kind: outcome.kind,
       reason: [...unassessed, ...reasonOf(outcome.reason)], ...audit })
 
@@ -351,7 +370,7 @@ export class Evals extends EnginePart {
       const own = held?.evaluating && thread.key === held.key ? held.evaluating : undefined
       const evaluation = own ?? this.directEval(thread, trigger, 'answer')
       const finished = { kind: 'answer' as const, reason: [outcome.reason],
-        audit: { answer: { text: outcome.text, receipt: outcome.receipt, report: outcome.report } } }
+        audit: { answer: { text: outcome.text, receipt: outcome.receipt, report: outcome.report, [ANSWER_CODE]: (outcome.reason as Reason).code } } }
       const alone = receipt.status === 'throttled' || !own || own.triggerIds.length > 1
       const decisionId = alone ? key('decision', evaluation.id, 'answer', trigger.id) : key('decision', evaluation.id)
       const existing = this.repo.decisions.get(decisionId)
@@ -419,6 +438,22 @@ export class Evals extends EnginePart {
           ...Array.isArray(tickets) ? { tickets: tickets.filter((id): id is string => typeof id === 'string') } : {} })
       }
       return decision
+    })
+  }
+  /**
+   * Record what became of an answer's delivery on the Decision that already records it (`#354`): its receipt takes the state it
+   * settled as, and the text, the report and the code the answer took stay as the chat received them. A settlement composes
+   * nothing, so a status card cannot be written over a fallback line, nor a line over a card, and the message keeps the one
+   * answer its chat's window counts.
+   */
+  settleAnswer(decision: Decision, receipt: AnswerOutcome['receipt'], reason: Reason): Decision {
+    return this.repo.atomic(() => {
+      const audit = decision.audit as { answer?: Record<string, unknown> } | undefined
+      if (decision.kind !== 'answer' || !audit?.answer) return decision
+      // Only the receipt changes: the text, the report and the code the answer took stay as the chat received them, so the trail
+      // keeps naming what was sent however long the delivery took to settle.
+      return this.restate(decision, { kind: 'answer', reason: [reason],
+        audit: { ...decision.audit, answer: { ...audit.answer, receipt } } })
     })
   }
   /**

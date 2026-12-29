@@ -29,6 +29,18 @@ const USAGE: Readonly<Record<ChatCommandKind, { word: string; use: string; line:
 }
 /** Each verb's word, so a message's first word decides the command; every other word is not a command. */
 const VERBS: Readonly<Record<string, ChatCommandKind>> = { pause: 'pause', resume: 'resume', stop: 'stop', retry: 'retry' }
+/**
+ * Whether `text` opens with a slash command word this module does not know (`#354`): a person asking the bot to do something
+ * with the syntax of a command, as `/help` or `/costs` does. A word addressed to another bot (`/pause@other_bot`) or a Source's
+ * own command (`/cmd:args`) is not ours and is no such word either; a word the verbs know is theirs, and a slash inside a word
+ * is none.
+ */
+export const unknownCommand = (text: string): boolean => {
+  // The word is the message's first, which a group may precede with this bot's mention, as `chatCommand` reads it too.
+  const opening = text.trim().replace(/^@[A-Za-z0-9_]+\s+/u, '')
+  const word = /^\/(\p{L}+)$/u.exec(opening.split(/\s+/, 1)[0] ?? '')?.at(1)?.toLowerCase()
+  return word !== undefined && VERBS[word] === undefined
+}
 /** Each verb as a message writes it in its first word, compiled once: the verbs are static, and a chat is a hot path. */
 const OPENING: Record<ChatCommandKind, RegExp> = { pause: /^\/pause\b/iu, resume: /^\/resume\b/iu, stop: /^\/stop\b/iu, retry: /^\/retry\b/iu }
 /** The target of `/stop` that names every running Ticket; a stop with no target at all names none and must never read as this. */

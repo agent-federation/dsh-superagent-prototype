@@ -583,6 +583,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/answer.spec.ts` | A direct status question in a Telegram chat: the card delivered through the Source with its receipt, a work request still a Ticket, an unlisted sender, the answering window, and a gone chat (#346) |
 | `tests/operator-commands.spec.ts` | Operator commands in a Telegram chat (#350): pause, resume, stop by id or title word, `/stop all`, retry, an ambiguous or missing target, a group, an unlisted sender, no operator credential, two commands in a row, and a command that never becomes a Ticket |
+| `tests/no-silence.spec.ts` | A direct message from a listed person never ends in silence (#354): both fallback sentences verbatim, a plan, a question with a subject, an unknown slash command, a command of another bot, the answering window, a stranger and a bot left unanswered, a status question still the card and a work request still a Ticket |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, a host that stops, and stopping the whole tree without closing the worker's admission |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |

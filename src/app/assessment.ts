@@ -2,7 +2,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { key, reasonText, threadKey, UserError, type AnswerOutcome, type AnswerReceipt, type Assessor, type AssessmentOutcome, type Candidate,
-  type Decision, type EngineForMainSession, type Outcome, replyId, type Thread, type Trigger } from '../core/index.ts'
+  type Decision, type EngineForMainSession, type Outcome, replyId, type Reason, type Thread, type Trigger } from '../core/index.ts'
 import { AdmissionDirectionSchema, RuleAssessmentSchema, allowedSender, assessmentOutcome, directionAllowed,
   settingsPolicy as policyOf, type Settings } from '../policy.ts'
 import { checkedImText } from '../infra/text.ts'
@@ -12,8 +12,10 @@ import type { Deployment } from '../deployment.ts'
 import { admissionContext } from '../sources/admission-context.ts'
 import { readRepositoryPath } from '../sources/github-read.ts'
 import type { TriggerContext } from '../sources/kind.ts'
-import { ANSWER_WINDOW_MS, answerText, answerThread, asksStatus, languageOf, recentAnswer, statusCard, type AnswerSource } from './answer.ts'
-import { GROUP_REFUSAL, UNAVAILABLE, carryOut, chatCommand, operateOutcome, type ChatCommand, type ChatCommandHost } from './commands-chat.ts'
+import { ANSWER_WINDOW_MS, answerText, answerThread, asksStatus, fallbackText, languageOf, recentAnswer, statusCard, UNKNOWN_VERB,
+  type AnswerLanguage, type AnswerSource } from './answer.ts'
+import { GROUP_REFUSAL, UNAVAILABLE, carryOut, chatCommand, operateOutcome, unknownCommand, type ChatCommand,
+  type ChatCommandHost } from './commands-chat.ts'
 import { relatedTickets } from './cards.ts'
 import { textPage } from './context.ts'
 import { AcknowledgementSchema } from './tools/tool.ts'
@@ -53,7 +55,7 @@ const NO_CONTEXT = 'This Source gives no Thread context; assess the Trigger\'s o
 /** Host dependencies used by `MasterAssessor`. */
 export interface AssessorHost {
   /** Active evaluations in `Engine` that the assessor reads and decides. */
-  readonly engine: Pick<EngineForMainSession, 'candidate' | 'candidateDelivered' | 'decide' | 'answer' | 'operate' | 'replyStatus' | 'replyDropped'>
+  readonly engine: Pick<EngineForMainSession, 'candidate' | 'candidateDelivered' | 'decide' | 'answer' | 'settleAnswer' | 'operate' | 'replyStatus' | 'replyDropped'>
   readonly commands: Commands
   readonly deployment: Deployment
   /** Durable effect queue through which candidate assessments are delivered. */
@@ -61,6 +63,8 @@ export interface AssessorHost {
   settings(): Settings
   /** Whether processing is paused, which holds candidate deliveries. */
   paused(): boolean
+  /** What the Store holds of `trigger`'s Thread, or `undefined` before the Trigger reaches one: the card path reads it too. */
+  thread(trigger: Trigger): Thread | undefined
   /** Thread context reader for `trigger`'s Source, or `undefined` when the Source has none. */
   threadContext(trigger: Trigger): TriggerContext | undefined
   /**
@@ -122,7 +126,9 @@ const SETTLE_INTERVAL_MS = 100, SETTLE_ROUNDS = 50
 /** The Trigger of a candidate that asks the runtime for its status: see `composeAnswer`. */
 function statusQuestion(host: AssessorHost, candidate: Candidate): Trigger | undefined {
   const policy = policyOf(host.settings(), { scope: () => ({ listened: true, observed: false }) })
-  return candidate.triggers.find(trigger => trigger.human && asksStatus(trigger.text) && policy.answersStatus(trigger))
+  // A slash command is `#350`'s or `#354`'s, whatever its word reads as: `/status` is a question, `/stop all` is not.
+  return candidate.triggers.find(trigger => trigger.human && !chatCommand(trigger.text) && !unknownCommand(trigger.text)
+    && asksStatus(trigger.text) && policy.answersStatus(trigger))
 }
 /**
  * Whether the Trigger's Thread is its whole chat, which an answer is recorded on: a Telegram direct message's Thread ends with
@@ -146,7 +152,8 @@ const chatThread = (trigger: Trigger): Thread => {
 function withinWindow(trigger: Trigger, host: AssessorHost, now: number): { last: number } | undefined {
   if (!windowed(trigger)) return undefined
   // Only committed Decisions count: this runs inside the transaction that started the Eval, which holds none yet.
-  const last = recentAnswer(host.store.decisions.byThread(answerThread(chatThread(trigger))), now)
+  const all = host.store.decisions.byThread(answerThread(chatThread(trigger)))
+  const last = recentAnswer(all, now)
   return last === undefined ? undefined : { last }
 }
 /**
@@ -157,19 +164,22 @@ function withinWindow(trigger: Trigger, host: AssessorHost, now: number): { last
  */
 function composeAnswer(candidate: Candidate, host: AssessorHost): boolean {
   const trigger = statusQuestion(host, candidate)
-  // Anything else in the batch that is not such a question may be a work request, which the Ticket path decides.
-  if (!trigger || candidate.triggers.some(item => item.id !== trigger.id && !asksStatus(item.text))) return false
+  // Anything else in the batch that is not such a question may be a work request, which the Ticket path decides — or a message
+  // the fallback line answers, which a card would answer by silence.
+  if (!trigger || candidate.triggers.some(item => item.id !== trigger.id
+    && (!asksStatus(item.text) || chatCommand(item.text) || unknownCommand(item.text)))) return false
   const now = Date.parse(host.status().now())
   const window = withinWindow(trigger, host, now)
+  const record = cardRecord(trigger, host)
   if (window) {
     // Inside the window the question is answered, not dropped: the Decision says it was throttled, by which answer, and why.
-    host.engine.answer(outcomeOf(trigger, host, { status: 'throttled', last: window.last }))
+    host.engine.answer(outcomeOf(trigger, host, { status: 'throttled', last: window.last }, record))
     return true
   }
   // The Engine sends the card under the receipt of this message's answer and settles it once the Source has answered.
   const receipt = key('answer', trigger.id)
   try {
-    host.engine.answer(outcomeOf(trigger, host, { id: receipt, status: 'pending' }))
+    host.engine.answer(outcomeOf(trigger, host, { id: receipt, status: 'pending' }, record))
   } catch (error) {
     // A question the Engine refuses is the assessment's, which records why it decided nothing.
     if (error instanceof UserError) return false
@@ -178,21 +188,95 @@ function composeAnswer(candidate: Candidate, host: AssessorHost): boolean {
   host.settle(receipt)
   return true
 }
-/** The outcome one answer asks the Engine for, composed from the Store at the moment it is recorded. */
-function outcomeOf(trigger: Trigger, host: AssessorHost, receipt: AnswerReceipt): AnswerOutcome {
+/** What an answer recorded of itself: the code its reason takes, the text it sent and the report it made. */
+interface AnswerRecord { code: 'answeredStatus' | 'answeredFallback'; text: string; report: Record<string, unknown> }
+/**
+ * What the Engine keeps of an answer: `audit.answer`, as the Decision that answered the message recorded it — its text, its
+ * report, the receipt as it stood, and the reason code the answer takes, which a settlement states again.
+ */
+const answerAudit = (decision: Decision): (Omit<AnswerRecord, 'code'> & { receipt: AnswerReceipt; answerCode?: AnswerRecord['code'] })
+  | undefined => (decision.audit as { answer?: Omit<AnswerRecord, 'code'> & { receipt: AnswerReceipt; answerCode?: AnswerRecord['code'] } }
+    | undefined)?.answer
+/**
+ * The outcome one answer asks the Engine for: the text and report it sends, and where its delivery stands. Every answer is
+ * composed once — the card for a status question, `#354`'s line for a fallback — and recorded with that record, so a settlement
+ * later states what was sent rather than composing another answer.
+ */
+function outcomeOf(trigger: Trigger, host: AssessorHost, receipt: AnswerReceipt, record: AnswerRecord): AnswerOutcome {
+  return { trigger_id: trigger.id, ...windowed(trigger) ? { thread: chatThread(trigger).ref } : {}, text: record.text, receipt,
+    report: record.report, reason: answerReason(receipt, host, record.code) }
+}
+/** What a status answer records: the card, read from the Store as the answer is composed, in the question's own language. */
+function cardRecord(trigger: Trigger, host: AssessorHost): AnswerRecord {
   const card = statusCard(host.status())
-  const text = answerText(card, languageOf(trigger.text))
-  // A throttled answer states the rule where the Decision is recorded: the earlier answer it counted, and how far off it was.
-  const throttled = receipt.status === 'throttled'
-  return { trigger_id: trigger.id, ...windowed(trigger) ? { thread: chatThread(trigger).ref } : {}, text, receipt, report: card.report,
-    reason: throttled ? { code: 'answerThrottled', values: { seconds: `${Math.round((Date.parse(host.status().now()) - receipt.last) / 1000)}`,
-      at: new Date(receipt.last).toISOString(), window: `${ANSWER_WINDOW_MS / 1000}` } }
-      : receipt.status === 'sent' ? { code: 'answeredStatus', values: { receipt: receipt.id, state: 'sent' } }
-        : receipt.status === 'pending' ? { code: 'answeredStatus', values: { receipt: receipt.id, state: 'queued, not delivered yet' } }
-          : receipt.status === 'failed' && receipt.why === 'gone' ? { code: 'answerGone', values: { reason: 'the conversation can never receive it' } }
-            : { code: 'answerFailed', values: { reason: receipt.status === 'failed' ? receipt.why : 'unknown' } } }
+  return { code: 'answeredStatus', text: answerText(card, languageOf(trigger.text)), report: card.report }
+}
+/** What a fallback answer records: the line the chat gets, the report that says no work was started, and its reason code. */
+const fallbackRecord = (trigger: Trigger): AnswerRecord => ({ code: 'answeredFallback', text: fallbackLine(trigger.text),
+  report: fallbackReport(trigger.text) })
+
+/** Why an answer ended as `receipt` says, for a status answer (`answeredStatus`) or the fallback line (`answeredFallback`). */
+function answerReason(receipt: AnswerReceipt, host: AssessorHost, sent: 'answeredStatus' | 'answeredFallback'): Reason {
+  if (receipt.status === 'throttled') return throttledReason(receipt.last, Date.parse(host.status().now()))
+  if (receipt.status === 'sent' || receipt.status === 'pending') return { code: sent,
+    values: { receipt: receipt.id, state: receipt.status === 'sent' ? 'sent' : 'queued, not delivered yet' } }
+  if (receipt.why === 'gone') return { code: sent === 'answeredStatus' ? 'answerGone' : 'fallbackGone',
+    values: { reason: 'the conversation can never receive it' } }
+  return { code: sent === 'answeredStatus' ? 'answerFailed' : 'fallbackFailed', values: { reason: receipt.why } }
+}
+/** Why an answer was not sent: the earlier answer it counted, how far off it was, and the window both answers share. */
+function throttledReason(last: number, now: number): Reason {
+  return { code: 'answerThrottled', values: { seconds: `${Math.round((now - last) / 1000)}`, at: new Date(last).toISOString(),
+    window: `${ANSWER_WINDOW_MS / 1000}` } }
 }
 
+/**
+ * The line a message the fallback answers gets: an unknown slash command gets the verbs this runtime knows, in one sentence that
+ * is the same whatever language the person writes (`UNKNOWN_VERB`); every other message gets the generic sentence in its own
+ * language (`FALLBACK`). Both are standing text, asserted verbatim by `tests/no-silence.spec.ts`.
+ */
+const fallbackLine = (text: string): string => unknownCommand(text) ? UNKNOWN_VERB : fallbackText(text)
+/** The language a fallback line is written in, for the Decision's report: one, English, for the verbs; the message's for the rest. */
+const fallbackLanguage = (text: string): AnswerLanguage => unknownCommand(text) ? 'en' : languageOf(text)
+/** What a fallback answer reports: which line answered the message, in what language, and that no work was started. */
+const fallbackReport = (text: string) => ({ fallback: unknownCommand(text) ? 'unknownCommand' : 'message', language: fallbackLanguage(text),
+  workStarted: false })
+/**
+ * Whether `trigger` is a direct message from an admitted sender that `#354`'s fallback answers: one whose assessment would end as
+ * an `ignore`, the silence the issue ends. A command the runtime knows is `#350`'s and acts, a status question is `#346`'s card,
+ * and a sender outside the Policy still gets silence (`#350`'s rule). An unknown slash command is the fallback's wherever it is
+ * found; any other message only when the whole assessment is that one message, since a batch may still become work.
+ */
+/**
+ * Whether `trigger`'s Thread is one a Ticket's worker already decides, as the store holds it when the message arrives: such a
+ * message is that worker's, and the runtime answers it no more than it answers work it handed over.
+ */
+function onTicketThread(trigger: Trigger, host: AssessorHost): boolean {
+  const thread = host.thread(trigger)
+  return !!thread && thread.subscriptions.length > 0
+}
+/** Whether `trigger` is answered with `#354`'s fallback line, `alone` being whether it is the whole of its assessment. */
+function fallbackMessage(trigger: Trigger, alone: boolean, host: AssessorHost): boolean {
+  if (trigger.addressed !== 'direct' || !trigger.human || !trigger.channel) return false
+  if (!allowedSender(host.settings(), trigger.actor)) return false
+  if (chatCommand(trigger.text)) return false
+  if (onTicketThread(trigger, host)) return false
+  return unknownCommand(trigger.text) || (alone && !asksStatus(trigger.text))
+}
+/**
+ * Answer `trigger` with the fixed fallback line (`#354`), unless the chat already has its answer inside the answering window:
+ * then nothing is sent, and the Decision says the message was throttled, so a loop cannot stream messages into a chat and the
+ * fallback is no way around the window. It creates no Ticket, starts no work and claims none.
+ */
+function composeFallback(trigger: Trigger, host: AssessorHost): void {
+  const now = Date.parse(host.status().now())
+  const window = withinWindow(trigger, host, now)
+  const receipt = key('answer', trigger.id)
+  // The fallback keeps the receipt every answer takes, so its delivery settles on the same Decision a card's does.
+  host.engine.answer(outcomeOf(trigger, host, window ? { status: 'throttled', last: window.last } : { id: receipt, status: 'pending' },
+    fallbackRecord(trigger)))
+  if (!window) host.settle(receipt)
+}
 /**
  * The refusal a command gets for reasons that need no carrying out — no operator credential, a group, a sender the Policy
  * does not admit — or undefined when the command may be carried out.
@@ -380,7 +464,20 @@ export class MasterAssessor implements Assessor {
    * Answer the candidate's status question itself, from the Store, and deliver it through the Source's Channel: see
    * `answerOf`. The card never reaches the main Session, so nothing turns the question into a Ticket.
    */
-  answered(candidate: Candidate): void { composeAnswer(candidate, this.host) }
+  answered(candidate: Candidate): void {
+    // An unknown slash command gets `#354`'s fallback line before a card is composed: `#350` has no verb for it, its word is no
+    // status question either, and left to the assessment it would only ever be ignored. Every other message is answered as it
+    // always was: a status question by its card, and the rest by the assessment's `answers`.
+    const only = candidate.triggers.length === 1 ? candidate.triggers[0] : undefined
+    if (only && unknownCommand(only.text) && fallbackMessage(only, true, this.host)) {
+      try { composeFallback(only, this.host) } catch (error) {
+        if (error instanceof UserError) return
+        throw error
+      }
+      return
+    }
+    if (composeAnswer(candidate, this.host)) return
+  }
   /** Whether the Trigger carries a command the runtime refuses: it is answered in its chat, not ignored in silence. */
   commands(trigger: Trigger): boolean { return answerCommands(trigger, this.host) }
   /** Whether the Trigger carries a command that waits for the pass answering it rather than for an assessment. */
@@ -423,7 +520,16 @@ export class MasterAssessor implements Assessor {
       // A replayed receipt another Decision already answered with `answer` (a command's reply a restart settled as one) stays as
       // that Decision recorded it; an `operate` Decision keeps what its command did, whatever its reply's delivery settled as.
       if (trigger && isReply(this.host.store.decisions.byThread(threadKey(trigger.threads[0]!)), receipt)) return
-      if (trigger) this.host.engine.answer(outcomeOf(trigger, this.host, delivered))
+      // The Decision that answered the message keeps what it sent, and settles only the receipt: no answer is composed here, so
+      // a card cannot be written over `#354`'s fallback line, nor the line over a card the question got.
+      // Settled in place on that Decision, so the chat keeps one answer and its window counts that one answer rather than a new
+      // one per settlement.
+      const answered = this.host.store.decisions.answerDecisionOf(receipt)
+      const record = answered && answerAudit(answered)
+      // The reason follows the delivery, and the code it takes is the one the answer already recorded, so a fallback line settles
+      // as a fallback in every state: sent, failed, or a chat that can never receive it.
+      if (answered && record) this.host.engine.settleAnswer(answered, delivered,
+        answerReason(delivered, this.host, record.answerCode ?? 'answeredStatus'))
     }, error => { this.host.stopping() || console.warn('dsh-superagent could not record an answer\'s delivery: %s', String(error)) })
   }
   /** Wait for `receipt` to leave `pending`, and say what it settled as; one still queued when the runtime stops is recorded as such. */
@@ -610,6 +716,23 @@ export class MasterAssessor implements Assessor {
       }
       snapshots.set(cacheKey, body)
       return textPage(read.resource, body, read.offset, 4000)
+  }
+  /**
+   * Whether the host answers the Trigger's message itself with `#354`'s fallback line, where the assessment would end it as an
+   * `ignore`: a direct message from an admitted sender that is no command, no status question and no request the Ticket path
+   * takes over. The Engine asks just before it records such an ignore, which is the silence the issue ends, and the answer the
+   * host records becomes the message's reply too; a Trigger no Eval holds any more answers no.
+   */
+  answers(triggerId: string): boolean {
+    const candidate = this.host.engine.candidate(triggerId)
+    const trigger = candidate?.triggers.find(item => item.id === triggerId)
+    if (!trigger || unknownCommand(trigger.text) || !fallbackMessage(trigger, candidate!.triggers.length === 1, this.host)) return false
+    try { composeFallback(trigger, this.host) } catch (error) {
+      // A message the Engine refuses is the assessment's, which records why it decided nothing.
+      if (error instanceof UserError) return false
+      throw error
+    }
+    return true
   }
   /** Converts the assessment into an outcome under current settings and passes it to `Engine.decide` for policy verification. */
   async decide(triggerId: string, result: z.infer<typeof AssessmentSchema>, signal?: AbortSignal): Promise<{ state: string; ticket_id?: string; reason: string }> {
