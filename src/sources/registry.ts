@@ -13,6 +13,8 @@ import type { ChannelLink, ChannelLinks, SourceInstance, SourceKind, TriggerCont
 export class SourceRegistry implements SourceScope {
   private readonly kinds = new Map<string, SourceKind>()
   private readonly health = new Map<string, HealthEntry>()
+  /** The entries each registration declared and claimed, cached so `entryNames` never re-asks a kind's function. */
+  private readonly declaredBy = new Map<string, string[]>()
   constructor(private readonly settings: () => Settings, private readonly board: Pick<HealthBoard, 'claim'> = new HealthBoard(),
     private readonly registered: (kind: SourceKind) => () => void = () => () => {}) {}
 
@@ -20,19 +22,28 @@ export class SourceRegistry implements SourceScope {
   register<C extends Record<string, unknown>>(kind: SourceKind<C>): () => void {
     if (this.kinds.has(kind.kind)) throw new Error(`Source kind already registered: ${kind.kind}`)
     const refused = (name: string) => new Error(`Source kind ${kind.kind} declares the health entry ${name}, which another part reports`)
-    const synced = kind.health.find(name => name.startsWith('sync:'))
+    const declared = this.declared(kind)
+    const synced = declared.find(name => name.startsWith('sync:'))
     if (synced) throw refused(synced)
     const entries = new Map<string, HealthEntry>()
-    const release = () => { for (const [name, entry] of entries) { entry.release(); this.health.delete(name) } }
-    for (const name of kind.health) {
+    const release = () => { this.declaredBy.delete(kind.kind); for (const [name, entry] of entries) { entry.release(); this.health.delete(name) } }
+    for (const name of declared) {
       try { entries.set(name, this.board.claim(name, { state: 'starting', detail: '' })) }
       catch { release(); throw refused(name) }
     }
     for (const [name, entry] of entries) this.health.set(name, entry)
+    this.declaredBy.set(kind.kind, declared)
     this.kinds.set(kind.kind, kind as unknown as SourceKind)
     const unregistered = this.registered(kind as unknown as SourceKind)
     return () => { this.kinds.delete(kind.kind); release(); unregistered() }
   }
+  /**
+   * The entries a kind declares, as its registration claimed them: the names that registration read, cached for as long as
+   * it lives, so a kind's function is never asked twice and a caller reading them cannot disagree with a claim.
+   */
+  entryNames(kind: SourceKind): string[] { return this.declaredBy.get(kind.kind) ?? this.declared(kind) }
+  /** The names a kind declares; a function is read once on registration, so a claim and the reports it admits never disagree. */
+  private declared(kind: SourceKind): string[] { return typeof kind.health === 'function' ? kind.health() : [...kind.health] }
   /**
    * Returns the active health entries for `names`. A Source context writes through the entries it received when built,
    * so reports sent after that registration ended do nothing even if the kind registers again.

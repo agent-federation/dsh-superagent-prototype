@@ -175,10 +175,12 @@ function sourceSettings(): SourceView[] {
       ...policy ? { policy } : {} }
   })
 }
+/** The health entries a kind declares, in either form a kind may use. */
+const declared = (kind: { health: string[] | (() => string[]) }): string[] => typeof kind.health === 'function' ? kind.health() : kind.health
 function sourceStatuses(): SourceStatusRow[] {
   return KINDS.map(kind => {
     const enabled = server.settings.sources[kind.kind]?.enabled ?? true
-    const health = kind.health.map(name => ({ name, ...healthOf(name) }))
+    const health = declared(kind).map(name => ({ name, ...healthOf(name) }))
     const problem = problemOf_(kind.kind)
     const state = !enabled ? 'off' : problem || health.some(item => item.state === 'error') ? 'error' : server.setup.problem ? 'setup'
       : health.some(item => item.state === 'starting') ? 'starting' : health.some(item => item.state === 'paused') ? 'paused' : 'ready'
@@ -234,7 +236,7 @@ const overviewView = (): ApiResponse<'GET overview'> => {
       { kind: 'eval-unavailable' as const, decisionId: 'u1', thread: threadSummary(), reason: [{ code: 'timeout' }], triggerId: 'e3' },
       ...server.settings.paused ? [{ kind: 'executor-paused' as const }] : [],
       // As on the host, every entry in error that is not a Source's own, a Policy sync, or the individually listed unavailable Evals is a runtime-error.
-      ...Object.entries(server.health).filter(([name, item]) => item.state === 'error' && !KINDS.some(kind => kind.health.includes(name))
+      ...Object.entries(server.health).filter(([name, item]) => item.state === 'error' && !KINDS.some(kind => declared(kind).includes(name))
         && !name.startsWith('sync:') && name !== 'evals')
         .map(([name, item]) => ({ kind: 'runtime-error' as const, name, detail: item.detail })),
       ...Object.values(server.settings.policy.sources).some(part => part.allowed.length) ? [] : [{ kind: 'no-allowed' as const }],

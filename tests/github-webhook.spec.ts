@@ -12,8 +12,12 @@ import { join } from 'node:path'
 import { KV } from '../src/kv.ts'
 import { CLAIM_LEASE_MS, DELIVERY_MAX_RECORDS, DELIVERY_RETENTION_MS, deliveryDigest, MAX_BODY_BYTES, observers, takeWake, type DeliveryRequest,
   TRACKED_RECORDS, verifySignature, WAKE_EVENTS } from '../src/sources/github-webhook.ts'
-import { acceptWebhookSave, listen as listenRaw, READ_LIMIT, rotationExpired, serve as serveRaw, webhookSaveRule, WebhookSettingsSchema } from '../src/sources/github-webhook-ingress.ts'
+import { acceptWebhookSave, ingressLoaded, listen as listenRaw, READ_LIMIT, rotationExpired, serve as serveRaw, webhookSaveRule,
+  WebhookSettingsSchema } from '../src/sources/github-webhook-ingress.ts'
 import { pollRound, ROUND_STEPS, WAKE_POLL_MS, watch, WEBHOOK_BLOCK_DEFAULTS, WEBHOOK_FIELDS, type RoundStep } from '../src/sources/github.ts'
+import { sourceContextOf, type SourceContextDeps } from '../src/app/source-context.ts'
+import { sourceHealth } from '../src/app/views/sources.ts'
+import { githubKind } from '../src/sources/github.ts'
 import { ROTATION_GRACE_MS } from '../src/sources/github-webhook.ts'
 import { APP_IDS, body, closeTestHosts, config, delivery, NOW, SECRETS, sign, testHost } from './fixtures/webhook.ts'
 import { SettingsSchema } from '../src/policy.ts'
@@ -536,6 +540,72 @@ describe('the amendments of the owner review', () => {
     const h = testHost()
     // Without the plugin row nothing can bind, so the block is inert and its save rule absent.
     expect(webhookSaveRule(h.store)).toBeUndefined()
+  })
+})
+describe('the Webhook entry of a profile without the ingress row', () => {
+  /** The GitHub Source's context over the host's store, declaring the entries its kind claimed, with every report kept by name. */
+  const sourceOf = (h: ReturnType<typeof testHost>) => {
+    const entries: Record<string, unknown> = {}
+    const context = sourceContextOf({ ...h.source, store: h.store, sources: h.sources } as unknown as SourceContextDeps,
+      { kind: 'github', health: h.sources.entryNames(githubKind) })
+    // The host's board: a report names its declared entry, and the Source's own entries are the only ones it may write.
+    const report = context.report.bind(context)
+    const reporting = Object.assign(Object.create(context) as typeof context,
+      { report: (entry: string, value: unknown) => { entries[entry] = value; report(entry, value as never) } })
+    return { entries, reporting }
+  }
+  /** The panel's resolution of the GitHub Source: its declared entries beside what the board holds. */
+  const panel = (h: ReturnType<typeof testHost>, entries: Record<string, unknown>) =>
+    sourceHealth(h.sources, { id: 'github', kind: 'github', enabled: true, config: {} }, entries as never).health
+  it('reports the entry as absent, never a `starting` claim, where no ingress row is loaded, and still reports github', async () => {
+    const h = testHost()
+    const { entries, reporting } = sourceOf(h)
+    expect(h.sources.entryNames(githubKind)).toEqual(['github', 'webhook'])
+    expect(ingressLoaded(reporting)).toBe(false)
+    // A round reads GitHub through the fixture's empty answer, then reports both entries.
+    await pollRound(reporting)
+    expect(Object.keys(entries)).toEqual(['webhook', 'github'])
+    expect(entries.webhook).toEqual({ state: 'absent', detail: 'Not loaded here: this profile has no dsh-superagent-github-webhook row',
+      code: 'sourceAbsent', values: { row: 'dsh-superagent-github-webhook' } })
+    expect(entries.github).toMatchObject({ state: 'ready', detail: expect.stringContaining('0 notifications') })
+    // The panel shows the Source as running with one part it does not run here, which is neither pending nor failing.
+    expect(panel(h, entries)).toMatchObject([{ name: 'github', state: 'ready' }, { name: 'webhook', state: 'absent', code: 'sourceAbsent' }])
+  })
+  const shapes: [string, Record<string, unknown> | 'free', string, string | undefined][] = [
+    ['webhooks.enabled off', { enabled: false }, 'paused', undefined],
+    ['a resolvable secret', 'free', 'ready', undefined],
+    ['a missing secret', { secretRef: 'WEBHOOK_MISSING' }, 'error', 'webhookSecretUnset'],
+  ]
+  for (const [name, webhooks, state, code] of shapes) {
+    it(`leaves the entry to the ingress, which reports it for a row with ${name}`, async () => {
+      const block = webhooks === 'free' ? {} : webhooks
+      const h = testHost({ config: config({ webhooks: { ...(config().webhooks as Record<string, unknown>), ...block } }) })
+      // A test binds an ephemeral port the settings schema refuses, so the row that must bind takes the first free one.
+      if (webhooks === 'free') await useFreeIngressPort(h)
+      const { entries, reporting } = sourceOf(h)
+      const stop = serve(h.dsh)
+      try {
+        await vi.waitFor(() => expect(ingressLoaded(reporting)).toBe(true), { timeout: 5_000 })
+        // The row's load is what owns the entry, so the Source reports its own entry only.
+        await pollRound(reporting)
+        expect(Object.keys(entries)).toEqual(['github'])
+        await vi.waitFor(() => expect(h.health?.state).toBe(state), { timeout: 5_000 })
+        if (code) expect(h.health).toMatchObject({ code })
+        // The panel resolves both entries from the board: the Source's own and the one the ingress wrote.
+        expect(panel(h, { ...entries, webhook: h.health }).map(item => item.state)).toEqual(['ready', state])
+      } finally { await stop() }
+    })
+  }
+  it('gives the entry back to the Source as absent once the row unloads', async () => {
+    const h = testHost({ config: config({ webhooks: { ...(config().webhooks as Record<string, unknown>), enabled: false } }) })
+    const { entries, reporting } = sourceOf(h)
+    const stop = serve(h.dsh)
+    await vi.waitFor(() => expect(h.health?.state).toBe('paused'), { timeout: 5_000 })
+    expect(ingressLoaded(reporting)).toBe(true)
+    await stop()
+    expect(ingressLoaded(reporting)).toBe(false)
+    await pollRound(reporting)
+    expect(entries.webhook).toMatchObject({ state: 'absent' })
   })
 })
 describe('the woken poller', () => {

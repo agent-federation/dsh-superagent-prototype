@@ -137,6 +137,9 @@ The Webhook health entry reports:
 | `error` / `webhookSecretUnset` | The secret reference did not resolve; nothing is bound. |
 | `error` / `webhookBindFailed` | The port could not be bound; the detail carries the port and the error code. |
 | `error` / `webhookAtCapacity` | The delivery family holds its cap; the detail names the instant a retry can succeed. |
+| `absent` / `sourceAbsent` | No `dsh-superagent-github-webhook` row is loaded here, so nothing binds and nothing polls a socket. The GitHub Source reports this, not the ingress, and it is not a fault (see below). |
+
+The GitHub Source declares the entry and reports `absent` with the row's name after every poll round while the ingress plugin does not own it; while the row is loaded the Source reports nothing there, so the ingress's `starting` → `ready`/`error` never competes with a stale pass. The entry is therefore never a `starting` claim that no plugin will resolve, which is what a profile without the row used to report forever (#333). `absent` is a state of every health entry (`src/sources/host.ts`): `error` is the only fault, `paused` is a part stopped but not broken, and `absent` is a part this deployment deliberately does not run -- the panel neither lists it as a problem nor waits for it, the fleet capacity route reports it as `off`, and a summariser that treats every state other than `ready` as a fault should read `absent` as not applicable.
 
 The delivery counters (`received`, `woken`, `ignored`, `duplicates`, `rejected` by reason, the last refusal, retention size and oldest record) are stored beside the records so retention is visible rather than silent.
 

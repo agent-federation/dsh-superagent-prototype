@@ -12,8 +12,9 @@ import type { GithubComment, GithubIssue, PullRef } from './github-trigger.ts'
 import { CommitSchema, commitTime, regretFact, revertReferences } from './github-regret.ts'
 import { observePull, pullRef, pullsOf, readPull, type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
-import { DEFAULT_WEBHOOK_PORT, KEEPER_INTERVAL_MS, keepDeliveries, takeWake, type WakeFamily } from './github-webhook.ts'
+import { DEFAULT_WEBHOOK_PORT, KEEPER_INTERVAL_MS, keepDeliveries, takeWake, WEBHOOK_HEALTH, type WakeFamily } from './github-webhook.ts'
 import type { SourceRegistry } from './registry.ts'
+import { ingressLoaded } from './github-webhook-ingress.ts'
 import { KV, type Key } from '../kv.ts'
 import { bounded, cursorAt, pause, POLL_CONCURRENCY, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
 import type { FieldSpec, Localized, SourceKind } from './kind.ts'
@@ -187,7 +188,9 @@ export const githubKind: SourceKind<GithubConfig> = {
     const row = scopeOf(meta)
     return { listened: true, observed: row !== undefined && (config[OBSERVED[row]] || (row === 'issues' && !!config.organization)), ...row ? { row } : {} }
   },
-  health: ['github', 'webhook'],
+  // The Webhook entry belongs to the ingress, and the Source reports it only to say the ingress does not run here: a profile
+  // that loads the ingress row leaves the entry to it (#333).
+  health: () => ['github', WEBHOOK_HEALTH],
   channel: { send: sendGithub, link: githubLink },
   threadContext: githubThreadContext,
   // A page URL or a qualified `owner/name#12` names its Issue or PR in any repository; a bare `#12` or `12` names Thread 12
@@ -278,6 +281,20 @@ export function pollFailure(failures: number, threshold: number, error: unknown)
 export const WAKE_SETTLE_MS = 1000
 /** How often the sleeper checks the wake flag: the flag is one KV read, so the poller wakes within this window. */
 export const WAKE_POLL_MS = 250
+/**
+ * Reports the Webhook entry for a profile where the ingress does not run: the row is not loaded, so nothing binds and
+ * nothing else will ever report the entry, and `absent` says so without reading as a fault or as pending (#333).
+ * While the ingress runs it owns the entry and this reports nothing, and a context that does not own the entry at all
+ * (such as the Feishu Source's, in a test that drives a round through it) is left alone rather than made to throw.
+ */
+export function reportIngress(ctx: SourceContext): void {
+  if (ingressLoaded(ctx)) return
+  try { ctx.report(WEBHOOK_HEALTH, health('absent', 'sourceAbsent', { row: WEBHOOK_ROW })) } catch (error) {
+    if (!String(error).includes(`no health entry ${WEBHOOK_HEALTH}`)) throw error
+  }
+}
+/** The plugin row that binds the ingress: while this profile does not load it, the Webhook entry is `absent`. */
+export const WEBHOOK_ROW = 'dsh-superagent-github-webhook'
 /** The GitHub poll loop: one round, then a sleep a webhook wake can cut short. */
 export async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   let interval = 60
@@ -288,6 +305,7 @@ export async function watch(ctx: SourceContext, signal: AbortSignal): Promise<vo
   let awakened = false
   const unsubscribe = onWake(ctx, () => { awakened = true })
   await ctx.ready
+  reportIngress(ctx)
   // Setup restarts dsh-superagent once it resolves the accounts; until then nothing is polled.
   if (!ctx.configured()) { ctx.report('github', health('paused', 'setupPending')); return }
   while (!signal.aborted) {
@@ -661,12 +679,18 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal, steps?
   // A webhook wake only brings the families its event can add work to forward; every other step still runs in this
   // round, so a wake never skips a read — it decides the order, never which Triggers exist.
   const ordered = (steps ?? ROUND_STEPS).filter(step => step.family && wake.includes(step.family)).concat((steps ?? ROUND_STEPS).filter(step => !step.family || !wake.includes(step.family)))
-  for (const step of ordered) {
-    if (stopped(ctx, round)) break
-    if (step.family === 'notifications') notified = await step.run(ctx, round).then(value => ({ value: value as { count: number; interval: number } }), (error: unknown) => ({ error }))
-    else await step.run(ctx, round)
+  try {
+    for (const step of ordered) {
+      if (stopped(ctx, round)) break
+      if (step.family === 'notifications') notified = await step.run(ctx, round).then(value => ({ value: value as { count: number; interval: number } }), (error: unknown) => ({ error }))
+      else await step.run(ctx, round)
+    }
+  } finally {
+    // Both follow the round however it ends, a read that threw included: the budget it observed, and the Webhook entry,
+    // which says the ingress is not loaded here or nothing while the ingress owns it.
+    if (round.remaining !== undefined) ctx.state.set(KV.github.budget, round.remaining)
+    reportIngress(ctx)
   }
-  if (round.remaining !== undefined) ctx.state.set(KV.github.budget, round.remaining)
   if ('error' in notified) throw notified.error
   const { count, interval } = notified.value
   if (signal?.aborted) return interval
@@ -683,6 +707,8 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal, steps?
     ctx.report('github', { ...health('paused', 'budgetGuard', { remaining: String(remaining), interval: String(effective) }), at: round.started })
     return effective
   }
+  // A round's outcome replaces the `starting` claim with a static entry that carries no code, like the guarded one above:
+  // a code would read as a part that has not run yet, or as a pause, on a Source that is simply polling.
   ctx.report('github', { state: 'ready', detail: `${count} notifications; next poll ≥ ${base}s${dropped}`, at: round.started })
   return base
 }

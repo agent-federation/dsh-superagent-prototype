@@ -22,7 +22,7 @@ import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
-import { githubKind, pollRound } from '../src/sources/github.ts'
+import { githubKind, pollRound, watch } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
@@ -695,19 +695,33 @@ it('lets an Executor drop only its own ticket from a thread it finds unrelated, 
   await expect(runTool(sessionId, 'orchestrator_thread_unrelated', { thread: threadKey(other.trigger.threads[0]!), reason: 'no' })).rejects.toThrow('does not follow that thread')
 })
 
-it('reports a Source that was switched on as starting until its next pass reports its health', async () => {
+it('reports a Source that was switched on as starting until its next pass reports its health, and the Webhook entry of an ingress the profile does not load as absent', async () => {
+  // The GitHub Source plugin's poll loop, which says once per round what the missing ingress row means (#333); the fixture
+  // registers the kinds but loads no plugin, and every read it makes answers empty.
+  await new Promise<void>((resolve, reject) => {
+    const controller = new AbortController()
+    void watch(runtime.context(githubKind), controller.signal).catch(reject)
+    void (async () => {
+      await vi.waitFor(() => expect(runtime.health.webhook).toMatchObject({ state: 'absent', code: 'sourceAbsent',
+        values: { row: 'dsh-superagent-github-webhook' } }))
+      controller.abort()
+      resolve()
+    })().catch(reject)
+  })
   const save = (enabled: boolean) => runtime.settings.save('source:github', { enabled, config: runtime.store.settings().sources.github!.config }, runtime.store.blockRevision('source:github'), 'panel')
   const github = async () => ((await api('GET', 'sources')).body as { id: string; health: unknown[] }[]).find(source => source.id === 'github')!.health
   await save(false)
   runtime.context(githubKind).report('github', { state: 'paused', detail: 'Off', code: 'sourceOff' })
   await save(true)
-  // The GitHub Source's own entry plus the Webhook entry of its optional ingress (docs/018), which no pass reports.
-  expect(await github()).toEqual([{ name: 'github', state: 'starting', detail: '' }, { name: 'webhook', state: 'starting', detail: '' }])
+  // The GitHub Source's own entry, and the Webhook entry of its optional ingress (docs/018), which this profile does not
+  // load: the Source's poll loop says so as `absent` rather than leaving a `starting` claim nobody resolves (#333).
+  expect(await github()).toEqual([{ name: 'github', state: 'starting', detail: '' }, { name: 'webhook', state: 'absent', code: 'sourceAbsent',
+    detail: 'Not loaded here: this profile has no dsh-superagent-github-webhook row', values: { row: 'dsh-superagent-github-webhook' } }])
   // A part that reports something else, such as a missing CLI, keeps its report: no pass may come to replace it.
   await save(false)
   runtime.context(githubKind).report('github', { state: 'paused', detail: 'x', code: 'feishuCliUnset' })
   await save(true)
-  expect(await github()).toEqual([expect.objectContaining({ code: 'feishuCliUnset' }), { name: 'webhook', state: 'starting', detail: '' }])
+  expect(await github()).toEqual([expect.objectContaining({ code: 'feishuCliUnset' }), expect.objectContaining({ name: 'webhook', state: 'absent' })])
 })
 
 it('records each settings save with its policy change and the open tickets told about it', async () => {

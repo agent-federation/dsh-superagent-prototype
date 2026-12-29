@@ -6,11 +6,13 @@ import type { SourceRegistry } from './registry.ts'
 import type { SetupProblem } from '../setup.ts'
 import type { Family, Key } from '../kv.ts'
 import { fill } from '../infra/text.ts'
+import type { SourceKind } from './kind.ts'
 
 /** Fixed English health templates (`{name}` placeholders); the panel localizes each `code` in the interface language. */
 export const HEALTH_TEXT = {
   setupPending: 'Waiting for the deployment check',
   sourceOff: 'Off',
+  sourceAbsent: 'Not loaded here: this profile has no {row} row',
   feishuCliUnset: 'The Source is on, and its bot lark-cli is not set',
   feishuBotMissing: 'Waiting for the Feishu bot',
   telegramCredentialUnset: 'The Telegram Source is on, and its bot credential {ref} is not set',
@@ -22,7 +24,14 @@ export const HEALTH_TEXT = {
   budgetGuard: 'GitHub rate-limit headroom is low ({remaining} remaining); polling every {interval}s',
 } as const
 export type HealthCode = keyof typeof HEALTH_TEXT
-export type Health = { state: 'starting' | 'ready' | 'paused' | 'error'; detail: string; at?: string; code?: HealthCode; values?: Record<string, string> }
+/**
+ * `starting` is the only transient state and `error` the only fault. `ready` means the part runs; `paused` means it is
+ * stopped but not broken (switched off, still waiting for its credential); `absent` means it is deliberately not part of
+ * this deployment, as an optional plugin row this profile does not load, so a summariser that treats `paused` as pending
+ * reads it as neither pending nor failing.
+ */
+export type HealthState = 'starting' | 'ready' | 'paused' | 'absent' | 'error'
+export type Health = { state: HealthState; detail: string; at?: string; code?: HealthCode; values?: Record<string, string> }
 export function health(state: Health['state'], code: HealthCode, values: Record<string, string> = {}): Health {
   return { state, detail: fill(HEALTH_TEXT[code], values), code, ...Object.keys(values).length ? { values } : {} }
 }
@@ -45,7 +54,7 @@ export interface SourceHost {
    */
   onWebhookSettings?(listener: () => void): () => void
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
-  context(kind: { kind: string; health: readonly string[] }): SourceContext
+  context(kind: KindDeclaration): SourceContext
 }
 /** Display label, URL, and facts (`null` removes a fact) that a Source publishes on a Thread. */
 export interface ThreadDescription { label?: string; url?: string; facts?: Record<string, ThreadFact | null> }
@@ -97,4 +106,6 @@ export interface SourceContext {
   /** Reports the state of one of this kind's declared health entries; throws for undeclared entry names. */
   report(entry: string, health: Health): void
 }
-export const sourceContext = (host: SourceHost, kind: { kind: string; health: readonly string[] }): SourceContext => host.context(kind)
+export const sourceContext = (host: SourceHost, kind: SourceKind): SourceContext => host.context(kind)
+/** What a context needs to know of its kind: its id, and the health entries it declares (a list, or a function read once at registration). */
+export interface KindDeclaration { readonly kind: string; readonly health: readonly string[] | (() => string[]) }

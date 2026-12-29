@@ -93,8 +93,11 @@ export interface SourceKind<C extends Record<string, unknown> = Record<string, u
   /** Validates stored and submitted configuration and fills defaults. */
   schema: z.ZodType<C>
   fields: FieldSpec[]
-  /** Health entry names owned by this kind under `health[...]`; no other kind or core loop may report them. */
-  health: string[]
+  /**
+   * Health entry names owned by this kind under `health[...]`; no other kind or core loop may report them. A function is
+   * called once per registration for an entry whose owner is an optional plugin row that may load beside the kind.
+   */
+  health: string[] | (() => string[])
   /** Listening rule for a trigger (or recorded Mandate basis) of this kind; kinds without `scope` listen to everything they produce and observe none of it. */
   scope?(input: { meta: Record<string, unknown> }, config: C): ScopeResult
   /** Outbound reply adapter; kinds without `channel` produce no replies or channel checks. */

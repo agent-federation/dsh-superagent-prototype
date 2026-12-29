@@ -64,9 +64,12 @@ export const processInstanceId = (): string | null => instanceId(process.env)
 export function availableSlots(maxWorkers: number, running: number, queued: number): number {
   return Math.max(0, maxWorkers - running - queued)
 }
-/** One health entry as the state a dispatcher reads; an entry no part has claimed, such as an absent Source, is `off`. */
+/**
+ * One health entry as the state a dispatcher reads; an entry no part has claimed, such as an absent Source, is `off`, and
+ * so is a part this profile deliberately does not load, which is as undispatchable as no part at all — never a fault.
+ */
 function capacityState(health: Health | undefined): CapacityHealthState {
-  return health === undefined ? 'off' : health.state
+  return health === undefined || health.state === 'absent' ? 'off' : health.state
 }
 /** The setup problem as a place and a code: the two facts a host aggregate needs, never the detail text, which may quote a value. */
 const problemOf = (problem: SetupProblem | undefined) => problem ? { place: problem.place, code: problem.code } : null
