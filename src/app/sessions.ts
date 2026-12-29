@@ -25,6 +25,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+import type { SessionBindingsHost } from './session-bindings.ts'
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -42,6 +43,11 @@ export interface SessionsHost {
   environment(ticket: Ticket): Variable[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
+  /**
+   * The host-owned session-bindings writer (design §1.3 option A), when the deployment configured one. It is observed from
+   * the existing `agent/created` listener, so the event has one subscriber and its order and on/off switch stay in one place.
+   */
+  readonly writeBindings?: SessionBindingsHost
 }
 
 /**
@@ -167,7 +173,12 @@ export class Sessions {
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
     })
-    ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
+    ctx.on('agent/created', async ({ agent }) => {
+      // The writer runs first and never throws: a Session is decorated whether or not its binding was written or refused.
+      try { this.host.writeBindings?.observe(agent) } catch (error) { this.ctx.logger.warn('dsh-superagent session bindings failed: %s', String(error)) }
+      await this.decorate(agent)
+      return undefined
+    })
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
     // its first turn DSH refuses any selection, which leaves it as it is.
     ctx.inject(['agentPresets'], child => {

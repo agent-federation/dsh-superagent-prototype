@@ -108,6 +108,7 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 | `review.checkout` | no | Absolute path of the clone a reviewed head is read from; empty falls back to the Execution settings' directory root only when that root is itself the clone |
 | `review.model`, `review.model.provider`, `review.reasoningEffort` | no | The model reviews run on, the provider a bare model name belongs to, and the reasoning effort. Empty takes `REVIEW_MODEL`, then the session default model. See "Review model and provider" below. Volatile: read on each review |
 | `prAgent` | no | The optional PR-Agent review backend; absent, reviews run on Guardian. See "PR-Agent review backend" below |
+| `sessionBindings` | no | The host-owned `session-bindings.json` writer (orchestrator identity for agent-board). Disabled by default; see "Host session-bindings writer" below |
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
 
@@ -139,6 +140,56 @@ With the sandbox enabled, the **Execution** prepare command is not used (#304). 
 With the sandbox enabled, host-visible guarantees are the Worker-plane C-2/G3 boundary from the U16-C specification (revision 13): the container is rootless-only, runs with `--user 0:0` (root only inside the rootless user namespace, mapped to the host service user that owns the Assignment directory; the image itself defaults to the non-root `node` user), has `--network none` by default, no host home/state/Docker socket, only the Assignment directory writable plus read-only bootstrap, release, broker and mirror mounts, and the capability is delivered over stdin into `/tmp/dsh-capability` after attestation and before the release line, followed on the next line by the non-secret Assignment binding (Ticket/Assignment generations, grant id/generation and scope) that the container CLI sends with every request. Every broker request is checked at the point of use against the caller principal, the current Ticket/Assignment generations and a host-side Ticket/Assignment grant (K-11.1; code and protocol detail is in `docs/007-architecture.md`, section "Broker request binding"); the broker is still not a per-Ticket credential (K-11.3). If a host Git scope cannot be confirmed empty, the broker keeps the operation's temporary data and disk reservation, enters degraded mode and refuses new Git operations and sandbox starts until an operator resolves it; startup recovery does not treat an inactive unit alone as proof that a scope is empty. Host `git`/`gh`/`lark-cli` run only in sanitized host-owned contexts through the broker. The main/plugin-process residual is accepted for this gate and is not closed: a compromised process running as the service user can still reach host state and the rootless Docker socket. Runtime acceptance rows AC-36 and AC-43..AC-54 require a run on the fleet host; they are not proven by unit tests. The acceptance runner is `scripts/acceptance/run-c2.sh` (see `docs/acceptance/issue-35-c2-acceptance-harness.md` and `docs/runbooks/c2-disposable-contour.md`); a demo-instance runbook is `docs/runbooks/c2-demo-instance.md`. Admission allows at most one host Git operation per Assignment at a time, in addition to the global concurrency, memory and disk limits; `RuntimeMaxSec` is verified against the user manager before the gate is unlocked. Changes to the `sandbox` block apply after restarting dsh-superagent.
 
 The **Settings → Deployment** page also shows a read-only version block: the running DSH, the prototype's git commit, the database schema version and the Node version. If the running DSH version cannot be read, the block shows `unknown` with a note that the `engines.dsh` startup check was skipped, and startup logs a warning. The same facts are in `GET state` under `versions`.
+
+### Host session-bindings writer (#331, optional)
+
+The writer gives this host's **orchestrator Session** one entry in the host-owned `session-bindings.json`, so a rotated
+orchestrator is not `UNKNOWN_ROLE` until a person edits the file. It is host code, not a tool or a route: no Session can
+invoke it, it creates no key, trust entry or token, calls no network and spawns nothing. Bindings are retained when a Session
+ends; the only delete path is the operator editing the file. Workers, subagents, reviewers and Web-UI Sessions are refused
+with `not_an_orchestrator` (or `derivedSession`) and get no entry. Disabled unless configured:
+
+```yaml
+- id: dsh-superagent
+  config:
+    stateDir: /home/me/.dsh/state/superagent
+    sessionBindings:
+      enabled: true
+      orchestrator:
+        kind: orchestrator
+        preset: dsh-superagent-router          # the preset the orchestrator Session is created with
+        root: /home/me/control-plane           # absolute, resolvable; the Session's cwd must be inside it
+        federation: agent-federation           # must agree with principal below
+        scope: control-plane
+        role: lead
+        principal: agent-federation/control-plane/lead
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `enabled` | no | `true` runs the writer. Default `false`, which reads and writes nothing |
+| `path` | no | Absolute path of the bindings file, inside the host config root (`$DSH_HOME`, else `$HOME`); it must be a regular file, `0600`, in a `0700` directory this user owns. Default `<config root>/agent-federation/session-bindings.json` |
+| `orchestrator.kind` | yes | Exactly `orchestrator`; any other value is a configuration error |
+| `orchestrator.preset`, `orchestrator.root` | yes | The orchestrator Session's preset and its scope root, compared by path components |
+| `orchestrator.federation`, `scope`, `role`, `principal` | yes | The identity written; `principal` is `<federation>/<scope>/<role>` and the other three must agree with it, or the writer refuses to start |
+| `orchestratorSession` | no | The exact-session override for rotating the orchestrator: `kind`, `sessionId`, `replacesPreset` (the mark's preset), `root`, the mark's identity, and **`expiresAt`** (an ISO date or date-time). An override without a date is refused at load, and one past its date is refused too |
+
+A malformed block, a root that cannot be resolved, a path outside the host config root, an identity that disagrees with
+its `principal`, or an override without a date (or already expired) leaves the writer **unstarted** and is reported once at
+boot; nothing else changes, so the host behaves exactly as without it. A refused bind is one log line naming a static reason
+(`not_an_orchestrator`, `outsideScopeRoot`, `conflictingBinding`, `wrongMode`, `writeFailed`, …); the file is left untouched.
+
+The operator command validates the configuration and prints, without writing, what a bind would do — through the same
+validation path the writer uses. `--write` performs the write the listener would make:
+
+```sh
+session-bindings check --config-root "$HOME" --config /path/to/sessionBindings.json --session <session-id>
+session-bindings check --config-root "$HOME" --dry-run --session <session-id> --json
+```
+
+`--config` names a JSON file holding the `sessionBindings` block (the JSON form, not the profile's YAML); without it the writer
+is disabled and a `--session` check reports that. Exit status is 0 when
+the attempt would succeed, 1 for an invalid configuration or a refusal, and 2 for a usage error.
 
 ### PR-Agent review backend (optional, #198)
 
