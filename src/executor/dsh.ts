@@ -19,8 +19,8 @@ import type { Sessions } from '../app/sessions.ts'
 import type { SandboxGeneration } from '../app/sandbox.ts'
 import { sandboxGeneration, type LaunchCheck } from '../sandbox/worker.ts'
 import { WorkspaceError, prepareSandboxWorkspace, sandboxWorkspaceProbeScript, type SandboxWorkspacePlan, type WorkspaceMode } from '../sandbox/workspace.ts'
-import { BASE_CLONE_UNUSABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, StaleBaseError, baseCloneFor, checkBaseClone,
-  repositoryOf, staleBaseGuardNotice, staleBaseMessage, unresolvableBaseMessage, unusableBaseMessage, type BaseCheck } from './base.ts'
+import { BASE_CLONE_UNUSABLE, BASE_NOT_REFERENCE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, StaleBaseError, baseCloneFor, checkBaseClone,
+  notReferenceBaseMessage, repositoryOf, staleBaseGuardNotice, staleBaseMessage, unresolvableBaseMessage, unusableBaseMessage, type BaseCheck } from './base.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -296,11 +296,12 @@ export class DshExecutor implements Executor {
   /**
    * Prepares a new ticket's workspace the way this deployment executes Workers (#304).
    *
-   * Host mode first refuses a base clone that is behind its remote (#311), then runs the configured `executor.prepare`
+   * Host mode first refuses a base clone that is not the base branch at `refs/remotes/origin/<baseBranch>` — behind that ref
+   * (#311), or ahead of it or off its history, or checked out on another branch (#339) — then runs the configured `executor.prepare`
    * command in the workspace's parent directory with the ticket's execution environment variables, then verifies the
    * directory as the worker sees it.
    * A failed prepare command throws `PrepareFailed`, which is not retried automatically; an empty directory it left is removed, a non-empty one kept.
-   * @throws StaleBaseError when the base clone the command names is behind its remote, before the command runs.
+   * @throws StaleBaseError when the base clone the command names is not the remote's base branch, before the command runs.
    * @throws PrepareFailed with the command's output when the prepare command fails.
    */
   private async prepareDirectory(ticket: Ticket): Promise<void> {
@@ -323,19 +324,24 @@ export class DshExecutor implements Executor {
   }
 
   /**
-   * Refuses a Launch whose workspace would be prepared from a base clone that is behind its remote (#311): the prepare
-   * command decides what a workspace contains, and a base it never refreshed hands the Worker a tree that predates the
-   * change it was dispatched for. The comparison is made before the command runs, so nothing is prepared from a stale
-   * base, and the Ticket fails with the reason `workspace_base_stale` rather than starting the Worker on such a tree.
+   * Refuses a Launch whose workspace would be prepared from a base clone that is not its remote's base branch. Behind
+   * (#311): the prepare command decides what a workspace contains, and a base the operator never refreshed hands the Worker
+   * a tree that predates the change it was dispatched for. Ahead, off the ref's history, or on another branch (#339): the prepare command
+   * builds the workspace from the clone's `HEAD`, so a base that is not the reference starts the next Ticket from
+   * unlanded work with nothing saying so. The comparison is made before the command runs, so nothing is prepared from
+   * such a base, and the Ticket fails with the reason `workspace_base_stale` or `base_not_reference` rather than starting
+   * the Worker on such a tree.
    *
    * A resumed ticket reuses its prepared directory: a workspace is prepared from the base once, and a later launch
-   * cannot re-prepare it, so the comparison then covers the base clone alone and refuses only when that clone is stale.
+   * cannot re-prepare it, so the comparison then covers the base clone alone and refuses only when that clone is not the
+   * reference.
    *
    * Which clone is compared against comes from the Ticket's own repository (#317): the single `executor.baseClone` when it is
    * that repository's clone, else the one `executor.baseCloneTemplate` expands to for it. A Ticket whose repository names no
    * clone is prepared exactly as the prepare command says, as it was before the guard existed.
-   * @throws StaleBaseError with `workspace_base_stale` when the base clone is behind `refs/remotes/origin/<baseBranch>`, and
-   * with `base_clone_unusable` when the clone is not a Git repository or the settings cannot name one for the repository.
+   * @throws StaleBaseError with `workspace_base_stale` when the base clone is behind `refs/remotes/origin/<baseBranch>`,
+   * with `base_not_reference` when it is ahead of it, off its history, or on another branch, and with `base_clone_unusable` when the
+   * clone is not a Git repository or the settings cannot name one for the repository.
    */
   private async refuseStaleBase(ticket: Ticket, directory: string, environment: Record<string, string>): Promise<void> {
     const settings = this.host.store.settings().executor
@@ -352,9 +358,11 @@ export class DshExecutor implements Executor {
     const check: BaseCheck = await checkBaseClone(this.host.context.subprocess, base,
       AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)]))
     if (check.state === 'unusable') throw new StaleBaseError(BASE_CLONE_UNUSABLE, unusableBaseMessage(base.directory, base.branch, check.reason, setting))
-    if (check.state !== 'stale') return
+    if (check.state !== 'stale' && check.state !== 'notReference') return
     const reused = await stat(directory).then(() => true, () => false) ? `Its workspace ${directory} was already prepared and is reused` : ''
-    throw new StaleBaseError(WORKSPACE_BASE_STALE, staleBaseMessage(check, base.directory, reused))
+    throw check.state === 'stale'
+      ? new StaleBaseError(WORKSPACE_BASE_STALE, staleBaseMessage(check, base.directory, reused))
+      : new StaleBaseError(BASE_NOT_REFERENCE, notReferenceBaseMessage(check, base.directory, reused))
   }
 
   /**

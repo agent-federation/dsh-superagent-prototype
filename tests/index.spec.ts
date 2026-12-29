@@ -16,6 +16,8 @@ const start = vi.hoisted(() => ({
   ready: Promise.resolve() as Promise<void>,
   /** The release of the next start; a start that mounts releases nothing before the plugin's disposal. */
   release: undefined as (() => Promise<void>) | undefined,
+  /** What the next construction throws, as a constructor that takes the state lock throws when another process holds it. */
+  construct: undefined as Error | undefined,
 }))
 vi.mock('../src/app/runtime.ts', () => ({ Runtime: class {
   ready = start.ready
@@ -23,6 +25,7 @@ vi.mock('../src/app/runtime.ts', () => ({ Runtime: class {
   readonly restart: () => void
   readonly stop: ReturnType<typeof vi.fn>
   constructor(_ctx: unknown, machine: Machine, restart: () => void) {
+    if (start.construct) throw start.construct
     this.machine = machine; this.restart = restart
     this.stop = vi.fn(() => start.release ? start.release() : Promise.resolve())
     start.machines.push(this); start.stops.push(this.stop)
@@ -33,7 +36,7 @@ afterEach(() => {
   // Every process spy and stub of a test goes with it, and the next start mounts a mounted orchestrator that releases nothing
   // on its own — also when an assertion failed before the test could put either back.
   vi.restoreAllMocks()
-  start.ready = Promise.resolve(); start.release = undefined
+  start.ready = Promise.resolve(); start.release = undefined; start.construct = undefined
 })
 /** A start at the machine settings the plugin resolved, and the release it holds. */
 interface Started { machine: Machine; restart: () => void; stop: ReturnType<typeof vi.fn> }
@@ -194,6 +197,22 @@ it('ends a failed start when the process log cannot prove itself, as the sink st
   } finally { ctx.logger.buffer = buffer }
   expect(written[0]).toContain('log sink unproven')
   expect(exit.mock.calls).toEqual([[1]])
+})
+
+it('ends the process for a construction that throws, which is where the state lock used to fail (#332)', async () => {
+  // A constructor that fails throws past every caller's guard unless the start's own try wraps it. This is the round the
+  // host paid for, kept as a guard against the lock returning to a constructor.
+  const held = new Error('Lock file is already being held')
+  const before = start.stops.length
+  start.construct = held
+  const { ctx } = context()
+  const plugin = (ctx.logger as unknown as (name: string) => { error: ReturnType<typeof vi.fn> })('dsh-superagent')
+  const { exit } = endOfProcess()
+  await expect(apply(ctx as never, Config({ stateDir: '/srv/state' }))).rejects.toBeInstanceOf(Exit)
+  expect(exit.mock.calls).toEqual([[1]])
+  expect(plugin.error.mock.calls).toEqual([[expect.stringContaining('could not start'), String(held)]])
+  // No runtime was built, so there is nothing to release and no start it left behind.
+  expect(start.stops).toHaveLength(before)
 })
 
 it('leaves a start that mounts serving until the plugin is disposed (#332)', async () => {

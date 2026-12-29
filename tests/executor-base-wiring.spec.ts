@@ -8,7 +8,7 @@
  *
  *  1. behind: the remote moved and the clone fetched only its remote-tracking ref,
  *  2. current: the clone fetched its checkout, so its `HEAD` is the remote tip,
- *  3. ahead: a commit made in the clone is deliberate and is not "behind",
+ *  3. ahead: a commit made in the clone without pushing is not the reference, and is refused as `base_not_reference` (#339),
  *  4. unusable: a directory that is not a repository, a path inside another repository, and a path that does not exist,
  *     each named as configured,
  *  5. no remote ref: nothing to compare, so nothing to refuse.
@@ -31,7 +31,8 @@ import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { agentVariables, runAsWorker } from '../src/infra/environment.ts'
-import { BASE_CLONE_UNUSABLE, WORKSPACE_BASE_STALE, baseCloneOf, checkBaseClone, staleBaseMessage, unusableBaseMessage } from '../src/executor/base.ts'
+import { BASE_CLONE_UNUSABLE, BASE_NOT_REFERENCE, WORKSPACE_BASE_STALE, baseCloneOf, checkBaseClone, notReferenceBaseMessage,
+  staleBaseMessage, unusableBaseMessage } from '../src/executor/base.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 const exec = promisify(execFile)
@@ -166,17 +167,100 @@ describe('a base clone that is not behind is not refused (#320)', () => {
     expect(await head(clone)).toBe((await git(clone, ['rev-parse', 'refs/remotes/origin/main'])).stdout.trim())
     expect(await checkBaseClone(runner, baseCloneOf(clone, 'main'), signal, workerEnv())).toEqual({ state: 'current' })
   })
-  /** Case 3, ahead: a commit made in the clone is deliberate, and neither the remote alone nor a later fetch refuses it. */
-  it('ahead: a commit made in the clone without pushing is deliberate, not behind', async () => {
+  /**
+   * Case 3, current, and the boundary #339 draws on the same commit: an equality, and one commit more. The clone at the
+   * remote tip on the base branch is the reference; the same clone with one commit of its own is not, and the two answers
+   * differ by that commit alone.
+   */
+  it('current: at the remote tip is the reference, and one commit of its own is not', async () => {
     const { remote, clone } = await remoteAndClone()
+    const tip = await advanceRemote(remote, 'ten')
+    await git(clone, ['pull', '-q', '--ff-only', 'origin', 'main'])
+    expect(await head(clone)).toBe(tip)
     const base = baseCloneOf(clone, 'main')
-    const local = await commit(clone, 'local')
-    // The remote-tracking ref still names the remote tip, and the local commit is not on it.
-    expect(local).not.toBe((await git(clone, ['rev-parse', 'refs/remotes/origin/main'])).stdout.trim())
     expect(await checkBaseClone(runner, base, signal, workerEnv())).toEqual({ state: 'current' })
-    // It stays current when the remote also moves: the local base is off the remote ref, neither ancestor nor descendant.
-    await advanceRemote(remote, 'six')
-    await git(clone, ['fetch', '-q', 'origin'])
+    const local = await commit(clone, 'one-more')
+    expect(await checkBaseClone(runner, base, signal, workerEnv())).toMatchObject({ state: 'notReference', head: local, remote: tip, ahead: 1 })
+  })
+})
+
+describe('a base clone that is not exactly the reference is refused (#339)', () => {
+  /**
+   * The guard used to accept a clone that was merely not behind: a commit in the clone, a checkout of another branch, or
+   * a detached `HEAD` answered `current`, and the prepare command built the next workspace from that `HEAD`. Each of the
+   * three states is driven here against a real repository, with the message an operator fixes the clone from.
+   */
+  it('ahead: a commit made in the clone without pushing is refused, and names the branch, both commits and the reset', async () => {
+    const { clone } = await remoteAndClone()
+    const base = baseCloneOf(clone, 'main')
+    const reference = await head(clone)
+    const local = await commit(clone, 'unlanded')
+    // The remote-tracking ref still names the remote tip: the clone is ahead of it by one commit of its own.
+    expect((await git(clone, ['rev-parse', 'refs/remotes/origin/main'])).stdout.trim()).toBe(reference)
+    const check = await checkBaseClone(runner, base, signal, workerEnv())
+    expect(check).toEqual({ state: 'notReference', branch: 'main', head: local, remote: reference, ahead: 1, onBranch: 'main' })
+    // The message is the operator's contract: the clone, the branch it is on, both commits, the reason, and the reset.
+    const message = notReferenceBaseMessage(check as Extract<typeof check, { state: 'notReference' }>, clone)
+    expect(message).toContain(clone)
+    expect(message).toContain('branch main')
+    expect(message).toContain('is on branch main')
+    expect(message).toContain(local)
+    expect(message).toContain(reference)
+    expect(message).toContain('1 commit ahead of refs/remotes/origin/main')
+    expect(message).toContain(`(${BASE_NOT_REFERENCE})`)
+    expect(message).toContain(`git -C ${clone} checkout main`)
+    expect(message).toContain(`git -C ${clone} fetch --prune origin main`)
+    expect(message).toContain(`git -C ${clone} merge --ff-only origin/main`)
+    // Following the message makes the same clone the reference again: the reset it names is what clears the refusal.
+    await git(clone, ['reset', '-q', '--hard', 'origin/main'])
+    expect(await head(clone)).toBe(reference)
+    expect(await checkBaseClone(runner, base, signal, workerEnv())).toEqual({ state: 'current' })
+  })
+  it('another branch: a clone checked out on a branch of its own is refused, and names that branch', async () => {
+    const { clone } = await remoteAndClone()
+    const base = baseCloneOf(clone, 'main')
+    const reference = await head(clone)
+    await git(clone, ['checkout', '-q', '-b', 'fix/332-lock-fail-closed'])
+    const local = await commit(clone, 'worker-work')
+    const check = await checkBaseClone(runner, base, signal, workerEnv())
+    expect(check).toEqual({ state: 'notReference', branch: 'main', head: local, remote: reference, ahead: 1, onBranch: 'fix/332-lock-fail-closed' })
+    const message = notReferenceBaseMessage(check as Extract<typeof check, { state: 'notReference' }>, clone)
+    // The branch the clone is on is the one the operator checks back out of, and it is not the base branch.
+    expect(message).toContain('is on branch fix/332-lock-fail-closed')
+    expect(message).toContain(`git -C ${clone} checkout main`)
+    // A branch with no commit of its own, at the reference's commit, is still refused: the clone is not on the base branch,
+    // and the next `git pull` in it would move that branch, not the reference. The count there is zero, which the message
+    // says rather than implying the clone is level with the reference in every respect.
+    await git(clone, ['checkout', '-q', '-B', 'review-copy', reference])
+    const level = await checkBaseClone(runner, base, signal, workerEnv())
+    expect(level).toEqual({ state: 'notReference', branch: 'main', head: reference, remote: reference, ahead: 0, level: true, onBranch: 'review-copy' })
+    const levelMessage = notReferenceBaseMessage(level as Extract<typeof level, { state: 'notReference' }>, clone)
+    // The message says which fact is wrong rather than calling a clone level with the remote "0 commits ahead".
+    expect(levelMessage).toContain('is on branch review-copy, which is refs/remotes/origin/main')
+    expect(levelMessage).not.toContain('0 commits ahead')
+    expect(levelMessage).toContain(`git -C ${clone} checkout main`)
+  })
+  it('detached: a clone whose HEAD is detached is refused, and the message says detached rather than naming a branch', async () => {
+    const { clone } = await remoteAndClone()
+    const base = baseCloneOf(clone, 'main')
+    const reference = await head(clone)
+    // Detached, and holding one commit of its own that no branch and no remote has: ahead, but not on a branch at all.
+    await git(clone, ['checkout', '-q', '--detach'])
+    const local = await commit(clone, 'detached-work')
+    const check = await checkBaseClone(runner, base, signal, workerEnv())
+    expect(check).toEqual({ state: 'notReference', branch: 'main', head: local, remote: reference, ahead: 1, detached: true })
+    const message = notReferenceBaseMessage(check as Extract<typeof check, { state: 'notReference' }>, clone)
+    expect(message).toContain('is detached')
+    expect(message).toContain(local)
+    expect(message).toContain(reference)
+    // A detached HEAD is named as such, never guessed into a branch name.
+    expect(message).not.toContain('is on branch')
+    expect(message).toContain(`git -C ${clone} checkout main`)
+    expect(message).toContain(`(${BASE_NOT_REFERENCE})`)
+    // Detached *at* the reference is not refused: a worktree added from the clone starts at the commit the reference names,
+    // whatever HEAD is called. The line this guard draws is about the commit, not about the name of the symbol.
+    await git(clone, ['checkout', '-q', '--detach', reference])
+    expect(await head(clone)).toBe(reference)
     expect(await checkBaseClone(runner, base, signal, workerEnv())).toEqual({ state: 'current' })
   })
 })

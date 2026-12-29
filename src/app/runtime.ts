@@ -181,9 +181,6 @@ export class Runtime extends Service implements SourceHost {
           newDigest: this.principals.digests.digest(credential), result: 'applied',
           error: 'adopted the deployment-provisioned bootstrap credential' })
     }
-    const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
-    const release = lockSync(machine.stateDir, { stale: 30_000, onCompromised: compromised })
-    this.releaseLock = async () => { release() }
     let opened: Store | undefined
     try {
       // Create or validate the capability token before any management route is mounted; bad token state fails startup.
@@ -322,8 +319,8 @@ export class Runtime extends Service implements SourceHost {
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
       this.ready = this.initialize()
     } catch (error) {
-      // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
-      try { opened?.close() } finally { release() }
+      // Release the database if construction fails so an in-process restart can open it again.
+      opened?.close()
       throw error
     }
   }
@@ -527,6 +524,24 @@ export class Runtime extends Service implements SourceHost {
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {
+    // The state directory is locked as the start's first act, and before the database was opened in the constructor: another
+    // process holding it means this start mounts no orchestrator, which `ready` rejects with like any other failure. It used
+    // to be the constructor's, which threw past every caller's start guard — the plugin's own included — leaving a process
+    // that served without an orchestrator (#332).
+    const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
+    const release = lockSync(this.machine.stateDir, { stale: 30_000, onCompromised: compromised })
+    const releaseLock = this.releaseLock = async () => { release() }
+    try {
+      await this.mount()
+    } catch (error) {
+      // Release the state lock if mounting fails so an in-process restart can reacquire it; `stop()` releases what did mount.
+      await releaseLock().catch((failed: unknown) => { this.ctx.logger.warn('dsh-superagent could not release its state directory lock: %s',
+        String(failed)) })
+      throw error
+    }
+  }
+  /** Mount what this start serves: the management routes, then setup and the loops that follow it. */
+  private async mount(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
     // The PR-Agent expectation is reported whether or not setup resolves, because it is a property of this deployment's
