@@ -1024,3 +1024,24 @@ describe('configuration and composition', () => {
     expect(testMachine().sessionBindings).toBeUndefined()
   })
 })
+
+describe('§4.3 — an entry that omits a derived field is the same identity, not a conflict', () => {
+  // `onboard-principal` writes `principal`, `scope`, `role` and no `federation`; the consumer derives it from `principal`.
+  // Comparing raw fields called that entry a conflict, so the first bind on a host with a legacy file refused (#331).
+  it('is idempotent against an entry written without a federation field', () => {
+    const path = prepare()
+    writeFileSync(path, `${JSON.stringify({ bindings: [{ sessionId: ORCHESTRATOR, principal: 'agent-federation/control-plane/lead',
+      scope: 'control-plane', role: 'lead', issuedBy: 'onboard-principal', createdAt: '2026-12-26T20:31:20.793Z' }] }, null, 2)}\n`, { mode: 0o600 })
+    chmodSync(path, 0o600)
+    expect(writer().bind(orchestrator())).toMatchObject({ kind: 'idempotent', sessionId: ORCHESTRATOR })
+    // And it is left exactly as it was: the writer does not "upgrade" an operator's entry.
+    expect(JSON.parse(readFileSync(path, 'utf8')).bindings[0]).not.toHaveProperty('federation')
+  })
+  it('still refuses an entry whose principal names another identity', () => {
+    const path = prepare()
+    writeFileSync(path, `${JSON.stringify({ bindings: [{ sessionId: ORCHESTRATOR, principal: 'agent-federation/other/lead',
+      scope: 'other', role: 'lead', issuedBy: 'onboard-principal', createdAt: '2026-12-26T20:31:20.793Z' }] }, null, 2)}\n`, { mode: 0o600 })
+    chmodSync(path, 0o600)
+    expect(writer().bind(orchestrator())).toMatchObject({ kind: 'refused', reason: 'conflictingBinding' })
+  })
+})
