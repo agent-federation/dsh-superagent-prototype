@@ -48,8 +48,8 @@ describe('configuration schema', () => {
       admissionContextTimeoutMs: read.admissionContextTimeoutMs.get() })
       .toEqual({ stateDir: join(dir, 'state'), promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000,
         sandbox: expect.objectContaining({ enabled: false, brokerFs: '', helperPath: join(dir, 'state', 'broker', 'bin', 'dsh-peer-helper') }),
-        // A configuration that provisions no bootstrap credential has no operator, and says so explicitly.
-        bootstrap: { operator: '', scopes: [], credential: '' },
+        // A configuration that provisions no bootstrap credential has no operator, and says so explicitly: no file, no form.
+        bootstrap: { operator: '', scopes: [], credential: '', credentialFile: '' },
         prAgent: { command: '', commandArgs: [], model: '', engineVersion: '', timeoutMs: 600_000, tempRoot: '',
           envNames: [], env: {}, providerEnvFiles: [] },
         review: { checkout: '', model: { model: '', provider: '', reasoningEffort: '' } } })

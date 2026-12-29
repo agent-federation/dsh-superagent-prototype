@@ -18,13 +18,12 @@ import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { launch, type CapturePoint } from './capture-browser.ts'
 import { pngHeader } from './png.ts'
+import { SCENARIO, type Scenario } from './scenario.ts'
 import { designTokens } from './theme.ts'
 
-/** The one scenario every capture shows: the Source settings page, English, light, at 1440×900, in its default state. */
-export const SCENARIO: Scenario = { viewport: { width: 1440, height: 900 }, locale: 'en', theme: 'light' }
+// The scenario lives in its own module: the captured page imports it too, and this harness loads a browser at import time.
+export { SCENARIO, type Scenario }
 
-/** The scenario and the capture's own shapes; written out because the harness is type-stripped, not compiled. */
-export interface Scenario { viewport: { width: number; height: number }; locale: 'zh' | 'en'; theme: 'light' | 'dark' }
 export interface CaptureRequest {
   /** The checkout of the commit to capture. */
   root: string
@@ -163,6 +162,23 @@ export async function buildPage(root: string, entry: string, jsx = 'automatic'):
   // NOSONAR: root is a git worktree created by the local capture command, not model-supplied input.
   const require = createRequire(join(root, 'package.json')) // NOSONAR
   const esbuild = require('esbuild')
+  // The fixture page's own stand-ins for the host modules the panel reaches by value, which a page cannot run (see `entry.ts`).
+  const stand = join(dirname(entry), 'entry.ts')
+  // What a host module's import is replaced with: the fixture's data module, beside the stand-in for every relative import.
+  // What the fixture's data module is: the host modules the panel reaches by value, and the rule an approved save is read by.
+  const stub = [
+    'export const APPROVED_ORIGIN = /^approval:/',
+    'export const recordedApproval = (origin) => {',
+    '  if (typeof origin !== "string" || !APPROVED_ORIGIN.test(origin)) return undefined',
+    '  const text = origin.slice("approval:".length).trim()',
+    '  return text === "" ? undefined : text.slice(0, 500)',
+    '}',
+    'export const hasApprovalReason = (origin) => recordedApproval(origin) !== undefined',
+    'export const NO_COMMANDS = new Proxy({}, { get: () => () => Promise.resolve({ code: 0, stdout: "", stderr: "" }) })',
+    'export const SETUP_FIELDS = { feishu: [], github: [] }',
+    'export const DEFAULT_LAUNCH_ENV_PORT = 4123',
+    'export const SCENARIO = { viewport: { width: 1440, height: 900 }, locale: "en", theme: "light" }',
+  ].join('\n')
   const styles = readFileSync(join(root, 'src/client/client.css'), 'utf8') // NOSONAR: root is the operator-created capture worktree.
   // Plugins are only available to the asynchronous build, so the page is built once each capture starts.
   const result = await esbuild.build({
@@ -173,11 +189,20 @@ export async function buildPage(root: string, entry: string, jsx = 'automatic'):
     plugins: [{
       // The page runs no Node code: a module the panel imports for its types alone gets a stub, never a resolution.
       name: 'no-node-builtins',
-      setup(plugin: { onResolve: (options: { filter: RegExp }, callback: (resolution: { path: string }) =>
-        { path: string; namespace: string }) => void
+      setup(plugin: { onResolve: (options: { filter: RegExp; namespace?: string }, callback: (resolution: { path: string;
+          resolveDir?: string }) => { path: string; namespace: string } | undefined) => void
       onLoad: (options: { filter: RegExp; namespace: string }, callback: () => { contents: string; loader: 'js' }) => void }) {
         plugin.onResolve({ filter: /^node:/ }, resolution => ({ path: resolution.path, namespace: 'stub' }))
+        // The stand-in's own re-export, from the plugin namespace it lives in, is the worktree's entry module.
+        plugin.onResolve({ filter: /^entry\.ts$/ }, () => ({ path: entry, namespace: 'stand-in' }))
+        // A host module the page imports for values rather than types resolves to the fixture's own stand-in, so a capture
+        // never bundles host code — and a base checkout that reaches none of them is unaffected.
+        plugin.onResolve({ filter: /(^|\/)(app\/mutation-guard|launch-environment|infra\/commands|deployment)(\.ts)?$/,
+          namespace: 'file' }, () => ({ path: stand, namespace: 'stand-in' }))
         plugin.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: NODE_STUB, loader: 'js' }))
+        // The stand-in module is the page's entry module, relative to every import esbuild resolves it for; its named exports
+        // answer the host module each import asked for.
+        plugin.onLoad({ filter: /.*/, namespace: 'stand-in' }, () => ({ contents: stub, loader: 'js' }))
       },
     }, {
       name: 'panel-stylesheet',
@@ -221,21 +246,22 @@ html, body { margin: 0; width: ${width}px; height: ${height}px; background: var(
  * How to compile the panel's TSX. The automatic runtime needs `react/jsx-runtime`, which the checkout resolves; the classic
  * runtime needs React itself, which a checkout with an incomplete install may not resolve from its entry point.
  */
-function jsxMode(root: string): 'automatic' | 'transform' {
+export function jsxMode(root: string): 'automatic' | 'transform' {
   try { createRequire(join(root, 'package.json')).resolve('react/jsx-runtime'); return 'automatic' } catch { return 'transform' }
 }
 
 /**
- * The fixture's entry module. A checkout from before the fixture existed (a pull request's base) gets the fixture this
- * command ships copied into that checkout, so its relative imports resolve against that base's panel components.
+ * The fixture's entry module. A checkout from before this fixture existed (a pull request's base) gets the fixture this
+ * command ships copied into that checkout, so its relative imports resolve against that base's panel components. The page
+ * runs `main.ts`; `entry.ts` holds the data the panel's own module paths resolve to inside the page.
  */
 function entryOf(root: string): string {
-  const own = join(root, 'tests/fixtures/visual/entry.ts')
-  if (existsSync(own)) return own
+  const own = join(root, 'tests/fixtures/visual/main.ts')
+  if (existsSync(join(root, 'tests/fixtures/visual/entry.ts')) && existsSync(own)) return own
   const shipped = dirname(fileURLToPath(import.meta.url))
   const staged = join(root, 'tests/fixtures/visual')
   cpSync(shipped, staged, { recursive: true })
-  return join(staged, 'entry.ts')
+  return join(staged, 'main.ts')
 }
 
 /** A checkout of this project: the panel sources and installed dependencies. */

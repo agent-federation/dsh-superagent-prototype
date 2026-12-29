@@ -82,24 +82,33 @@ so it answers `403` with `code: "operatorRequired"` rather than the generic `401
 names no route and grants nothing; it tells a caller holding a valid credential which operation it
 cannot perform, and the panel uses it to gate its mutation controls instead of retrying.
 
-## The panel's read-only credential
+## The panel's credentials
 
-The web panel obtains the instance token from `GET /orchestrator/capability` and presents it as the
-service credential, so by construction it can read every management view and cannot mutate. No
-operator credential reaches the browser in this version: a trusted operator path for the panel is a
-follow-up slice (host-side authenticated operator context and a narrow action capability rather
-than a long-lived bearer in browser code), and `/orchestrator/capability` will not mint operator
-authority for merely presenting the service token.
+The web panel reads with the instance token from `GET /orchestrator/capability`, presented as the
+service credential, so a freshly opened panel can read every management view and cannot mutate. It is
+mutable only with an operator credential, which its operator pastes into the panel:
 
-The panel learns which principal it holds from `GET state`, which reports the admitted
-principal's `kind` and `scopes`, so it gates every mutation control from its first data render
-rather than looking operational until a click fails: the controls are unavailable with the
-localized reason, and reads are unaffected. Before that first answer the panel shows its loading
-state, a state view without a principal keeps it gated, and an `operatorRequired` refusal raises
-the same gate for the rest of the session. A mutation refused that way is never shown as
-successful. Deployment note: a release
-that makes mutations operator-only is therefore released together with this panel behaviour, so no
-deployed panel appears to work while its existing mutations are refused.
+- The panel holds the credential for the tab's lifetime, in memory only. It is never written to
+  storage, never appears in a URL and is never logged.
+- It is presented with its `x-orchestrator-principal: operator` claim on the reads that prove it and
+  on every mutation, so the principal the host admits — the operator's name and scopes — is what
+  `GET state` reports back and what the panel shows.
+- A credential the host refuses (`401`) is cleared and reported in the panel instead of leaving it
+  silently read-only; a credential without the issued form is never sent at all.
+- `/orchestrator/capability` still mints no operator authority: holding the service token yields
+  reads only.
+
+The panel learns which principal it holds from `GET state`, which reports the admitted principal's
+`kind`, `scopes` and, for an operator, `operatorId`. Without a credential, or with one admitted
+without a mutation scope, every mutation control is unavailable with the localized reason, and reads
+are unaffected: nothing looks operational until a click fails. Before the first answer the panel
+shows its loading state, a state view without a principal keeps it gated, and an `operatorRequired`
+refusal raises the same gate. A mutation refused that way is never shown as successful.
+
+A widening save — the Policy, the accept mode, an enabled Source's configuration, and the executor's
+directory, prepare command and blocked list — is admitted and then refused `approvalRequired` until
+its operator records why (#342). The panel asks for the reason and resends the same save with it; the
+reason is stored in the block's origin, the history shows it, and the audit keeps its digest.
 
 ## What admits a request
 
@@ -244,9 +253,10 @@ bootstrap:
   operator/credentials/bootstrap-<operator>/revoke`. It is bounded by the same maximum lifetime, so it
   ends on its own and the deployment provisions it again (or the operator re-issues) at the next start.
   Adopting it writes one attributable record with the `deployment` actor.
-- It is **never a browser or panel credential**: no route hands it to the panel, and the panel keeps
-  only the service credential. The operator uses it once to issue its own credential and then revokes
-  it.
+- It is **never handed to the browser by any route**: no route returns it, and the panel never
+  receives it from the host. An operator who pastes the file's secret into the panel's operator field
+  is presenting it themselves, exactly as a caller of `GET /settings` does above; the panel keeps it
+  in the tab's memory, and a shorter-lived `management-operator-…` credential works there too.
 - **Without the setting** no operator exists: the lifecycle routes are closed (every mutation is
   refused for want of an operator credential) and the instance is read-only through the service
   principal until the deployment provisions one.
@@ -494,13 +504,6 @@ belong beside the routes above:
   principal or a main-Session tool never reaches this route and cannot move these fields at all. Task
   routing (`executor.routing`) needs no reason and stays the panel save's alone, refused
   `panelOnlyRouting` for any other origin.
-- **A prepare command that does not parse is refused at save time** (#345). Before a save of the
-  `executor` block stores anything, the candidate `executor.prepare` is handed to `sh -n`, the shell the
-  Executor itself runs it with, and a script the parser rejects is answered `400`
-  `{ "code": "prepareSyntax", "values": { "error": "sh rejects it: …" } }` with nothing stored. This is
-  a syntax check, not a sandbox: none of the script runs. `blockedCommands` entries are names, not
-  programs, and the block's schema is what refuses one holding whitespace, a shell metacharacter or a
-  path. The check is server-side, so the panel is one client of it rather than the rule.
 - **A record says how the change was authorized.** A management record's `authorization` names the
   principal (`operator`), the scopes the path required and, for an approved save, the reason's digest; a
   main-Session tool's record names `main-session`, the Trigger of the explicit request it cited, that

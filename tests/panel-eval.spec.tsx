@@ -3,13 +3,13 @@
 import { act } from 'react'
 import { beforeEach, expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field } from './fixtures/panel.tsx'
+import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field, signInBeforeMount } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
 // These tests exercise what a mutation does once an authorized operator action has happened; the panel's own gated state
 // is covered by the panel gate tests, which leave the default refusal in place.
-beforeEach(() => { server.mutations = 'accepted' })
+beforeEach(() => { server.mutations = 'accepted'; signInBeforeMount() })
 it('opens the Decisions under Policy from the flow line with their reasons, Decisions that start work first, filterable by kind',
   async () => {
   await mount()
@@ -40,6 +40,8 @@ it('keeps a Policy draft across remounts, and merges another save into it sender
   expect(all('.dt-subtab').map(tab => tab.textContent)).toEqual(['飞书', 'GitHub'])
   await addUser()
   expect(text()).toContain(zh.draftKept)
+  // A reload into the same tab holds the operator credential it pasted, so the draft is not shown behind a read-only page.
+  signInBeforeMount()
   await remount()
   expect(text()).toContain(zh.draftRestored)
   expect(all('.dt-part .dt-rows-item')).toHaveLength(2)

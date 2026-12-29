@@ -13,7 +13,8 @@ checked-in fake management API.
 | --- | --- | --- |
 | Scenario | `tests/fixtures/visual/harness.ts` (`SCENARIO`) | English; light theme, 1440×900 viewport, default state, no interaction |
 | Sides | `.github/workflows/visual.yml` | Before is the pull request's base commit; After is its head. A base from before this fixture existed is still captured: the command's own entry is built against that base's panel components, so both sides differ only in the code under review |
-| Page | `tests/fixtures/visual/entry.ts` → `view.tsx` | The real `App`, `SettingsPage` and `SourceCard`, opened on Settings → Sources in a fresh page |
+| Page | `tests/fixtures/visual/main.ts` → `view.tsx` | The real `App`, `SettingsPage` and `SourceCard`, opened on Settings → Sources in a fresh page, with the operator line above every page (#344) and its **What can I change?** disclosure opened |
+| Data module | `tests/fixtures/visual/entry.ts` | What the panel's own host modules resolve to inside the page, which runs no host code: the rule an approved save's reason is read by, the launch environment's commands, and the deployment fields setup reads. The capture harness resolves those module paths to this file, so they never pull `node:fs` or `node:child_process` into the bundle; a base checkout that reaches none of them is unaffected |
 | Data | `tests/fixtures/visual/api.ts`, `records.ts` | The panel's management API answered by fixtures: one GitHub Source card, a read-only service principal, empty Ticket/Thread pages. Writes are refused, and a request to any other origin fails the capture |
 | Theme | `tests/fixtures/visual/theme.ts` | A light-theme stand-in for DeepSeek Harness's `--dsw-alias-*` tokens, which the host normally serves |
 | Driver | `tests/fixtures/visual/capture-browser.ts`, `harness.ts` | A headless Chrome/Chromium driven over the DevTools Protocol; the bundle is built with esbuild from the checkout under capture |

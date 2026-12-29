@@ -27,11 +27,14 @@ function credentialFile(secret: string, mode = 0o600): string {
 const SECRET = 'CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk'
 
 it('reads the bootstrap credential with the private-file discipline the service token has', () => {
-  expect(bootstrapGrant({ operator: 'zaebee', scopes: ['credentials:write', 'inspection:read'],
-    credentialFile: credentialFile(SECRET) })).toEqual({ operator: 'zaebee', scopes: ['credentials:write', 'inspection:read'],
-    credential: `management-bootstrap-${SECRET}` })
+  const file = credentialFile(SECRET)
+  // The grant names the file it was read from, which is what the startup line tells the operator to open; never its secret.
+  expect(bootstrapGrant({ operator: 'zaebee', scopes: ['credentials:write', 'inspection:read'], credentialFile: file }))
+    .toEqual({ operator: 'zaebee', scopes: ['credentials:write', 'inspection:read'], credential: `management-bootstrap-${SECRET}`,
+      credentialFile: file })
   // No setting at all provisions nothing, which is an instance with no operator rather than an error.
-  expect(bootstrapGrant({ operator: '', scopes: [], credentialFile: '' })).toEqual({ operator: '', scopes: [], credential: '' })
+  expect(bootstrapGrant({ operator: '', scopes: [], credentialFile: '' }))
+    .toEqual({ operator: '', scopes: [], credential: '', credentialFile: '' })
   // An incomplete setting fails rather than silently running unadministered.
   expect(() => bootstrapGrant({ operator: 'zaebee', scopes: [], credentialFile: credentialFile(SECRET) })).toThrow(/at least one scope/)
   expect(() => bootstrapGrant({ operator: 'zaebee', scopes: [...READ_SCOPES], credentialFile: '' })).toThrow(/credentialFile is required/)
@@ -68,7 +71,7 @@ it('admits the adopted bootstrap credential as an operator with its scopes and l
 it('lets a fresh instance obtain its first operator credential from the deployment setting', async () => {
   const bootstrap = `management-bootstrap-${SECRET}`
   const host = await startRuntime(undefined, undefined, { bootstrap: { operator: 'zaebee',
-    scopes: [...READ_SCOPES, ...MUTATION_SCOPES], credential: bootstrap } })
+    scopes: [...READ_SCOPES, ...MUTATION_SCOPES], credential: bootstrap, credentialFile: '/srv/state/bootstrap-credential' } })
   try {
     // The bootstrap credential reads, and issues the operator's own short-lived credential for itself.
     const issued = await host.api('POST', 'operator/credentials',
@@ -103,7 +106,7 @@ it('lets a fresh instance obtain its first operator credential from the deployme
 
 /** Without the setting the runtime provisions no operator: the lifecycle is closed until the deployment does. */
 it('has no operator when the deployment provisions no bootstrap credential', async () => {
-  const host = await startRuntime(undefined, undefined, { bootstrap: { operator: '', scopes: [], credential: '' } })
+  const host = await startRuntime(undefined, undefined, { bootstrap: { operator: '', scopes: [], credential: '', credentialFile: '' } })
   try {
     // The runtime provisions no operator: what the fixture itself issues stands alone, and no 'zaebee' exists.
     expect(host.runtime.principals.list().some(status => status.operatorId === 'zaebee')).toBe(false)

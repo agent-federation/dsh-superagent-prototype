@@ -89,7 +89,7 @@ export const TaskRoutesSchema = z.object({
 }).strict()
 /**
  * Task-aware model routing: whether a new worker Session is created from its Ticket's task class, and the route per class.
- * `enabled` is false by default, which keeps every Session on `executor.model`. Only the management panel may change it.
+ * `enabled` is false by default, which keeps every Session on `executor.model`. Only a management save may change it.
  */
 export const RoutingConfigSchema = z.object({
   enabled: z.boolean().default(false),
@@ -114,15 +114,7 @@ export const EvalConfigSchema = z.object({
 }).strict()
 /** The placeholder a `baseCloneTemplate` writes for a repository's name, without its owner (#317). */
 export const REPOSITORY_PLACEHOLDER = '{repo}'
-/**
- * A `blockedCommands` entry: a command *name*, not a program (#345). A blocked command is refused by a shim file the
- * deployment writes under that name, so an entry may hold only what a file name holds — letters, digits, dot, underscore and
- * hyphen, never a separator, a space, a quote or a `$` — and the message says so, since a program such as `docker run`
- * cannot be blocked by naming it.
- */
-export const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/,
-  'A command name holds only letters, digits, dot, underscore and hyphen, is neither "." nor "..", and is not a path')
-  .refine(name => name !== '.' && name !== '..', 'A command name cannot be "." or ".."')
+const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
 /**
  * Executor settings: worker model, task routing for the worker Sessions of new Tickets, concurrency, ticket directory root (empty

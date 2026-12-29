@@ -2,7 +2,7 @@
  * Optimistic settings draft state with sessionStorage persistence and three-way rebase against concurrent saves.
  */
 import { useEffect, useLayoutEffect, useReducer, useRef, type FormEvent } from 'react'
-import { ApiError } from './api.ts'
+import { ApiError, type ApprovalOptions } from './api.ts'
 import { needsOperator, usePanel } from './provider.tsx'
 import { errorText, type T } from './text.ts'
 import { Button } from './controls.tsx'
@@ -61,8 +61,8 @@ function read<V, M>(key: string | undefined): Stored<V, M> | undefined {
 
 export type DraftNotice = { kind: 'restored' | 'rebasing' } | { kind: 'merged'; revision: number }
   | { kind: 'conflict'; revision: number; paths: string[][] } | { kind: 'invalid'; fields: string[] }
-  | { kind: 'failed' | 'unstored'; error: string }
-const FAILURES: ReadonlySet<DraftNotice['kind']> = new Set(['conflict', 'invalid', 'failed', 'unstored'])
+  | { kind: 'failed' | 'unstored'; error: string } | { kind: 'approvalCanceled' }
+const FAILURES: ReadonlySet<DraftNotice['kind']> = new Set(['conflict', 'invalid', 'failed', 'unstored', 'approvalCanceled'])
 export interface DraftState<V, M> {
   phase: 'clean' | 'editing' | 'saving' | 'awaitingRevision'
   draft?: Stored<V, M> | undefined
@@ -118,6 +118,7 @@ export function saveBarText(t: T, { phase, sent, notice }: DraftState<unknown, u
     case 'invalid': return { error: t('invalidSettings', { fields: notice.fields.join(t('listSeparator')) }), status: '' }
     case 'failed': return { error: notice.error, status: '' }
     case 'unstored': return { error: t('draftFailed', { error: notice.error }), status: '' }
+    case 'approvalCanceled': return { error: t('approvalCanceled'), status: '' }
     case 'merged': return { status: words.merged?.(notice.revision) ?? t('saveMerged') }
     case 'rebasing': return { status: t('saveRebasing') }
   }
@@ -126,15 +127,19 @@ export function saveBarText(t: T, { phase, sent, notice }: DraftState<unknown, u
 }
 
 export interface DraftOptions<V> {
+  /** The stored key of the draft; its last segment is the block the save names when it cites an approval reason. */
   key?: string
   saved: V
   revision: number | undefined
-  save: (value: V, revision: number, base: V) => Promise<{ revision: number; restarting?: boolean }>
+  /** The save, which cites `approval` — the reason the panel asked its operator for — when the change widens what may run. */
+  save: (value: V, revision: number, base: V, approval?: ApprovalOptions) => Promise<{ revision: number; restarting?: boolean }>
   reload: () => Promise<unknown>
 }
 /** Manage a settings draft, persisting unsaved edits in `sessionStorage` and rebasing them when newer server revisions arrive. */
 export function useDraft<V, M = undefined>({ key, saved, revision, save, reload }: DraftOptions<V>) {
   const { t, restart, needOperator, operatorRequired } = usePanel()
+  // The block this draft saves, which a widening change cites its reason for; a draft that saves no block asks for none.
+  const block = key?.split('/').at(-1) ?? ''
   const [state, dispatch] = useReducer(draftReducer<V, M>, undefined, () => {
     const stored = read<V, M>(key)
     const initial: DraftState<V, M> = stored ? { phase: 'editing', draft: stored, notice: { kind: 'restored' } } : { phase: 'clean' }
@@ -160,8 +165,14 @@ export function useDraft<V, M = undefined>({ key, saved, revision, save, reload 
     dispatch({ type: 'submit' })
     let result: { revision: number; restarting?: boolean }
     try {
-      result = await save(draft.value, draft.revision, draft.base)
+      // A widening change the host refuses until a reason is cited reaches the operator through the panel's dialog, and the
+      // call that saw the refusal resends the same save with it (api.ts); a canceled reason leaves the draft editable.
+      result = await save(draft.value, draft.revision, draft.base, block ? { block } : undefined)
     } catch (failure) {
+      if (failure instanceof ApiError && failure.code === 'approvalRequired') {
+        dispatch({ type: 'refused', notice: { kind: 'approvalCanceled' } })
+        return
+      }
       // A save refused for want of an operator credential is not a failed save: the panel is gated and says why.
       if (needsOperator(failure)) { needOperator(); dispatch({ type: 'refused', notice: { kind: 'failed', error: t('operatorRequired') } }); return }
       const fields = failure instanceof ApiError ? failure.issues.map(issue => issue.path) : []

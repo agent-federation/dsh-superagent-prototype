@@ -5,13 +5,13 @@ import { createRoot } from 'react-dom/client'
 import { Fields } from '../src/client/settings-kit.tsx'
 import { beforeEach, expect, it, onTestFinished } from 'vitest'
 import { zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field } from './fixtures/panel.tsx'
+import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field, signInBeforeMount } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
 // These tests exercise what a mutation does once an authorized operator action has happened; the panel's own gated state
 // is covered by the panel gate tests, which leave the default refusal in place.
-beforeEach(() => { server.mutations = 'accepted' })
+beforeEach(() => { server.mutations = 'accepted'; signInBeforeMount() })
 it('keeps a person\'s own value where another save changed the same setting, and says so', async () => {
   await mount()
   await click(zh['tab.execution'])
@@ -59,14 +59,19 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
     'worker-model'); await type(effort as HTMLInputElement, 'high')
   expect([...document.querySelectorAll('#dt-worker-model-efforts option')].map(option => option.getAttribute('value'))).toEqual(['high'])
   await click(zh.save)
+  // The directory, the prepare command and the blocked list widen what a Worker may run: the host refuses the save until its
+  // operator gives a reason (#342), so the panel asks for one and resends the same save with it.
+  await type(field<HTMLTextAreaElement>(zh.approvalReason), 'workers move to the new work root')
+  await click(zh.approvalSend)
   // Task routing keeps its defaults here: off, and no route per class.
   expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
     prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', baseClone: '', baseCloneTemplate: '/srv/src/{repo}', baseCloneRoots: ['/srv/src', '/srv/alt'], baseBranch: 'main',
     blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
       model: 'worker-model', reasoningEffort: 'high' },
     routing: { enabled: false, tasks: { coding: null, research: null, review: null, other: null } } })
+  // The Executor's save is two requests: the one refused for want of its reason, and the same save citing it.
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
-    'settings/executor'])
+    'settings/executor', 'settings/executor'])
 })
 
 it('loads configuration history on demand with localized changes, Source field labels and notified Tickets', async () => {

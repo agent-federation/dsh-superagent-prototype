@@ -100,7 +100,7 @@ it('records nothing for a pause that changes nothing, refuses a sync while setup
   expect(() => settings.block('source:x')).toThrow(new UserError('unknownBlock', { block: 'source:x' }))
 })
 
-it('checks every configured task route on save, and lets only the panel change task routing', async () => {
+it('checks every configured task route on save, and lets only a management save change task routing', async () => {
   h = await startRuntime()
   const { settings, store } = h.runtime
   const llm = (h.ctx as unknown as { llm: { resolveCallConfig: ReturnType<typeof vi.fn> } }).llm
