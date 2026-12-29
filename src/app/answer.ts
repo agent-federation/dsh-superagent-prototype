@@ -62,19 +62,21 @@ const LISTS = {
 /** Lowercase words of `text`, without punctuation or symbols. */
 export const words = (text: string): string[] => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean)
 /**
- * Whether `text` holds one of `list`: a multi-word phrase anywhere in it, or a single word that is one of its words or, from four
- * letters on, the beginning of one, so that "работает" and "работе" both read as "работа".
+ * Whether `text` holds one of `list`: a multi-word phrase anywhere in it, or a single word that is one of its words or, for a
+ * list word in Latin letters and four letters on, the beginning of one, so that "running" and "runs" both read as "run". A
+ * Cyrillic word is matched whole: those matchers inflect by ending, not by beginning, and a Cyrillic stem would also catch every
+ * word that merely starts the same ("в работе" would read out of "в работе над планом", which asks for work).
  */
 const has = (text: string, list: readonly string[]): boolean => {
   const lowered = text.toLowerCase()
   const tokens = words(lowered)
   return list.some(phrase => phrase.includes(' ')
     ? new RegExp(`(?:^|[^\\p{L}\\p{N}])${phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^\\p{L}\\p{N}])`, 'u').test(lowered)
-    : tokens.some(word => word === phrase || (phrase.length >= 4 && word.startsWith(phrase))))
+    : tokens.some(word => word === phrase || (phrase.length >= 4 && /^[a-z]+$/.test(phrase) && word.startsWith(phrase))))
 }
-/** Whether every word of `text` is one of `known` or begins one of them. */
+/** Whether every word of `text` is one of `known` or begins one of them, as `has` reads a list. */
 const allKnown = (text: string, known: readonly string[]): boolean =>
-  words(text).every(word => known.includes(word) || known.some(entry => entry.length >= 4 && word.startsWith(entry)))
+  words(text).every(word => known.includes(word) || known.some(entry => entry.length >= 4 && /^[a-z]+$/.test(entry) && word.startsWith(entry)))
 /**
  * Whether `text` asks the runtime itself for its current state. It needs a word of the load or state lists, must leave out
  * words that ask for work or name a subject ("status of #346", "статус PR 123"), and may use only those and the filler words:
@@ -174,6 +176,30 @@ export function languageOf(text: string): AnswerLanguage {
 }
 /** The whole answer to a status question: the card in English and the framing line in the question's language. */
 export function answerText(card: StatusCard, lang: AnswerLanguage): string { return `${card.text}\n\n${FRAMING[lang]}` }
+
+/**
+ * What a direct message from an admitted sender gets when it is neither a command, a status question, nor a request the Ticket
+ * path takes (`#354`): one fixed sentence, in the language the message was written in, that says what this runtime does with a
+ * message and what would make it act, so a person learns the interface from the chat instead of from silence. It is standing
+ * text on purpose — no model composes it, and nothing in it depends on the message or on the Store — and `tests/no-silence.spec.ts`
+ * asserts it verbatim, so an edit to the runtime's voice is a deliberate change to that test.
+ */
+export const FALLBACK: Readonly<Record<AnswerLanguage, string>> = {
+  en: 'This runtime takes work as a Ticket from an issue or a direct instruction, and answers status questions; for a plan like '
+    + 'this, open an issue with the goal and the acceptance, or ask for the status of a named Ticket.',
+  // i18n-exempt: this sentence is written in the language it names.
+  ru: 'Этот рантайм берёт работу в виде тикета из issue или прямой инструкции и отвечает на вопросы о статусе; для такого '
+    + 'плана заведите issue с целью и критериями приёмки или спросите статус названного тикета.',
+  zh: '本运行时只把 issue 或直接指令中的工作作为 Ticket 处理，并回答状态问题；像这样的计划，请建一个写明目标和验收标准的 issue，或询问某个 Ticket 的状态。',
+}
+/**
+ * The sentence a person who typed a slash command this runtime does not know gets (`#354`): the verbs that exist, and the two
+ * ways to make the runtime act, in one line. Standing text like `FALLBACK`, asserted verbatim by the same test.
+ */
+export const UNKNOWN_VERB = 'I know /pause, /resume, /stop <ticket>, /stop all and /retry <ticket>; for anything else, write what '
+  + 'you want done and I will take it as a Ticket, or ask for the status of the runtime.'
+/** The fallback line a message written in `text`'s language gets. */
+export const fallbackText = (text: string): string => FALLBACK[languageOf(text)]
 
 /** Where an answer to `trigger` goes: the Channel it came from, where the Source recorded one. */
 export const answerChannel = (trigger: Trigger): ChannelRef | undefined => trigger.channel

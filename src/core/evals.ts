@@ -25,6 +25,14 @@ const REQUEUES = 2
  * a command before it records the reply, so this reads one decision rather than a chat's syntax.
  */
 export const replyId = (trigger: Trigger): string => trigger.meta.command === true ? `chat-command-${trigger.id}` : key('answer', trigger.id)
+/**
+ * Whether the host answered an Eval's direct message itself with `#354`'s fallback line, where the assessment would otherwise
+ * have ended it as an `ignore`: a host without a fallback, or a Trigger no Eval holds, answers no.
+ */
+const answered = (options: EngineOptions, triggerId: string): boolean => {
+  if (!options.assessor.answers) return false
+  try { return options.assessor.answers(triggerId) } catch (error) { if (error instanceof UserError) return false; throw error }
+}
 
 /**
  * Evals runs the Evals of Threads: it batches a Thread's queued Triggers into one Eval, takes its strength, actor, and basis
@@ -310,6 +318,12 @@ export class Evals extends EnginePart {
     }
     // An inferred candidate ignored without an assessment, from its card, says so beside the reason given.
     const unassessed = outcome.kind === 'ignore' && evaluation.strength !== 'explicit' && !outcome.audit ? [{ code: 'ignoredFromCard' }] : []
+    // An ignore an assessment would record for a direct message from an admitted sender is the silence `#354` ends: the host
+    // answers that message with the fallback line, which is the message's Decision too. `answers` returns whether the host did,
+    // including the second time the Engine decides the same Eval, so the assessment's own ignore is kept only where it could not.
+    if (outcome.kind === 'ignore' && answered(this.options, evaluation.triggerIds[0]!)) {
+      return this.finish(thread, evaluation, { kind: 'ignore', reason: [...unassessed, ...reasonOf(outcome.reason)], ...audit })
+    }
     if (outcome.kind === 'ignore' || outcome.kind === 'unavailable') return this.finish(thread, evaluation, { kind: outcome.kind,
       reason: [...unassessed, ...reasonOf(outcome.reason)], ...audit })
 

@@ -36,6 +36,16 @@ export const REASONS = {
   answerThrottled: 'Not answered: the same Thread got an answer {seconds}s after one at {at}, inside the {window}s window, so the question is recorded as throttled',
   /** The question was answered, but the Trigger left the Eval before its answer was composed: a work request became a Ticket. */
   answerWithdrawn: 'Not answered: the question left the Eval before its answer was composed',
+  /**
+   * The runtime answered a direct message from an admitted sender, which asked for neither a command, the status nor work it
+   * took, with the fixed fallback line (`#354`): `receipt` names the delivery, `state` says how it went, and no work was started;
+   * inside the chat's window, `state` says only the throttle is recorded.
+   */
+  answeredFallback: 'Answered with the fallback line, which says what this runtime does and how to make it act; no work was started (receipt {receipt} is {state})',
+  /** The fallback line's chat can never receive it, so the chat got the undelivered line instead. */
+  fallbackGone: 'The conversation can never receive the fallback line ({reason}); the chat got the undelivered line',
+  /** The fallback line could not be sent for another reason. */
+  fallbackFailed: 'The fallback line could not be sent: {reason}',
   /** A chat carried out an operator command on the runtime: `who` sent it, `what` it commands and `did` what it did. */
   operatedChat: 'Operator command {what} from {who} in a chat: {did}',
   /** A command changed nothing: the runtime or the Ticket already stood where the command would put it. */

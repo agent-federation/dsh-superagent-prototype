@@ -134,6 +134,13 @@ export interface Assessor {
    * never thrown, so one chat's refusal does not stop another's.
    */
   commandsDue?(triggers: Trigger[]): Promise<void>
+  /**
+   * Whether the host answers `triggerId` itself with `#354`'s fixed fallback line where the assessment would end the message as
+   * an `ignore`: a direct message from an admitted sender that asks for no work. The Engine asks before it records that ignore,
+   * and the answer the host records is the message's Decision; a host without a fallback leaves it out, and one that cannot
+   * answer answers false and the assessment's ignore stands.
+   */
+  answers?(triggerId: string): boolean
   request(candidate: Candidate): void
   /** Called whenever an eval ends, decided or not, so the assessor drops what it kept for it. */
   release?(evalId: string): void
