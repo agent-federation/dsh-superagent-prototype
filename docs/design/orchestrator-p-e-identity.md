@@ -1,8 +1,21 @@
 # Design record: orchestrator-only p-e identity and worker task routing
 
-**Type:** Design record. **Status:** `Proposed` — design only. No code accompanies this record. Nothing here is
-authorized for implementation: the owner decides the implementation slice and its sequence ([§10](#10-what-the-owner-decides)).
-No file outside `docs/` is changed.
+**Type:** Design record. **Status:** `Proposed`, **partly superseded on 2026-12-29** — design only. No code
+accompanies this record. Nothing here is authorized for implementation: the owner decides the implementation slice and
+its sequence ([§10](#10-what-the-owner-decides)). No file outside `docs/` is changed.
+
+**Owner decision (2026-12-29): the board is never a Source and never creates work — this record is partly withdrawn.**
+The board is for operational communication, consultation and research between principals, not for handing work over.
+What stays live is the record's **identity and routing content**: the orchestrator-only p-e principal (D1, D2), host-side
+addressing of workers (D3), the unchanged Policy gate and the rule that p-e is never authority (D5, D10, §5), and reply
+routing with host-written `sessionId` attribution (D8, D9, §6). What is withdrawn is the record's **intake premise**:
+there will be no p-e Source (**D4**) and no Ticket without a GitHub issue (**D6**), so the S1/S2 slices that build them
+are not scheduled ([§10](#10-what-the-owner-decides)). The owner dropped them because a board record is an unread peer
+channel whose sender is never verified as a person, while a task may enter a runtime only through a GitHub thread or a
+chat source that the runtime admits; the same decision is recorded, with the evidence behind it, in
+[`docs/design/agent-board-usage.md`](agent-board-usage.md) (#349, §4 and §11). The original text is left standing below
+wherever it is affected, with an *Owner decision (2026-12-29)* line beside it: a decision record that quietly changes
+its mind is worth less than one that shows the change.
 
 **Source:** [agent-federation/dsh-superagent-prototype#291](https://github.com/agent-federation/dsh-superagent-prototype/issues/291),
 with the owner direction it records (trust-aware-agent-gateway#159, 21:27 UTC, 2026-12-26) and the agent-ready task
@@ -146,14 +159,18 @@ identity — and (2): how a p-e message can become work without a GitHub issue, 
 
 ## 2. Decision
 
+D4 and D6 are **withdrawn by the owner on 2026-12-29**; every other row stands. Each withdrawn row keeps its original
+text, with the amendment in the same cell after an **Owner decision (2026-12-29)** line, so a reader sees both what was
+decided and what replaced it.
+
 | # | Decision | Rejected alternative |
 | --- | --- | --- |
 | D1 | **One p-e principal per runtime**, at the orchestrator Session: its p-e label, key custody and session binding are the orchestrator's, established per #285's orchestrator mark and provisioned once by the operator (`onboard-principal plan` remains the preflight) | Per-worker keys or tokens (Option B, §8) |
 | D2 | **Workers, subagents, reviewers and side conversations get no p-e identity, key, token, tool, label or binding.** #285 refuses them as `not_an_orchestrator`; this record adds no worker path | `agentPresets`/cwd as a per-worker p-e identity (the #290 test showed it resolves a preset but not a board capability) |
 | D3 | **Workers are addressed internally by the host.** The orchestrator routes through the tools it already has — accept a Trigger, attach a Trigger to a Ticket, answer a question — and the host creates, resumes or wakes <code>worker-&lt;ticketId&gt;</code>. There is no orchestrator→worker message bus, no worker mailbox and no direct agent-to-agent call | A direct session-to-session channel (the peer-to-peer question, §8.7) |
-| D4 | **An inbound p-e message is a `Trigger` from a p-e `Source`.** The Source verifies the envelope, de-duplicates by message identity, classifies the sender, and translates to a Trigger whose `meta` carries the envelope digest and relay facts. It creates no Ticket itself and calls no Engine API beyond `receive` | An internal task queue beside the Engine ("orchestrator → tickets" bypass) |
+| D4 | **An inbound p-e message is a `Trigger` from a p-e `Source`.** The Source verifies the envelope, de-duplicates by message identity, classifies the sender, and translates to a Trigger whose `meta` carries the envelope digest and relay facts. It creates no Ticket itself and calls no Engine API beyond `receive` <br><br> **Owner decision (2026-12-29)** — withdrawn: the board is not a `Source`. An inbound p-e message carries information and consultation, never work; no p-e Source will be built, and a task reaches a runtime only through a GitHub thread or a chat Source it admits. See the status note above, [`docs/design/agent-board-usage.md`](agent-board-usage.md) §4, and [§8.1](#81-the-three-options). | An internal task queue beside the Engine ("orchestrator → tickets" bypass) |
 | D5 | **The ordinary Policy gate decides.** No p-e-specific accept mode, no "trusted sender ⇒ accept" shortcut. Sender class enters the gate as the Trigger's actor and Source facts, and the admission table decides exactly as it does for chat Sources | p-e as an authority channel (§4.3) |
-| D6 | **p-e may start a Ticket without a GitHub issue.** A verified, policy-accepted request from an allowed sender creates the same `coding` Ticket a GitHub request would, with a Mandate whose `basis` names the p-e Source and the envelope digest | Requiring an issue first (Option C) for *every* request |
+| D6 | **p-e may start a Ticket without a GitHub issue.** A verified, policy-accepted request from an allowed sender creates the same `coding` Ticket a GitHub request would, with a Mandate whose `basis` names the p-e Source and the envelope digest <br><br> **Owner decision (2026-12-29)** — withdrawn: there is no Ticket without a GitHub issue. No p-e-originated Ticket is ever created, so work starts only from a GitHub thread or a chat Source the runtime admits (D5, §4.4). Merges, releases and deploys stay with GitHub and the owner (D7, unchanged). See the status note above and [`docs/design/agent-board-usage.md`](agent-board-usage.md) §4. | Requiring an issue first (Option C) for *every* request |
 | D7 | **A GitHub issue is still required where GitHub is the record or the authority:** a merge, a release, a deploy, a change to another repository's protected state, or anything whose review process is defined on GitHub. Those are not "tasks"; they are the owner's acts and GitHub's protections (§4.5) | Proxying a merge instruction over p-e |
 | D8 | **Replies go out through the orchestrator's identity, attributed at queue time.** The Outbox receipt records the ticket, assignment and `sessionId` that produced the reply; the worker never writes to the p-e channel | A worker posting to p-e "as itself" |
 | D9 | **Attribution and delivery survive the Ticket and the Session.** Ticket, assignment and session ids are recorded when the reply is queued; a Ticket that ended or a Session that restarted changes nothing about an already-queued reply, and does not break a later one (§6.4) | Reading `sessionId` from the live Session at send time (#303's shape of failure) |
@@ -491,6 +508,7 @@ reason vocabulary.
 | | **A. Orchestrator-only p-e + internal tasks through the existing Engine** | **B. Per-worker p-e keys** | **C. p-e notification-only, GitHub is the task channel** |
 | --- | --- | --- | --- |
 | Shape | One p-e principal at the orchestrator; p-e is a Source; accepted messages become Tickets; workers get nothing | Every worker Session gets its own p-e identity/key/token/binding and can be addressed directly | p-e is read into the orchestrator's conversation for awareness; work still requires a GitHub issue/comment |
+| Status after 2026-12-29 | **A's intake half is rejected later:** the owner decided the board is never a Source and never creates work, so "p-e is a Source" and "accepted messages become Tickets" are withdrawn (see the *Owner decision (2026-12-29)* lines under D4 and D6 in [§2](#2-decision)). A's orchestrator-only identity and internal routing survive | Rejected in this record, and moot: with no p-e Source there is no p-e identity for a worker either (D2 survives) | Becomes the standing direction — with one difference: p-e is not read into intake at all, so awareness comes from a person quoting the thread on GitHub or chat, not from a Source |
 | Identity count | 1 per runtime | 1 per Session (~75 in C3) | 1 per runtime |
 | Onboarding effort | One operator provision per runtime: label, authority-table entry, credential reference, one Source block, one admission row (#288's remaining steps) | Per Session: label, key, authority entry, binding, plus the worker tool surface widened to carry a p-e client. Rejected by #288 as scaling the wrong way | Same as A for the identity, but every worker still needs a GitHub issue: no change to the bottleneck the owner named |
 | Blast radius of a compromised credential | The orchestrator's authority: it can create Tickets, send replies — bounded by what a Ticket can do (PRs, tests) and by what it cannot (merge, config, scope) | Any single worker's credential is a p-e speaker; a compromised worker can address *other* workers and other runtimes directly | The same as A for reading; nothing can be triggered, so the p-e credential is read-only in effect — but the identity still holds a write path for replies |
@@ -500,7 +518,12 @@ reason vocabulary.
 | What still needs a GitHub issue | Merges, releases, deploys, protected-state changes (§4.5) | The same, plus every task unless the issue gate is removed | **Everything** |
 | Failure mode when it breaks | One Source or one orchestrator Session degraded; workers are unaffected and still run existing Tickets | One worker's identity broken; the surface is N× as large to keep correct | The identity is nearly inert; the cost is the status quo |
 
-### 8.2 Recommendation: **A**
+### 8.2 Recommendation: **A** — as originally recorded
+
+**Rejected later, in part (owner decision, 2026-12-29).** The paragraphs below are kept as written, because they record
+why A was recommended at the time. Its strategic half still holds — the identity belongs to the orchestrator and workers
+are addressed internally — but the part that made A different from C, "p-e is a Source that can start a Ticket", is
+withdrawn: the board is never a Source and never creates work ([§2](#2-decision), [§8.1](#81-the-three-options)).
 
 **Why A, in one paragraph.** The owner's direction already says the identity belongs to the orchestrator, and the two
 structural facts on this runtime make it the only option that does not fight the code: the worker surface deliberately
@@ -623,6 +646,13 @@ This record does not design, authorize or imply:
 ## 10. What the owner decides
 
 The first implementation slice is the owner's to authorize. This record proposes it; it does not schedule it.
+
+**Slice status after 2026-12-29:** the owner decided the board is never a `Source` and never creates work, so **S1, S2
+and S3 are not scheduled** — S1 and S2 exist only to build the withdrawn D4/D6, and S3 (rate bounds, self-origin drop)
+is only meaningful once a p-e Source admits work. S0 (pinning the envelope contract) would be valid research only if
+a read-only awareness feature were ever wanted, which the owner's decision does not ask for, and S4 (orchestrator
+rotation) would apply only to a p-e identity the orchestrator later holds; neither authorizes anything. See the status
+note at the top and [`docs/design/agent-board-usage.md`](agent-board-usage.md) §4.
 
 | Slice | Content | Why in this order |
 | --- | --- | --- |
