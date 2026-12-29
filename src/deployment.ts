@@ -14,6 +14,7 @@ import { BOOTSTRAP_CREDENTIAL_PREFIX, validSecret } from './app/token.ts'
 import { prAgentEnvNameAllowed, type PrAgentSetting } from './review/engines/configure.ts'
 import type { ReviewSetting } from './review/model.ts'
 import type { CheckoutSource } from './review/head.ts'
+import type { SessionBindingsBlock } from './session-bindings/config.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
 const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
@@ -85,6 +86,9 @@ export const Config = s.object({
         .description("Reasoning effort both review passes run with: low, medium or high. Empty takes REVIEW_REASONING_EFFORT, then the session default's effort. Volatile: read on each review.").volatile(),
     }).description('The model reviews run on. The precedence is --model, then REVIEW_MODEL, then review.model.model, then the session default model.'),
   }).description('Host review checkout and model. The reviewed head is read from an existing clone; a review never clones or fetches on its own.'),
+  // The optional host-owned session-bindings writer (#331, design §1.4). Off unless configured; the writer registers no tool.
+  sessionBindings: s.any()
+    .description('Host-owned `agent-federation/session-bindings.json` writer: one orchestrator mark, an exact-session override with an expiry, and the file path. Disabled by default. Operator surface: the `session-bindings check --dry-run` CLI.'),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
@@ -99,6 +103,8 @@ export interface Machine {
   prAgent: PrAgentSetting
   /** The host-side review: the clone a reviewed head is read from and the model it runs on. */
   review: ReviewSetting
+  /** The host-owned session-bindings writer's block (#331), read as written (absent is absent); `Runtime` validates it at boot. */
+  sessionBindings: SessionBindingsBlock | undefined
 }
 /** What the deployment provisions at startup so a fresh instance has one operator that can issue credentials for itself. */
 export interface BootstrapGrant {
@@ -149,7 +155,7 @@ export function machineOf(config: DeploymentConfig): Machine {
   if (problems.length) throw new Error(`dsh-superagent sandbox configuration is invalid: ${problems.join('; ')}`)
   const bootstrap = bootstrapGrant(config.bootstrap ?? { operator: '', scopes: [], credentialFile: '' })
   return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, sandbox, bootstrap,
-    prAgent: prAgentSetting(config.prAgent), review: reviewSetting(config.review) }
+    prAgent: prAgentSetting(config.prAgent), review: reviewSetting(config.review), sessionBindings: config.sessionBindings }
 }
 
 /** Read a plain or volatile value; an absent block uses the fallback. */

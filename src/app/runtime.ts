@@ -53,6 +53,8 @@ import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type KindDeclaration, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
+import { sessionBindingsHost, type SessionBindingsHost } from './session-bindings.ts'
+import { canonicalRoot, createSessionBindingsWriter, defaultConfigRoot, describeSettings, loadSessionBindings, type LoadedConfig } from '../session-bindings/index.ts'
 import { WorkerSandboxes } from './worker-sandbox.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
@@ -237,8 +239,12 @@ export class Runtime extends Service implements SourceHost {
         requests: { deliveredMessage: triggerId => this.requests.messageOf(triggerId),
           openTurnInput: () => this.sessions.openTurnInput(masterId) },
         consumption: this.consumption, current: () => store.settings() })
+      // The host-owned session-bindings writer (design §1.3 option A): constructed here from the deployment's block, observed
+      // from the Sessions `agent/created` listener, and off unless configured. A malformed block is reported once at boot and
+      // leaves the writer unstarted, rather than starting it half-marked (§1.4).
+      const bindings = this.sessionBindings(ctx)
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
-        lifetime: this.lifetime, closing: () => this.closing(), environment,
+        lifetime: this.lifetime, closing: () => this.closing(), environment, writeBindings: bindings,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       // The composed engine: PR-Agent when the deployment names an executable for it, Guardian otherwise. Its identity is
       // the review job's engine, so a stored review is keyed on the engine and version that produced it.
@@ -463,6 +469,30 @@ export class Runtime extends Service implements SourceHost {
     const ambient = this.ctx.launchEnvironment?.get(name)?.value ?? ''
     return ambient === '' ? undefined : ambient
   }
+  /**
+   * The host-owned session-bindings writer (design §1.3 option A, §1.4): validated once here from the deployment's
+   * `sessionBindings` block, against the host config root. A malformed block, a path outside the root or an expired
+   * override is reported once at boot and leaves the writer unstarted — it never starts half-marked and never fails the
+   * deployment, because a host without a writer behaves exactly as it did before (#285: `UNKNOWN_ROLE` stays the fallback).
+   */
+  private sessionBindings(ctx: Context): SessionBindingsHost | undefined {
+    // The root is resolved once: a symlinked `$DSH_HOME` or `$HOME` must open for the file walk, which refuses links below it.
+    const configRoot = canonicalRoot(defaultConfigRoot())
+    let config: LoadedConfig
+    try { config = loadSessionBindings(this.machine.sessionBindings, { configRoot, now: Date.now() }) } catch (error) {
+      ctx.logger.warn('dsh-superagent leaves the session-bindings writer unstarted: %s', error instanceof Error ? error.message : String(error))
+      return undefined
+    }
+    const boot = describeSettings(config)
+    if (!config.enabled) { ctx.logger.debug('%s', boot); return undefined }
+    ctx.logger.info('%s', boot)
+    // A configured override that is past its date is not applied; the mark keeps working, and the operator is told once.
+    if (config.override && Date.now() >= config.override.expiresAt)
+      ctx.logger.warn('dsh-superagent session bindings: the exact override for %s expired at %s and is not applied; the orchestrator mark still applies', config.override.sessionId, new Date(config.override.expiresAt).toISOString())
+    return sessionBindingsHost(createSessionBindingsWriter({ config, configRoot, uid: typeof process.getuid === 'function' ? process.getuid() : -1,
+      now: () => Date.now() }), ctx.logger)
+  }
+
   /**
    * Reports the PR-Agent expectation once at startup: an invalid block, a command that cannot run, or a release other than
    * the configured one is logged so the operator sees it before the first review; a usable engine logs its version.

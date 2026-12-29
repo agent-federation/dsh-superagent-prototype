@@ -9,7 +9,8 @@
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "bin": {
-    "dsh-review": "./lib/review-runner.js"
+    "dsh-review": "./lib/review-runner.js",
+    "session-bindings": "./lib/session-bindings.js"
   },
   "exports": {
     ".": {
