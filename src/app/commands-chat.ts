@@ -10,7 +10,7 @@
  * `operate` Decision that names who asked, what was commanded, what was done and to what, and the operator's own audit trail
  * keeps the mutation the route's service made.
  */
-import { canRetry, liveTicket, type OperateOutcome, type Reason, type Ticket, type ThreadRef, type Trigger } from '../core/index.ts'
+import { answerTo, canRetry, liveTicket, type AnswerPlace, type OperateOutcome, type Ticket, type Trigger } from '../core/index.ts'
 import type { ManagementPrincipals } from './token.ts'
 import { preview } from './views/text.ts'
 
@@ -208,19 +208,13 @@ export async function carryOut(command: ChatCommand, trigger: Trigger, who: stri
     text: `Retried ${ticket.id} ${named(ticket)} by ${sender}: its stalled assignment ended and a new one started.` }
 }
 
-/** The reason a Decision records for a command: applied, already in effect, or refused with the line's own why. */
-export function operateReason(command: ChatCommand, who: string, carried: Carried): Reason {
-  const what = USAGE[command.kind].word
-  return carried.outcome === 'applied' ? { code: 'operatedChat', values: { what, who, did: carried.did } }
-    : carried.outcome === 'already' ? { code: 'operatedAlready', values: { what, who, did: carried.did } }
-      : { code: 'operatedRefused', values: { what, who, why: carried.did } }
-}
 /**
- * The outcome an operator command asks the Engine to record and reply to: the chat the answer is recorded in, the reply's
- * receipt, and the line the chat gets.
+ * The outcome an operator command asks the Engine to record and reply to: the reply `answer` such a command gets, in the chat it
+ * is recorded in, under the receipt the host queued it with, and whom it spoke for, what it was and what it did.
  */
-export const operateOutcome = (trigger: Trigger, who: string, command: ChatCommand, carried: Carried, receipt: OperateOutcome['receipt'],
-  thread: ThreadRef | undefined): OperateOutcome => ({ trigger_id: trigger.id, ...thread ? { thread } : {}, who, what: USAGE[command.kind].word,
-  did: carried.did, outcome: carried.outcome, text: carried.text, receipt, audit: carried.audit, reason: operateReason(command, who, carried) })
+export const operateOutcome = (place: AnswerPlace, who: string, command: ChatCommand, carried: Carried,
+  receipt: OperateOutcome['answer']['receipt']): OperateOutcome => ({
+  answer: answerTo('operate', place, carried.text, {}, receipt), who, what: USAGE[command.kind].word, did: carried.did,
+  outcome: carried.outcome, audit: carried.audit })
 /** Every verb as a chat types it, in the order the table lists them: for a prompt, a hint or a help line. */
 export const CHAT_COMMANDS: readonly string[] = Object.values(USAGE).map(entry => entry.word)

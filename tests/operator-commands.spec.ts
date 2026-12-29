@@ -110,6 +110,15 @@ async function settle() {
 /** The operator's own trail records for one target, the records a management route's guard would write. */
 const trail = (target: { kind: string; id: string }) => h.runtime.audit.list({ limit: 1000 }).filter(record => record.target.kind === target.kind
   && record.target.id === target.id)
+/**
+ * The code the Decision's own reason takes, which says what the command did: `operatedChat` for one that was carried out,
+ * `operatedAlready` for one that changed nothing, `operatedRefused` for one the runtime refused. The audit says what the effect
+ * was; this says what the trail claims of it, and the two must agree.
+ */
+const reasonCode = (decision: Decision): string | undefined => {
+  const reason: unknown = decision.reason[0]
+  return reason !== null && typeof reason === 'object' && 'code' in reason ? String((reason as { code: string }).code) : undefined
+}
 /** The last line any chat got since `from`, a direct message's or a group's: each command's reply names the chat that sent it. */
 const reply = (from = 0) => sent.slice(from).at(-1)!.text
 // Every test drives the runtime through several passes, deliveries and waits, which a shared host's load stretches past the default.
@@ -150,6 +159,9 @@ it('pauses and resumes the runtime from a direct message, records the operator a
   sent.length = 0
   const group = await decided(message('/pause', { group: true }))
   expect(group.kind).toBe('operate')
+  // The Decision says the command was refused, not applied: the reply went out, and what it says about the command is the
+  // effect's, never the delivery's.
+  expect(reasonCode(group)).toBe('operatedRefused')
   expect(reply()).toBe(GROUP_REFUSAL)
   expect((group.audit as { operate: { outcome: string; effect?: string } }).operate.outcome).toBe('refused')
   expect(h.runtime.store.settings().paused).toBe(false)
@@ -234,6 +246,9 @@ it('does one thing for two /pause in a row, and answers the second "already paus
   const secondTrigger = message('/pause')
   const second = await decided(secondTrigger)
   expect((second.audit as { operate: { outcome: string } }).operate.outcome).toBe('already')
+  // The one answer whose effect is "nothing changed" says that in its reason, beside the receipt it went out under.
+  expect(reasonCode(first)).toBe('operatedChat')
+  expect(reasonCode(second)).toBe('operatedAlready')
   expect(reply()).toMatch(/^Already paused/)
   // One pause, one record, even though two commands were answered.
   expect(h.candidates(), 'the second command reached the main Session').not.toContain(secondTrigger.id)
@@ -251,6 +266,7 @@ it('gives a sender outside the Policy no effect, no operator action and no reply
   const operate = (decisions[0]!.audit as { operate: { outcome: string; did: string; reply?: unknown } }).operate
   expect(operate.outcome).toBe('refused')
   expect(operate.did).toBe('the sender is not on the Policy\'s list')
+  expect(reasonCode(decisions[0]!)).toBe('operatedRefused')
   // Silence: nothing was sent to that chat, and no reply receipt was queued for it, so a stranger cannot make the instance
   // send a message — nor learn from an answer that its commands would work for anyone else.
   expect(sent.slice(marks), 'a sender the Policy does not admit got an answer').toEqual([])
