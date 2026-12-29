@@ -127,10 +127,10 @@ it('states both sentences verbatim, and the verbs one names only the verbs that 
 })
 
 /**
- * Route the main Session's assessment of one candidate the way the runtime does, through `orchestrator_route`: `ignore` is
- * what an assessment answers a message that asks for no work, and it is the silence `#354` ends.
+ * Answer one message as the runtime does: its card reaches the main Session, whose assessment answers it with `ignore` — what an
+ * assessment says of a message that asks for no work, and the silence `#354` ends.
  */
-async function ignore(trigger: Trigger) {
+async function ignored(trigger: Trigger) {
   await intake(trigger, undefined, true)
   await h.route({ kind: 'ignore', trigger_id: trigger.id, reason: 'nothing to do' })
   await h.runtime.idle()
@@ -138,12 +138,12 @@ async function ignore(trigger: Trigger) {
 /** Ask a message past the chat's answering window and answer it as the main Session's assessment does, with an `ignore`. */
 async function asked(trigger: Trigger) {
   vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ANSWER_WINDOW_MS + 1000 })
-  try { await ignore(trigger) } finally { vi.useRealTimers() }
+  try { await ignored(trigger) } finally { vi.useRealTimers() }
 }
 
 it('answers the owner\'s real message, a plan, with the generic sentence and starts no work', async () => {
   const asked = message('давай спланируем, что делать дальше')
-  await ignore(asked)
+  await ignored(asked)
   // The chat got the runtime's own voice, verbatim, in the language the owner wrote in.
   expect(sent.map(item => item.text)).toEqual([FALLBACK.ru])
   const decision = fallbackOf(asked)
@@ -200,7 +200,7 @@ it('answers an unknown slash command with the verbs that exist, and a command of
 
 it('answers the owner\'s follow-up with the same sentence', async () => {
   const followup = message('ну что, какой следующий шаг по плану?')
-  await ignore(followup)
+  await ignored(followup)
   expect(sent.map(item => item.text)).toEqual([FALLBACK.ru])
   expect(fallbackOf(followup).reason[0]!.code).toBe('answeredFallback')
   expect(h.runtime.store.tickets.list()).toEqual([])
@@ -211,7 +211,7 @@ it('sends nothing twice inside the answering window, and records the later messa
   await asked(message('давай спланируем, что делать дальше'))
   const marks = sent.length
   const second = message('и что теперь?')
-  await ignore(second)
+  await ignored(second)
   expect(sent.slice(marks), 'the chat got a second answer inside the window').toEqual([])
   expect(fallbackOf(second).reason[0]!.code).toBe('answerThrottled')
   expect((fallbackOf(second).audit as { answer: { receipt: { status: string } } }).answer.receipt.status).toBe('throttled')
