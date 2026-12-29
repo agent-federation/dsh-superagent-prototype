@@ -10,6 +10,23 @@ Opening the panel answers three questions, in this order:
 2. Is the system healthy and doing the right things?
 3. What is the history of one piece of work, from Trigger through Eval to Ticket?
 
+## Who the panel is, and what it can change
+
+Above every page the panel says which credential this tab is using and what it may change. A tab opened fresh reads with the
+instance's service credential, which may only read: the line says so, and every mutation control is unavailable with the
+reason. The field beside it takes an **operator credential** — the 43-character secret in the file the deployment's
+`bootstrap.credentialFile` names (the instance's startup log prints that path). The panel presents it as
+`Authorization: Bearer management-bootstrap-<secret>` with `x-orchestrator-principal: operator`, on the reads that prove it
+and on every mutation. It is held in this tab's memory only: never written to storage, never in the URL, never logged, and
+gone after a reload. A credential the host refuses, or one without the issued form, is reported on the field and the panel
+stays read-only instead of failing silently; a credential admitted without a mutation scope says so too, and its holder can
+ask the deployment to issue one that has it (`docs/010-management-api.md`).
+
+A save that widens what a Worker may run — `executor.directory`, `executor.prepare`, `executor.blockedCommands`, the Policy,
+the accept mode, an enabled Source's configuration — is refused with `approvalRequired` until its operator says why (#342).
+The panel asks for the reason in a dialog and resends the same save with it; the block's history then shows the approved save
+with its reason, and the audit keeps the reason's digest. Canceling the dialog saves nothing.
+
 ## Tabs
 
 The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, **Execution**, and **Settings**. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
@@ -35,7 +52,7 @@ Ticket details show the originating Trigger, Decision and reason, scope and Poli
 
 - **Sources:** one card per Source with its switch, fields and verified account facts. GitHub also offers receive-all switches for new Issues, pull requests, comments and default-branch CI. Polling and read limits are under Advanced.
 - **Eval:** the Policy version and rules, followed by **On each Source** and the Eval settings. Each Source tab contains its allowed list, membership sync, admission table and bot list. Sync runs at startup and on **Sync now**. The admission table distinguishes receiving scope, sender membership and whether the message addresses the agent. Eval settings select the accept mode, timeout and assessment model.
-- **Execution:** worker model, task routing, concurrency, directory root, prepare command and blocked commands. Clicking an available variable inserts it into the prepare command.
+- **Execution:** worker model, task routing, concurrency, directory root, prepare command and blocked commands. Clicking an available variable inserts it into the prepare command. A change to the directory, the prepare command or the blocked commands asks for a reason when it is saved: those decide where a Worker runs and what it may run (#342).
   - Task routing has one switch and one route per task class: `coding`, `research`, `review` and `other`. **Coding** is the only class the host derives today: the Policy accepts a Ticket only for implementation work. **Other**, **Research** and **Review** are reserved rows the host has no way to decide yet, so leave them empty; a route there does nothing. An empty row, or routing switched off, keeps that class on the worker model, and a change affects Tickets accepted from now on — a Ticket that already stored its route keeps it. Only the panel may change routing; a tool-origin save is refused.
   - A Ticket's details show its **task class** and the **model route** it was created with, read-only.
 - **Prompts:** **Edit** changes team sections, built-in parts and skills. **Full prompt** shows the assembled text and compares it with saved text or defaults. **History** lists versions. Edited built-in parts are marked changed and can be reset; templates list their required placeholders.

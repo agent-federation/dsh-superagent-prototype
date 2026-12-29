@@ -215,9 +215,11 @@ export function stateView(runtime: HttpHost, principal: Principal = { kind: 'ser
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
     masterId: runtime.masterId, paused: settings.paused, health: runtime.health, versions: runtime.versions,
-    // The principal this request was admitted as: the panel holds only the read-only service credential, so it learns
-    // before rendering that a mutation needs an operator credential it does not have (docs/010).
-    principal: { kind: principal.kind, scopes: principal.scopes },
+    // The principal this request was admitted as: the panel reads with the instance's service credential, so it learns
+    // before rendering that a mutation needs an operator credential it does not hold, and an operator's own name and scopes
+    // are what it shows and gates on once its credential is pasted (docs/010).
+    principal: { kind: principal.kind, scopes: principal.scopes, ...principal.operatorId === undefined ? {}
+      : { operatorId: principal.operatorId } },
     capabilityDenied: readCapabilityDeniedState(runtime.store) }
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links() })

@@ -49,6 +49,7 @@ unit sets `UMask=0077`). Back it up before an upgrade.
 | `credentials/freshness-watermark.json` | The signed authorization watermark (see [Restart safety](#restart-safety)) |
 | `credentials/freshness-watermark.key` | The 32-byte HMAC key that signs that watermark; both are `0600` |
 | `management-token` | The service credential the fleet relay and launcher present to the management API |
+| `bootstrap-credential` | The operator credential: the 43-character secret the profile's `bootstrap.credentialFile` names. The management API admits it as `management-bootstrap-<secret>`, and only together with `x-orchestrator-principal: operator`; without that header it is refused `401`, and the service token is read-only either way. The runtime adopts it at startup and the log line `dsh-superagent operator: paste the 43-character secret from …` names it, so an operator can find it after a restart |
 | `work/` | One directory per Ticket; the Executor Session works in it |
 | `sandbox/`, `worker-bin/`, `worker-gitconfig` | Per-Assignment sandbox and per-worker shell material, regenerated as needed |
 
@@ -87,6 +88,35 @@ The review model is a separate, optional setting, `review.model` (with `review.m
 `review.reasoningEffort`), configured by #305. It is **empty by default**, and the profile sets no
 `review:` block today, so a review follows the precedence `--model`, then `REVIEW_MODEL`, then
 `review.model`, then the default model above. Set it only when reviews should run on another model.
+
+## Administering the instance from the panel
+
+The panel opens read-only: it reads with the instance's service credential, which may change nothing.
+Above every page it says so and offers the field for an operator credential.
+
+1. Read the secret: `cat ~/.dsh-superagent-federation/state/bootstrap-credential` (mode `0600`; the
+   runtime's startup log names the same path and the form the API takes it in).
+2. In the DeepSeek Harness Web UI, open **Superagent**, and in the field above the pages paste the
+   secret exactly as it is. The panel presents it as `Authorization: Bearer management-bootstrap-<secret>`
+   with `x-orchestrator-principal: operator` and shows the operator and the scopes the instance
+   admitted. It lives in that tab's memory only: a reload asks for it again.
+3. A save that widens what a Worker may run — the executor's directory, prepare command or blocked
+   commands, the Policy, the accept mode, an enabled Source's configuration — asks for a reason in a
+   dialog and resends the save with it (#342). The block's history then shows the approved save with
+   that reason, and the audit record keeps its digest.
+4. A wrong or expired secret is reported on the field and the panel stays read-only; nothing is sent
+   with it. The same calls from a shell are:
+
+   ```sh
+   cd ~/.dsh-superagent-federation
+   credential="management-bootstrap-$(cat state/bootstrap-credential)"
+   curl -sS http://127.0.0.1:3084/orchestrator/api/settings -H "Authorization: Bearer $credential"      -H 'x-orchestrator-principal: operator' -H 'x-orchestrator-request: 1' -H 'Host: 127.0.0.1:3084'
+   ```
+
+The bootstrap credential is the deployment's, and it ends when the runtime restarts unless
+re-provisioned; a longer session issues a `management-operator-…` credential with
+`POST operator/credentials` (needs `credentials:write`) and pastes that instead, which the panel
+presents the same way.
 
 ## Restart safety
 

@@ -2,6 +2,7 @@
 import { cloneElement, createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactElement,
   type ReactNode } from 'react'
 import type { ApiResponse } from '../app/api.ts'
+import { recordedApproval } from '../app/mutation-guard.ts'
 import type { FieldSpec, Localized } from '../sources/kind.ts'
 import { usePoll, type HistoryView, type Settings, type SettingsView, type SourceView } from './api.ts'
 import { Button, DisclosureRow, Icon, InfoTip, Input, SegmentedControl, Switch } from './controls.tsx'
@@ -35,7 +36,7 @@ export function useBlockDraft<V>(block: string, saved: V, revision: number, toVa
   const { state } = usePanelData()
   const { reload } = useSettings()
   return useDraft({ key: `dsh-superagent/draft/${state?.masterId ?? ''}/${block}`, saved, revision, reload, save: async (value, from) => {
-    const result = await call('PUT settings/:block', { block, body: { value: toValue(value), revision: from } })
+    const result = await call('PUT settings/:block', { block, body: { value: toValue(value), revision: from }, approval: { block } })
     notify(t(result.restarting ? 'savedRestarting' : 'saved'))
     return result
   } })
@@ -103,6 +104,14 @@ export function ModelField({ id, value, onChange }: { id: string; value: RoleMod
   </div>
 }
 
+/**
+ * The reason an approved save recorded, read from its stored origin (`approval:<reason>`), or `undefined` for a save that
+ * needed none. It is the same rule the host keeps the reason by, so the history shows exactly what the block's origin holds.
+ */
+const approvalReason = (source: string): string | undefined => recordedApproval(source)
+/** An origin's label: an approved save names the reason it carries rather than the four-letter prefix. */
+const originLabel = (t: T, source: string): string => approvalReason(source) !== undefined ? t('historySource.approved')
+  : valueLabel(t, 'historySource', source)
 type HistoryChange = NonNullable<HistoryView['items'][number]['changes']>[number]
 function changeText(t: T, change: HistoryChange, sources: SourceView[]): string {
   const source = sources.find(item => item.id === change.source)
@@ -145,8 +154,9 @@ export function ConfigHistory({ blocks, versions, focus }: { blocks: string[]; v
         {items.length ? <ul className="dt-timeline">{items.map(item => <li key={item.revision} className={item === target
           ? 'dt-event dt-highlight' : 'dt-event'}
           ref={item === target ? scroll : undefined}>
-          <div className="dt-row-title">{t('historyItem', { revision: item.revision, source: valueLabel(t, 'historySource',
-            item.source) })}</div>
+          <div className="dt-row-title">{t('historyItem', { revision: item.revision, source: originLabel(t, item.source) })}</div>
+          {/* An approved save keeps its operator's reason in its origin, minus the prefix: the history shows what was approved. */}
+          {approvalReason(item.source) !== undefined && <Hint>{t('historyApproval', { reason: approvalReason(item.source)! })}</Hint>}
           <div className="dt-event-foot">{when(item.savedAt, t('lang'))}{item.policyChanged && <> · {t('historyPolicyChanged',
             { version: item.policyVersion.slice(0, 8) })}</>}</div>
           {item.changes === null ? <Hint>{t('historyNoBaseline')}</Hint> : item.changes.length

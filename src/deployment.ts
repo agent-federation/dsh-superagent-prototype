@@ -112,6 +112,11 @@ export interface BootstrapGrant {
   readonly scopes: readonly string[]
   /** The bootstrap credential as presented, or empty when the deployment provisions none. */
   readonly credential: string
+  /**
+   * The deployment's file the secret is read from, or empty when the deployment provisions none. It is a setting, not a
+   * secret: the startup line names it, so the operator can find the credential that makes the instance administrable.
+   */
+  readonly credentialFile: string
 }
 
 /**
@@ -123,7 +128,7 @@ export interface BootstrapGrant {
  */
 export function bootstrapGrant(setting: { operator: string; scopes: readonly string[]; credentialFile: string }): BootstrapGrant {
   const { operator, scopes, credentialFile } = setting
-  if (operator === '' && credentialFile === '' && scopes.length === 0) return { operator: '', scopes: [], credential: '' }
+  if (operator === '' && credentialFile === '' && scopes.length === 0) return { operator: '', scopes: [], credential: '', credentialFile: '' }
   if (operator === '') throw new Error('dsh-superagent bootstrap is incomplete: bootstrap.operator is required with bootstrap.credentialFile')
   if (credentialFile === '') throw new Error('dsh-superagent bootstrap is incomplete: bootstrap.credentialFile is required with bootstrap.operator')
   if (scopes.length === 0) throw new Error('dsh-superagent bootstrap needs at least one scope in bootstrap.scopes')
@@ -136,7 +141,7 @@ export function bootstrapGrant(setting: { operator: string; scopes: readonly str
   const secret = readFileSync(credentialFile, 'utf8').trim()
   // The canonical form the authenticating classifier requires, so a file this accepts is one that can actually present.
   if (!validSecret(secret)) throw new Error(`The bootstrap credential at ${credentialFile} is malformed: expected 43 canonical base64url characters`)
-  return { operator, scopes: [...scopes], credential: `${BOOTSTRAP_CREDENTIAL_PREFIX}${secret}` }
+  return { operator, scopes: [...scopes], credential: `${BOOTSTRAP_CREDENTIAL_PREFIX}${secret}`, credentialFile }
 }
 
 const MOVED: Record<string, string> = {

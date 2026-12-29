@@ -15,7 +15,7 @@ import type { DroppedReply, HistoryView, Problem, PromptsView, SetupView, Source
 import { SETUP_FIELDS } from '../../src/deployment.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema } from '../../src/policy.ts'
 import { SetupError, type SetupCode } from '../../src/setup.ts'
-import type { CredentialStatus, Principal } from '../../src/app/token.ts'
+import { MUTATION_SCOPES, READ_SCOPES, type CredentialStatus, type Principal } from '../../src/app/token.ts'
 import type { AuditRecord } from '../../src/app/audit.ts'
 import { feishuChannel } from '../../src/sources/feishu-trigger.ts'
 import { githubChannel } from '../../src/sources/github-trigger.ts'
@@ -28,6 +28,9 @@ import type { SourceKind } from '../../src/sources/kind.ts'
 import { testDeployment } from './deployment.ts'
 
 export const MEMBER = 'ou_alice'
+/** The secret of the fake host's one operator credential, and the credential the panel would be pasted. */
+export const OPERATOR_SECRET = 'E'.repeat(43)
+export const OPERATOR_CREDENTIAL = `management-bootstrap-${OPERATOR_SECRET}`
 /** Deterministic capability token the fake host returns from `/orchestrator/capability` and expects on every management call. */
 export const CAPABILITY_TOKEN = 'd'.repeat(43)
 const ALLOWED: Record<string, { id: string; name?: string }[]> = { feishu: [{ id: MEMBER, name: 'Alice' }], github: [{ id: 'alice' }] }
@@ -122,16 +125,26 @@ export interface PanelServer {
   /** Authorization header seen on each management API request, in request order. */
   apiAuthorizations: (string | null)[]
   /**
-   * How the fake answers a management write. The panel only ever holds the read-only service credential, so by default every
-   * write is refused with the gate answer. A test that exercises what a mutation does after an authorized operator action
-   * switches this to `'accepted'`, the state the host-side operator path will produce.
+   * How the fake answers a management write. The panel reads with the service credential, which may never write, so by
+   * default every write presented with it is refused with the gate answer. A test that exercises what a mutation does once
+   * an operator credential was admitted switches this to `'accepted'`.
    */
   mutations: 'refused' | 'accepted'
-  /**
-   * The principal the fake state view reports in the accepted mode, when the write policy stands in for a host-side operator
-   * path; `mutations: 'refused'` reports the read-only service principal the panel actually presents.
-   */
+  /** The scopes of the operator credential the fake admits, when a write presents it with the operator claim. */
   operator: Principal['scopes']
+  /** The one operator credential the fake host admits, as `ManagementPrincipals.adopt` would have adopted it. */
+  operatorCredential: string
+  /**
+   * A second operator credential the fake admits with the same scopes, for a test that switches from the first to it: the host
+   * answers `GET state` with this operator's name for it, so the panel's line must move to it.
+   */
+  secondOperator?: { credential: string; operatorId: string } | undefined
+  /** The operator that credential belongs to, and the credential id `GET state` names it by. */
+  operatorId: string
+  /** The block and reason of every widening save the fake recorded, newest last. */
+  approvals: { block: string; reason: string }[]
+  /** The scopes each admitted operator credential was sent with, by block, for the writes a test reads. */
+  headers: { path: string; method: string; principal: string | null; authorization: string | null }[]
   form?: ConfigForm<Record<string, unknown>> | undefined
   opened: string[]
   dropped: DroppedReply[]
@@ -192,12 +205,21 @@ function sourceStatuses(): SourceStatusRow[] {
       dropped: server.dropped.filter(item => item.channel.source === kind.kind && item.dropped.at >= dayAgo()) }
   })
 }
-const stateView = (): StateView => ({
+/** The operator the fake admits for a presented credential, or `undefined` for one it does not know. */
+const operatorOf = (requestedAs: string | undefined): string | undefined => {
+  const credential = requestedAs?.replace(/^Bearer /, '')
+  if (credential === OPERATOR_CREDENTIAL) return server.operatorId
+  return credential !== undefined && credential === server.secondOperator?.credential ? server.secondOperator.operatorId : undefined
+}
+/**
+ * The state view of one request. The principal it reports is the one that request was admitted as: a request presenting the
+ * fake's operator credential with the operator claim is that operator, and every other request is the service principal.
+ */
+const stateView = (requestedAs?: string): StateView => ({
   setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
   masterId: 'master', paused: server.settings.paused, versions: server.versions,
-  // The panel presents the read-only service credential. The principal this view reports follows `mutations`: an accepted
-  // write stands in for the host-side operator path, and a refused one is the read-only service principal (docs/010).
-  principal: server.mutations === 'accepted' ? { kind: 'operator' as const, scopes: server.operator }
+  principal: operatorOf(requestedAs) !== undefined && server.mutations === 'accepted'
+    ? { kind: 'operator' as const, operatorId: operatorOf(requestedAs), scopes: server.operator }
     : { kind: 'service' as const, scopes: ['inspection:read', 'diagnostics:read'] },
   // The panel does not read health; the service script does.
   health: {}, capabilityDenied: { total: 0, tools: [] },
@@ -294,8 +316,8 @@ function initial(): PanelServer {
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
     health: {}, down: false, pending: 0, capabilityToken: CAPABILITY_TOKEN, capabilityRequests: 0, apiAuthorizations: [],
-    mutations: 'refused',
-    operator: ['inspection:read', 'executor:write', 'settings:write', 'prompts:write'],
+    mutations: 'refused', operatorCredential: OPERATOR_SECRET, operatorId: 'zaebee', secondOperator: undefined, approvals: [], headers: [],
+    operator: [...READ_SCOPES, ...MUTATION_SCOPES],
     panelUrl: 'http://127.0.0.1:3082',
     opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
@@ -342,7 +364,7 @@ const ticketOf = (id: string) =>
 const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 
 const ROUTES: { [K in keyof Api]: Route<K> } = {
-  'GET state': { answer: stateView },
+  'GET state': { answer: () => stateView() },
   'GET capacity': { answer: capacityView },
   'GET overview': { answer: overviewView },
   'GET search': { query: ['q'], answer: async ({ query }) => {
@@ -402,6 +424,17 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     if (!['policy', 'eval', 'executor'].includes(block) && !source) return block.startsWith('source:') ? refuse(404, 'Source not found')
       : refuse(400, 'Invalid settings: block')
     if (body.revision !== (server.revisions[block] ?? 0)) return refuse(409, 'Settings changed. Reload before saving.')
+    // As the host does (#342): a save that widens what a Worker may run, and cites no reason, is refused until one is given.
+    const value = body.value as Record<string, unknown>
+    const widened = block === 'executor' && ['directory', 'prepare', 'blockedCommands'].some(field =>
+      JSON.stringify(value[field] ?? (field === 'blockedCommands' ? [] : ''))
+        !== JSON.stringify((server.settings.executor as unknown as Record<string, unknown>)[field] ?? (field === 'blockedCommands'
+          ? [] : '')))
+    const approval = (body as { approval?: unknown }).approval
+    const reason = typeof approval === 'string' ? approval.trim() : ''
+    if (widened && reason === '') return refuse(400, 'This change expands capability or weakens a control: cite the approval reason in approval',
+      { code: 'approvalRequired', block })
+    if (widened) server.approvals.push({ block, reason })
     let restarting = false
     if (block === 'policy') server.settings = { ...server.settings, policy: PolicyConfigSchema.parse(body.value) }
     else if (block === 'executor') server.settings = { ...server.settings, executor: ExecutorConfigSchema.parse(body.value) }
@@ -519,20 +552,32 @@ export function usePanelServer(cleanup: () => void) {
       }
       const path = address.pathname.replace('/orchestrator/api/', '')
       const method = init?.method ?? 'GET'
-      const authorization = new Headers(init?.headers).get('authorization')
+      const headers = new Headers(init?.headers)
+      const authorization = headers.get('authorization')
+      const principal = headers.get('x-orchestrator-principal')
       server.apiAuthorizations.push(authorization)
-      // The bootstrap hands the panel the token file's secret; the panel presents it as the service credential.
-      if (authorization !== `Bearer management-token-${server.capabilityToken}`) return new Reply({ error: 'Unauthorized' }, 401)
-      // The panel's credential may read and may never write, unless the fixture stands in for a host-side operator path
-      // (`mutations: 'accepted'`) to test what a page does once an authorized action happened.
+      server.headers.push({ path, method, principal, authorization })
+      // The bootstrap hands the panel the token file's secret; the panel presents it as the service credential. The fake
+      // host's one operator credential is admitted with the operator claim, as `classify` admits it (docs/010).
+      const admitted = authorization === `Bearer ${OPERATOR_CREDENTIAL}` ? server.operatorId
+        : authorization === `Bearer ${server.secondOperator?.credential}` ? server.secondOperator?.operatorId : undefined
+      const asOperator = admitted !== undefined && principal === 'operator'
+      if (!asOperator && authorization !== `Bearer management-token-${server.capabilityToken}`) {
+        return new Reply({ error: 'Unauthorized' }, 401)
+      }
+      // `mutations: 'accepted'` is the fake host of a page test: it admits this tab's operator credential and answers what the
+      // page does with it. Under `'refused'` — the real host of the read-only gate tests — the service credential may never
+      // write, and an operator credential this fake does not issue is refused for want of authority.
       const accepted = server.mutations === 'accepted'
-      if (!accepted && method !== 'GET') {
+      if (method !== 'GET' && !(accepted && asOperator)) {
         return new Reply({ error: 'Operator credential required', code: 'operatorRequired' }, 403)
       }
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined
       server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...body === undefined ? {} : { body } })
       const route = match(method, path.split('/'))
       if (!route) return new Reply({ error: 'Unknown operation' }, 404)
+      // A state read is answered as the principal that read was admitted as: an operator, with the scopes the fake issues.
+      if (route.key === 'GET state') return new Reply(stateView(asOperator ? authorization! : undefined), 200)
       const answer = await run(route.key, route.params, address.searchParams, body)
       return answer instanceof Refusal ? new Reply(answer.body, answer.status) : new Reply(answer, 200)
     }))

@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
 import { Runtime } from './app/runtime.ts'
-import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
+import { Config, machineOf, type DeploymentConfig, type Machine } from './deployment.ts'
 import { installLogSink } from './infra/log-sink.ts'
 import { assertEngines, dshRuntimeVersion, readEngines } from './preflight.ts'
 
@@ -68,6 +68,21 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const mounted = runtime as Runtime
   await logSink
   logger.info(mounted.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel' : `dsh-superagent is waiting for setup: ${mounted.setupProblem?.detail ?? ''}`)
+  logger.info(operatorLine(machine))
+}
+/**
+ * The startup line that says how to become this instance's operator: the file the deployment provisioned, the credential
+ * form it is presented in, and the header that makes it an operator. The file path is public — it is a setting of the
+ * deployment — while the secret inside it is never read here, logged, or named: a deployment whose operator credential is a
+ * secret nobody can find is a deployment that cannot be administered (`docs/runbooks/org-runtime.md`).
+ */
+export function operatorLine(machine: Machine): string {
+  const { operator, credentialFile } = machine.bootstrap
+  if (credentialFile === '') {
+    return 'dsh-superagent has no operator credential: the deployment sets no bootstrap.credentialFile, so the management panel is read-only until one is provisioned'
+  }
+  return `dsh-superagent operator: paste the 43-character secret from ${credentialFile} into the panel's operator field; the API admits it as `
+    + `Authorization: Bearer management-bootstrap-<secret> with x-orchestrator-principal: operator (operator ${operator})`
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'
 export * from './core/index.ts'

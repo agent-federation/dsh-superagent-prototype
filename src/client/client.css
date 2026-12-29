@@ -380,3 +380,22 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-admission-slot { display: inline-flex; flex: none; width: 16px; }
 .dt-info-warn { color: var(--dsw-alias-state-warn-primary); }
 .dt-field-segmented { max-width: 240px; }
+/* The operator line above every page: which credential this tab is and what it may change (docs/005, docs/010). */
+.dt-operator { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 12px; background: var(--dsw-alias-bg-layer-2); }
+.dt-operator[data-state='readonly'] { border-style: dashed; }
+.dt-operator-head { display: flex; align-items: center; gap: 8px; }
+.dt-operator-title { font-size: 13px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+.dt-operator-body { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
+.dt-operator-form { display: flex; flex-direction: column; gap: 4px; }
+.dt-operator-label { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+.dt-operator-row { display: flex; gap: 8px; align-items: center; }
+.dt-operator-row .dt-input { flex: 1; min-width: 0; }
+.dt-operator-invalid { border-color: var(--dsw-alias-state-error-primary); }
+.dt-operator-help { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+.dt-operator-problem { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-error-primary); }
+.dt-operator-actions { display: flex; gap: 8px; }
+.dt-operator-more { display: flex; flex-direction: column; gap: 6px; font-size: 12px; line-height: 18px; }
+.dt-operator-scopes { display: flex; flex-direction: column; gap: 4px; }
+.dt-operator-scope-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 2px 16px; margin: 0; padding: 0; list-style: none; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+.dt-operator-scope-list li[data-granted] { color: var(--dsw-alias-label-primary); }
+.dt-operator-scope-list code { font-size: 12px; }

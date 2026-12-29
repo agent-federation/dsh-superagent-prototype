@@ -3,13 +3,13 @@
 import { act } from 'react'
 import { beforeEach, expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, all, find, tab, click, type, text, field, at } from './fixtures/panel.tsx'
+import { usePanel, mount, remount, all, find, tab, click, type, text, field, at, signInBeforeMount } from './fixtures/panel.tsx'
 import { MEMBER, server, ticketSummary, threadSummary } from './fixtures/panel-server.ts'
 
 usePanel()
 // These tests exercise what a mutation does once an authorized operator action has happened; the panel's own gated state
 // is covered by the panel gate tests, which leave the default refusal in place.
-beforeEach(() => { server.mutations = 'accepted' })
+beforeEach(() => { server.mutations = 'accepted'; signInBeforeMount() })
 it('lists Tickets under Execution by who they wait on, with the Executor state and its pause as an action', async () => {
   server.tickets.open = [ticketSummary(), ticketSummary({ id: 't2', title: '执行中的工单', threads: [{ key: 'github:7',
     source: 'github', title: '#7 x', facts: { number: { value: '#7' }, autoMerge: { label: { zh: '自动合并', en: 'Auto-merge' },
@@ -194,7 +194,15 @@ it('keeps what a person types in the Execution settings, converting it once on s
   expect(workers().value).toBe('')
   await type(workers(), '2')
   await click(zh.save)
+  // The directory and the blocked list widen what a Worker may run, so the host refuses the save until its operator says why
+  // (#342); the panel asks, and resends the same save with the reason, which the block's history then shows.
+  await type(field<HTMLTextAreaElement>(zh.approvalReason), 'the executor needs gh-other blocked')
+  await click(zh.approvalSend)
+  // The refused attempt cites no reason; the resend of the same save carries it.
+  expect(server.requests.filter(request => request.path === 'settings/executor').map(request => (request.body as { approval?: string }).approval))
+    .toEqual([undefined, 'the executor needs gh-other blocked'])
   expect(server.requests.find(request => request.path === 'settings/executor')?.body).toMatchObject({ value: { blockedCommands: ['gh-personal', 'gh-other'], directory: '/srv/my work ', maxWorkers: 2 } })
+  expect(server.approvals).toEqual([{ block: 'executor', reason: 'the executor needs gh-other blocked' }])
   expect(server.settings.executor).toMatchObject({ blockedCommands: ['gh-personal', 'gh-other'], directory: '/srv/my work', maxWorkers: 2 })
 })
 

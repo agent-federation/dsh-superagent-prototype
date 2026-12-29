@@ -69,8 +69,12 @@ it('builds the page from the checkout under capture, so a PR base and a PR head 
   expect(harness).toContain("readFileSync(join(root, 'src/client/client.css'), 'utf8')")
   expect(harness).toContain("createRequire(join(root, 'package.json'))")
   // A checkout without the fixture page gets the command's fixture copied in, so relative imports use that base's panel.
-  expect(harness).toContain("const own = join(root, 'tests/fixtures/visual/entry.ts')")
+  expect(harness).toContain("const own = join(root, 'tests/fixtures/visual/main.ts')")
   expect(harness).toContain('cpSync(shipped, staged, { recursive: true })')
+  // The host modules the head's panel reaches by value resolve to the fixture's data module inside the page, which runs no
+  // host code; the page itself is `main.ts`, so the data module never mounts the panel.
+  expect(harness).toContain("const stand = join(dirname(entry), 'entry.ts')")
+  expect(harness).toContain("app\\/mutation-guard|launch-environment|infra\\/commands|deployment")
 })
 
 it('reproduces both captures with one documented local command', () => {

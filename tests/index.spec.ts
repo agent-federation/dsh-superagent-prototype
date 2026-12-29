@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Config, type Machine } from '../src/deployment.ts'
-import { apply } from '../src/index.ts'
+import { apply, operatorLine } from '../src/index.ts'
+import { testMachine } from './fixtures/deployment.ts'
 
 /**
  * The stub Runtime, as the whole import path of `apply` sees it: one class with a `stop`, a `ready` and a `configured`
@@ -78,6 +79,21 @@ it('reads a limit DSH commits a new value of without a restart, and asks DSH to 
   expect(machine.promptMaxChars.get()).toBe(8000)
   expect(handlers.has('loader/volatile-update')).toBe(false)
   expect(ctx.fiber.restart).not.toHaveBeenCalled()
+})
+
+it('names the operator credential file and its presentation at startup, and never the secret', () => {
+  const secret = 'C'.repeat(43)
+  const line = operatorLine(testMachine({ bootstrap: { operator: 'zaebee', scopes: ['inspection:read', 'settings:write'],
+    credential: `management-bootstrap-${secret}`, credentialFile: '/srv/state/bootstrap-credential' } }))
+  // The file to open, the form the management API admits it in, and the header that makes it an operator (#344).
+  expect(line).toContain('/srv/state/bootstrap-credential')
+  expect(line).toContain('management-bootstrap-<secret>')
+  expect(line).toContain('x-orchestrator-principal: operator')
+  expect(line).toContain('zaebee')
+  // The secret itself never reaches a log line.
+  expect(line).not.toContain(secret)
+  // A deployment with no bootstrap credential says that, so the panel's read-only state is explainable from the log.
+  expect(operatorLine(testMachine())).toContain('no operator credential')
 })
 
 it('asks DSH to read its settings entry again once a restart it started finished', async () => {

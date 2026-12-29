@@ -31,8 +31,10 @@ function PromptsEditor({ view, reload }: { view: PromptsView; reload: () => Prom
   const saved = withOverrides(view.current.config)
   const draft = useDraft<PromptConfig, PromptNote>({ key: `dsh-superagent/prompts/${view.masterId}`, saved, revision: view.revision,
     reload,
-    save: async (config, baseRevision) => {
-      const result = await call('PUT prompts', { body: { config, baseRevision } })
+    save: async (config, baseRevision, _base, approval) => {
+      // A prompt configuration is instruction text, which the host admits without a reason; the option is passed anyway so a
+      // deployment that asks for one is answered by the same dialog as every other save.
+      const result = await call('PUT prompts', { body: { config, baseRevision }, ...approval !== undefined ? { approval } : {} })
       notify(t(result.context_delivery === 'pending' ? 'promptSavedPending' : 'saved'))
       return result
     } })

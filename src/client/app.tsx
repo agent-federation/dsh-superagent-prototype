@@ -8,6 +8,7 @@ import { ExecutionStatus } from './execution.tsx'
 import { ticketMark } from './marks.ts'
 import { GLOSSARY, GLOSSARY_VALUES, en, zh, type DshSuperagentKey } from './locales.ts'
 import { OverviewPage } from './overview.tsx'
+import { ApprovalDialog, OperatorPanel } from './operator.tsx'
 import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
 import { HOME, TABS, initialLocation, lastSettingsGroup, remember, routeLabel, settingsRoute, type Location, type Route,
   type Tab } from './route.ts'
@@ -162,8 +163,9 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
     <div className="dt-column">
       <Header masterId={state?.masterId} />
       {error && state && <p className="dt-error" role="status">{error.message}</p>}
-      {/* The panel holds the read-only service credential: say so once, above every page, instead of failing on each click. */}
-      {operatorRequired && <p className="dt-error" role="status" data-testid="operator-required">{t('operatorRequired')}</p>}
+      {/* Which credential this tab is and what it may change, above every page: a read-only session and a broken one must
+          not look alike, and the field for an operator credential belongs everywhere, not only on the settings pages. */}
+      {state && <OperatorPanel mutable={!operatorRequired} />}
       <SegmentedTabs className="dt-tabs" label={t('pagesLabel')} value={route.page} onChange={openTab}
         items={TABS.map(value => ({ value, label: t(`tab.${value}`), id: `dt-tab-${value}`, panelId: 'dt-page' }))} />
       <main id="dt-page" role="tabpanel" aria-labelledby={`dt-tab-${route.page}`} className="dt-main">{page}</main>
@@ -186,5 +188,6 @@ export function App({ t, openSession, deploymentForm }: AppProps) {
     ? settingsRoute(lastSettingsGroup(current)) : { page: tab, id: undefined } })), [move])
   return <PanelProvider t={t} openSession={openSession} navigate={navigate} back={back} backLabel={routeLabel(t, location.stack.at(-1) ?? HOME)}>
     <Pages route={location.route} openTab={openTab} deploymentForm={deploymentForm} />
+    <ApprovalDialog />
   </PanelProvider>
 }

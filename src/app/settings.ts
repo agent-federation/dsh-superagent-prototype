@@ -1,6 +1,5 @@
 /** Block-scoped settings validation, optimistic concurrency saves, processing pause control, and source policy synchronization. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { z } from 'zod'
 import { UserError, type EngineForSettings } from '../core/index.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
@@ -20,7 +19,6 @@ import type { HealthBoard, HealthEntry } from '../infra/health.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { resolveRoleModel } from './role-models.ts'
 import { changedPaths, settingsNotice } from './notices.ts'
-import { checkPrepareSyntax } from './prepare-syntax.ts'
 import type { Sessions } from './sessions.ts'
 import { setupChanged, type Setup } from './setup.ts'
 import type { Store } from './store.ts'
@@ -57,9 +55,9 @@ export const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = 
   executor: {
     parse: value => ExecutorConfigSchema.parse(value),
     merge: (settings, value) => ({ ...settings, executor: value as SettingsValue['executor'] }),
-    // Shell execution paths and commands move only on the management route, and there only with the approval reason those
-    // fields already require: an approval origin is that save, so the reason carries the control, not a panel name inferred
-    // from the absence of a request field (#342). Task routing needs no reason, so it stays the panel's alone.
+    // Shell execution paths and commands move only on a management save that cited the approval reason those fields require:
+    // an approval origin is that save, so the reason carries the control, not a panel name inferred from the absence of a
+    // request field (#342). Task routing needs no reason, so it stays the panel's alone.
     guard: (current, candidate, origin) => {
       const approved = recordedApproval(origin) !== undefined
       if (origin === 'panel') return
@@ -70,7 +68,7 @@ export const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = 
   source: {
     parse: (value, sources, id) => sources.validate(id, z.object({ enabled: z.boolean(), config: z.unknown() }).parse(value)),
     merge: (settings, value, id) => ({ ...settings, sources: { ...settings.sources, [id]: value as SettingsValue['sources'][string] } }),
-    // Only the management panel may switch source accounts.
+    // Only a management save may switch source accounts: a tool-origin save is refused for them.
     guard: (current, candidate, origin) => { if (origin !== 'panel' && setupChanged(current, candidate)) throw new UserError('panelOnlyAccounts') },
   },
 }
@@ -92,12 +90,6 @@ export interface SettingsHost {
   readonly sourceHost: SourceHost
   /** Setup state, account/command checks, and restart trigger when setup-read fields change. */
   readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'blockCommands' | 'restart'>
-  /**
-   * The subprocess service the executor's own prepare command runs through. It is what makes the save-time syntax check of
-   * `prepare` a check of the executor's shell, and it is optional only so a host without one (a unit test of the service)
-   * still saves; a deployment always has it.
-   */
-  readonly subprocess?: SubprocessRuntime
   /** Triggers an immediate pass so work newly allowed by a settings save runs right away. */
   requestPass(): void
   /**
@@ -234,12 +226,6 @@ export class Settings {
       submitted = this.host.webhookSaveRule(stored, value, topLevel)
     }
     const parsed = rules.parse(submitted, sources, id)
-    if (kind === 'executor') {
-      // A prepare script the Executor's own shell cannot parse is refused here, by this save, and nothing is stored (#345).
-      // `blockedCommands` needs no second check: `CommandNameSchema` in policy.ts is the block's rule, so every path
-      // into a save already refuses an entry that is not a command name, with the issue that names the field.
-      if (this.host.subprocess) await checkPrepareSyntax(this.host.subprocess, parsed, this.host.lifetime)
-    }
     const current = store.settings()
     const candidate = rules.merge(current, parsed, id)
     const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null

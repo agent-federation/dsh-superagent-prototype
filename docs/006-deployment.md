@@ -508,7 +508,14 @@ Every notice an operator acts on is one `grep` away, in the same file. For examp
 ```sh
 grep "stale-base guard" ~/.dsh-superagent-federation/logs/runtime.log   # what the guard covers, or that it is off
 grep "dsh-superagent sandbox:" ~/.dsh-superagent-federation/logs/runtime.log   # watermark and broker reports
+grep "dsh-superagent operator:" ~/.dsh-superagent-federation/logs/runtime.log   # the operator credential's file and form
 ```
+
+The operator line names the file the deployment's `bootstrap.credentialFile` points at, the `<secret>` form the management
+API admits it in, and the header that makes it an operator — never the secret itself. It is how a person who has just been
+handed an instance finds the credential that lets them change one; without the `bootstrap` block it says instead that the
+deployment provisions none, so the panel is read-only until it does. `docs/runbooks/org-runtime.md` gives the panel's steps
+with it.
 
 No profile row turns this on: it is the plugin's own exporter, so it is reproducible from the repository alone, in every
 profile that loads the bundle.
