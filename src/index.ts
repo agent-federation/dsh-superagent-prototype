@@ -30,11 +30,13 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const restart = (): void => {
     ctx.fiber.restart().then(() => { ctx.get('settings')?.describe() }).catch((error: unknown) => { logger.error('dsh-superagent restart failed: %s', String(error)) })
   }
-  const runtime = new Runtime(ctx, machine, restart)
-  ctx.effect(() => async () => { await runtime.stop() })
-  // Whether the start failed, and why: kept for the lines below, where the handler's `error` is out of scope.
+  // Everything this start does before it serves is one guarded start, the construction included: a constructor that fails
+  // throws past every caller's guard, and the loader's catch then keeps the process serving (see below).
+  let runtime: Runtime | undefined
   let failure: { error: unknown } | undefined
   try {
+    runtime = new Runtime(ctx, machine, restart)
+    ctx.effect(() => async () => { await runtime?.stop() })
     await runtime.ready
   } catch (error) {
     failure = { error }
@@ -47,7 +49,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
     // Neither the release nor the sink may stop that: nothing the start took is left behind, but a teardown that throws
     // must not become the reason this start is ending, and a sink that rejects must not stop the exit below.
     try {
-      await runtime.stop()
+      await runtime?.stop()
     } catch (stopError) {
       logger.warn('dsh-superagent could not release a failed start cleanly: %s', String(stopError))
     }
@@ -62,8 +64,10 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
     // sentence that says why from being lost with the process.
     process.exit(1)
   }
+  // Nothing failed, so the start mounted the orchestrator; the failure path above ended the process.
+  const mounted = runtime as Runtime
   await logSink
-  logger.info(runtime.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel' : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)
+  logger.info(mounted.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel' : `dsh-superagent is waiting for setup: ${mounted.setupProblem?.detail ?? ''}`)
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'
 export * from './core/index.ts'

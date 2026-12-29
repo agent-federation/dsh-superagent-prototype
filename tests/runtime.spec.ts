@@ -1497,16 +1497,17 @@ it('keeps replies and acknowledgements to an IM conversation within the IM limit
   await expect(runTool(sessionId, 'orchestrator_ack', { trigger_id: follow.id, text: long })).rejects.toThrow(`at most ${IM_WORDS} words`)
 })
 
-it('refuses a second process on the same state directory before it opens the database, so it migrates nothing', () => {
-  // A database the running build would read as schema 10 stays as it is.
-  const db = new DatabaseSync(join(directory, 'orchestrator.sqlite'))
-  db.prepare("UPDATE kv SET value='10' WHERE key='schema'").run()
-  db.close()
+it('reports a second start on the same state directory through ready, not from the constructor, so a start guard sees it (#332)', async () => {
+  // The construction alone must not fail: a constructor that throws reaches no caller's guard around `ready`, and the
+  // plugin's loader then logs the rejection and keeps serving — the round the host paid for. The lock guards the database,
+  // so a construction that took it would throw at the schema it guarantees above; the refusal is the start's instead.
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
-  expect(() => new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())).toThrow(/already being held/)
-  expect(runtime.store.get(KV.store.schema)).toBe(10)
-  runtime.store.set(KV.store.schema, SCHEMA_VERSION)
+  const second = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())
+  // The state lock is the start's first act, and the start's failure is what `ready` rejects with like any other.
+  await expect(second.ready).rejects.toThrow(/already being held/)
+  // Releasing a start that mounted nothing is not an error, so a caller's cleanup path can call it unconditionally.
+  await expect(second.stop()).resolves.toBeUndefined()
 })
 
 it('applies a changed prompt size limit to the next save and request without a restart', async () => {
