@@ -366,7 +366,10 @@ new privilege (`src/app/commands-chat.ts`, `src/app/operator-path.ts`):
   preferring the running Tickets; a word several Tickets hold answers with the candidates.
 - **Authority is the Policy's.** Only a sender the Policy's admission allows, in a direct
   message: a group's command is refused with one line saying so (where the Source listens to
-  that group), because in a group anyone could type it. The verbs act as the
+  that group), because in a group anyone could type it. A sender the Policy does not admit gets
+  **silence**: the `operate` Decision still records `refused` and why, but nothing is sent to
+  its chat — an answer to an unauthorised chat would confirm the bot's capabilities to anyone
+  who writes to it, and let any stranger make the instance send messages. The verbs act as the
   deployment-provisioned bootstrap operator credential (`bootstrap.operator` and
   `bootstrap.credentialFile` in the deployment settings), and need `settings:write` and
   `tickets:write`; a deployment that provisions none, or whose credential expired, rotated or

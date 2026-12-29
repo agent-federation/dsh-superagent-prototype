@@ -29,6 +29,8 @@ const USAGE: Readonly<Record<ChatCommandKind, { word: string; use: string; line:
 }
 /** Each verb's word, so a message's first word decides the command; every other word is not a command. */
 const VERBS: Readonly<Record<string, ChatCommandKind>> = { pause: 'pause', resume: 'resume', stop: 'stop', retry: 'retry' }
+/** Each verb as a message writes it in its first word, compiled once: the verbs are static, and a chat is a hot path. */
+const OPENING: Record<ChatCommandKind, RegExp> = { pause: /^\/pause\b/iu, resume: /^\/resume\b/iu, stop: /^\/stop\b/iu, retry: /^\/retry\b/iu }
 /** The target of `/stop` that names every running Ticket; a stop with no target at all names none and must never read as this. */
 export const ALL = 'all'
 
@@ -58,7 +60,7 @@ export function chatCommand(text: string): ChatCommand | undefined {
   const found = chatCommands(text)
   if (found.length !== 1) return undefined
   const opening = text.trim().replace(/^@[A-Za-z0-9_]+\s+/u, '')
-  return new RegExp(`^\\/${found[0]!.kind}\\b`, 'iu').test(opening) ? found[0] : undefined
+  return OPENING[found[0]!.kind].test(opening) ? found[0] : undefined
 }
 /** What the verbs read and do: the runtime's state and the operator's own service methods, the ones the management routes call. */
 export interface ChatCommandHost {

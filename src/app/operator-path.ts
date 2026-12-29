@@ -98,9 +98,12 @@ export class OperatorPath {
    */
   private actor(route: OperatorRoute): AuditActor {
     const operator = this.operator()
-    if (!operator?.scopes.includes(SCOPES[route])) {
+    // An operator object that carries no scope list holds no scope, rather than throwing inside a chat handler that must answer:
+    // the command is refused with the one reason a missing scope gives.
+    const scopes = operator?.scopes ?? []
+    if (!operator || !scopes.includes(SCOPES[route])) {
       throw new Error(`no operator credential the deployment provisioned holds ${SCOPES[route]}, so a chat cannot ${WHAT[route]}`)
     }
-    return { operatorId: operator.operatorId, credentialId: operator.credentialId, scopes: operator.scopes }
+    return { operatorId: operator.operatorId, credentialId: operator.credentialId, scopes }
   }
 }

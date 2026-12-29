@@ -14,6 +14,7 @@ import { telegramKind, telegramTrigger } from '../src/sources/telegram.ts'
 import { telegramThreadForMessage, type TelegramMessage } from '../src/sources/telegram-trigger.ts'
 import { CHAT_ORIGIN } from '../src/app/settings.ts'
 import { GROUP_REFUSAL, UNAVAILABLE, chatCommand, targetOf } from '../src/app/commands-chat.ts'
+import { commandsRemembered } from '../src/app/assessment.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
 
 const BOT = { id: '999', username: 'dsh_bot' }
@@ -237,12 +238,25 @@ it('does one thing for two /pause in a row, and answers the second "already paus
   // One pause, one record, even though two commands were answered.
   expect(h.candidates(), 'the second command reached the main Session').not.toContain(secondTrigger.id)
   expect(trail({ kind: 'executor', id: 'pause' })).toHaveLength(1)
+  // The runtime remembers each answered command by its id alone, so a long-lived process keeps a bounded record of them.
+  expect(commandsRemembered()).toBeLessThanOrEqual(4096)
 })
-it('gives a sender outside the Policy no effect and no operator action, and says so in its chat', async () => {
-  const stranger = await decided(message('/pause', { from: STRANGER }))
-  expect(stranger.kind).toBe('operate')
-  expect((stranger.audit as { operate: { outcome: string } }).operate.outcome).toBe('refused')
-  expect(reply()).toContain('only a sender the Policy\'s admission allows')
+it('gives a sender outside the Policy no effect, no operator action and no reply, and records the refusal in the trail', async () => {
+  const marks = sent.length
+  const before = h.runtime.store.read.recentDecisions().length
+  const trigger = message('/pause', { from: STRANGER })
+  await route(trigger)
+  const decisions = decisionsOf(trigger)
+  expect(decisions.map(item => item.kind)).toEqual(['operate'])
+  const operate = (decisions[0]!.audit as { operate: { outcome: string; did: string; reply?: unknown } }).operate
+  expect(operate.outcome).toBe('refused')
+  expect(operate.did).toBe('the sender is not on the Policy\'s list')
+  // Silence: nothing was sent to that chat, and no reply receipt was queued for it, so a stranger cannot make the instance
+  // send a message — nor learn from an answer that its commands would work for anyone else.
+  expect(sent.slice(marks), 'a sender the Policy does not admit got an answer').toEqual([])
+  const receipt = h.runtime.store.receipts.get(`chat-command-${trigger.id}`) as { status?: string; attempts?: number } | undefined
+  expect([receipt?.status, receipt?.attempts ?? 0], 'a reply receipt was queued and attempted').toEqual([undefined, 0])
+  expect(h.runtime.store.read.recentDecisions().length).toBe(before + 1)
   expect(h.runtime.store.settings().paused).toBe(false)
   expect(trail({ kind: 'executor', id: 'pause' })).toEqual([])
   expect(h.runtime.store.tickets.list()).toEqual([])

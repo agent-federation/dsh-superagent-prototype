@@ -411,10 +411,13 @@ export class Evals extends EnginePart {
         audit: { operate: { who: outcome.who, what: outcome.what, did: outcome.did, outcome: outcome.outcome, text: outcome.text,
           receipt: outcome.receipt, ...outcome.audit ?? {} } } }, key('decision', 'operate', trigger.id))
       const decision = this.answerAlone(held ?? recorded, trigger, finished, recorded)
-      // `/stop all` names every Ticket it stopped, which the reply's own inputs keep beside the command it answers.
-      const tickets = outcome.audit?.stopped
-      this.options.outbox.send({ id: messageId, channel, text: outcome.text, kind: 'answer', decisionId: decision.id,
-        ...Array.isArray(tickets) ? { tickets: tickets.filter((id): id is string => typeof id === 'string') } : {} })
+      // A refusal with no text is a silence: a sender the Policy does not admit learned nothing, so nothing is queued for it.
+      if (outcome.text !== '') {
+        // `/stop all` names every Ticket it stopped, which the reply's own inputs keep beside the command it answers.
+        const tickets = outcome.audit?.stopped
+        this.options.outbox.send({ id: messageId, channel, text: outcome.text, kind: 'answer', decisionId: decision.id,
+          ...Array.isArray(tickets) ? { tickets: tickets.filter((id): id is string => typeof id === 'string') } : {} })
+      }
       return decision
     })
   }

@@ -200,11 +200,16 @@ function outcomeOf(trigger: Trigger, host: AssessorHost, receipt: AnswerReceipt)
 function fixedRefusal(trigger: Trigger, host: AssessorHost): { did: string; text: string; outcome: 'refused'; audit: Record<string, unknown> } | undefined {
   const refusal = host.chat.operator() === undefined ? { did: 'this deployment holds no operator credential', text: UNAVAILABLE }
     : trigger.addressed !== 'direct' ? { did: 'a command in a group is not the operator\'s alone', text: GROUP_REFUSAL }
-      : admittedBy(host, trigger) ? undefined : { did: 'the sender is not on the Policy\'s list', text: REFUSED_SENDER }
+      : undefined
   return refusal && { ...refusal, outcome: 'refused', audit: { effect: 'none' } }
 }
-/** The refusal an allowed-looking command from a sender the Policy does not admit gets, in the chat rather than in silence. */
-const REFUSED_SENDER = 'That command was not carried out: only a sender the Policy\'s admission allows may steer the runtime from a chat.'
+/**
+ * The refusal a command from a sender the Policy does not admit gets: recorded in the trail, and **not** in the chat. An answer
+ * to an unauthorised chat would confirm the bot's capabilities to anyone who writes to it, and give every stranger a way to
+ * make the instance send messages, so such a sender gets silence.
+ */
+const REFUSED_SENDER = { did: 'the sender is not on the Policy\'s list', text: '',
+  audit: { effect: 'none', reply: 'none: a sender the Policy does not admit gets no answer' } }
 /**
  * The Policy's own admission verdict for a command: a direct message from a listed sender who addresses the instance, or a
  * mention the gate admits from a listed sender. A sender the Policy does not list is never admitted, whatever a cell of its
@@ -242,12 +247,16 @@ function recordCommand(finished: { trigger: Trigger; command: ChatCommand }, car
   // (a pass repeating a refusal, an Eval still holding the Trigger) records nothing over it.
   if (host.store.receipts.get(replyId({ ...finished.trigger, meta: { ...finished.trigger.meta, command: true } }))) return
   const { command } = finished
+  // A reply with no text is a silence: a sender the Policy does not admit gets nothing in its chat, and its Decision keeps the
+  // text it did not send (`''`). Only a refusal may be silent; a carried-out command always has text of its own.
+  const silent = carried.outcome === 'refused' && !carried.text && finished.trigger.addressed === 'direct'
   // The Trigger says it is a command before its reply is recorded, so the reply takes the receipt a command's reply takes.
   const trigger = { ...finished.trigger, meta: { ...finished.trigger.meta, command: true } }
   // The reply is queued under a receipt of its own: the one a status answer uses is an internal key, which this id is not.
   const receipt = { id: replyId(trigger), status: 'pending' as const }
-  host.engine.operate(operateOutcome(trigger, whoOf(host, trigger), command, carried, receipt, windowed(trigger) ? chatThread(trigger).ref : undefined))
-  host.settle(receipt.id)
+  host.engine.operate(operateOutcome(trigger, whoOf(host, trigger), command, carried, receipt,
+    windowed(trigger) ? chatThread(trigger).ref : undefined))
+  if (!silent) host.settle(receipt.id)
 }
 /** The refusal a command's chat gets when carrying it out failed: the route's own reason, in the chat, with nothing changed. */
 function refused(finished: { trigger: Trigger; command: ChatCommand }, error: unknown, host: AssessorHost): void {
@@ -268,10 +277,20 @@ function commandHeld(trigger: Trigger, host: AssessorHost): boolean {
   if (!command) return false
   // A command in a group of a Source listening to that group is answered with its refusal there: in a group anyone could type
   // it, and saying why is better than silence (one whose Source does not listen keeps the filtered path it had). A direct
-  // message's command waits for the pass that carries it out, or refuses it there, when the deployment holds an operator a
-  // listed sender may act as; anything else keeps the path it had.
+  // message's command waits for the pass that answers it — carrying it out, refusing it for the deployment, or recording a
+  // stranger's silence in the trail alone — whenever the deployment holds an operator a chat command acts as.
   if (trigger.addressed === 'mention') return !!trigger.channel && host.scope(trigger)
-  return fixedRefusal(trigger, host) === undefined
+  return commandRefusal(trigger, host) === undefined
+}
+/**
+ * Why a command `trigger` may not be carried out, or undefined when it may: no operator credential in the deployment, a group
+ * (which any of its members could type), or a sender the Policy does not admit. Every reason is answered in the trail; only the
+ * first two are answered in a chat.
+ */
+function commandRefusal(trigger: Trigger, host: AssessorHost): { did: string; text: string; outcome: 'refused'; audit: Record<string, unknown> } | undefined {
+  const fixed = fixedRefusal(trigger, host)
+  if (fixed) return fixed
+  return trigger.addressed === 'direct' && admittedBy(host, trigger) ? undefined : { ...REFUSED_SENDER, outcome: 'refused' }
 }
 /**
  * Refuse, in its chat, the command a Trigger carries that the runtime will not carry out: a group's command (where its Source
@@ -282,29 +301,48 @@ function commandHeld(trigger: Trigger, host: AssessorHost): boolean {
 function answerCommands(trigger: Trigger, host: AssessorHost): boolean {
   const command = trigger.human ? chatCommand(trigger.text) : undefined
   if (!command) return false
-  const carried = fixedRefusal(trigger, host) ?? { text: REFUSED_SENDER, did: 'the sender is not one the Policy admits', outcome: 'refused' as const,
-    audit: { effect: 'none' } }
+  // A sender the Policy does not admit gets no reply: its refusal is recorded in the trail, and nothing is sent to its chat.
+  const carried = commandRefusal(trigger, host) ?? { ...REFUSED_SENDER, outcome: 'refused' as const }
   try { recordCommand({ trigger, command }, carried, host) } catch (failed) {
     host.stopping() || console.warn('dsh-superagent could not record a refused command: %s', String(failed))
   }
   return true
 }
 /**
- * Whether `trigger`'s command was carried out already: by an Eval that held it, or an earlier pass. A Trigger loaded afresh by
- * a pass is not the object the Eval held, so the record is by id and text, and a command being carried out now (`in-flight`) is
- * not offered to a second pass while it runs.
- */
-const recorded = (trigger: Trigger): boolean => carriedText.get(`chat-command-${trigger.id}`) === trigger.text
-  || carriedText.get(`chat-command-${trigger.id}`) === `in-flight:${trigger.text}`
-/**
  * The commands a chat sends wait for each other: one command's effect is read by the next, so two `/pause`s are one action
  * and one "already paused", and the replies follow in the order the commands were sent. Each chat's queue is its own.
  */
 const queues = new WeakMap<object, Map<string, Promise<unknown>>>()
-/** The commands recorded with a reply, so an Eval that still holds one records nothing more for it. */
-const done = new WeakSet<Trigger>()
-/** The text of every Trigger recorded as a command, by Trigger id, so a later pass carrying it again records nothing more. */
-const carriedText = new Map<string, string>()
+/** How many command Triggers are remembered as taken: a chat types far fewer than that in any window a pass could repeat. */
+const CARRIED_LIMIT = 4096
+/** The last `limit` keys set, oldest first: remembering that a key was set without remembering every one. */
+class Bounded<V> {
+  private readonly entries = new Map<string, V>()
+  constructor(private readonly limit: number) {}
+  get size(): number { return this.entries.size }
+  has(key: string): boolean { return this.entries.has(key) }
+  add(key: string, value: V): void {
+    this.entries.delete(key)
+    this.entries.set(key, value)
+    // A Map keeps insertion order, so its first key is the oldest: the one forgotten first.
+    const oldest = this.entries.keys().next().value
+    if (this.entries.size > this.limit && oldest !== undefined) this.entries.delete(oldest)
+  }
+}
+/**
+ * The command Triggers taken by a pass, so a command is carried out once: the pass that took a Trigger out of the Engine's list
+ * still has it in hand while it carries it out, and a Trigger loaded afresh by a later pass is not the object it took. The fact
+ * kept is the id alone, never a message's text.
+ *
+ * An entry has to outlive the pass that wrote it by one step — the same Trigger can be offered again while its command still
+ * runs, and a reply asked for after the entry is gone would be recorded twice — so it is kept in a map bounded by
+ * `CARRIED_LIMIT`, forgetting the oldest ids first. A forgotten id cannot come back: no Source resends a message it delivered.
+ */
+const known = new Bounded<true>(CARRIED_LIMIT)
+/** Whether the command `trigger` carries was taken by a pass, or is being carried out by one now. */
+const recorded = (trigger: Trigger): boolean => known.has(trigger.id)
+/** How many command Triggers the runtime remembers as answered, never more than `CARRIED_LIMIT`: the bound a long life needs. */
+export const commandsRemembered = (): number => known.size
 async function commanded(command: { trigger: Trigger; command: ChatCommand }, host: AssessorHost,
   carry: () => Promise<Awaited<ReturnType<typeof carryOut>>> = () => carryOut(command.command, command.trigger,
     whoOf(host, command.trigger), host.chat)): Promise<Awaited<ReturnType<typeof carryOut>>> {
@@ -357,16 +395,18 @@ export class MasterAssessor implements Assessor {
     // seeing the effect of the one before; the runtime asks again for the rest on its next pass.
     const seen = new Set<string>()
     const one = triggers.filter(trigger => { const chat = trigger.threads[0]?.id.split(':')[0] ?? trigger.id
-      if (done.has(trigger) || recorded(trigger) || seen.has(chat)) return false; seen.add(chat); return true })
+      if (recorded(trigger) || seen.has(chat)) return false; seen.add(chat); return true })
     await Promise.all(one.map(async trigger => {
       const command = trigger.human ? chatCommand(trigger.text) : undefined
       if (!command) return
-      // A command refused for a reason that needs no carrying out (no operator credential, a sender the Policy does not admit)
-      // is answered here, before anything is carried out.
-      const fixed = fixedRefusal(trigger, this.host)
-      // A command being carried out is marked, so no other pass offers it again while it runs.
-      carriedText.set(`chat-command-${trigger.id}`, `in-flight:${trigger.text}`)
-      try { recordCommand({ trigger, command }, fixed ?? await commanded({ trigger, command }, this.host), this.host) }
+      // A command refused for a reason that needs no carrying out is answered here, before anything is carried out: no operator
+      // credential, or a group, whose refusal its Eval already recorded. A sender the Policy does not admit is refused too, but
+      // silently, in the trail alone. A refusal here is fixed, so nothing is carried out (`??` never waits on `commanded`).
+      const fixed = trigger.addressed === 'mention' ? undefined : commandRefusal(trigger, this.host)
+      // The command is marked as this pass's, so no other pass offers it while it runs.
+      known.add(trigger.id, true)
+      const carried = fixed ?? await commanded({ trigger, command }, this.host)
+      try { recordCommand({ trigger, command }, carried, this.host) }
       catch (error) { refused({ trigger, command }, error, this.host) }
       // A command answered under a paused runtime resumes nothing and queues no effect of its own: this pass asks for the next.
       this.host.requestPass()
