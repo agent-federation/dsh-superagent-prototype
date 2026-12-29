@@ -27,6 +27,15 @@ export function defaultConfigRoot(env: NodeJS.ProcessEnv = process.env): string 
   return env.HOME && isAbsolute(env.HOME) ? env.HOME : homedir()
 }
 
+/**
+ * The host config root as the file contract must open it: resolved through `realpath` once, because the root itself is the
+ * one directory the `O_NOFOLLOW` walk does not refuse if it is a link — the walk checks what it holds, not what it was
+ * named by. A root that cannot be resolved is returned as it is, for the loader to refuse with its own sentence.
+ */
+export function canonicalRoot(directory: string): string {
+  try { return realpathSync(directory) } catch { return directory }
+}
+
 /** The parent directory, under the host config root, the design names for the bindings file (§1.4). */
 export const BINDINGS_DIRECTORY = 'agent-federation'
 /** The file name, under `BINDINGS_DIRECTORY`, the writer maintains. */

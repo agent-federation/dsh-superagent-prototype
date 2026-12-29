@@ -54,7 +54,7 @@ import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
 import { sessionBindingsHost, type SessionBindingsHost } from './session-bindings.ts'
-import { createSessionBindingsWriter, defaultConfigRoot, describeSettings, loadSessionBindings, type LoadedConfig } from '../session-bindings/index.ts'
+import { canonicalRoot, createSessionBindingsWriter, defaultConfigRoot, describeSettings, loadSessionBindings, type LoadedConfig } from '../session-bindings/index.ts'
 import { WorkerSandboxes } from './worker-sandbox.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
@@ -468,15 +468,17 @@ export class Runtime extends Service implements SourceHost {
    * deployment, because a host without a writer behaves exactly as it did before (#285: `UNKNOWN_ROLE` stays the fallback).
    */
   private sessionBindings(ctx: Context): SessionBindingsHost | undefined {
+    // The root is resolved once: a symlinked `$DSH_HOME` or `$HOME` must open for the file walk, which refuses links below it.
+    const configRoot = canonicalRoot(defaultConfigRoot())
     let config: LoadedConfig
-    try { config = loadSessionBindings(this.machine.sessionBindings, { configRoot: defaultConfigRoot(), now: Date.now() }) } catch (error) {
+    try { config = loadSessionBindings(this.machine.sessionBindings, { configRoot, now: Date.now() }) } catch (error) {
       ctx.logger.warn('dsh-superagent leaves the session-bindings writer unstarted: %s', error instanceof Error ? error.message : String(error))
       return undefined
     }
     const boot = describeSettings(config)
     if (!config.enabled) { ctx.logger.debug('%s', boot); return undefined }
     ctx.logger.info('%s', boot)
-    return sessionBindingsHost(createSessionBindingsWriter({ config, configRoot: defaultConfigRoot(), uid: typeof process.getuid === 'function' ? process.getuid() : -1,
+    return sessionBindingsHost(createSessionBindingsWriter({ config, configRoot, uid: typeof process.getuid === 'function' ? process.getuid() : -1,
       now: () => Date.now() }), ctx.logger)
   }
 

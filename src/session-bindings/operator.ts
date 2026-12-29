@@ -13,8 +13,8 @@
  * root. Exit status: 0 when the configuration is valid and the attempt would succeed, 1 when the configuration is invalid or
  * the attempt would be refused, 2 for a usage error.
  */
-import { readFileSync, realpathSync } from 'node:fs'
-import { createSessionBindingsWriter, describeSettings, loadSessionBindings } from './index.ts'
+import { readFileSync } from 'node:fs'
+import { canonicalRoot, createSessionBindingsWriter, defaultConfigRoot, describeSettings, loadSessionBindings } from './index.ts'
 import type { BindingFs, PreparedWrite } from './file.ts'
 import type { BindingOutcome } from './reasons.ts'
 import { nodeBindingFs } from './node-fs.ts'
@@ -35,7 +35,7 @@ export interface OperatorIo {
 
 /** The production context: the process's own home, uid, clock and file system calls. */
 export function operatorIo(argv: readonly string[]): OperatorIo {
-  return { argv, configRoot: process.env.HOME ?? '/', uid: typeof process.getuid === 'function' ? process.getuid() : -1, now: () => Date.now(),
+  return { argv, configRoot: defaultConfigRoot(), uid: typeof process.getuid === 'function' ? process.getuid() : -1, now: () => Date.now(),
     fs: nodeBindingFs, readConfig: (path: string) => readFileSync(path, 'utf8'), out: (text: string) => process.stdout.write(text),
     err: (text: string) => process.stderr.write(text) }
 }
@@ -82,7 +82,7 @@ export function runOperator(io: OperatorIo): number {
     return 2
   }
   // The root is resolved exactly as the writer's loader resolves it, so a symlinked home does not change what "inside" means.
-  const configRoot = canonical(value(flags, '--config-root') ?? io.configRoot)
+  const configRoot = canonicalRoot(value(flags, '--config-root') ?? io.configRoot)
   const configFile = value(flags, '--config')
   let block: unknown
   if (configFile !== undefined) {
@@ -140,11 +140,6 @@ function describeOutcome(boot: string, outcome: { kind: string; reason?: string;
     case 'written': return `${boot}: entry written for session ${outcome.sessionId}`
     default: return `${boot}: nothing written; it would append\n${JSON.stringify(outcome.entry, null, 2)}`
   }
-}
-
-/** The canonical form of a configured directory; one that cannot be resolved is left for the loader to refuse. */
-function canonical(directory: string): string {
-  try { return realpathSync(directory) } catch { return directory }
 }
 
 function value(flags: ReadonlyMap<string, string | true>, name: string): string | undefined {

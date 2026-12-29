@@ -130,7 +130,7 @@ export function describeSettings(config: LoadedConfig): string {
 }
 
 /** The `sessionBindings` block as written in the deployment file or the operator CLI's file. */
-export { SessionBindingsSchema, loadSessionBindings, expiryOf, markIdentityProblem, defaultConfigRoot, BINDINGS_DIRECTORY, BINDINGS_FILE,
+export { SessionBindingsSchema, loadSessionBindings, expiryOf, markIdentityProblem, defaultConfigRoot, canonicalRoot, BINDINGS_DIRECTORY, BINDINGS_FILE,
   HOST_WRITER, MAX_BINDINGS_BYTES, ORCHESTRATOR_KIND } from './config.ts'
 export type { ExactOverride, LoadContext, LoadedConfig, OrchestratorMark, SessionBindingsInput, WriterConfig } from './config.ts'
 export { EXPECTED_REASONS } from './reasons.ts'

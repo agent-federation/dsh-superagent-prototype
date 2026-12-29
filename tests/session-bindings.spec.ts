@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { loadSessionBindings, markIdentityProblem, expiryOf, type LoadedConfig } from '../src/session-bindings/config.ts'
+import { canonicalRoot, loadSessionBindings, markIdentityProblem, expiryOf, type LoadedConfig } from '../src/session-bindings/config.ts'
 import { createSessionBindingsWriter, describeSettings, type SessionBindingsWriter } from '../src/session-bindings/index.ts'
 import { failAt, failingFs, nodeBindingFs } from '../src/session-bindings/node-fs.ts'
 import { runOperator, operatorIo, type OperatorIo } from '../src/session-bindings/operator.ts'
@@ -51,6 +51,12 @@ function prepare(dirs: string[] = []): string {
   mkdirSync(join(root, 'agent-federation'), { recursive: true, mode: 0o700 })
   chmodSync(root, 0o700)
   return join(root, 'agent-federation', 'session-bindings.json')
+}
+
+/** The block loaded against an arbitrary config root, for the cases that use a symlinked home. */
+function canonicalize(configRoot: string): LoadedConfig {
+  const mark = block().orchestrator as Record<string, unknown>
+  return loadSessionBindings({ ...block(), orchestrator: { ...mark, root: join(configRoot, 'control-plane') } }, { configRoot, now: NOW })
 }
 
 /** The validated configuration, and a writer over it on the test's clock. */
@@ -744,6 +750,27 @@ describe('configuration and composition', () => {
     const config = loadSessionBindings(block({ orchestrator: { ...(block().orchestrator as object), root: join(root, 'linked-root') } }), { configRoot: root, now: NOW })
     expect(config.enabled && config.mark.root).toBe(join(root, 'real-root'))
     expect(config.enabled && config.mark.configuredRoot).toBe(join(root, 'linked-root'))
+  })
+  it('opens a symlinked host config root, because the root is the one directory the walk resolves rather than refuses', () => {
+    // `defaultConfigRoot()` may name a symlink (`$HOME` is one on some hosts); `canonicalRoot` resolves it before the walk.
+    mkdirSync(join(root, 'real-home'), { recursive: true, mode: 0o700 })
+    chmodSync(join(root, 'real-home'), 0o700)
+    mkdirSync(join(root, 'real-home', 'control-plane'), { mode: 0o700 })
+    symlinkSync(join(root, 'real-home'), join(root, 'linked-home'))
+    expect(canonicalRoot(join(root, 'linked-home'))).toBe(join(root, 'real-home'))
+    expect(canonicalRoot(join(root, 'missing-root'))).toBe(join(root, 'missing-root'))
+    // The block is loaded against the canonical root, as the Runtime loads it.
+    const config = canonicalize(canonicalRoot(join(root, 'linked-home')))
+    const home = canonicalRoot(join(root, 'linked-home'))
+    const bound = createSessionBindingsWriter({ config, configRoot: home, uid: process.getuid!(), now: () => NOW })
+    const path = join(home, 'agent-federation', 'session-bindings.json')
+    // A metadata Session's header records the canonical cwd of the execution world, so that is where the placement key points.
+    const outcome = bound.bind({ sessionId: ORCHESTRATOR, cwd: join(home, 'control-plane'), agentPreset: ROUTER_PRESET })
+    expect(outcome, JSON.stringify(outcome)).toMatchObject({ kind: 'written' })
+    expect(entries(path)).toHaveLength(1)
+    // Without the resolution the same root is refused by the walk, which is why the resolution is required.
+    const unresolved = createSessionBindingsWriter({ config, configRoot: join(root, 'linked-home'), uid: process.getuid!(), now: () => NOW })
+    expect(unresolved.bind({ sessionId: ROTATED, cwd: join(home, 'control-plane'), agentPreset: ROUTER_PRESET })).toMatchObject({ kind: 'refused', reason: 'writeFailed' })
   })
   it('describes itself at boot without a secret', () => {
     prepare()
