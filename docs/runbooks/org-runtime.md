@@ -203,9 +203,10 @@ What an operator therefore sees:
 Do **not** raise `RestartSec` for this: the backoff is the wait, and a unit that serves only after a Long
 `sleep` is a unit whose failure the operator does not get to see. And do not delete `state.lock` by hand —
 it is what keeps a second process off the same state directory. If the restart cycle does not settle, the
-lock has a live holder; find it (`ls -l <stateDir>/state.lock` names the inode and the holder's pid sidecar
-`state.lock.<pid/dirname>`, or `ss -ltnp` for the unit's port) and stop that process, which is the real
-conflict, before restarting the unit.
+lock still has a live holder, and a stale-by-time lock cannot outlast the window: check that no other
+process is running against this state directory (`systemctl --user list-units 'dsh-superagent*'`,
+`ls -l <stateDir>/state.lock` for its age). A second runtime started by hand on the same directory is the
+conflict to stop; then restart the unit.
 
 ## Fleet registry and supervision
 
