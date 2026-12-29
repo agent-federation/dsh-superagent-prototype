@@ -87,7 +87,7 @@ export class Engine {
       if (!liveTicket(ticket) && ticket.undelivered.length) this.repo.atomic(() => { this.tickets.wake(ticket.id) })
     }
     for (const thread of this.repo.threads.active()) {
-      if (thread.pending.length && !thread.evaluating) { this.repo.atomic(() => { this.evals.start(thread.key, policy) }); break }
+      if (thread.pending.length && !thread.evaluating) this.repo.atomic(() => { this.evals.start(thread.key, policy) })
     }
     // One Eval starts per pass, so a pass that composed a chat answer ends with the effects the answer queued.
   }
