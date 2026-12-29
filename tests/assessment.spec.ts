@@ -44,7 +44,10 @@ function setup(strength: 'explicit' | 'inferred' = 'inferred', bodies = Array.fr
     delivered: () => {},
     status: () => ({ open: () => [], settings: () => SettingsSchema.parse({}), health: () => ({}), now: () => new Date().toISOString() }),
     decisions: () => [], sleep: async () => {}, store: { receipts: { get: () => undefined }, decisions: { byThread: () => [] } } as unknown as AssessorHost['store'],
-    stopping: () => false, settle: () => {},
+    stopping: () => false, settle: () => {}, health: () => ({}), scope: () => false, requestPass: () => {},
+    // This fixture composes no chat commands: no operator credential, no Tickets and a pause that changes nothing.
+    chat: { state: () => ({ paused: false, tickets: [] }), principals: { size: 0, list: () => [] }, operator: () => undefined,
+      pause: async () => {}, stop: () => {}, retry: () => {}, now: () => new Date().toISOString() },
   }
   const assessor = new MasterAssessor(host)
   const policy: Policy = { version: 'v1', paused: false, evalTimeoutMs: 600_000, gate: () => ({ admissible: true, strength, basis: { via: 'followup' } }),

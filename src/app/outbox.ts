@@ -12,6 +12,11 @@ export interface OutboxHost {
   readonly effects: Pick<Effects, 'enqueue' | 'cancel' | 'handle' | 'idle'>
   readonly sources: Pick<SourceRegistry, 'instance' | 'channelAllowed' | 'send'>
   readonly commands: Commands
+  /**
+   * Whether delivery queues now: the runtime pausing stops new work, never the replies a chat waits for — a status answer sent
+   * just before a pause, or the reply to `/pause` itself, which would otherwise never arrive (`#350`) — so the source layer gates
+   * a reply only on what leaves it no conversation to send to.
+   */
   paused(): boolean
 }
 

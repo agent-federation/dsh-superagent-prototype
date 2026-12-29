@@ -4,7 +4,7 @@ import type { HealthEntry } from '../infra/health.ts'
 import type { Effects } from './effects.ts'
 
 export interface PassesHost {
-  readonly engine: Pick<Engine, 'receive' | 'evaluateDue'>
+  readonly engine: Pick<Engine, 'receive' | 'evaluateDue' | 'commandDue'>
   readonly effects: Pick<Effects, 'kick' | 'idle'>
   readonly health: HealthEntry
   readonly lifetime: AbortSignal
@@ -67,7 +67,9 @@ export class Passes {
   private async pumpOnce(): Promise<void> {
     this.host.effects.kick()
     if (this.host.closing()) return
-    // While processing is paused, the Engine only records the pause on active Evals so they do not expire.
+    // While processing is paused, the Engine only records the pause on active Evals so they do not expire, and holds new work.
     this.host.engine.evaluateDue()
+    // A chat command is an operator's own action on the runtime, which a pause never holds: it is carried out even while work waits.
+    await this.host.engine.commandDue()
   }
 }

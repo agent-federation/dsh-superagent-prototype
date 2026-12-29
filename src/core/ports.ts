@@ -59,6 +59,13 @@ export type AssessmentOutcome =
    * instead of claiming an answer. It starts no Ticket.
    */
   | { kind: 'answer'; text: string; receipt: AnswerReceipt; report: Record<string, unknown>; reason: string | Reason; audit?: Record<string, unknown> }
+  /**
+   * An operator command a chat carried out on the runtime (`#350`): `who` and `what` name the sender and the command, `did`
+   * says what was done and to what, `outcome` how it ended, and `text` the line the chat gets back. The host composes and
+   * applies it, through the same checks the corresponding management route makes, before asking for this.
+   */
+  | { kind: 'operate'; who: string; what: string; did: string; outcome: 'applied' | 'already' | 'refused'; text: string
+    receipt: AnswerReceipt; audit?: Record<string, unknown>; reason: string | Reason }
 /**
  * A composed answer the host asks the Engine to record and send: `trigger_id` names the person's message, `text` what the chat
  * gets, `receipt` where its delivery stands, `report` what the runtime reported, and `reason` why. `thread` is the chat the
@@ -70,6 +77,23 @@ export interface AnswerOutcome {
   text: string
   receipt: AnswerReceipt
   report: Record<string, unknown>
+  reason: Reason
+}
+/**
+ * An operator command the host carried out and asks the Engine to record and reply to: `trigger_id` names the person's
+ * message, `who` and `what` the sender and the command, `did` what was done and to what, `outcome` how it ended, `text` what
+ * the chat gets back, `receipt` where that reply stands, and `reason` why the Decision says so.
+ */
+export interface OperateOutcome {
+  trigger_id: string
+  thread?: ThreadRef
+  who: string
+  what: string
+  did: string
+  outcome: 'applied' | 'already' | 'refused'
+  text: string
+  receipt: { id: string; status: 'pending' }
+  audit?: Record<string, unknown>
   reason: Reason
 }
 /**
@@ -91,6 +115,25 @@ export interface Assessor {
    * queues its delivery without reading what the transaction has not committed; a host without composed answers leaves it out.
    */
   answered?(candidate: Candidate): void
+  /**
+   * Whether `trigger` carries a command a chat may type (`#350`): the host asks before it records a batch's ignore, and refuses
+   * the command in its own chat there, so a command is never left unanswered nor turned into an ignore nobody can act on. Only
+   * the Triggers that are no command get the ignore. A host that composes no commands leaves it out.
+   */
+  commands?(trigger: Trigger): boolean
+  /**
+   * Whether `trigger`, a command an Eval the gate admits holds, is left to the runtime's next pass, which carries it out
+   * (`commandsDue`) instead of the Eval's card reaching the main Session: nothing is carried out inside the transaction that
+   * started the Eval, and no command ever becomes an assessment's work.
+   */
+  holds?(trigger: Trigger): boolean
+  /**
+   * Carries out the operator commands a runtime received, `triggers` in the order they came, since a pause stops new work but
+   * never the operator's own action on the runtime (`#350`): a `/resume` in a chat reaches it while nothing else does. It
+   * resolves once their outcomes are recorded, so the next pass sees their effects; a command whose record fails is reported,
+   * never thrown, so one chat's refusal does not stop another's.
+   */
+  commandsDue?(triggers: Trigger[]): Promise<void>
   request(candidate: Candidate): void
   /** Called whenever an eval ends, decided or not, so the assessor drops what it kept for it. */
   release?(evalId: string): void
@@ -134,6 +177,8 @@ export interface OutboundMessage {
   text: string
   kind: 'acknowledgement' | 'reply' | 'notice' | 'answer'
   ticketId?: string
+  /** Every Ticket the message is about when it names more than one, such as a command that stopped several (`#350`). */
+  tickets?: string[]
   /** An answer's Decision, which records its receipt. */
   decisionId?: string
   /** Set on an answer's second text, the line that the answer could not be delivered; it is short and never queued twice. */

@@ -28,6 +28,7 @@ import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
+import { CHAT_SCOPES, OperatorPath, type Operator } from './operator-path.ts'
 import { ConsumptionLedger } from './consumption.ts'
 import { RequestLedger } from './requests.ts'
 import { KV } from '../kv.ts'
@@ -120,6 +121,12 @@ export class Runtime extends Service implements SourceHost {
   readonly reviews!: ReviewService
   /** The review engine. */
   reviewEngine: ReviewEngine = unconfiguredReviewEngine
+  /**
+   * The operator path a chat command takes to a management route's effect (`#350`): the deployment's operator credential,
+   * presented to the routes' own services. Created once the store is open, so a command acts as the operator the deployment
+   * provisioned and not as somebody else.
+   */
+  readonly operatorPath!: OperatorPath
   /**
    * The engine configuration to use instead of the composed default, which a test sets to drive the review path. Unset, a
    * deployment with `prAgent.command` reviews with PR-Agent and one without it reviews with Guardian.
@@ -308,13 +315,33 @@ export class Runtime extends Service implements SourceHost {
         // A chat status question is answered from this runtime's own state, read as it stands when the answer is composed.
         status: () => ({ open: () => store.tickets.open(), settings: () => store.settings(), health: () => this.board.all,
           now: () => new Date().toISOString() }),
+        health: () => this.board.all,
+        scope: trigger => sources.scope({ source: trigger.source, meta: trigger.meta }).listened,
+        requestPass: () => { this.passes.request() },
+        // A chat command (`#350`) acts as the deployment's operator, through the services the management routes call, and reads
+        // the Tickets it names from this runtime's own store.
+        chat: { state: () => ({ paused: store.settings().paused, tickets: store.tickets.list() }),
+          principals: this.principals,
+          // The verbs are the deployment operator's alone: one whose credential is missing, expired or short of a scope leaves
+          // them unavailable, rather than acting as somebody else.
+          operator: () => this.operatorPath.who(),
+          pause: paused => this.operatorPause(paused),
+          stop: ticketId => this.operatorPath.stop(ticketId),
+          retry: ticketId => this.operatorPath.retry(ticketId),
+          now: () => new Date().toISOString() },
         decisions: thread => store.decisions.byThread(thread),
         store: { receipts: store.receipts, decisions: store.decisions },
         stopping: () => !!this.stopping,
         sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
         settle: receipt => this.assessor.settle(receipt) })
-      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
+      // Delivery waits on the runtime's pause, never on a command's: `/pause` must still reach the chat that sent it.
+      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => !this.setup.configured() })
       const { assessor, executor } = this
+      this.operatorPath = new OperatorPath(() => this.bootstrapOperator(), {
+        attribution: { store, settings: () => this.settings.view(), promptRevision: () => prompts.current().revision,
+          setupProblem: () => this.setup?.problem ?? null },
+        audit: this.audit, settings: this.settings,
+        get engine() { return runtime.engine } })
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
@@ -342,7 +369,8 @@ export class Runtime extends Service implements SourceHost {
         engine.evaluateDue()
         evals.set(evalsHealth(store))
       }
-      const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
+      const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue,
+        commandDue: () => engine.commandDue() }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         ringWake: () => { for (const listener of runtime.wakeListeners) listener() },
@@ -561,6 +589,18 @@ export class Runtime extends Service implements SourceHost {
     await pruneReviewWorktrees(join(this.machine.stateDir, 'review-worktrees'), this.reviewCheckout?.path)
       .catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent could not prune review worktrees: %s', String(error)) })
   }
+  /**
+   * The operator a chat command acts as (`#350`): the deployment-provisioned bootstrap credential, so long as it is active and
+   * holds the scopes a command needs. A deployment with no bootstrap credential, or one whose credential expired, rotated or
+   * was revoked, has no operator for the verbs, and they say so rather than acting as somebody else.
+   */
+  private bootstrapOperator(): Operator | undefined {
+    const active = this.principals.list().find(entry => entry.state === 'active' && entry.credentialId.startsWith('bootstrap-')
+      && CHAT_SCOPES.every(scope => entry.scopes.includes(scope)))
+    return active && { operatorId: active.operatorId, credentialId: active.credentialId, scopes: active.scopes }
+  }
+  /** Pause or resume the runtime for a chat command, through the operator path, as `POST executor/pause` does. */
+  private async operatorPause(paused: boolean): Promise<void> { await this.operatorPath.pause(paused) }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {

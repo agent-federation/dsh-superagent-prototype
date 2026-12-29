@@ -411,6 +411,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema, the window `orchestrator_eval` answers, and the chat answer a status question gets before its card (`answered`, `settle`) |
 | `src/app/answer.ts` | A direct status question in a chat (#346): recognising it in code, the card composed from the Store, the undelivered line, and the answering window |
+| `src/app/commands-chat.ts` | Operator commands in a chat (#350): the verbs and their syntax, the Ticket a target names, the reply each carries out, and the reasons it records |
+| `src/app/operator-path.ts` | The operator a chat command acts as (#350): the routes it reaches, the scope each needs, and the audit record a route's guard writes, written once before the reply goes out |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
 | `src/app/links.ts` | `sourceLink`, the page of a Trigger's message, and `candidateCard` |
@@ -580,6 +582,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/answer.spec.ts` | A direct status question in a Telegram chat: the card delivered through the Source with its receipt, a work request still a Ticket, an unlisted sender, the answering window, and a gone chat (#346) |
+| `tests/operator-commands.spec.ts` | Operator commands in a Telegram chat (#350): pause, resume, stop by id or title word, `/stop all`, retry, an ambiguous or missing target, a group, an unlisted sender, no operator credential, two commands in a row, and a command that never becomes a Ticket |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, a host that stops, and stopping the whole tree without closing the worker's admission |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |

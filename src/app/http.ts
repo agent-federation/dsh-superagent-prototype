@@ -20,6 +20,7 @@ import { ConfigurationRefusal, INVENTORY_ROUTES, approvalDigest, approvalOrigin,
   type GuardEntry } from './mutation-guard.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
+import type { OperatorPath } from './operator-path.ts'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion, type SettingsOrigin, type SettingsSave } from '../policy.ts'
@@ -71,6 +72,11 @@ export interface HttpHost {
   readonly lifecycle?: Pick<OperatorLifecycle, 'issue' | 'rotate' | 'revoke' | 'list'>
   /** The attributable audit trail of management actions; absent mounts no `GET audit` route and records no mutation. */
   readonly audit?: Pick<ManagementAudit, 'record' | 'durable' | 'list'>
+  /**
+   * The operator a chat command acts as (`#350`), when this host has one: `pause`, `stop` and `retry` call the same services
+   * these routes call and write the same records their guards write. Absent, no chat command can reach the runtime.
+   */
+  readonly operatorPath?: OperatorPath
   /** What a mutation's target and before/after digests are projected from; absent records a route-only attribution. */
   readonly attribution?: AttributionHost
   /** Optional host diagnostics binding; absent or disabled mounts no diagnostics route. */

@@ -343,6 +343,53 @@ Mirror Feishu's scope shape:
   belongs there. A read-only "ticket status lookup" tool for the orchestrator remains a
   possible follow-up.
 
+### Operator commands in a chat (#350)
+
+An operator can steer the runtime from the same chat. Each command is a mapping onto a
+management route that already exists, with that route's authority and its record, never a
+new privilege (`src/app/commands-chat.ts`, `src/app/operator-path.ts`):
+
+| Message | Effect | Reuses |
+| --- | --- | --- |
+| `/pause` | stops taking new Triggers | `POST executor/pause {paused: true}` |
+| `/resume` | resumes | `POST executor/pause {paused: false}` |
+| `/stop <ticket-or-name-prefix>` | stops one running Ticket | `POST tickets/:id/stop` |
+| `/stop all` | stops every running Ticket — explicit, never a bare `/stop` | the same route per Ticket |
+| `/retry <ticket-or-name-prefix>` | retries one ended Ticket | `POST tickets/:id/retry` |
+
+- **Syntax.** A command is the first word of the message, or the word right after the
+  bot's mention in a group (`@dsh_bot /pause`), and is matched case-insensitively. A verb
+  written to the bot by its username (`/pause@dsh_bot`) is not a command — that spelling is
+  a mention of a user, not of the bot. A message that writes two commands is no command. Any
+  other message, a bare `/` among it, keeps the path it had, so `/id` and `/start` are
+  untouched. The target is an exact Ticket id, then a prefix of one, then a word of a title,
+  preferring the running Tickets; a word several Tickets hold answers with the candidates.
+- **Authority is the Policy's.** Only a sender the Policy's admission allows, in a direct
+  message: a group's command is refused with one line saying so (where the Source listens to
+  that group), because in a group anyone could type it. The verbs act as the
+  deployment-provisioned bootstrap operator credential (`bootstrap.operator` and
+  `bootstrap.credentialFile` in the deployment settings), and need `settings:write` and
+  `tickets:write`; a deployment that provisions none, or whose credential expired, rotated or
+  was revoked, has no verbs, and a command answers with one line saying they are unavailable.
+  Nothing here mints, posts or logs a credential.
+- **A command never becomes a Ticket.** A direct message's command is taken at intake and the
+  runtime's next pass answers it (`Engine.commandDue`, run by every pass, so a pause never
+  holds a `/resume`); it is not queued for Eval and the main Session never sees it. A command
+  in a group of a Source that listens to the group reaches its Eval, which answers with the
+  refusal there (a group of a Source that does not listen keeps the filtered path it had).
+- **The reply is the status answer's path.** It goes out through the Source's Channel into the
+  same chat, under its own Outbox receipt (`chat-command-…`); the `operate` Decision keeps
+  who asked, what was commanded, what was done and to what, the outcome (`applied`,
+  `already`, `refused`) and the receipt. A pass sends replies even while paused: `/pause`
+  must reach the chat that sent it.
+- **Audited.** The pause is the settings service's own save (origin `chat:`), the stop and the
+  retry are the operator's own service methods, and each writes the audit record a management
+  route's guard writes — actor, `settings:write` / `tickets:write` scope, the target and the
+  state before and after — once, before the reply goes out.
+- **One command at a time per chat.** Commands wait for each other in the order they were
+  sent, so two `/pause`s are one action and one "already paused", not two records; a stop or
+  retry that changes nothing says so and applies nothing.
+
 ### Files and artifacts (later slice)
 
 Current `OutboundMessage` carries text only, and Worker reports carry summary/PR metadata

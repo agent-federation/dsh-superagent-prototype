@@ -50,6 +50,8 @@ const DECISION_MARKS: Record<Outcome, Omit<Mark, 'label'>> = {
   accept: { dot: 'done', icon: 'decision', tone: 'success' }, reopen: { dot: 'done', icon: 'refresh', tone: 'success' },
   stop: { dot: 'idle', icon: 'stop', tone: 'danger' }, ignore: { dot: 'idle', icon: 'dismiss', tone: 'neutral' },
   unavailable: { dot: 'warning', icon: 'alert', tone: 'warning' }, answer: { dot: 'done', icon: 'inbox', tone: 'neutral' },
+  // An operator command carried out in a chat: an action on the runtime, neither work accepted nor a question answered.
+  operate: { dot: 'ongoing', icon: 'settings', tone: 'info' },
   wouldAccept: { dot: 'idle', icon: 'dismiss', tone: 'warning' },
 }
 /** Maps a Decision outcome to its visual mark, distinguishing `wouldAccept` (an ignore that observe mode would have accepted). */

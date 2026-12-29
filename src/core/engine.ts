@@ -2,7 +2,7 @@
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
 import type { ChannelRef, Decision, PolicyEffect, Regret, ThreadRef, Ticket, Trigger } from './model.ts'
-import type { AnswerOutcome, Candidate, DropReason, Policy, Repositories, ReplyStatus } from './ports.ts'
+import type { AnswerOutcome, Candidate, DropReason, OperateOutcome, Policy, Repositories, ReplyStatus } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
@@ -47,6 +47,12 @@ export class Engine {
    */
   receive(trigger: Trigger): ReceiveResult { return this.repo.atomic(() => this.intake.receive(trigger)) }
   /**
+   * Record an operator command a chat carried out, which the host already applied through the checks of its management route,
+   * and queue the reply the chat gets: an `operate` Decision that starts no Ticket (see `Evals.operate`).
+   * @throws UserError when the Trigger is unknown, has no Channel, or `outcome.receipt` is not its reply.
+   */
+  operate(outcome: OperateOutcome): Decision { return this.evals.operate(outcome) }
+  /**
    * A Source's request to make an open ticket follow one of its Threads, such as a pull request's, `own` when the ticket
    * opened it: the ticket subscribes to it, and a ready report ends it only once `followsDone` holds (see `Tickets.followsDone`).
    * @throws UserError when the ticket is unknown or has ended.
@@ -90,6 +96,18 @@ export class Engine {
       if (thread.pending.length && !thread.evaluating) this.repo.atomic(() => { this.evals.start(thread.key, policy) })
     }
     // One Eval starts per pass, so a pass that composed a chat answer ends with the effects the answer queued.
+  }
+
+  /**
+   * Have the host carry out the commands a chat typed and no pass has carried out, in the order they came: a command is an
+   * operator's own action on the runtime, which a pause holds nowhere, so a `/resume` in a chat reaches it while nothing else
+   * does. They are taken before any outcome is awaited and are no longer waiting, so a transaction never holds a decision it
+   * has not committed; what waits is the host's record of each outcome, which keeps two in a chat in the order they came. A host
+   * that composes no commands leaves them for nobody, and the runtime without one answers at once.
+   */
+  async commandDue(): Promise<void> {
+    const due = this.intake.commands.splice(0)
+    if (due.length) await this.options.assessor.commandsDue?.(due)
   }
 
   // The main Session
@@ -303,9 +321,9 @@ export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadCl
 /** What the main Session asks of the Engine. */
 /** What the main Session and its assessor ask of the Engine: the Evals, routing, replies, and a chat status answer's delivery. */
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'
-  | 'answer' | 'replyStatus' | 'replyDropped'>
-/** What people ask of the Engine, through the panel or the main Session. */
-export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
+  | 'answer' | 'operate' | 'replyStatus' | 'replyDropped'>
+/** What people ask of the Engine, through the panel, the main Session or a chat's operator command. */
+export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss' | 'operate'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */

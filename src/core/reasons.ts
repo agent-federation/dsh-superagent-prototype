@@ -36,6 +36,12 @@ export const REASONS = {
   answerThrottled: 'Not answered: the same Thread got an answer {seconds}s after one at {at}, inside the {window}s window, so the question is recorded as throttled',
   /** The question was answered, but the Trigger left the Eval before its answer was composed: a work request became a Ticket. */
   answerWithdrawn: 'Not answered: the question left the Eval before its answer was composed',
+  /** A chat carried out an operator command on the runtime: `who` sent it, `what` it commands and `did` what it did. */
+  operatedChat: 'Operator command {what} from {who} in a chat: {did}',
+  /** A command changed nothing: the runtime or the Ticket already stood where the command would put it. */
+  operatedAlready: 'Command {what} from {who} changed nothing: {did}',
+  /** A command was refused in its chat, so nothing changed: `why` says why. */
+  operatedRefused: 'Command {what} from {who} refused: {why}',
 } as const
 export type ReasonCode = keyof typeof REASONS
 /** Reason code and template values; `triggerId` identifies the trigger in a batch that the reason applies to. */
