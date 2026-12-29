@@ -87,21 +87,21 @@ const now = (): string => new Date().toISOString()
  * Locks the state directory before opening SQLite so concurrent processes cannot corrupt or double-migrate state.
  */
 export class Runtime extends Service implements SourceHost {
-  readonly store: Store
-  readonly setup: Setup
-  readonly prompts: Prompts
-  readonly effects: Effects
-  readonly sources: SourceRegistry
-  readonly commands: Commands
-  readonly sessions: Sessions
-  readonly settings: Settings
-  readonly sandboxes: WorkerSandboxes
-  readonly executor: DshExecutor
-  readonly assessor: MasterAssessor
-  readonly outbox: Outbox
-  readonly engine: Engine
-  readonly passes: Passes
-  readonly ready: Promise<void>
+  readonly store!: Store
+  readonly setup!: Setup
+  readonly prompts!: Prompts
+  readonly effects!: Effects
+  readonly sources!: SourceRegistry
+  readonly commands!: Commands
+  readonly sessions!: Sessions
+  readonly settings!: Settings
+  readonly sandboxes!: WorkerSandboxes
+  readonly executor!: DshExecutor
+  readonly assessor!: MasterAssessor
+  readonly outbox!: Outbox
+  readonly engine!: Engine
+  readonly passes!: Passes
+  ready!: Promise<void>
   /** Per-instance bearer secret for the management API, created atomically at plugin init and read per request. */
   readonly managementToken: ManagementToken
   /** Operator credentials this instance holds; in memory only, so nothing next to the service token is written. */
@@ -111,13 +111,13 @@ export class Runtime extends Service implements SourceHost {
   /** Issue, rotate and revoke operator credentials at run time, each recorded in `audit`. */
   readonly lifecycle: OperatorLifecycle
   /** Running DSH, prototype commit, database schema and Node versions shown read-only on Deployment. */
-  readonly versions: RuntimeVersions
+  readonly versions!: RuntimeVersions
   /**
    * The host-side review path: an independent review of a pull request, requested here rather than by the author's
    * Worker. It runs once a review engine and a repository checkout are configured; Guardian is the default, and the
    * optional PR-Agent engine of #198 is composed from the deployment's `prAgent` block (docs/016-reviewer-workflow.md).
    */
-  readonly reviews: ReviewService
+  readonly reviews!: ReviewService
   /** The review engine. */
   reviewEngine: ReviewEngine = unconfiguredReviewEngine
   /**
@@ -135,27 +135,35 @@ export class Runtime extends Service implements SourceHost {
   reviewCheckout: CheckoutSource | undefined
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
-  readonly masterId: string
+  readonly masterId!: string
   private readonly sourceLinks = new TextCache(200_000)
   private readonly stopped = new AbortController()
   private readonly disposers: (() => void)[] = []
   private releaseLock?: () => Promise<void>
+  /** The state directory lock itself, released synchronously where a failed construction cannot await its release. */
+  private releaseStateLock?: () => void
+  /**
+   * Why this runtime holds no state directory, when the lock refused it: the start reports it from `ready`. A constructor
+   * may not throw this (a held lock is a start that mounts nothing, not a failed construction, and a throw here would reach
+   * no caller's start guard — #332), and nothing after the lock may run without it (#340's review).
+   */
+  private startFailure: { error: unknown } | undefined
   private closingFlag = false
   private stopping?: Promise<void>
   /** Listeners waiting for a webhook wake, and listeners waiting for a settings save that may move the ingress. */
   private readonly wakeListeners = new Set<() => void>()
   private readonly webhookSettingsListeners = new Set<() => void>()
-  private readonly sourceDeps: SourceContextDeps
-  private readonly toolHost: MainToolsHost & ExecutorToolsHost
+  private readonly sourceDeps!: SourceContextDeps
+  private readonly toolHost!: MainToolsHost & ExecutorToolsHost
   /**
    * The guard every configuration save passes: this instance's main Session, a current explicit request, its one claim and the
    * approval of the exact change. This slice composes no approval port, so every tool-origin save is refused (design §13).
    */
-  private readonly configurationGuard: ConfigurationGuard
+  private readonly configurationGuard!: ConfigurationGuard
   /** Which Triggers reached the main Session as requests, by the card that delivered them (design §5). */
-  private readonly requests: RequestLedger
+  private readonly requests!: RequestLedger
   /** The durable claim each Trigger's one configuration change made, pending until its outcome (design §5). */
-  private readonly consumption: ConsumptionLedger
+  private readonly consumption!: ConsumptionLedger
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
@@ -180,6 +188,20 @@ export class Runtime extends Service implements SourceHost {
         { action: 'credential.issue', actor: 'deployment', scope: 'credentials:write', target: { kind: 'credential', id: `bootstrap-${operator}` },
           newDigest: this.principals.digests.digest(credential), result: 'applied',
           error: 'adopted the deployment-provisioned bootstrap credential' })
+    }
+    // Before the database is opened, so two starts together cannot both migrate or write it: the mutual exclusion is this
+    // lock's whole purpose. A refused lock is recorded rather than thrown, because the start reports it (#332), and nothing
+    // after the lock runs without it — not even opening the store, which would migrate a database this start may not own.
+    const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
+    try {
+      const release = lockSync(machine.stateDir, { stale: 30_000, onCompromised: compromised })
+      this.releaseStateLock = release
+      this.releaseLock = async () => { release() }
+    } catch (error) {
+      // The rest of this construction needs the store the lock guards and is left out; `ready` reports the refusal, and a
+      // start refused this way is never served, so the fields it would have set are never read.
+      this.refuseDueTo(error)
+      return
     }
     let opened: Store | undefined
     try {
@@ -319,11 +341,20 @@ export class Runtime extends Service implements SourceHost {
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
       this.ready = this.initialize()
     } catch (error) {
-      // Release the database if construction fails so an in-process restart can open it again.
-      opened?.close()
+      // Release the database and the state lock so an in-process restart can take both again. The lock is released through
+      // its own synchronous release: a construction failure is thrown, and a failed start must not leave the directory
+      // locked behind it.
+      try { opened?.close() } catch { /* the initialization failure below is the one to report */ }
+      this.releaseStateLock?.()
       throw error
     }
   }
+  /**
+   * Record why this start cannot mount, for `ready` to report. The refusal stays out of the constructor body so that the
+   * fields a refused start leaves unset — the store and everything built on it — stay definite on the served path. Apart
+   * from `ready`, which rejects, and `stop()`, which releases nothing, a refused runtime must not be used.
+   */
+  private refuseDueTo(error: unknown): void { this.startFailure = { error }; this.ready = this.initialize() }
   get health(): Readonly<Record<string, Health>> { return this.board.all }
   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
   get lifetime(): AbortSignal { return this.stopped.signal }
@@ -524,13 +555,12 @@ export class Runtime extends Service implements SourceHost {
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {
-    // The state directory is locked as the start's first act, and before the database was opened in the constructor: another
-    // process holding it means this start mounts no orchestrator, which `ready` rejects with like any other failure. It used
-    // to be the constructor's, which threw past every caller's start guard — the plugin's own included — leaving a process
-    // that served without an orchestrator (#332).
-    const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
-    const release = lockSync(this.machine.stateDir, { stale: 30_000, onCompromised: compromised })
-    const releaseLock = this.releaseLock = async () => { release() }
+    // The state directory is locked by the constructor, before the database; a lock another process holds is reported here,
+    // so it reaches `ready` like any other start failure and the plugin ends the process (#332). Nothing was mounted, so
+    // there is nothing to release again.
+    if (this.startFailure) throw this.startFailure.error
+    const releaseLock = this.releaseLock
+    if (!releaseLock) throw new Error('the state directory lock was never taken')
     try {
       await this.mount()
     } catch (error) {
@@ -593,7 +623,11 @@ export class Runtime extends Service implements SourceHost {
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
-    this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
+    this.closingFlag = true; this.stopped.abort()
+    // A start the state lock refused built nothing past the lock: there is no loop, session, database or route to stop, and
+    // calling into the fields it left unset would fail with the wrong reason. The lock it never took is released by nothing.
+    if (this.startFailure) return
+    const passes = this.passes.stop()
     try {
       this.assessor.stop()
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]

@@ -1,4 +1,5 @@
 import { Context } from '@deepseek-ai/cordis'
+import { lockSync } from 'proper-lockfile'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1499,15 +1500,20 @@ it('keeps replies and acknowledgements to an IM conversation within the IM limit
 
 it('reports a second start on the same state directory through ready, not from the constructor, so a start guard sees it (#332)', async () => {
   // The construction alone must not fail: a constructor that throws reaches no caller's guard around `ready`, and the
-  // plugin's loader then logs the rejection and keeps serving — the round the host paid for. The lock guards the database,
-  // so a construction that took it would throw at the schema it guarantees above; the refusal is the start's instead.
+  // plugin's loader then logs the rejection and keeps serving — the round the host paid for. The lock precedes the database,
+  // so a start that took it before the lock held the database open and could migrate it, which is why the order stays and
+  // only the failure moved (#340's review). The refusal is the start's, reported by `ready`.
+  await runtime.stop()
+  const held = lockSync(directory, { stale: 30_000 })
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   const second = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())
-  // The state lock is the start's first act, and the start's failure is what `ready` rejects with like any other.
-  await expect(second.ready).rejects.toThrow(/already being held/)
-  // Releasing a start that mounted nothing is not an error, so a caller's cleanup path can call it unconditionally.
-  await expect(second.stop()).resolves.toBeUndefined()
+  try {
+    // The state lock is the constructor's first act after the credential, and its refusal is what `ready` rejects with.
+    await expect(second.ready).rejects.toThrow(/already being held/)
+    // Releasing a start that mounted nothing is not an error, so a caller's cleanup path can call it unconditionally.
+    await expect(second.stop()).resolves.toBeUndefined()
+  } finally { await held() }
 })
 
 it('applies a changed prompt size limit to the next save and request without a restart', async () => {
@@ -1533,15 +1539,15 @@ it('applies a changed prompt size limit to the next save and request without a r
 
 it('releases the database and the state directory lock when it fails to start, so it can start again in this process', async () => {
   await runtime.stop()
+  const context = () => { const ctx = new Context(); for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service); return ctx }
   const db = new DatabaseSync(join(directory, 'orchestrator.sqlite'))
   db.prepare("UPDATE kv SET value='99' WHERE key='schema'").run()
   db.close()
-  const context = () => { const ctx = new Context(); for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service); return ctx }
   expect(() => new Runtime(context(), testMachine({ stateDir: directory }), vi.fn())).toThrow('Unsupported orchestrator database version 99')
   const fixed = new DatabaseSync(join(directory, 'orchestrator.sqlite'))
   fixed.prepare('UPDATE kv SET value=? WHERE key=?').run(String(SCHEMA_VERSION), 'schema')
   fixed.close()
-  // A lock kept by the failed start would make this throw that the lock is already held.
+  // A lock or database handle kept by the failed start would refuse this one that it is already held.
   runtime = new Runtime(context(), testMachine({ stateDir: directory }), vi.fn())
   await runtime.ready
   expect(runtime.store.get(KV.store.schema)).toBe(SCHEMA_VERSION)

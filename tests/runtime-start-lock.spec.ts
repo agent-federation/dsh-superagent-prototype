@@ -4,9 +4,10 @@
  * refused, leaving a web server answering with no orchestrator behind it — is the failure this file reproduces.
  */
 import { Context } from '@deepseek-ai/cordis'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { lockSync } from 'proper-lockfile'
 import { describe, expect, it, vi } from 'vitest'
 import { Config } from '../src/deployment.ts'
@@ -48,25 +49,36 @@ describe('a real start against a state directory another process holds (#332)', 
     try {
       // The state directory, private as the management token's checks require; the lock file is created inside it.
       mkdirSync(stateDir, { mode: 0o700 }); chmodSync(stateDir, 0o700)
-      // The same start with the lock free: on these empty services it goes past the lock and fails on the first thing it
-      // asks them, which is the baseline the held start has to be told apart from — the lock is not what let it that far.
-      const baseline = await startPlugin(stateDir)
-      // The holder is this process: a live lock younger than `stale`, as a SIGKILLed runtime's leaves one for 30 s.
-      const held = lockSync(stateDir, { stale: 30_000 })
+      // A database the running build would read as schema 10: opening the store migrates it, which a start without the lock
+      // must not do. The baseline start below is the one that does open it, so the comparison has both outcomes to tell apart.
+      writeFileSync(join(stateDir, 'orchestrator.sqlite'), '')
+      const initial = new DatabaseSync(join(stateDir, 'orchestrator.sqlite'))
+      initial.exec("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO kv VALUES ('schema', '10')")
+      initial.close()
+      // What the database is before any start of this test: the refused start must leave it exactly so.
+      const database = join(stateDir, 'orchestrator.sqlite')
+      const before = readFileSync(database)
+      // A live lock younger than `stale`, as a SIGKILLed runtime's leaves one for 30 s. This process holds it, which is the
+      // same refusal any other process's lock gives the start.
+      const hold = lockSync(stateDir, { stale: 30_000 })
       try {
         // This is the shape the host showed: the plugin used to return as loaded while the lock refused it, so the web
         // server went on answering with no orchestrator behind it. A start must not return at all.
-        const { ended, reason, written } = await startPlugin(stateDir)
-        expect(ended).toBe(true)
-        expect(reason).toBe('1')
-        expect(written).toContain('error dsh-superagent could not start')
-        expect(written).toContain('Lock file is already being held')
-        // The forced end is the held lock's, not the empty services': the baseline never reported the lock at all.
+        const refused = await startPlugin(stateDir)
+        expect(refused.ended).toBe(true)
+        expect(refused.reason).toBe('1')
+        expect(refused.written).toContain('Lock file is already being held')
+        // The forced end is the lock's own line, not another failure of the empty test services.
         const failed = /error dsh-superagent could not start[^\n]*/
-        expect(written.match(failed)![0]).toContain('Lock file is already being held')
-        expect(baseline.written).not.toContain('Lock file is already being held')
-        expect(baseline.written.match(failed)![0]).not.toContain('Lock file is already being held')
-      } finally { await held() }
+        expect(refused.written.match(failed)![0]).toContain('Lock file is already being held')
+        // The lock guards the database, so a start the lock refused never opened it: the schema-10 database it found is byte
+        // for byte as it was, though opening the store migrates it. A store opened before the lock would migrate it here —
+        // the defect the 340 review found, and the mutation this assertion exists for (#340's review).
+        expect(readFileSync(database)).toEqual(before)
+      } finally { await hold() }
+      // With the lock free the same start goes past it and opens the store, which shows that comparison has both outcomes.
+      await startPlugin(stateDir)
+      expect(readFileSync(database)).not.toEqual(before)
     } finally { rmSync(outer, { recursive: true, force: true }) }
   })
 })
