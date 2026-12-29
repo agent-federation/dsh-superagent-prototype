@@ -21,10 +21,12 @@ import { messageId } from '../src/app/delivery.ts'
 import type { Trigger } from '../src/core/index.ts'
 import { MANAGEMENT_SCOPES, ManagementPrincipals, READ_SCOPES } from '../src/app/token.ts'
 import { GUARDED_MAIN_TOOLS } from '../src/app/tools/main.ts'
-import { SettingsSchema, type Settings, type SettingsOrigin } from '../src/policy.ts'
-import { BLOCKS } from '../src/app/settings.ts'
+import { CommandNameSchema, SettingsSchema, type Settings, type SettingsOrigin } from '../src/policy.ts'
+import { BLOCKS, Settings as SettingsService } from '../src/app/settings.ts'
+import { prepareParseFailure } from '../src/app/prepare-syntax.ts'
+import { spawn } from 'node:child_process'
 import { Store } from '../src/app/store.ts'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -158,6 +160,71 @@ async function management() {
     close: () => { store.close() } }
 }
 
+/** The subprocess service the deployment's executor runs with, in its native shape, for a test that needs real processes. */
+const nativeSubprocess = {
+  spawn: (spec: { argv: readonly string[]; cwd: string; stdio: { stdin: { data: string } | 'ignore'; stdout: { maxBytes: number }
+    stderr: { maxBytes: number } }; signal?: AbortSignal; env?: NodeJS.ProcessEnv }) => {
+    const child = spawn(spec.argv[0]!, spec.argv.slice(1), { cwd: spec.cwd, env: spec.env ?? {}, signal: spec.signal })
+    const collect = (stream: 'stdout' | 'stderr') => {
+      let text = ''
+      child[stream].on('data', (chunk: Buffer) => { text += chunk.toString() })
+      return { readFrom: () => ({ text, truncated: false, lossy: false, nextOffset: text.length }) }
+    }
+    const collected = { stdout: collect('stdout'), stderr: collect('stderr') }
+    if (spec.stdio.stdin !== 'ignore') child.stdin.end(spec.stdio.stdin.data)
+    const done = new Promise<{ exitCode: number | null }>(resolve => child.on('close', code => resolve({ exitCode: code })))
+      .then(outcome => ({ ...outcome, signal: null }))
+    return { collected, done, stdin: undefined, stdout: undefined, stderr: undefined, control: undefined,
+      terminate: () => child.kill('SIGTERM'), waitForExit: async () => true }
+  },
+} as never
+
+/**
+ * The route over the real settings service (#345): the panel's and the operator's save path with the checks it now runs,
+ * instead of the stubbed save the rest of this file uses. Everything a save touches besides the store is a stand-in, so what
+ * the route does is what the service does.
+ */
+function livingManagement() {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-prepare-syntax-'))
+  directories.push(directory)
+  const store = new Store(join(directory, 'orchestrator.sqlite'))
+  store.saveSettings(SettingsSchema.parse({}))
+  const principals = new ManagementPrincipals()
+  const audit = new ManagementAudit(undefined, id => principals.digestOf(id))
+  const administrator = principals.issueOperator({ operatorId: 'zaebee', scopes: MANAGEMENT_SCOPES })
+  const settings = new SettingsService({
+    store, sources: { validate: (id: string, value: unknown) => value, validatePolicy: (parts: unknown) => parts } as never,
+    engine: { policyChanged: () => {} }, health: { claim: () => ({ update: () => {} }) } as never, context: {} as never,
+    lifetime: new AbortController().signal, sessions: { notify: () => {}, delivery: async () => 'injected' } as never,
+    sourceHost: {} as never, setup: { configured: () => true, checkAccounts: async () => {}, blockCommands: async () => {},
+      restart: () => {} } as never, requestPass: () => {}, audit, subprocess: nativeSubprocess,
+  })
+  const routes: Routed[] = []
+  // The instance token a launcher, the panel and the bootstrap route read and verify: the save routes authenticate it.
+  const serviceToken = Buffer.alloc(32, 17).toString('base64url')
+  registerHttp({ webServer: { host: '127.0.0.1', port: 3082, getOrigin: () => 'http://127.0.0.1:3082',
+    register: (route: Routed) => { routes.push(route); return () => {} } } } as never,
+  { ready: Promise.resolve(), store, principals, audit, settings, sources: { instances: () => [] },
+    managementToken: { read: () => serviceToken, verify: (presented: string | undefined) => presented === serviceToken },
+    sessions: { delivery: async () => 'injected', notify: () => {} }, machine: { stateDir: directory } } as unknown as HttpHost)
+  const send = async (method: string, path: string, body?: unknown) => {
+    let status = 0
+    const chunks: string[] = []
+    const input = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
+    const res = Object.assign(new Writable({ write(chunk: string | Buffer, _encoding: BufferEncoding, done: () => void) {
+      chunks.push(String(chunk)); done()
+    } }), { writeHead: (code: number) => { status = code } })
+    await routes.find(item => item.kind === 'prefix')!.handler({ method, url: `/orchestrator/api/${path}`,
+      headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1', authorization: `Bearer ${administrator}`, ...OPERATOR },
+      async *[Symbol.asyncIterator]() { yield* input } }, res)
+    return { status, body: chunks.length ? JSON.parse(chunks.join('')) as Record<string, unknown> : {} }
+  }
+  return { store, audit, send, close: () => store.close() }
+}
+
+/** The script the operator saved on the live deployment, and the parse failure `sh -n` reports for it. */
+const BROKEN_PREPARE = '#!/bin/sh\n# check a repository out to the Ticket directory\nif [ -n "$DSH_SUPERAGENT_DIR" ]; then\n  git worktree add "$DSH_SUPERAGENT_DIR" main\nfi\nfi\n'
+
 /** The service principal and a partial operator are refused before any path runs, and the refusal names the missing scope. */
 it('refuses the service principal and an operator without both scopes on a Source block, and saves nothing', async () => {
   const api = await management()
@@ -271,6 +338,112 @@ it('admits an approved save of each executor limit and stores its reason, while 
     }
     expect(executor().prepare).toBe('make preview')
   } finally { api.close() }
+})
+
+/**
+ * The save-time syntax check of `prepare` (#345). The route used to answer `200 {"saved":true}` for a script `sh` cannot
+ * parse, and every Ticket after that failed inside the preparation, which reads as a workspace problem rather than as the
+ * script the operator saved. These are route tests: the route is what accepted the broken text.
+ */
+it('refuses a prepare command that sh -n rejects with 400 and its parser message, and stores nothing', async () => {
+  const api = livingManagement()
+  try {
+    const before = api.store.settings().executor
+    const revision = api.store.blockRevision('executor')
+    // The same request the operator saved on the deployment: the revision it read, the broken script, and the approval
+    // reason a limit change needs. This route answered `200 {saved:true}` before the check; now it refuses and stores nothing.
+    const refused = await api.send('PUT', 'settings/executor', { value: { ...before, prepare: BROKEN_PREPARE }, revision,
+      approval: 'the operator saved the checkout script' })
+    expect(refused.status).toBe(400)
+    expect(refused.body).toMatchObject({ code: 'prepareSyntax', values: { error: expect.stringContaining('Syntax error') as unknown as string } })
+    // The message names the parse failure and its line, not the workspace a later Ticket would have blamed.
+    expect(String(refused.body.error)).toContain('Syntax error: "fi" unexpected')
+    expect(api.audit.list().find(item => item.target.id === 'executor' && item.result === 'applied')).toBeUndefined()
+    // Nothing was stored: the block kept its value and its revision, so the next save against that revision still applies.
+    expect(api.store.settings().executor).toEqual(before)
+    expect(api.store.blockRevision('executor')).toBe(revision)
+    const applied = await api.send('PUT', 'settings/executor', { value: { ...before, prepare: 'make preview' }, revision,
+      approval: 'the operator saved the checkout script' })
+    expect(applied.status, JSON.stringify(applied.body)).toBe(200)
+    expect(api.store.settings().executor.prepare).toBe('make preview')
+    // The refusal is server-side and owes nothing to the panel: the panel is one client of this same route, so a request
+    // from anywhere else is refused by the same check, and no client-side validation could have been the reason.
+  } finally { api.close() }
+})
+
+it('admits a prepare command that parses exactly as before, including the approval rule for a limit change', async () => {
+  const api = livingManagement()
+  try {
+    const executor = () => api.store.settings().executor
+    const put = (value: Record<string, unknown>, extra: Record<string, unknown> = {}) => api.send('PUT', 'settings/executor',
+      { value: { ...executor(), ...value }, revision: api.store.blockRevision('executor'), ...extra })
+    // A script with a here-document, a subshell, a function and a pipeline: as much of the shell's syntax as a real one uses.
+    const script = ['set -eu', 'die() { echo "$1" >&2; exit 1; }', 'out=$(git rev-parse --show-toplevel) || die "no repository"',
+      'cat <<EOF >"$DSH_SUPERAGENT_DIR/.note"', 'prepared in $out', 'EOF', '[ -d "$DSH_SUPERAGENT_DIR" ] && echo ready | tr a-z A-Z'].join('\n')
+    // A limit change still needs the approval reason, and is refused without it before the script is considered.
+    expect(await put({ prepare: script })).toMatchObject({ status: 400, body: { code: 'approvalRequired', block: 'executor' } })
+    expect(await put({ prepare: script }, { approval: 'prepare runs the checkout as before' })).toMatchObject({ status: 200, body: { saved: true } })
+    expect(executor().prepare).toBe(script)
+    // The empty script is the documented "no prepare", and it is admitted without a parse of an empty program.
+    expect(await put({ prepare: '' }, { approval: 'clear the prepare command' })).toMatchObject({ status: 200 })
+    expect(executor().prepare).toBe('')
+    // A save of another executor field is within authority and still asks for no reason.
+    expect(await put({ maxWorkers: 2 })).toMatchObject({ status: 200 })
+    expect(executor().maxWorkers).toBe(2)
+  } finally { api.close() }
+})
+
+it('refuses a blocked command that is not a command name, saying what a name may contain', async () => {
+  const api = livingManagement()
+  try {
+    const executor = () => api.store.settings().executor
+    const put = (blockedCommands: unknown[]) => api.send('PUT', 'settings/executor',
+      { value: { ...executor(), blockedCommands }, revision: api.store.blockRevision('executor'), approval: 'block the personal CLI' })
+    // `blockedCommands` entries are names, not programs (#345), and the schema is where every save path decides it: the
+    // route refuses the list, and its issue names the entry that is not a name.
+    const entries = [[0, ['docker run']], [1, ['docker', 'a;b']], [0, ['$(id)']], [0, ['../tool']], [1, ['docker', '.']]] as const
+    for (const [at, blockedCommands] of entries) {
+      const refused = await put([...blockedCommands])
+      expect(refused.status).toBe(400)
+      expect(JSON.stringify(refused.body.issues ?? refused.body.error)).toContain(`blockedCommands.${at}`)
+      expect(executor().blockedCommands).toEqual([])
+    }
+    // An entry is a name, not a program: the schema's rule refuses whitespace, a metacharacter and a path alike, so a
+    // program such as `docker run` cannot be listed, and `sh -n` on a bare word — which passes and proves nothing — never
+    // decides it. What a name may contain is the documented hint of the field the panel shows.
+    for (const name of ['docker', 'my-cli.v2', 'gh_hooks']) expect(CommandNameSchema.parse(name)).toBe(name)
+    for (const name of ['docker run', 'rm -rf', 'a;b', '$(id)', 'x|y', '../tool', '.', '..']) {
+      expect(() => CommandNameSchema.parse(name), name).toThrow()
+    }
+    // Names, not programs: a plain name, a name with a dot, a dash and an underscore, and nothing else, are stored.
+    expect(await put(['docker', 'my-cli.v2', 'gh_hooks'])).toMatchObject({ status: 200 })
+    expect(executor().blockedCommands).toEqual(['docker', 'my-cli.v2', 'gh_hooks'])
+  } finally { api.close() }
+})
+
+/** The check itself, without a save around it: what `sh -n` reports, what it runs, and what bounds it. */
+it('parses prepare with the executor\'s own sh, without running any of it', async () => {
+  expect(await prepareParseFailure(nativeSubprocess, 'echo ok')).toBeUndefined()
+  expect(await prepareParseFailure(nativeSubprocess, 'echo "unterminated')).toContain('Syntax error')
+  // The text carries commands; a syntax check runs none of them. The script would write this file if it ran.
+  const marker = join(tmpdir(), `dsh-prepare-ran-${process.pid}`)
+  const effect = `touch ${marker}`
+  expect(await prepareParseFailure(nativeSubprocess, effect)).toBeUndefined()
+  expect(existsSync(marker)).toBe(false)
+})
+
+it('refuses a prepare check that does not finish before its deadline instead of storing the script unparsed', async () => {
+  // A parser that never reports, bounded by a real short deadline: the child is terminated with no exit code, and the save
+  // must not go ahead on "no verdict" — the script is refused by naming the timeout (#345, review round 1).
+  let terminated = false
+  const hanging = { spawn: (spec: { signal?: AbortSignal }) => {
+    const done = new Promise<{ exitCode: null; signal: null }>(resolve => { spec.signal?.addEventListener('abort', () => {
+      terminated = true; resolve({ exitCode: null, signal: null })
+    }, { once: true }) })
+    return { done, collected: {}, terminate: () => {}, waitForExit: async () => true }
+  } } as never
+  expect(await prepareParseFailure(hanging, 'echo ok', undefined, 25)).toBe('the syntax check did not finish within 0.025 seconds')
+  expect(terminated).toBe(true)
 })
 
 /** A disabled Source narrows the instance, so it is a change within authority; a widening Source is not. */
