@@ -160,26 +160,17 @@ identity — and (2): how a p-e message can become work without a GitHub issue, 
 ## 2. Decision
 
 D4 and D6 are **withdrawn by the owner on 2026-12-29**; every other row stands. Each withdrawn row keeps its original
-text and carries the amendment directly beneath it, so a reader sees both what was decided and what replaced it.
+text, with the amendment in the same cell after an **Owner decision (2026-12-29)** line, so a reader sees both what was
+decided and what replaced it.
 
 | # | Decision | Rejected alternative |
 | --- | --- | --- |
 | D1 | **One p-e principal per runtime**, at the orchestrator Session: its p-e label, key custody and session binding are the orchestrator's, established per #285's orchestrator mark and provisioned once by the operator (`onboard-principal plan` remains the preflight) | Per-worker keys or tokens (Option B, §8) |
 | D2 | **Workers, subagents, reviewers and side conversations get no p-e identity, key, token, tool, label or binding.** #285 refuses them as `not_an_orchestrator`; this record adds no worker path | `agentPresets`/cwd as a per-worker p-e identity (the #290 test showed it resolves a preset but not a board capability) |
 | D3 | **Workers are addressed internally by the host.** The orchestrator routes through the tools it already has — accept a Trigger, attach a Trigger to a Ticket, answer a question — and the host creates, resumes or wakes <code>worker-&lt;ticketId&gt;</code>. There is no orchestrator→worker message bus, no worker mailbox and no direct agent-to-agent call | A direct session-to-session channel (the peer-to-peer question, §8.7) |
-| D4 | **An inbound p-e message is a `Trigger` from a p-e `Source`.** The Source verifies the envelope, de-duplicates by message identity, classifies the sender, and translates to a Trigger whose `meta` carries the envelope digest and relay facts. It creates no Ticket itself and calls no Engine API beyond `receive` | An internal task queue beside the Engine ("orchestrator → tickets" bypass) |
-
-**Owner decision (2026-12-29)** — withdrawn: the board is not a `Source`. An inbound p-e message carries information
-and consultation, never work; no p-e Source will be built, and a task reaches a runtime only through a GitHub thread or a
-chat Source it admits. See the status note above, [`docs/design/agent-board-usage.md`](agent-board-usage.md) §4, and
-[§8.1](#81-the-three-options).
+| D4 | **An inbound p-e message is a `Trigger` from a p-e `Source`.** The Source verifies the envelope, de-duplicates by message identity, classifies the sender, and translates to a Trigger whose `meta` carries the envelope digest and relay facts. It creates no Ticket itself and calls no Engine API beyond `receive` <br><br> **Owner decision (2026-12-29)** — withdrawn: the board is not a `Source`. An inbound p-e message carries information and consultation, never work; no p-e Source will be built, and a task reaches a runtime only through a GitHub thread or a chat Source it admits. See the status note above, [`docs/design/agent-board-usage.md`](agent-board-usage.md) §4, and [§8.1](#81-the-three-options). | An internal task queue beside the Engine ("orchestrator → tickets" bypass) |
 | D5 | **The ordinary Policy gate decides.** No p-e-specific accept mode, no "trusted sender ⇒ accept" shortcut. Sender class enters the gate as the Trigger's actor and Source facts, and the admission table decides exactly as it does for chat Sources | p-e as an authority channel (§4.3) |
-| D6 | **p-e may start a Ticket without a GitHub issue.** A verified, policy-accepted request from an allowed sender creates the same `coding` Ticket a GitHub request would, with a Mandate whose `basis` names the p-e Source and the envelope digest | Requiring an issue first (Option C) for *every* request |
-
-**Owner decision (2026-12-29)** — withdrawn: there is no Ticket without a GitHub issue. No p-e-originated Ticket is
-ever created, so work starts only from a GitHub thread or a chat Source the runtime admits (D5, §4.4). Merges, releases
-and deploys stay with GitHub and the owner (D7, unchanged). See the status note above and
-[`docs/design/agent-board-usage.md`](agent-board-usage.md) §4.
+| D6 | **p-e may start a Ticket without a GitHub issue.** A verified, policy-accepted request from an allowed sender creates the same `coding` Ticket a GitHub request would, with a Mandate whose `basis` names the p-e Source and the envelope digest <br><br> **Owner decision (2026-12-29)** — withdrawn: there is no Ticket without a GitHub issue. No p-e-originated Ticket is ever created, so work starts only from a GitHub thread or a chat Source the runtime admits (D5, §4.4). Merges, releases and deploys stay with GitHub and the owner (D7, unchanged). See the status note above and [`docs/design/agent-board-usage.md`](agent-board-usage.md) §4. | Requiring an issue first (Option C) for *every* request |
 | D7 | **A GitHub issue is still required where GitHub is the record or the authority:** a merge, a release, a deploy, a change to another repository's protected state, or anything whose review process is defined on GitHub. Those are not "tasks"; they are the owner's acts and GitHub's protections (§4.5) | Proxying a merge instruction over p-e |
 | D8 | **Replies go out through the orchestrator's identity, attributed at queue time.** The Outbox receipt records the ticket, assignment and `sessionId` that produced the reply; the worker never writes to the p-e channel | A worker posting to p-e "as itself" |
 | D9 | **Attribution and delivery survive the Ticket and the Session.** Ticket, assignment and session ids are recorded when the reply is queued; a Ticket that ended or a Session that restarted changes nothing about an already-queued reply, and does not break a later one (§6.4) | Reading `sessionId` from the live Session at send time (#303's shape of failure) |
