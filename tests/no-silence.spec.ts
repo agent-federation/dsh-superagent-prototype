@@ -100,7 +100,7 @@ const fallbackOf = (trigger: Trigger) => decisionsOf(trigger).filter(item => ite
  * Route one message through the Source's intake and the runtime's passes, and drain every effect, until its answer settles at
  * `answered` when the test names one.
  */
-async function intake(trigger: Trigger, answered?: 'sent' | 'throttled', candidate = false) {
+async function intake(trigger: Trigger, answered?: 'sent' | 'throttled', delivered = false) {
   h.runtime.receive(trigger)
   for (let pass = 0; pass < 3; pass++) {
     await h.runtime.idle()
@@ -110,8 +110,23 @@ async function intake(trigger: Trigger, answered?: 'sent' | 'throttled', candida
   await h.runtime.idle()
   if (answered) await vi.waitFor(() => expect(answeredWith(trigger) ?? 'pending').toBe(answered), { timeout: 3000 })
   // A work request's card is delivered to the main Session after a look at the Thread it came from, which takes a moment.
-  if (candidate) await vi.waitFor(() => expect(h.candidates()).toContain(trigger.id), { timeout: 5000 })
+  if (delivered) await vi.waitFor(() => expect(h.candidates()).toContain(trigger.id), { timeout: 5000 })
   await h.runtime.idle()
+}
+
+/**
+ * Drive one message and answer it as the runtime does: its card reaches the main Session, whose assessment of a message that
+ * asks for no work is `ignore` — the silence `#354` ends.
+ */
+async function ignored(trigger: Trigger) {
+  await intake(trigger, undefined, true)
+  await h.route({ kind: 'ignore', trigger_id: trigger.id, reason: 'nothing to do' })
+  await h.runtime.idle()
+}
+/** Ask one message past the chat's answering window, and answer it as the main Session's assessment does, with an `ignore`. */
+async function asked(trigger: Trigger) {
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ANSWER_WINDOW_MS + 1000 })
+  try { await ignored(trigger) } finally { vi.useRealTimers() }
 }
 
 it('states both sentences verbatim, and the verbs one names only the verbs that exist', () => {
@@ -126,20 +141,6 @@ it('states both sentences verbatim, and the verbs one names only the verbs that 
     + 'you want done and I will take it as a Ticket, or ask for the status of the runtime.')
 })
 
-/**
- * Answer one message as the runtime does: its card reaches the main Session, whose assessment answers it with `ignore` — what an
- * assessment says of a message that asks for no work, and the silence `#354` ends.
- */
-async function ignored(trigger: Trigger) {
-  await intake(trigger, undefined, true)
-  await h.route({ kind: 'ignore', trigger_id: trigger.id, reason: 'nothing to do' })
-  await h.runtime.idle()
-}
-/** Ask a message past the chat's answering window and answer it as the main Session's assessment does, with an `ignore`. */
-async function asked(trigger: Trigger) {
-  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ANSWER_WINDOW_MS + 1000 })
-  try { await ignored(trigger) } finally { vi.useRealTimers() }
-}
 
 it('answers the owner\'s real message, a plan, with the generic sentence and starts no work', async () => {
   const asked = message('давай спланируем, что делать дальше')
