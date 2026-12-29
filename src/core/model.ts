@@ -209,7 +209,11 @@ export interface ThreadFact { label?: Text; value: Text; problem?: true }
 /** A thread's facts by id, ordered for display; each writer owns its fact ids. */
 export type ThreadFacts = Record<string, ThreadFact>
 
-export type DecisionKind = 'ignore' | 'accept' | 'reopen' | 'stop' | 'unavailable'
+/**
+ * `answer` records a composed reply to a person's message instead of a decision about work: the Decision's audit holds the
+ * text and the Outbox receipt of its delivery, so the trail names what went out.
+ */
+export type DecisionKind = 'ignore' | 'accept' | 'reopen' | 'stop' | 'unavailable' | 'answer'
 /** Outcome of one eval, recorded on the thread. */
 export interface Decision {
   id: string

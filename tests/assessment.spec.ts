@@ -42,13 +42,16 @@ function setup(strength: 'explicit' | 'inferred' = 'inferred', bodies = Array.fr
     threadContext: threadContext ?? (trigger => sources.threadContext(trigger)),
     effects: { enqueue: () => {}, handle: () => {} }, paused: () => false, deliver: async () => {}, candidateCard: async candidate => ({ eval_id: candidate.evalId }),
     delivered: () => {},
+    status: () => ({ open: () => [], settings: () => SettingsSchema.parse({}), health: () => ({}), now: () => new Date().toISOString() }),
+    decisions: () => [], sleep: async () => {}, store: { receipts: { get: () => undefined }, decisions: { byThread: () => [] } } as unknown as AssessorHost['store'],
+    stopping: () => false, settle: () => {},
   }
   const assessor = new MasterAssessor(host)
   const policy: Policy = { version: 'v1', paused: false, evalTimeoutMs: 600_000, gate: () => ({ admissible: true, strength, basis: { via: 'followup' } }),
-    revalidate: () => true, admitsInferred: rules => rules.length > 0 }
+    revalidate: () => true, admitsInferred: rules => rules.length > 0, answersStatus: () => false }
   const executor: Executor = { start: async () => {}, deliver: async () => {}, stop: async () => {} }
   const scope = { scope: () => ({ listened: true as const, observed: true }) }
-  const outbox = { send: () => {}, status: () => undefined, withdraw: () => {} }
+  const outbox = { send: () => {}, status: () => undefined, dropped: () => undefined, withdraw: () => {} }
   engine = new Engine({ repo, policy: () => policy, scope, assessor, executor, outbox })
   const tools: Record<string, (args: unknown, signal: AbortSignal) => Promise<unknown>> = {}
   tools.orchestrator_eval_read = (args, signal) => assessor.read({} as Agent, EvalReadSchema.parse(args), signal)

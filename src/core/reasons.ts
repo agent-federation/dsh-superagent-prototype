@@ -26,6 +26,16 @@ export const REASONS = {
   noRuleMatched: 'No enabled admission rule matched',
   ignoredFromCard: 'Ignored from its card, without a rule assessment',
   observed: 'Observe mode: would accept ({text})',
+  /** The runtime answered a direct status question: `receipt` names the delivery, and `state` says how it went. */
+  answeredStatus: 'Answered the status question from the runtime\'s own state: receipt {receipt} is {state}',
+  /** The answer's chat can never receive it, so the chat got the undelivered line instead. */
+  answerGone: 'The conversation can never receive the answer ({reason}); the chat got the undelivered line',
+  /** The composed answer could not be sent for another reason. */
+  answerFailed: 'The answer could not be sent: {reason}',
+  /** Another answer went to the same Thread within the answering window. */
+  answerThrottled: 'Not answered: the same Thread got an answer {seconds}s after one at {at}, inside the {window}s window, so the question is recorded as throttled',
+  /** The question was answered, but the Trigger left the Eval before its answer was composed: a work request became a Ticket. */
+  answerWithdrawn: 'Not answered: the question left the Eval before its answer was composed',
 } as const
 export type ReasonCode = keyof typeof REASONS
 /** Reason code and template values; `triggerId` identifies the trigger in a batch that the reason applies to. */

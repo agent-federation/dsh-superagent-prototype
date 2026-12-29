@@ -2,7 +2,7 @@
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
 import type { ChannelRef, Decision, PolicyEffect, Regret, ThreadRef, Ticket, Trigger } from './model.ts'
-import type { Candidate, Repositories } from './ports.ts'
+import type { AnswerOutcome, Candidate, DropReason, Policy, Repositories, ReplyStatus } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
@@ -87,11 +87,26 @@ export class Engine {
       if (!liveTicket(ticket) && ticket.undelivered.length) this.repo.atomic(() => { this.tickets.wake(ticket.id) })
     }
     for (const thread of this.repo.threads.active()) {
-      if (thread.pending.length && !thread.evaluating) this.repo.atomic(() => { this.evals.start(thread.key, policy) })
+      if (thread.pending.length && !thread.evaluating) { this.repo.atomic(() => { this.evals.start(thread.key, policy) }); break }
     }
+    // One Eval starts per pass, so a pass that composed a chat answer ends with the effects the answer queued.
   }
 
   // The main Session
+
+  /**
+   * A composed answer to a person's message as this host composed it: recorded as an `answer` Decision that keeps the text and
+   * its receipt, and sent to the Channel the message came from. `text` says already what the reason says about a delivery that
+   * could not happen, so a chat learns the failure from this single message and not only from a Decision's reason.
+   * @throws UserError when the Trigger or its Channel is unknown, `outcome.trigger_id` is not what its `receipt` names, or an
+   * Eval holds another Trigger of the answered message's batch with it.
+   */
+  answer(outcome: AnswerOutcome): Decision { return this.repo.atomic(() => this.evals.answer(outcome)) }
+
+  /** Whether `id` was queued with the Outbox, and what became of it; a delivery's receipt is settled by the sender later. */
+  replyStatus(id: string): ReplyStatus | undefined { return this.options.outbox.status(id) }
+  /** Why the message queued as `id` dropped, when it did: its conversation can never receive it, or the Source stopped listening. */
+  replyDropped(id: string): DropReason | undefined { return this.options.outbox.dropped(id) }
 
   /** The candidate of the Eval that holds a Trigger, as its assessor sees it; undefined while no Eval holds it. */
   candidate(triggerId: string): Candidate | undefined { return this.evals.candidate(triggerId) }
@@ -104,7 +119,9 @@ export class Engine {
    * ticket's worker still decides the Trigger and the outcome is not a stop, or an inferred candidate is accepted outside `auto`
    * mode or without enabled matching rules.
    */
-  decide(triggerId: string, outcome: Outcome): Decision { return this.repo.atomic(() => this.evals.decide(triggerId, outcome)) }
+  decide(triggerId: string, outcome: Outcome): Decision {
+    return this.repo.atomic(() => this.evals.decide(triggerId, outcome))
+  }
   /**
    * Attach a Trigger to a ticket that the message points at: the ticket follows the Trigger's Threads and receives it as an
    * Input with the routing note, and the Eval that holds the Trigger ends, since the ticket has it now; the other Triggers of
@@ -284,7 +301,9 @@ export class Engine {
 /** What Sources ask and tell the Engine. */
 export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed' | 'recordRegret'>
 /** What the main Session asks of the Engine. */
-export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
+/** What the main Session and its assessor ask of the Engine: the Evals, routing, replies, and a chat status answer's delivery. */
+export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'
+  | 'answer' | 'replyStatus' | 'replyDropped'>
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */

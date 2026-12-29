@@ -304,7 +304,15 @@ export class Runtime extends Service implements SourceHost {
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text, delivered) => sessions.prompt(masterId, id, text, 'steer', undefined, delivered),
-        delivered: (triggerId, delivery) => this.requests.record(triggerId, delivery), candidateCard: candidate => candidateCard(links, candidate) })
+        delivered: (triggerId, delivery) => this.requests.record(triggerId, delivery), candidateCard: candidate => candidateCard(links, candidate),
+        // A chat status question is answered from this runtime's own state, read as it stands when the answer is composed.
+        status: () => ({ open: () => store.tickets.open(), settings: () => store.settings(), health: () => this.board.all,
+          now: () => new Date().toISOString() }),
+        decisions: thread => store.decisions.byThread(thread),
+        store: { receipts: store.receipts, decisions: store.decisions },
+        stopping: () => !!this.stopping,
+        sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+        settle: receipt => this.assessor.settle(receipt) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
@@ -331,7 +339,8 @@ export class Runtime extends Service implements SourceHost {
         // The default model is read with the catalog once per pass, so a default changed on the Deployment page reaches the
         // next review without a restart, and the per-request resolution below stays synchronous.
         void this.refreshModelDefault().catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent could not read the default model: %s', String(error)) })
-        engine.evaluateDue(); evals.set(evalsHealth(store))
+        engine.evaluateDue()
+        evals.set(evalsHealth(store))
       }
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })

@@ -1,19 +1,23 @@
 /** Proactive candidate assessment for the main Session: relays candidate cards, serves bounded context reads, and records outcomes. */
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { reasonText, threadKey, type Assessor, type AssessmentOutcome, type Candidate, type EngineForMainSession,
-  type Trigger } from '../core/index.ts'
-import { AdmissionDirectionSchema, RuleAssessmentSchema, assessmentOutcome, directionAllowed, type Settings } from '../policy.ts'
+import { key, reasonText, threadKey, UserError, type AnswerOutcome, type AnswerReceipt, type Assessor, type AssessmentOutcome, type Candidate,
+  type Decision, type EngineForMainSession, type Thread, type Trigger } from '../core/index.ts'
+import { AdmissionDirectionSchema, RuleAssessmentSchema, assessmentOutcome, directionAllowed, settingsPolicy as policyOf,
+  type Settings } from '../policy.ts'
 import { checkedImText } from '../infra/text.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
 import { admissionContext } from '../sources/admission-context.ts'
 import { readRepositoryPath } from '../sources/github-read.ts'
 import type { TriggerContext } from '../sources/kind.ts'
+import { ANSWER_WINDOW_MS, answerText, answerThread, asksStatus, languageOf, recentAnswer, statusCard, type AnswerSource,
+  type StatusCard } from './answer.ts'
 import { relatedTickets } from './cards.ts'
 import { textPage } from './context.ts'
 import { AcknowledgementSchema } from './tools/tool.ts'
 import type { Effects } from './effects.ts'
+import type { Store } from './store.ts'
 
 /** Schema for a short lowercase kebab-case English ticket worktree name (1–4 words, at most 32 characters). */
 export const WorktreeNameSchema = z.string().max(32).regex(/^[a-z]+(?:-[a-z0-9]+){0,3}$/, 'Use 1–4 short English words in lowercase kebab-case, at most 32 characters').describe('Meaningful short English ticket name, e.g. fix-plan-color. Translate Chinese titles into English; no Chinese, pinyin or generic ticket names. 1–4 lowercase words in kebab-case, at most 32 characters.')
@@ -48,7 +52,7 @@ const NO_CONTEXT = 'This Source gives no Thread context; assess the Trigger\'s o
 /** Host dependencies used by `MasterAssessor`. */
 export interface AssessorHost {
   /** Active evaluations in `Engine` that the assessor reads and decides. */
-  readonly engine: Pick<EngineForMainSession, 'candidate' | 'candidateDelivered' | 'decide'>
+  readonly engine: Pick<EngineForMainSession, 'candidate' | 'candidateDelivered' | 'decide' | 'answer' | 'replyStatus' | 'replyDropped'>
   readonly commands: Commands
   readonly deployment: Deployment
   /** Durable effect queue through which candidate assessments are delivered. */
@@ -66,6 +70,18 @@ export interface AssessorHost {
   candidateCard(candidate: Candidate): Promise<Record<string, unknown>>
   /** Records that `triggerId` arrived at the main Session as `delivery`, in the delivered-request ledger. */
   delivered(triggerId: string, delivery: { messageId: string; evalId: string; at: string }): void
+  /** The Outbox receipts a status answer's delivery settles under, the Decisions it reads its window from, and the one that answered a receipt. */
+  readonly store: Pick<Store, 'receipts' | 'decisions'> & { decisions: Pick<Store['decisions'], 'byThread' | 'answerTrigger'> }
+  /** Whether the runtime is stopping, which ends a wait for a receipt without settling it. */
+  stopping(): boolean
+  /** What a status answer reads: the open Tickets, the Settings, the health entries and the clock. */
+  status(): AnswerSource
+  /** The Decisions of a Thread, oldest first, as `answerOf` and the answering window read them. */
+  decisions(thread: string): Pick<Decision, 'kind' | 'at' | 'audit'>[]
+  /** Waits `ms` of real time, which a test replaces. */
+  sleep(ms: number): Promise<void>
+  /** Starts waiting for `receipt` to settle, and records what it settled as on the Decision that answered it. */
+  settle(receipt: string): void
 }
 
 /** Schema for bounded context or repository read requests during an active evaluation (`orchestrator_eval_read`). */
@@ -85,6 +101,82 @@ export const EvalReadSchema = z.object({
 })
 /** Validated arguments for `MasterAssessor.read`. */
 export type EvalRead = z.infer<typeof EvalReadSchema>
+
+/** How often, and how many times, an answer waits for its receipt to settle before recording it as still queued. */
+const SETTLE_INTERVAL_MS = 100, SETTLE_ROUNDS = 50
+/** The Trigger of a candidate that asks the runtime for its status: see `composeAnswer`. */
+function statusQuestion(host: AssessorHost, candidate: Candidate): Trigger | undefined {
+  const policy = policyOf(host.settings(), { scope: () => ({ listened: true, observed: false }) })
+  return candidate.triggers.find(trigger => trigger.human && asksStatus(trigger.text) && policy.answersStatus(trigger))
+}
+/**
+ * Whether the Trigger's Thread is its whole chat, which an answer is recorded on: a Telegram direct message's Thread ends with
+ * that message, so the next question opens another; a Source whose Thread holds its messages, such as GitHub's, is not.
+ */
+const windowed = (trigger: Trigger): boolean => trigger.source === 'telegram'
+/**
+ * The chat an answer is recorded on and counted per, when its Source keeps one Thread per chat: a Telegram Thread names its
+ * chat as `<chatId>:<topic or root message>`, and the chat is what the answering window is measured in.
+ */
+const chatThread = (trigger: Trigger): Thread => {
+  const ref = trigger.threads[0]!
+  const id = windowed(trigger) ? ref.id.split(':')[0]! : ref.id
+  return { key: threadKey({ source: ref.source, id }), ref: { source: ref.source, id }, createdAt: trigger.at, subscriptions: [], correlated: [],
+    pending: [], meta: {} }
+}
+/**
+ * Whether the chat answers inside its window, and what it got there: the last answer a chat receives is the one the window
+ * counts from, so a question re-asked just after a discarded restart is still throttled by the answer a person has.
+ */
+function withinWindow(trigger: Trigger, host: AssessorHost, now: number): { last: number } | undefined {
+  if (!windowed(trigger)) return undefined
+  // Only committed Decisions count: this runs inside the transaction that started the Eval, which holds none yet.
+  const last = recentAnswer(host.store.decisions.byThread(answerThread(chatThread(trigger))), now)
+  return last === undefined ? undefined : { last }
+}
+/**
+ * Compose and send the answer to `candidate`'s status question, or record why there is none: the card is read from the Store,
+ * the Source's Channel sends it, and the Decision keeps the receipt its delivery settled with. A chat answered inside the
+ * answering window is recorded as throttled instead, so a loop cannot stream messages into it.
+ * @returns whether the Eval ended with an answer, so its card never reaches the main Session.
+ */
+function composeAnswer(candidate: Candidate, host: AssessorHost): boolean {
+  const trigger = statusQuestion(host, candidate)
+  // Anything else in the batch that is not such a question may be a work request, which the Ticket path decides.
+  if (!trigger || candidate.triggers.some(item => item.id !== trigger.id && !asksStatus(item.text))) return false
+  const now = Date.parse(host.status().now())
+  const window = withinWindow(trigger, host, now)
+  if (window) {
+    // Inside the window the question is answered, not dropped: the Decision says it was throttled, by which answer, and why.
+    host.engine.answer(outcomeOf(trigger, host, { status: 'throttled', last: window.last }))
+    return true
+  }
+  // The Engine sends the card under the receipt of this message's answer and settles it once the Source has answered.
+  const receipt = key('answer', trigger.id)
+  try {
+    host.engine.answer(outcomeOf(trigger, host, { id: receipt, status: 'pending' }))
+  } catch (error) {
+    // A question the Engine refuses is the assessment's, which records why it decided nothing.
+    if (error instanceof UserError) return false
+    throw error
+  }
+  host.settle(receipt)
+  return true
+}
+/** The outcome one answer asks the Engine for, composed from the Store at the moment it is recorded. */
+function outcomeOf(trigger: Trigger, host: AssessorHost, receipt: AnswerReceipt): AnswerOutcome {
+  const card = statusCard(host.status())
+  const text = answerText(card, languageOf(trigger.text))
+  // A throttled answer states the rule where the Decision is recorded: the earlier answer it counted, and how far off it was.
+  const throttled = receipt.status === 'throttled'
+  return { trigger_id: trigger.id, ...windowed(trigger) ? { thread: chatThread(trigger).ref } : {}, text, receipt, report: card.report,
+    reason: throttled ? { code: 'answerThrottled', values: { seconds: `${Math.round((Date.parse(host.status().now()) - receipt.last) / 1000)}`,
+      at: new Date(receipt.last).toISOString(), window: `${ANSWER_WINDOW_MS / 1000}` } }
+      : receipt.status === 'sent' ? { code: 'answeredStatus', values: { receipt: receipt.id, state: 'sent' } }
+        : receipt.status === 'pending' ? { code: 'answeredStatus', values: { receipt: receipt.id, state: 'queued, not delivered yet' } }
+          : receipt.why === 'gone' ? { code: 'answerGone', values: { reason: 'the conversation can never receive it' } }
+            : { code: 'answerFailed', values: { reason: receipt.why } } }
+}
 
 /**
  * Implements the `Engine` `Assessor` port for proactive candidate evaluation in the main Session.
@@ -107,6 +199,35 @@ export class MasterAssessor implements Assessor {
         id => { for (const trigger of candidate.triggers) this.host.delivered(trigger.id, { messageId: id, evalId, at: new Date().toISOString() }) })
       this.host.engine.candidateDelivered(evalId)
     }, { limit: () => host.paused() ? 0 : 4 })
+  }
+  /**
+   * Answer the candidate's status question itself, from the Store, and deliver it through the Source's Channel: see
+   * `answerOf`. The card never reaches the main Session, so nothing turns the question into a Ticket.
+   */
+  answered(candidate: Candidate): void { composeAnswer(candidate, this.host) }
+  /**
+   * Wait for an answer's receipt to leave `pending` and record what it settled as on the same Decision, so the trail names the
+   * delivery rather than the intent: `sent`, or `failed` with the reason the chat could never receive it.
+   */
+  settle(receipt: string): void {
+    void this.settled(receipt).then(delivered => {
+      if (delivered.status === 'pending') return
+      const trigger = this.host.store.decisions.answerTrigger(receipt)
+      if (trigger) this.host.engine.answer(outcomeOf(trigger, this.host, delivered))
+    }, error => { this.host.stopping() || console.warn('dsh-superagent could not record an answer\'s delivery: %s', String(error)) })
+  }
+  /** Wait for `receipt` to leave `pending`, and say what it settled as; one still queued when the runtime stops is recorded as such. */
+  private async settled(receipt: string): Promise<AnswerReceipt> {
+    const { store, engine, stopping } = this.host
+    for (let round = 0; round < SETTLE_ROUNDS; round++) {
+      if (stopping()) return { id: receipt, status: 'pending' }
+      const queued = store.receipts.get(receipt)
+      if (queued?.status === 'sent') return { id: receipt, status: 'sent' }
+      if (queued?.status === 'dropped') return { id: receipt, status: 'failed',
+        why: queued.dropped?.reason === 'channelGone' ? 'gone' : 'the Source stopped listening to its conversation' }
+      await this.host.sleep(SETTLE_INTERVAL_MS)
+    }
+    return { id: receipt, status: 'pending' }
   }
   /** Enqueues an `assessment` effect to deliver `candidate`'s card to the main Session. */
   request(candidate: Candidate): void { this.host.effects.enqueue('assessment', candidate.evalId, { triggerId: candidate.triggers[0]!.id }) }
@@ -280,7 +401,8 @@ export class MasterAssessor implements Assessor {
   async decide(triggerId: string, result: z.infer<typeof AssessmentSchema>, signal?: AbortSignal): Promise<{ state: string; ticket_id?: string; reason: string }> {
     const { candidate } = this.evalFor(triggerId)
     signal?.throwIfAborted()
-    let outcome: AssessmentOutcome = assessmentOutcome(result, this.host.settings(), candidate.strength)
+    // A composed answer goes through Engine.answer, which keeps its receipt; an assessment never records one itself.
+    let outcome = assessmentOutcome(result, this.host.settings(), candidate.strength)
     if (outcome.kind === 'accept' && outcome.acknowledgement) outcome = { ...outcome, acknowledgement: checkedImText(outcome.acknowledgement) }
     const decision = this.host.engine.decide(triggerId, { ...outcome, evalId: candidate.evalId })
     return { state: decision.kind, ...(decision.ticketId ? { ticket_id: decision.ticketId } : {}), reason: reasonText(decision.reason) }
