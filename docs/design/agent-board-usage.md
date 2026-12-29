@@ -43,7 +43,7 @@ budget, and no sentence here makes a board message authoritative.
    status dashboard, not a work tracker and not a substitute for a GitHub thread.
 2. **A board message never creates work in this repository.** This is already the owner's decision, and the current
    domain encodes it: a `Trigger` must belong to a Source, `Ticket.origin` names Trigger ids, and the board is not a
-   Source ([§4](#4-threads-as-work-references-tickets-and-decisions)). That settles §4 of the issue *today*; whether a
+   Source ([§4](#4-threads-as-work-references-tickets-and-decisions)). That settles [§4](#4-threads-as-work-references-tickets-and-decisions) of the issue *today*; whether a
    p-e Source should exist is a separate, already-tracked proposal whose premise conflicts with the owner's decision —
    see [§11](#11-open-question-for-the-owner).
 3. **The issue's premise, "every message is an ad-hoc `note`", is not what the records show.** Of 68 records, `note`
