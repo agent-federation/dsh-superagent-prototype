@@ -69,6 +69,8 @@ const TEXT = {
   'decision.ignore': ['忽略', 'Ignore'],
   'decision.unavailable': ['未完成', 'Unavailable'],
   'decision.answer': ['已回答', 'Answered'],
+  // A command a chat carried out on the runtime (#350): neither work accepted nor a question answered.
+  'decision.operate': ['指令操作', 'Operator command'],
   'strength.explicit': ['明确', 'Explicit'],
   'strength.inferred': ['推断', 'Inferred'],
   'mode.off': ['关闭', 'Off'],
@@ -310,6 +312,7 @@ const TEXT = {
   'decisionFilter.stop': ['停止', 'Stopped'],
   'decisionFilter.ignore': ['忽略', 'Ignored'],
   'decisionFilter.unavailable': ['未完成', 'Unavailable'],
+  'decisionFilter.operate': ['指令操作', 'Operator commands'],
   'decisionFilter.all': ['全部', 'All'],
   lastDayOnly: ['仅过去 24 小时到达的触发 ✕', 'Triggers from the last 24 hours only ✕'],
   evalStatusIntro: ['评估按策略对触发做出的决定，每条写明理由。', 'The Decisions Eval made on Triggers under the Policy, each with its reason.'],
@@ -714,6 +717,9 @@ const TEXT = {
   'reason.answerGone': ['对话已无法接收回答（{reason}），已改发无法送达的一行说明', 'The conversation can never receive the answer ({reason}); the chat got the undelivered line'],
   'reason.answerFailed': ['回答未能送达：{reason}', 'The answer could not be sent: {reason}'],
   'reason.answerThrottled': ['未再回答：该会话在 {at} 的回答后 {seconds} 秒内再次提问，落在 {window} 秒窗口内，记为已限流', 'Not answered: the same Thread got an answer {seconds}s after one at {at}, inside the {window}s window, so the question is recorded as throttled'],
+  'reason.operatedChat': ['{who} 在聊天中发起的指令 {what}：{did}', 'Operator command {what} from {who} in a chat: {did}'],
+  'reason.operatedAlready': ['{who} 的指令 {what} 未改变任何状态：{did}', 'Command {what} from {who} changed nothing: {did}'],
+  'reason.operatedRefused': ['{who} 的指令 {what} 被拒绝：{why}', 'Command {what} from {who} refused: {why}'],
   'reason.answerWithdrawn': ['未回答：回答组合之前问题已离开评估', 'Not answered: the question left the Eval before its answer was composed'],
   'reason.observed': ['观察模式：本会接单（{text}）', 'Observe mode: would accept ({text})'],
   'reason.explicitRouted': ['名单里的人明确请求，由主 Session 接单', 'Explicit request from someone on the list, accepted by the main Session'],
@@ -899,7 +905,7 @@ export const GLOSSARY = {
   execution: ['executor', 'environment', 'ticket', 'assignment', 'input', 'report', 'attention'],
 } as const
 export const GLOSSARY_VALUES = {
-  decision: ['decision.accept', 'decision.reopen', 'decision.stop', 'decision.ignore', 'decision.unavailable', 'decision.answer'], strength: ['strength.explicit', 'strength.inferred'],
+  decision: ['decision.accept', 'decision.reopen', 'decision.stop', 'decision.ignore', 'decision.unavailable', 'decision.answer', 'decision.operate'], strength: ['strength.explicit', 'strength.inferred'],
   ticket: ['stage.answer', 'stage.review', 'stage.blocked', 'stage.failed', 'stage.delivery', 'stage.queued', 'stage.working', 'stage.idle', 'ticket.ended'],
   assignment: ['assignment.pending', 'assignment.running', 'assignment.ended'], report: ['report.progress', 'report.waiting', 'report.ready', 'report.blocked', 'report.failed', 'report.dropped'],
 } as const

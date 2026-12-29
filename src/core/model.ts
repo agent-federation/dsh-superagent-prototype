@@ -34,7 +34,10 @@ export interface Trigger {
   text: string
   channel?: ChannelRef
   url?: string
-  /** Source-native details for adapters; the core never interprets them. */
+  /**
+   * Source-native details for adapters. The core reads one fact there: `command: true`, which a host sets on a person's message
+   * it carried out as an operator command (`#350`), so the reply to it is queued under its own receipt.
+   */
   meta: Record<string, unknown>
 }
 
@@ -211,9 +214,11 @@ export type ThreadFacts = Record<string, ThreadFact>
 
 /**
  * `answer` records a composed reply to a person's message instead of a decision about work: the Decision's audit holds the
- * text and the Outbox receipt of its delivery, so the trail names what went out.
+ * text and the Outbox receipt of its delivery, so the trail names what went out. `operate` records an operator command a chat
+ * carried out on the runtime (`/pause`, `/resume`, `/stop`, `/retry`, #350): the audit names who asked, what was done and to
+ * what, and the reply the chat got, so a command is never a work request.
  */
-export type DecisionKind = 'ignore' | 'accept' | 'reopen' | 'stop' | 'unavailable' | 'answer'
+export type DecisionKind = 'ignore' | 'accept' | 'reopen' | 'stop' | 'unavailable' | 'answer' | 'operate'
 /** Outcome of one eval, recorded on the thread. */
 export interface Decision {
   id: string

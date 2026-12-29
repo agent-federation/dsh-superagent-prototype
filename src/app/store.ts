@@ -297,14 +297,14 @@ export class Store implements Repositories {
      */
     settle: (message: OutboundMessage, outcome: 'sent' | DropReason): void => {
       const settled = outcome === 'sent' ? { status: 'sent' } : { status: 'dropped', dropped: { at: new Date().toISOString(), reason: outcome } }
-      const { id, channel, text, kind, ticketId, decisionId, undelivered } = message
+      const { id, channel, text, kind, ticketId, tickets, decisionId, undelivered } = message
       // The row is the stored receipt, unchanged in every part but its outcome: an update elsewhere is never lost to a stale
       // copy, and a withdrawn one is recreated as it was, so its ID cannot be queued again.
       const updated = this.db.prepare(`UPDATE outbox SET value = json_set(json_patch(value, ?), '$.text', ?)
         WHERE id = ? AND value ->> '$.status' = 'pending'`).run(JSON.stringify(settled), text, id)
       if (!Number(updated.changes)) this.db.prepare('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)')
-        .run(id, JSON.stringify({ id, channel, text, kind, ...ticketId ? { ticketId } : {}, ...decisionId ? { decisionId } : {},
-          ...undelivered ? { undelivered } : {}, ...settled }))
+        .run(id, JSON.stringify({ id, channel, text, kind, ...ticketId ? { ticketId } : {}, ...tickets?.length ? { tickets } : {},
+          ...decisionId ? { decisionId } : {}, ...undelivered ? { undelivered } : {}, ...settled }))
     },
     /**
      * Withdraws a pending message that has not yet been sent.

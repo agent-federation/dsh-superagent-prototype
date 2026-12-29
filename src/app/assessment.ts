@@ -2,16 +2,18 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { key, reasonText, threadKey, UserError, type AnswerOutcome, type AnswerReceipt, type Assessor, type AssessmentOutcome, type Candidate,
-  type Decision, type EngineForMainSession, type Thread, type Trigger } from '../core/index.ts'
-import { AdmissionDirectionSchema, RuleAssessmentSchema, assessmentOutcome, directionAllowed, settingsPolicy as policyOf,
-  type Settings } from '../policy.ts'
+  type Decision, type EngineForMainSession, type Outcome, replyId, type Thread, type Trigger } from '../core/index.ts'
+import { AdmissionDirectionSchema, RuleAssessmentSchema, allowedSender, assessmentOutcome, directionAllowed,
+  settingsPolicy as policyOf, type Settings } from '../policy.ts'
 import { checkedImText } from '../infra/text.ts'
 import type { Commands } from '../infra/commands.ts'
+import type { Health } from '../sources/host.ts'
 import type { Deployment } from '../deployment.ts'
 import { admissionContext } from '../sources/admission-context.ts'
 import { readRepositoryPath } from '../sources/github-read.ts'
 import type { TriggerContext } from '../sources/kind.ts'
 import { ANSWER_WINDOW_MS, answerText, answerThread, asksStatus, languageOf, recentAnswer, statusCard, type AnswerSource } from './answer.ts'
+import { GROUP_REFUSAL, UNAVAILABLE, carryOut, chatCommand, operateOutcome, type ChatCommand, type ChatCommandHost } from './commands-chat.ts'
 import { relatedTickets } from './cards.ts'
 import { textPage } from './context.ts'
 import { AcknowledgementSchema } from './tools/tool.ts'
@@ -51,7 +53,7 @@ const NO_CONTEXT = 'This Source gives no Thread context; assess the Trigger\'s o
 /** Host dependencies used by `MasterAssessor`. */
 export interface AssessorHost {
   /** Active evaluations in `Engine` that the assessor reads and decides. */
-  readonly engine: Pick<EngineForMainSession, 'candidate' | 'candidateDelivered' | 'decide' | 'answer' | 'replyStatus' | 'replyDropped'>
+  readonly engine: Pick<EngineForMainSession, 'candidate' | 'candidateDelivered' | 'decide' | 'answer' | 'operate' | 'replyStatus' | 'replyDropped'>
   readonly commands: Commands
   readonly deployment: Deployment
   /** Durable effect queue through which candidate assessments are delivered. */
@@ -81,6 +83,20 @@ export interface AssessorHost {
   sleep(ms: number): Promise<void>
   /** Starts waiting for `receipt` to settle, and records what it settled as on the Decision that answered it. */
   settle(receipt: string): void
+  /**
+   * What the chat commands (`#350`) read and do: the runtime's state, the operator credentials in process and the operator's
+   * own pause, stop and retry, which are the ones the management routes call, and the health entries a reply reads.
+   */
+  readonly chat: ChatCommandHost
+  /** The health entries, read for the failure a reply's last error names. */
+  health(): Readonly<Record<string, Health>>
+  /** Whether `trigger`'s Source listens to the scope its message came from, which decides where a group's command is refused. */
+  scope(trigger: Trigger): boolean
+  /**
+   * Asks for a pass: one carries out the next command a chat holds when a pass carried out only some of them, and one sends a
+   * reply already queued (a `settle` that waits for its receipt asks for one each round).
+   */
+  requestPass(): void
 }
 
 /** Schema for bounded context or repository read requests during an active evaluation (`orchestrator_eval_read`). */
@@ -173,8 +189,169 @@ function outcomeOf(trigger: Trigger, host: AssessorHost, receipt: AnswerReceipt)
       at: new Date(receipt.last).toISOString(), window: `${ANSWER_WINDOW_MS / 1000}` } }
       : receipt.status === 'sent' ? { code: 'answeredStatus', values: { receipt: receipt.id, state: 'sent' } }
         : receipt.status === 'pending' ? { code: 'answeredStatus', values: { receipt: receipt.id, state: 'queued, not delivered yet' } }
-          : receipt.why === 'gone' ? { code: 'answerGone', values: { reason: 'the conversation can never receive it' } }
-            : { code: 'answerFailed', values: { reason: receipt.why } } }
+          : receipt.status === 'failed' && receipt.why === 'gone' ? { code: 'answerGone', values: { reason: 'the conversation can never receive it' } }
+            : { code: 'answerFailed', values: { reason: receipt.status === 'failed' ? receipt.why : 'unknown' } } }
+}
+
+/**
+ * The refusal a command gets for reasons that need no carrying out — no operator credential, a group, a sender the Policy
+ * does not admit — or undefined when the command may be carried out.
+ */
+function fixedRefusal(trigger: Trigger, host: AssessorHost): { did: string; text: string; outcome: 'refused'; audit: Record<string, unknown> } | undefined {
+  const refusal = host.chat.operator() === undefined ? { did: 'this deployment holds no operator credential', text: UNAVAILABLE }
+    : trigger.addressed !== 'direct' ? { did: 'a command in a group is not the operator\'s alone', text: GROUP_REFUSAL }
+      : undefined
+  return refusal && { ...refusal, outcome: 'refused', audit: { effect: 'none' } }
+}
+/**
+ * The refusal a command from a sender the Policy does not admit gets: recorded in the trail, and **not** in the chat. An answer
+ * to an unauthorised chat would confirm the bot's capabilities to anyone who writes to it, and give every stranger a way to
+ * make the instance send messages, so such a sender gets silence.
+ */
+const REFUSED_SENDER = { did: 'the sender is not on the Policy\'s list', text: '',
+  audit: { effect: 'none', reply: 'none: a sender the Policy does not admit gets no answer' } }
+/**
+ * The Policy's own admission verdict for a command: a direct message from a listed sender who addresses the instance, or a
+ * mention the gate admits from a listed sender. A sender the Policy does not list is never admitted, whatever a cell of its
+ * admission table would say about an unlisted sender, because a command has no other authority than the list gives a person.
+ */
+function admittedBy(host: AssessorHost, trigger: Trigger): boolean {
+  if (!allowedSender(host.settings(), trigger.actor)) return false
+  const policy = policyOf(host.settings(), { scope: () => ({ listened: true, observed: false }) })
+  return policy.answersStatus(trigger) || gateOf(host, trigger).admissible
+}
+/** The gate's verdict for `trigger`, on its own Thread, with the settings the host holds now. */
+function gateOf(host: AssessorHost, trigger: Trigger): { admissible: boolean } {
+  const policy = policyOf(host.settings(), { scope: () => ({ listened: true, observed: false }) })
+  const thread = { key: threadKey(trigger.threads[0]!), ref: trigger.threads[0]!, createdAt: trigger.at, subscriptions: [], correlated: [],
+    pending: [], meta: {} }
+  return policy.gate(trigger, thread, [])
+}
+/**
+ * The sender a command's reply and Decision name: the name the Policy's list gives the sender, so the reply names a person
+ * rather than the Source's own id, and the id alone when the list holds none.
+ */
+function whoOf(host: AssessorHost, trigger: Trigger): string {
+  const entry = allowedSender(host.settings(), trigger.actor)
+  return entry?.name || entry?.id || trigger.actor.id
+}
+/** Whether a sent line is the reply a command's earlier `operate` Decision already recorded, which a restart replays as `answer`. */
+const isReply = (decisions: readonly Pick<Decision, 'kind' | 'audit'>[], receipt: string): boolean => decisions.some(decision => decision.kind === 'operate'
+  && (decision.audit as { operate?: { receipt?: { id?: string } } } | undefined)?.operate?.receipt?.id === receipt)
+/**
+ * The reply a command's chat gets, and the Decision that records it, composed once the command has been carried out.
+ * @throws UserError when the Trigger has no Channel to answer in, or its reply is not the one its receipt names.
+ */
+function recordCommand(finished: { trigger: Trigger; command: ChatCommand }, carried: Awaited<ReturnType<typeof carryOut>>, host: AssessorHost): void {
+  // A command is recorded once: the first outcome for its reply is the one the chat gets, and a later record of the same reply
+  // (a pass repeating a refusal, an Eval still holding the Trigger) records nothing over it.
+  if (host.store.receipts.get(replyId({ ...finished.trigger, meta: { ...finished.trigger.meta, command: true } }))) return
+  const { command } = finished
+  // A reply with no text is a silence: a sender the Policy does not admit gets nothing in its chat, and its Decision keeps the
+  // text it did not send (`''`). Only a refusal may be silent; a carried-out command always has text of its own.
+  const silent = carried.outcome === 'refused' && !carried.text && finished.trigger.addressed === 'direct'
+  // The Trigger says it is a command before its reply is recorded, so the reply takes the receipt a command's reply takes.
+  const trigger = { ...finished.trigger, meta: { ...finished.trigger.meta, command: true } }
+  // The reply is queued under a receipt of its own: the one a status answer uses is an internal key, which this id is not.
+  const receipt = { id: replyId(trigger), status: 'pending' as const }
+  host.engine.operate(operateOutcome(trigger, whoOf(host, trigger), command, carried, receipt,
+    windowed(trigger) ? chatThread(trigger).ref : undefined))
+  if (!silent) host.settle(receipt.id)
+}
+/** The refusal a command's chat gets when carrying it out failed: the route's own reason, in the chat, with nothing changed. */
+function refused(finished: { trigger: Trigger; command: ChatCommand }, error: unknown, host: AssessorHost): void {
+  const { trigger, command } = finished
+  // A command the operator's own route would refuse (a Ticket that ended meanwhile) answers with that reason, in its chat.
+  const why = error instanceof UserError ? reasonText({ code: error.code, values: error.values })
+    : error instanceof Error ? error.message : String(error)
+  const carried = { text: `That command was not carried out: ${`${why.charAt(0).toLowerCase()}${why.slice(1)}`.replace(/\.$/, '')}.`,
+    outcome: 'refused' as const, did: why, audit: { effect: 'none' } }
+  try { recordCommand(finished, carried, host) } catch (failed) { host.stopping() || console.warn('dsh-superagent could not record a refused command: %s', String(failed)) }
+}
+/**
+ * Whether `trigger` is a command an Eval the gate admits holds: the Eval's card never reaches the main Session for it, and the
+ * runtime's next pass carries it out instead, so no command is carried out inside the transaction that started its Eval.
+ */
+function commandHeld(trigger: Trigger, host: AssessorHost): boolean {
+  const command = trigger.human ? chatCommand(trigger.text) : undefined
+  if (!command) return false
+  // A command in a group of a Source listening to that group is answered with its refusal there: in a group anyone could type
+  // it, and saying why is better than silence (one whose Source does not listen keeps the filtered path it had). A direct
+  // message's command waits for the pass that answers it — carrying it out, refusing it for the deployment, or recording a
+  // stranger's silence in the trail alone — whenever the deployment holds an operator a chat command acts as.
+  if (trigger.addressed === 'mention') return !!trigger.channel && host.scope(trigger)
+  return commandRefusal(trigger, host) === undefined
+}
+/**
+ * Why a command `trigger` may not be carried out, or undefined when it may: no operator credential in the deployment, a group
+ * (which any of its members could type), or a sender the Policy does not admit. Every reason is answered in the trail; only the
+ * first two are answered in a chat.
+ */
+function commandRefusal(trigger: Trigger, host: AssessorHost): { did: string; text: string; outcome: 'refused'; audit: Record<string, unknown> } | undefined {
+  const fixed = fixedRefusal(trigger, host)
+  if (fixed) return fixed
+  return trigger.addressed === 'direct' && admittedBy(host, trigger) ? undefined : { ...REFUSED_SENDER, outcome: 'refused' }
+}
+/**
+ * Refuse, in its chat, the command a Trigger carries that the runtime will not carry out: a group's command (where its Source
+ * listens to the group), or a direct message's from a sender the Policy does not admit. The refusal is the line the chat
+ * reads, in place of silence; nothing is carried out.
+ * @returns whether the Trigger carries such a command, so the gate's ignore is not recorded over it.
+ */
+function answerCommands(trigger: Trigger, host: AssessorHost): boolean {
+  const command = trigger.human ? chatCommand(trigger.text) : undefined
+  if (!command) return false
+  // A sender the Policy does not admit gets no reply: its refusal is recorded in the trail, and nothing is sent to its chat.
+  const carried = commandRefusal(trigger, host) ?? { ...REFUSED_SENDER, outcome: 'refused' as const }
+  try { recordCommand({ trigger, command }, carried, host) } catch (failed) {
+    host.stopping() || console.warn('dsh-superagent could not record a refused command: %s', String(failed))
+  }
+  return true
+}
+/**
+ * The commands a chat sends wait for each other: one command's effect is read by the next, so two `/pause`s are one action
+ * and one "already paused", and the replies follow in the order the commands were sent. Each chat's queue is its own.
+ */
+const queues = new WeakMap<object, Map<string, Promise<unknown>>>()
+/** How many command Triggers are remembered as taken: a chat types far fewer than that in any window a pass could repeat. */
+const CARRIED_LIMIT = 4096
+/** The last `limit` keys set, oldest first: remembering that a key was set without remembering every one. */
+class Bounded<V> {
+  private readonly entries = new Map<string, V>()
+  constructor(private readonly limit: number) {}
+  get size(): number { return this.entries.size }
+  has(key: string): boolean { return this.entries.has(key) }
+  add(key: string, value: V): void {
+    this.entries.delete(key)
+    this.entries.set(key, value)
+    // A Map keeps insertion order, so its first key is the oldest: the one forgotten first.
+    const oldest = this.entries.keys().next().value
+    if (this.entries.size > this.limit && oldest !== undefined) this.entries.delete(oldest)
+  }
+}
+/**
+ * The command Triggers taken by a pass, so a command is carried out once: the pass that took a Trigger out of the Engine's list
+ * still has it in hand while it carries it out, and a Trigger loaded afresh by a later pass is not the object it took. The fact
+ * kept is the id alone, never a message's text.
+ *
+ * An entry has to outlive the pass that wrote it by one step — the same Trigger can be offered again while its command still
+ * runs, and a reply asked for after the entry is gone would be recorded twice — so it is kept in a map bounded by
+ * `CARRIED_LIMIT`, forgetting the oldest ids first. A forgotten id cannot come back: no Source resends a message it delivered.
+ */
+const known = new Bounded<true>(CARRIED_LIMIT)
+/** Whether the command `trigger` carries was taken by a pass, or is being carried out by one now. */
+const recorded = (trigger: Trigger): boolean => known.has(trigger.id)
+/** How many command Triggers the runtime remembers as answered, never more than `CARRIED_LIMIT`: the bound a long life needs. */
+export const commandsRemembered = (): number => known.size
+async function commanded(command: { trigger: Trigger; command: ChatCommand }, host: AssessorHost,
+  carry: () => Promise<Awaited<ReturnType<typeof carryOut>>> = () => carryOut(command.command, command.trigger,
+    whoOf(host, command.trigger), host.chat)): Promise<Awaited<ReturnType<typeof carryOut>>> {
+  const chat = command.trigger.threads[0]!.id.split(':')[0]!
+  const perChat = queues.get(host) ?? new Map<string, Promise<unknown>>()
+  queues.set(host, perChat)
+  const next: Promise<Awaited<ReturnType<typeof carryOut>>> = (perChat.get(chat) ?? Promise.resolve()).catch(() => undefined).then(carry)
+  perChat.set(chat, next)
+  return next
 }
 
 /**
@@ -204,6 +381,37 @@ export class MasterAssessor implements Assessor {
    * `answerOf`. The card never reaches the main Session, so nothing turns the question into a Ticket.
    */
   answered(candidate: Candidate): void { composeAnswer(candidate, this.host) }
+  /** Whether the Trigger carries a command the runtime refuses: it is answered in its chat, not ignored in silence. */
+  commands(trigger: Trigger): boolean { return answerCommands(trigger, this.host) }
+  /** Whether the Trigger carries a command that waits for the pass answering it rather than for an assessment. */
+  holds(trigger: Trigger): boolean { return commandHeld(trigger, this.host) }
+  /**
+   * Answer the commands a chat sent and no pass has answered: carry each out through the operator's own services, or refuse it
+   * for a reason that needs no carrying out, and record and send its reply. A command is an operator's own action on the
+   * runtime, so a pause holds it nowhere, and one command per pass per chat keeps two in the order they were sent.
+   */
+  async commandsDue(triggers: Trigger[]): Promise<void> {
+    // One pass carries out one command per chat, so two commands a person sent in a row are carried out in that order, each
+    // seeing the effect of the one before; the runtime asks again for the rest on its next pass.
+    const seen = new Set<string>()
+    const one = triggers.filter(trigger => { const chat = trigger.threads[0]?.id.split(':')[0] ?? trigger.id
+      if (recorded(trigger) || seen.has(chat)) return false; seen.add(chat); return true })
+    await Promise.all(one.map(async trigger => {
+      const command = trigger.human ? chatCommand(trigger.text) : undefined
+      if (!command) return
+      // A command refused for a reason that needs no carrying out is answered here, before anything is carried out: no operator
+      // credential, or a group, whose refusal its Eval already recorded. A sender the Policy does not admit is refused too, but
+      // silently, in the trail alone. A refusal here is fixed, so nothing is carried out (`??` never waits on `commanded`).
+      const fixed = trigger.addressed === 'mention' ? undefined : commandRefusal(trigger, this.host)
+      // The command is marked as this pass's, so no other pass offers it while it runs.
+      known.add(trigger.id, true)
+      const carried = fixed ?? await commanded({ trigger, command }, this.host)
+      try { recordCommand({ trigger, command }, carried, this.host) }
+      catch (error) { refused({ trigger, command }, error, this.host) }
+      // A command answered under a paused runtime resumes nothing and queues no effect of its own: this pass asks for the next.
+      this.host.requestPass()
+    }))
+  }
   /**
    * Wait for an answer's receipt to leave `pending` and record what it settled as on the same Decision, so the trail names the
    * delivery rather than the intent: `sent`, or `failed` with the reason the chat could never receive it.
@@ -212,6 +420,9 @@ export class MasterAssessor implements Assessor {
     void this.settled(receipt).then(delivered => {
       if (delivered.status === 'pending') return
       const trigger = this.host.store.decisions.answerTrigger(receipt)
+      // A replayed receipt another Decision already answered with `answer` (a command's reply a restart settled as one) stays as
+      // that Decision recorded it; an `operate` Decision keeps what its command did, whatever its reply's delivery settled as.
+      if (trigger && isReply(this.host.store.decisions.byThread(threadKey(trigger.threads[0]!)), receipt)) return
       if (trigger) this.host.engine.answer(outcomeOf(trigger, this.host, delivered))
     }, error => { this.host.stopping() || console.warn('dsh-superagent could not record an answer\'s delivery: %s', String(error)) })
   }
@@ -224,12 +435,16 @@ export class MasterAssessor implements Assessor {
       if (queued?.status === 'sent') return { id: receipt, status: 'sent' }
       if (queued?.status === 'dropped') return { id: receipt, status: 'failed',
         why: queued.dropped?.reason === 'channelGone' ? 'gone' : 'the Source stopped listening to its conversation' }
+      // The delivery is asked for here as well, so a reply already queued goes out even when no pass is about to run.
+      this.host.requestPass()
       await this.host.sleep(SETTLE_INTERVAL_MS)
     }
     return { id: receipt, status: 'pending' }
   }
   /** Enqueues an `assessment` effect to deliver `candidate`'s card to the main Session. */
-  request(candidate: Candidate): void { this.host.effects.enqueue('assessment', candidate.evalId, { triggerId: candidate.triggers[0]!.id }) }
+  request(candidate: Candidate): void {
+    this.host.effects.enqueue('assessment', candidate.evalId, { triggerId: candidate.triggers[0]!.id })
+  }
   /** Whether `evalId` is still the active evaluation for `trigger`. */
   private live(evalId: string, trigger: Trigger): boolean { return this.host.engine.candidate(trigger.id)?.evalId === evalId }
   /** Drop an Eval's context and reads once it finishes; any running load for it discards its result. */
@@ -401,7 +616,7 @@ export class MasterAssessor implements Assessor {
     const { candidate } = this.evalFor(triggerId)
     signal?.throwIfAborted()
     // A composed answer goes through Engine.answer, which keeps its receipt; an assessment never records one itself.
-    let outcome = assessmentOutcome(result, this.host.settings(), candidate.strength)
+    let outcome: Outcome = assessmentOutcome(result, this.host.settings(), candidate.strength)
     if (outcome.kind === 'accept' && outcome.acknowledgement) outcome = { ...outcome, acknowledgement: checkedImText(outcome.acknowledgement) }
     const decision = this.host.engine.decide(triggerId, { ...outcome, evalId: candidate.evalId })
     return { state: decision.kind, ...(decision.ticketId ? { ticket_id: decision.ticketId } : {}), reason: reasonText(decision.reason) }

@@ -256,10 +256,10 @@ export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], int
   return { data: state.data, error: state.error, reload }
 }
 
-export const DECISION_FILTERS = ['work', 'stop', 'ignore', 'unavailable', 'all'] as const
+export const DECISION_FILTERS = ['work', 'stop', 'ignore', 'unavailable', 'operate', 'all'] as const
 export type DecisionFilter = typeof DECISION_FILTERS[number]
 export const DECISION_KINDS: Readonly<Record<DecisionFilter, string>> = { work: 'accept,reopen', stop: 'stop', ignore: 'ignore',
-  unavailable: 'unavailable', all: '' }
+  unavailable: 'unavailable', operate: 'operate', all: '' }
 
 /** One call's own options: the block a save changes, so a refusal for want of its reason asks the operator for one. */
 export interface CallOptions { readonly approval?: ApprovalOptions }

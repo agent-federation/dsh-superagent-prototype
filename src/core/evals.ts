@@ -3,13 +3,13 @@ import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { liveTicket, threadKey } from './model.ts'
 import type { Decision, DecisionKind, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger } from './model.ts'
-import type { AssessmentOutcome, AnswerOutcome, Candidate, Policy } from './ports.ts'
+import type { AssessmentOutcome, AnswerOutcome, Candidate, OperateOutcome, Policy } from './ports.ts'
 import { said, type Reason } from './reasons.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
 
 /** An outcome for the Eval that holds a Trigger; `evalId` names the Eval it was judged for, so a later Eval refuses it. */
-export type Outcome = Exclude<AssessmentOutcome, { kind: 'answer' }> & { evalId?: string }
+export type Outcome = Exclude<AssessmentOutcome, { kind: 'answer' } | { kind: 'operate' }> & { evalId?: string }
 /** What an Eval ends with, as its Decision records it. */
 interface Finished { kind: DecisionKind; reason: Reason[]; audit?: Record<string, unknown>; ticketId?: string; mandate?: Mandate }
 /** An outcome's reason: a code it carries, else the words its assessor or person wrote. */
@@ -19,6 +19,12 @@ const stronger = (a: Strength, b: Strength): Strength => a === 'explicit' || b =
 const completed = <T extends { kind: DecisionKind }>(outcome: T, id?: string): T & { id?: string } => id ? { ...outcome, id } : outcome
 /** How many times in a row an expired Eval queues its Triggers again before it is recorded unavailable. */
 const REQUEUES = 2
+/**
+ * The id a composed reply to `trigger` is queued under: an operator command's reply has one of its own, plain and readable in
+ * the Outbox (`chat-command-…`), and a status answer keeps the one its Decision has always named (`answer-…`). The host marks
+ * a command before it records the reply, so this reads one decision rather than a chat's syntax.
+ */
+export const replyId = (trigger: Trigger): string => trigger.meta.command === true ? `chat-command-${trigger.id}` : key('answer', trigger.id)
 
 /**
  * Evals runs the Evals of Threads: it batches a Thread's queued Triggers into one Eval, takes its strength, actor, and basis
@@ -105,6 +111,13 @@ export class Evals extends EnginePart {
       if (weaker || later) strongest = { trigger, strength: gate.strength, basis: gate.basis }
     }
     if (!strongest) {
+      // A chat command is answered in its own chat (see `Evals.operate`) even when the gate admits nothing: the host is asked to
+      // refuse it there, and what it decided for those Triggers replaces the single ignore the batch would have recorded.
+      const commands = triggers.flatMap(trigger => this.options.assessor.commands?.(trigger) ? [trigger.id] : [])
+      if (commands.length) {
+        this.refuse(thread, triggers, reasons, policy, at, commands)
+        return
+      }
       if (thread.pending.length) this.ignore(thread, [...thread.pending], reasons.length ? reasons : [{ code: 'noAdmissible' }], policy, at)
       this.repo.threads.save(thread)
       return
@@ -288,7 +301,7 @@ export class Evals extends EnginePart {
       strength: gate.strength, actor: trigger.actor, basis: gate.basis, policyVersion: policy.version, startedAt: at, deadline: at }
   }
   /** Apply an outcome to an Eval of a Thread: the one in progress, or a gate-only one. */
-  private decideEval(thread: Thread, evaluation: Evaluation, outcome: Exclude<AssessmentOutcome, { kind: 'answer' }>): Decision {
+  private decideEval(thread: Thread, evaluation: Evaluation, outcome: Exclude<AssessmentOutcome, { kind: 'answer' } | { kind: 'operate' }>): Decision {
     const audit = outcome.audit ? { audit: outcome.audit } : {}
     // Requeue if Policy changed without a live policyChanged call (such as across an upgrade or restart).
     if (this.policy().version !== evaluation.policyVersion) {
@@ -354,6 +367,56 @@ export class Evals extends EnginePart {
         const channel = trigger.channel
         if (!channel) throw new UserError('noChannel')
         this.options.outbox.send({ id: messageId, channel, text: outcome.text, kind: 'answer', decisionId: decision.id })
+      }
+      return decision
+    })
+  }
+  /**
+   * Record that the Triggers `triggers` of a Thread start no Eval because the gate admits none, after the host refused, in its
+   * chat, each command among them: a command's Triggers already carry the `operate` Decisions the host recorded for them, so
+   * only the Triggers that are no command get the ignore, and the queue empties either way.
+   */
+  private refuse(thread: Thread, triggers: Trigger[], reasons: Reason[], policy: Policy, at: string, commands: string[]): void {
+    const ignored = triggers.flatMap(trigger => commands.includes(trigger.id) ? [] : [trigger.id])
+    if (ignored.length) {
+      this.ignore(thread, ignored, reasons.filter(reason => !reason.triggerId || ignored.includes(reason.triggerId)).length
+        ? reasons.filter(reason => !reason.triggerId || ignored.includes(reason.triggerId)) : [{ code: 'noAdmissible' }], policy, at)
+    }
+    thread.pending = thread.pending.filter(id => !triggers.some(trigger => trigger.id === id))
+    this.repo.threads.save(thread)
+  }
+  /**
+   * Record an operator command a chat carried out on the runtime (`#350`) as an `operate` Decision: the chat gets the reply the
+   * outcome composed, under one id per command, and the audit keeps who asked, what was commanded, what was done and the receipt.
+   * It starts no Ticket and leaves the Trigger it names out of the Eval its Thread may have in progress, as an answer does. This
+   * only records what the host did after its own checks: the command's effect already stands, and the route that made it holds
+   * that effect's audit record.
+   * @throws UserError when the Trigger is unknown or has no Channel to answer in, or `outcome.receipt.id` is not this
+   * command's reply.
+   */
+  operate(outcome: OperateOutcome): Decision {
+    return this.repo.atomic(() => {
+      const trigger = this.repo.triggers.get(outcome.trigger_id)
+      if (!trigger) throw new UserError('unknownTrigger')
+      const channel = trigger.channel
+      if (!channel) throw new UserError('noChannel')
+      // The reply is queued under the receipt the host composed for this command, which is the command's own reply id.
+      const messageId = replyId({ ...trigger, meta: { ...trigger.meta, command: true } })
+      if (outcome.receipt.id !== messageId) throw new UserError('answerReceipt', { receipt: outcome.receipt.id })
+      this.leftToWorkers(trigger)
+      const recorded = this.thread(outcome.thread ?? trigger.threads[0]!)
+      const held = this.holding(trigger.id)
+      const own = held?.evaluating && recorded.key === held.key ? held.evaluating : undefined
+      const finished = completed({ kind: 'operate' as const, reason: [outcome.reason],
+        audit: { operate: { who: outcome.who, what: outcome.what, did: outcome.did, outcome: outcome.outcome, text: outcome.text,
+          receipt: outcome.receipt, ...outcome.audit ?? {} } } }, key('decision', 'operate', trigger.id))
+      const decision = this.answerAlone(held ?? recorded, trigger, finished, recorded)
+      // A refusal with no text is a silence: a sender the Policy does not admit learned nothing, so nothing is queued for it.
+      if (outcome.text !== '') {
+        // `/stop all` names every Ticket it stopped, which the reply's own inputs keep beside the command it answers.
+        const tickets = outcome.audit?.stopped
+        this.options.outbox.send({ id: messageId, channel, text: outcome.text, kind: 'answer', decisionId: decision.id,
+          ...Array.isArray(tickets) ? { tickets: tickets.filter((id): id is string => typeof id === 'string') } : {} })
       }
       return decision
     })

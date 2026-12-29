@@ -14,17 +14,17 @@ async function at(ms: number) {
   try { await h.runtime.pump(); await h.runtime.sendReplies() } finally { vi.useRealTimers() }
 }
 
-it('holds every message while processing is paused, and sends it once processing resumes', async () => {
+it('sends a chat\'s reply while processing is paused, and holds only new work (#350)', async () => {
+  // A pause stops new work; the reply a chat waits for — the answer to `/pause` itself, or a status answer sent just before it —
+  // is not new work and must reach the chat, or a person who paused from a chat would never learn that it worked.
   const lark = vi.mocked(Commands.prototype.lark)
   await h.runtime.settings.pause(true, 'panel')
   lark.mockClear()
-  h.runtime.outbox.send({ id: 'held', channel: feishu('1', 'x').channel!, text: '已合并。', kind: 'notice' })
+  h.runtime.outbox.send({ id: 'paused-reply', channel: feishu('1', 'x').channel!, text: '已暂停。', kind: 'notice' })
   await h.runtime.sendReplies()
-  expect([h.runtime.outbox.status('held'), lark.mock.calls.length]).toEqual(['pending', 0])
-  await h.runtime.settings.pause(false, 'panel')
-  await h.runtime.pump(); await h.runtime.sendReplies()
-  expect(h.runtime.outbox.status('held')).toBe('sent')
-  expect(JSON.stringify(lark.mock.calls)).toContain('已合并。')
+  expect([h.runtime.outbox.status('paused-reply'), lark.mock.calls.length]).toEqual(['sent', 1])
+  expect(JSON.stringify(lark.mock.calls)).toContain('已暂停。')
+  expect(h.runtime.store.settings().paused).toBe(true)
 })
 
 it('keeps a message for a Source that is not installed waiting, and sends it once the Source\'s kind registers', async () => {

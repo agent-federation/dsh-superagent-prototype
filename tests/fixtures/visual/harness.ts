@@ -108,7 +108,10 @@ export async function capture(request: CaptureRequest): Promise<CaptureResult> {
   try {
     point = await launch(browser, { verbose })
     await point.page.goto(`${url}?locale=${scenario.locale}&theme=${scenario.theme}`)
-    await point.page.waitFor('the Source settings card', 'document.querySelector("#dt-source-github .dt-card-title") !== null')
+    // The fixture reports itself ready once its page has rendered — the Source card, the operator line opened, or the Eval list
+    // — and that is what a capture waits for, not a fixed number of frames, which a loaded runner can outrun.
+    await point.page.waitFor('the Source settings card',
+      'window.__visualCapture ? window.__visualCapture.ready : null')
     await point.page.settle()
     const state = await point.page.evaluate<PageState>(
       '({ ready: window.__visualCapture.ready, requests: window.__visualCapture.probe.requests })')

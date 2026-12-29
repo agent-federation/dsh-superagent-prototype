@@ -14,6 +14,11 @@ export type ReceiveResult = 'stored' | 'duplicate' | 'filtered'
  * Engine delegates trigger reception to this part.
  */
 export class Intake extends EnginePart {
+  /**
+   * The commands received and not yet carried out, in the order they came: a command a chat types is no request for work, so it
+   * waits for the pass that carries it out rather than for an Eval (`#350`).
+   */
+  readonly commands: Trigger[] = []
   constructor(options: EngineOptions, private readonly tickets: Tickets) { super(options) }
 
   receive(received: Trigger): ReceiveResult {
@@ -54,8 +59,12 @@ export class Intake extends EnginePart {
     const disposition = { fanout, ...context.length ? { context } : {}, at }
     this.repo.triggers.saveDisposition(trigger.id, disposition)
     // A person's message that no ticket decides, such as one that reached only tickets a person stopped or that follow the
-    // Thread for context, and every bot's, goes to Eval.
-    if (!this.owners(trigger).length) this.queueForEval(trigger)
+    // Thread for context, and every bot's, goes to Eval. A command a chat types (`#350`) waits for the pass that carries it out
+    // instead: it is no work to assess, and its reply is the Channel's like an answer's.
+    // A direct message's command is the one that may steer the runtime, and it waits for the pass that carries it out; a
+    // group's is no such command (its Eval answers the refusal), so it keeps the path its Source's scope gives it.
+    if (this.options.assessor.holds?.(trigger)) this.commands.push(trigger)
+    else if (!this.options.assessor.commands?.(trigger) && !this.owners(trigger).length) this.queueForEval(trigger)
     for (const ticketId of fanout) this.tickets.wake(ticketId)
     this.emit('trigger.received', { triggerId: trigger.id, threads: trigger.threads.map(threadKey) })
     return 'stored'

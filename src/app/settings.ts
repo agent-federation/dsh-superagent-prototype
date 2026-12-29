@@ -12,6 +12,11 @@ export interface SettingsDigests { readonly previousDigest: string; readonly new
  * saves cannot take each other's record.
  */
 export type RecordSink = (block: SettingsBlock | 'pause', origin: SettingsOrigin, digests: SettingsDigests) => void
+/**
+ * The prefix of the origin an operator's chat command saves under (`#350`): like an approved panel save, it carries the reason
+ * the change cites, and like it, the mutation is recorded by the caller that admitted it — the command's own path.
+ */
+export const CHAT_ORIGIN = 'chat:'
 import type { SourceHost } from '../sources/host.ts'
 import { approvalDigest, recordedApproval, settingsScopes, type GuardEntry } from './mutation-guard.ts'
 import { stateDigest } from './attribution.ts'
@@ -155,8 +160,9 @@ export class Settings {
     const audit = this.host.audit
     if (!audit) return
     if (record) return record(block, origin, digests)
-    // A tool save is recorded by the tool guard that admitted it, with the Trigger it cited; nothing is recorded here.
-    if (origin === 'tool') return
+    // A tool save is recorded by the tool guard that admitted it, with the Trigger it cited; nothing is recorded here. An
+    // operator's chat command (`#350`) records its own mutation, under the route's scope, before its reply goes out.
+    if (origin === 'tool' || origin.startsWith(CHAT_ORIGIN)) return
     const approval = recordedApproval(origin)
     const authorization: GuardEntry['authorization'] = { principal: 'operator', scope: settingsScopes(block).join(' '),
       ...approval === undefined ? {} : { approval: approvalDigest(approval) } }
@@ -290,7 +296,7 @@ export class Settings {
    * Triggers); saved in its own `'pause'` block so concurrent `executor` edits remain valid across it.
    * @returns Whether processing is now paused (`{ paused }`).
    */
-  async pause(paused: boolean, origin: SettingsOrigin, record?: RecordSink): Promise<{ paused: boolean }> {
+  async pause(paused: boolean, origin: SettingsOrigin, record?: RecordSink, onRecord?: (digests: SettingsDigests) => void): Promise<{ paused: boolean }> {
     const { store, sessions } = this.host
     const old = store.settings()
     if (old.paused === paused) return { paused }
@@ -298,7 +304,9 @@ export class Settings {
     store.atomic(() => {
       const revision = { source: origin, block: 'pause' as const, policyVersion: policyVersion(old), policyChanged: false, notified: [] }
       store.saveSettings(next, revision)
-      this.record('pause', origin, { previousDigest: stateDigest(SettingsSchema.parse(old)), newDigest: stateDigest(next) }, record)
+      const digests = { previousDigest: stateDigest(SettingsSchema.parse(old)), newDigest: stateDigest(next) }
+      this.record('pause', origin, digests, record)
+      onRecord?.(digests)
       if (origin !== 'tool') sessions.notify(...settingsNotice('pause', ['paused']))
     })
     await sessions.delivery('settings:pause')

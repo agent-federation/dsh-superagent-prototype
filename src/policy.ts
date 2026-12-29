@@ -45,7 +45,7 @@ export interface Assessment {
  * @throws when `rule_assessments` does not cover every enabled rule exactly once, or an accept omits `intent_evidence`.
  */
 export function assessmentOutcome(assessment: Assessment, settings: Pick<Settings, 'policy' | 'eval'>, strength: Strength):
-Exclude<AssessmentOutcome, { kind: 'answer' }> {
+Exclude<AssessmentOutcome, { kind: 'answer' } | { kind: 'operate' }> {
   const enabled = settings.policy.rules.filter(rule => rule.enabled)
   const judged = assessment.rule_assessments
   const ids = new Set(judged.map(item => item.rule_id))
@@ -157,7 +157,12 @@ export const SettingsSchema = z.object({
 export type Settings = z.infer<typeof SettingsSchema>
 export type SettingsBlock = 'policy' | 'eval' | 'executor' | `source:${string}`
 export type SettingsSave = SettingsBlock | 'pause'
-export type SettingsOrigin = 'panel' | 'tool' | 'sync'
+/**
+ * Where a settings save came from: the panel, a main-Session tool, a Source's sync, or an operator's own command carried out
+ * in a chat (`#350`). The last is written in the form `approval:<reason>`, as an approved panel save is, since resuming the
+ * runtime is a widening change that cites its reason like any other.
+ */
+export type SettingsOrigin = 'panel' | 'tool' | 'sync' | (string & {})
 
 export const POLICY_REVISION = 'mandate-v3'
 /**

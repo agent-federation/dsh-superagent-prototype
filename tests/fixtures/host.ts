@@ -408,9 +408,12 @@ export async function startRuntime(seed?: (store: Store) => void, before?: (ctx:
   }
   /**
    * An operator credential for management mutations: the instance token is the read-only service principal, which every
-   * mutation route refuses, so mutating calls present this scoped operator principal instead.
+   * mutation route refuses, so mutating calls present this scoped operator principal instead. A machine that provisions a
+   * bootstrap operator already gives the instance an active one, so this fixture adds its credential only to a deployment
+   * that provisions none; either way the migrations a fixture seeds with it record an issued credential.
    */
-  const operator = runtime.principals.issueOperator({ operatorId: 'operator-fixture', scopes: MUTATION_SCOPES })
+  const operator = runtime.principals.size > 0 ? `management-bootstrap-${Buffer.from('f'.repeat(32)).toString('base64url')}`
+    : runtime.principals.issueOperator({ operatorId: 'operator-fixture', scopes: MUTATION_SCOPES })
   /**
    * Call one management route; `credential` replaces the fixture's own operator credential, e.g. with a bootstrap one. A
    * credential is presented with the operator claim unless `claim` is false, which presents it as the service token is
