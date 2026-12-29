@@ -237,6 +237,9 @@ export class Runtime extends Service implements SourceHost {
       // The settings service is built before the Sessions, and reaches them through late lookups: a save made while startup is
       // still running records and returns before any notice exists to deliver.
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime,
+        // The executor's own subprocess service, so the save-time syntax check parses `prepare` with the shell the
+        // executor runs it with (`sh`, see prepare-syntax.ts).
+        subprocess: ctx.subprocess,
         sessions: { notify: (...notice) => this.sessions.notify(...notice), delivery: name => this.sessions.delivery(name) },
         sourceHost: this, setup, requestPass: () => { this.passes.request() }, audit: this.audit,
         // The GitHub Source's `webhooks` block follows the ingress's rotation rule while its plugin is loaded, and a save
