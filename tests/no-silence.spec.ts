@@ -99,17 +99,21 @@ const answeredWith = (trigger: Trigger) => {
  * Decision, so an object read before it settles is not what the trail holds afterwards.
  */
 const answerOf = (trigger: Trigger) => decisionsOf(trigger).filter(item => item.kind === 'answer').at(-1)!
+/** The runtime's own passes, as a Source's arrival drives them: each one composes what the last queued. */
+async function passes() {
+  for (let pass = 0; pass < 3; pass++) {
+    await h.runtime.idle()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    h.runtime.engine.evaluateDue()
+  }
+}
 /**
  * Route one message through the Source's intake and the runtime's passes, and drain every effect, until its answer settles at
  * `answered` when the test names one.
  */
 async function intake(trigger: Trigger, answered?: 'sent' | 'throttled', delivered = false) {
   h.runtime.receive(trigger)
-  for (let pass = 0; pass < 3; pass++) {
-    await h.runtime.idle()
-    await new Promise(resolve => setTimeout(resolve, 20))
-    h.runtime.engine.evaluateDue()
-  }
+  await passes()
   await h.runtime.idle()
   if (answered) await vi.waitFor(() => expect(answeredWith(trigger) ?? 'pending').toBe(answered), { timeout: 3000 })
   // A work request's card is delivered to the main Session after a look at the Thread it came from, which takes a moment.
@@ -138,6 +142,24 @@ async function later<T>(work: () => Promise<T>): Promise<T> {
 }
 /** Ask one message past the chat's answering window, and answer it as the main Session's assessment does, with an `ignore`. */
 async function asked(trigger: Trigger) { await later(() => ignored(trigger)) }
+/**
+ * Ask one message far enough past every answer the trail holds that its chat's window cannot throttle it, and let the assessment
+ * answer it as the main Session does. The message is dated, received and evaluated on the moved clock, because the window is read
+ * where it arrives; only its delivery then runs on the real clock, which is where a settlement is watched.
+ */
+const askedPastWindow = async (text: string) => later(async () => {
+  vi.setSystemTime(Math.max(Date.now(), ...h.runtime.store.read.recentDecisions().map(item => Date.parse(item.at))) + 2 * (ANSWER_WINDOW_MS + 1000))
+  const trigger = message(text)
+  h.runtime.receive(trigger)
+  await passes()
+  await h.runtime.idle()
+  // A message the runtime takes for work is delivered to the main Session before the Eval answers it, and an Eval whose Triggers
+  // that Session holds is dismissed as a follow-up with no Decision of its own — so the assessment is the one that decides nothing
+  // to do here, and `#354`'s line is composed where that Decision is recorded.
+  if (h.candidates().includes(trigger.id)) await h.route({ kind: 'ignore', trigger_id: trigger.id, reason: 'nothing to do' })
+  await h.runtime.idle()
+  return trigger
+})
 
 it('states both sentences verbatim, and the verbs one names only the verbs that exist', () => {
   expect(FALLBACK).toEqual({
@@ -335,69 +357,33 @@ it('settles every answer as what it sent: the card, the fallback line, and the v
    * record left, and its Eval starts on that same clock, because the window is read where the message arrives. Only the delivery
    * then runs on the real clock; the receipt is watched there and the settled record read from the store.
    */
-  const ask = async (text: string) => later(async () => {
-    const written = () => h.runtime.store.read.recentDecisions().map(item => Date.parse(item.at))
-    vi.setSystemTime(Math.max(Date.now(), ...written()) + 2 * (ANSWER_WINDOW_MS + 1000))
-    const trigger = message(text)
-    h.runtime.receive(trigger)
-    for (let pass = 0; pass < 3; pass++) {
-      await h.runtime.idle()
-      await new Promise(resolve => setTimeout(resolve, 20))
-      h.runtime.engine.evaluateDue()
-    }
-    await h.runtime.idle()
-    // A message the runtime takes for work is delivered to the main Session before the Eval answers it, and an Eval whose
-    // Triggers the main Session holds is dismissed as a follow-up with no Decision of its own — so the assessment is the one that
-    // decides nothing to do here, and `#354`'s line is composed where that Decision is recorded.
-    if (h.candidates().includes(trigger.id)) await h.route({ kind: 'ignore', trigger_id: trigger.id, reason: 'nothing to do' })
-    await h.runtime.idle()
-    return trigger
-  })
 
   // A status question: the settled Decision states the card it sent, with the receipt's state. It is asked before any fallback,
   // because a chat that got the card inside its window is sent nothing else: the chat is one, across this whole file.
-  const card = await settledAnswer(await ask('что в работе сейчас?'))
+  const card = await settledAnswer(await askedPastWindow('что в работе сейчас?'))
   expect(card.answer.text).toContain('Runtime status')
   expect([values(card.reason).state, card.reasonCode]).toEqual(['sent', 'answeredStatus'])
 })
 
 it('settles a fallback line, a verbs line and a gone chat as what they sent, never as a card', { timeout: 120_000 }, async () => {
   // The same moved clock, for messages that are all fallbacks: dated and received past the window, their Eval started on it.
-  const ask = async (text: string) => later(async () => {
-    const written = () => h.runtime.store.read.recentDecisions().map(item => Date.parse(item.at))
-    vi.setSystemTime(Math.max(Date.now(), ...written()) + 2 * (ANSWER_WINDOW_MS + 1000))
-    const trigger = message(text)
-    h.runtime.receive(trigger)
-    for (let pass = 0; pass < 3; pass++) {
-      await h.runtime.idle()
-      await new Promise(resolve => setTimeout(resolve, 20))
-      h.runtime.engine.evaluateDue()
-    }
-    await h.runtime.idle()
-    // A message the runtime takes for work is delivered to the main Session before the Eval answers it, and an Eval whose
-    // Triggers the main Session holds is dismissed as a follow-up with no Decision of its own — so the assessment is the one that
-    // decides nothing to do here, and `#354`'s line is composed where that Decision is recorded.
-    if (h.candidates().includes(trigger.id)) await h.route({ kind: 'ignore', trigger_id: trigger.id, reason: 'nothing to do' })
-    await h.runtime.idle()
-    return trigger
-  })
   // A fallback line: settled, it is still the line, never the card a settlement would compose now. (A message built at this
   // clock carries its date; the clock itself only has to be past the chat's answer for it to be answered.)
-  const line = await settledAnswer(await ask('давай спланируем, что делать дальше'))
+  const line = await settledAnswer(await askedPastWindow('давай спланируем, что делать дальше'))
   expect(line.answer.text).toBe(FALLBACK.ru)
   expect(line.answer.text).not.toContain('Runtime status')
   expect(line.answer.report).toEqual({ fallback: 'message', language: 'ru', workStarted: false })
   expect([line.reasonCode, values(line.reason).state]).toEqual(['answeredFallback', 'sent'])
 
   // An unknown slash command: its own line, settled too.
-  const verbs = await settledAnswer(await ask('/costs'))
+  const verbs = await settledAnswer(await askedPastWindow('/costs'))
   expect(verbs.answer.text).toBe(UNKNOWN_VERB)
   expect(verbs.answer.text).not.toContain('Runtime status')
   expect([verbs.reasonCode, values(verbs.reason).state]).toEqual(['answeredFallback', 'sent'])
 
   // A fallback line whose chat can never receive it: failed, and still the line that was meant for the chat.
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }), { status: 403 })))
-  const failed = await settledAnswer(await ask('хмм, интересно'))
+  const failed = await settledAnswer(await askedPastWindow('хмм, интересно'))
   expect(failed.answer.text).toBe(FALLBACK.ru)
   expect(failed.answer.text).not.toContain('Runtime status')
   expect(failed.reasonCode).toBe('fallbackGone')
