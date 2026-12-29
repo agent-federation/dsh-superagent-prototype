@@ -1,20 +1,47 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { Config, type Machine } from '../src/deployment.ts'
 import { apply } from '../src/index.ts'
 
-// Stub Runtime to capture the resolved Machine settings, restart callback and the release of a start.
-const runtimes = vi.hoisted(() => [] as { machine: Machine; restart: () => void; ready: Promise<void>; stop: ReturnType<typeof vi.fn> }[])
-// What the next start's `ready` is: a mounted orchestrator, or a start whose orchestrator does not mount.
-const readyAtStart = vi.hoisted(() => ({ value: Promise.resolve() as Promise<void> }))
+/**
+ * The stub Runtime, as the whole import path of `apply` sees it: one class with a `stop`, a `ready` and a `configured`
+ * per test, so a test that needs a start which does not mount builds one from nothing without touching a shared registry.
+ */
+const start = vi.hoisted(() => ({
+  machines: [] as { machine: Machine; restart: () => void }[],
+  stops: [] as ReturnType<typeof vi.fn>[],
+  /** What the next start's `ready` is: a mounted orchestrator, or a start whose orchestrator does not mount. */
+  ready: Promise.resolve() as Promise<void>,
+  /** The release of the next start; a start that mounts releases nothing before the plugin's disposal. */
+  release: undefined as (() => Promise<void>) | undefined,
+}))
 vi.mock('../src/app/runtime.ts', () => ({ Runtime: class {
-  ready = readyAtStart.value
-  stop = vi.fn(async () => {})
-  constructor(_ctx: unknown, readonly machine: Machine, readonly restart: () => void) { runtimes.push(this) }
+  ready = start.ready
+  readonly machine: Machine
+  readonly restart: () => void
+  readonly stop: ReturnType<typeof vi.fn>
+  constructor(_ctx: unknown, machine: Machine, restart: () => void) {
+    this.machine = machine; this.restart = restart
+    this.stop = vi.fn(() => start.release ? start.release() : Promise.resolve())
+    start.machines.push(this); start.stops.push(this.stop)
+  }
   configured() { return true }
 } }))
+afterEach(() => {
+  // Every process spy and stub of a test goes with it, and the next start mounts a mounted orchestrator that releases nothing
+  // on its own — also when an assertion failed before the test could put either back.
+  vi.restoreAllMocks()
+  start.ready = Promise.resolve(); start.release = undefined
+})
+/** A start at the machine settings the plugin resolved, and the release it holds. */
+interface Started { machine: Machine; restart: () => void; stop: ReturnType<typeof vi.fn> }
+const started = (index = -1): Started => {
+  const at = index < 0 ? start.machines.length + index : index
+  return { ...start.machines[at]!, stop: start.stops[at]! }
+}
+
 /** Simulate the Cordis loader updating a volatile configuration reference in place. */
 const commit = (reference: unknown, value: unknown) => { (reference as Record<symbol, (value: unknown) => void>)[Symbol.for('cosmokit.volatile.write')]!(value) }
 
@@ -42,7 +69,7 @@ it('reads a limit DSH commits a new value of without a restart, and asks DSH to 
   const config = Config({ stateDir: '/srv/state', promptMaxChars: 5000 })
   await apply(ctx as never, config)
   expect(configure).toHaveBeenCalledExactlyOnceWith({ auto: false }, ctx.fiber)
-  const { machine } = runtimes.at(-1)!
+  const { machine } = started()
   expect(machine.promptMaxChars.get()).toBe(5000)
   commit(config.promptMaxChars, 8000)
   expect(machine.promptMaxChars.get()).toBe(8000)
@@ -56,7 +83,7 @@ it('asks DSH to read its settings entry again once a restart it started finished
   ctx.fiber.restart.mockImplementation(() => new Promise<void>(resolve => { finish = resolve }))
   await apply(ctx as never, Config({ stateDir: '/srv/state' }))
   // Saving a Source account change restarts dsh-superagent, which re-runs setup and refreshes the settings descriptor.
-  runtimes.at(-1)!.restart()
+  started().restart()
   await Promise.resolve()
   expect(describe).not.toHaveBeenCalled()
   finish()
@@ -91,52 +118,87 @@ it('refuses to start when the running DSH is outside engines.dsh, naming the ran
     writeFileSync(manifest, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.0' }))
     const { ctx } = context()
     ctx.get.mockImplementation((name: string) => name === 'profileContext' ? { installAnchor: manifest } : name === 'settings' ? { describe: vi.fn() } : undefined)
-    const before = runtimes.length
+    const before = start.machines.length
     await expect(apply(ctx as never, Config({ stateDir: '/srv/state' })))
       .rejects.toThrow('dsh-superagent requires DSH ^0.3.0-rc.4; this process runs DSH 0.2.0')
-    expect(runtimes).toHaveLength(before)
+    expect(start.machines).toHaveLength(before)
     expect(ctx.inject).not.toHaveBeenCalled()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-/** The process ended where an operator could no longer have read why: a start that fails ends the process itself. */
+/** The process ended: a start that fails ends the process itself, and a test answers that call instead of leaving the runner. */
 class Exit extends Error {}
+/** A start whose orchestrator does not mount, as when a state lock another process holds is refused. */
+function unmounted(failure = new Error('Lock file is already being held')): Error {
+  const rejected = Promise.reject(failure)
+  rejected.catch(() => {})
+  start.ready = rejected
+  return failure
+}
+/** Answers `process.exit` with an `Exit`, so the test does not leave the runner, and keeps the sink's unproven self-check quiet. */
+function endOfProcess(): { exit: ReturnType<typeof vi.spyOn>; written: string[] } {
+  const written: string[] = []
+  vi.spyOn(process.stdout, 'write').mockImplementation(((line: unknown) => { written.push(String(line)); return true }) as never)
+  vi.spyOn(process, 'exit').mockImplementation(((code?: number) => { throw new Exit(String(code)) }) as never)
+  return { exit: vi.mocked(process.exit), written }
+}
 
 it('ends the process when a start cannot mount the orchestrator, after the log says why (#332)', async () => {
-  // A start whose orchestrator never mounts, as when a state lock another process holds is refused.
-  const failure = new Error('Lock file is already being held')
-  const unmounted = Promise.reject(failure)
-  unmounted.catch(() => {})
-  readyAtStart.value = unmounted
+  const failure = unmounted()
   const { ctx } = context()
   const plugin = (ctx.logger as unknown as (name: string) => { info: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn> })('dsh-superagent')
-  // The test's logger holds no records, so the sink's self-check writes `LOG_SINK_UNPROVEN` and not the plugin's notices:
-  // this keeps that one line, and with it the fact that the notice went nowhere, out of the way of reading what follows.
-  const silence = vi.spyOn(process.stdout, 'write').mockImplementation((() => true) as never)
-  // The start ends the process, and a test does not: the spy answers the call instead of leaving the runner.
-  const exit = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => { throw new Exit(String(code)) }) as never)
+  const { exit } = endOfProcess()
+  // DSH's plugin loader logs a rejected `apply` and keeps the process serving (`@deepseek-ai/cordis-plugin-loader`,
+  // `loader.update`'s `.catch` on the startup path: `this.ctx.logger.error(error)`), so a start that only threw would still
+  // answer the web UI with no orchestrator and `systemctl is-active` would still say active. It must end the process,
+  // non-zero, and only after the release and the log line.
+  await expect(apply(ctx as never, Config({ stateDir: '/srv/state' }))).rejects.toBeInstanceOf(Exit)
+  expect(exit.mock.calls).toEqual([[1]])
+  expect(started().stop).toHaveBeenCalledOnce()
+  expect(started().stop.mock.invocationCallOrder[0]).toBeLessThan(exit.mock.invocationCallOrder[0]!)
+  // The sentence that says why was recorded for the process log before the process ended; `tests/log-sink.spec.ts` proves
+  // the sink writes a record like it, through DSH's own logger.
+  expect(plugin.error.mock.calls).toEqual([[expect.stringContaining('could not start'), String(failure)]])
+  // The ready line of a start that mounted is not written.
+  expect(plugin.info.mock.calls.map(([format]) => format)).not.toContain('dsh-superagent ready; the Superagent sidebar entry opens the management panel')
+})
+
+it('ends the failed start for its own failure, though releasing it fails too (#332)', async () => {
+  const failure = unmounted()
+  // The release throws — a database already closed, a lock already gone — and it must not become the reason this process
+  // ends, nor stop the log line or the exit that follow it.
+  const release = vi.fn(async () => { throw new Error('database is not open') })
+  start.release = release
+  const { ctx } = context()
+  const plugin = (ctx.logger as unknown as (name: string) => { warn: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn> })('dsh-superagent')
+  const { exit } = endOfProcess()
+  await expect(apply(ctx as never, Config({ stateDir: '/srv/state' }))).rejects.toBeInstanceOf(Exit)
+  expect(release).toHaveBeenCalledOnce()
+  expect(plugin.warn.mock.calls).toEqual([[expect.stringContaining('could not release a failed start cleanly'), 'Error: database is not open']])
+  expect(plugin.error.mock.calls).toEqual([[expect.stringContaining('could not start'), String(failure)]])
+  expect(exit.mock.calls).toEqual([[1]])
+})
+
+it('ends a failed start when the process log cannot prove itself, as the sink states on stdout (#332)', async () => {
+  unmounted()
+  const { ctx } = context()
+  // A logger that holds no record of the self-check: the sink cannot prove its write, says so on stdout, and that silence
+  // must not stop the exit that follows it.
+  const buffer = ctx.logger.buffer
+  ;(ctx.logger as unknown as { buffer: unknown[] | null }).buffer = null
+  const { exit, written } = endOfProcess()
   try {
-    // DSH's plugin loader logs a rejected `apply` and keeps the process serving (`@deepseek-ai/cordis-plugin-loader`,
-    // `loader.update`'s `.catch` on the startup path: `this.ctx.logger.error(error)`), so a start that only threw would
-    // still answer the web UI with no orchestrator and `systemctl is-active` would still say active. It must end the
-    // process, non-zero, which is what this test fails on when the exit is missing (#332).
     await expect(apply(ctx as never, Config({ stateDir: '/srv/state' }))).rejects.toBeInstanceOf(Exit)
-    expect(exit.mock.calls).toEqual([[1]])
-    // The sentence that says why was recorded for the process log before the process ended; `tests/log-sink.spec.ts`
-    // proves the sink writes a record like it, through DSH's own logger.
-    expect(plugin.error.mock.calls[0]![0]).toContain('could not start')
-    expect(String(plugin.error.mock.calls[0]![1])).toContain('Lock file is already being held')
-    // It released what it took first, so the lock it could not mount behind is free for the retry a supervisor makes next.
-    expect(runtimes.at(-1)!.stop).toHaveBeenCalledExactlyOnceWith()
-    expect(runtimes.at(-1)!.stop.mock.invocationCallOrder[0]).toBeLessThan(exit.mock.invocationCallOrder[0]!)
-    // The ready line of a start that mounted is not written.
-    expect(plugin.info.mock.calls.map(([format]) => format)).not.toContain('dsh-superagent ready; the Superagent sidebar entry opens the management panel')
-    // A start that mounts ends nothing and keeps serving until the plugin's disposal.
-    readyAtStart.value = Promise.resolve()
-    await apply(ctx as never, Config({ stateDir: '/srv/state' }))
-    expect(exit).toHaveBeenCalledTimes(1)
-    expect(runtimes.at(-1)!.stop).not.toHaveBeenCalled()
-  } finally { silence.mockRestore(); exit.mockRestore() }
+  } finally { ctx.logger.buffer = buffer }
+  expect(written[0]).toContain('log sink unproven')
+  expect(exit.mock.calls).toEqual([[1]])
+})
+
+it('leaves a start that mounts serving until the plugin is disposed (#332)', async () => {
+  const { ctx } = context()
+  await apply(ctx as never, Config({ stateDir: '/srv/state' }))
+  // The plugin's own disposal releases it; the start released nothing and ended nothing.
+  expect(started().stop).not.toHaveBeenCalled()
 })
