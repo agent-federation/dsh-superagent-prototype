@@ -32,22 +32,26 @@ const withoutShims = (path: string): string => path.split(':').filter(entry => !
  * The parse failure `sh -n` reports for `script`, or `undefined` when it parses. The script is handed to the parser on stdin,
  * so nothing is written to disk; the child gets an empty environment, and runs with the host's temporary directory as its
  * (unused) working directory.
+ * @param timeoutMs - how long the parser may take before the check refuses; the save uses the default.
  * @throws Error when the parser could not be run at all, which is not a verdict on the script and is never turned into a refusal.
  */
-export async function prepareParseFailure(subprocess: SubprocessRuntime, script: string, signal?: AbortSignal): Promise<string | undefined> {
-  const deadline = AbortSignal.timeout(PREPARE_SYNTAX_TIMEOUT_MS)
+export async function prepareParseFailure(subprocess: SubprocessRuntime, script: string, signal?: AbortSignal,
+  timeoutMs: number = PREPARE_SYNTAX_TIMEOUT_MS): Promise<string | undefined> {
+  const deadline = AbortSignal.timeout(timeoutMs)
   const handle = subprocess.spawn({ argv: ['sh', '-n'], cwd: tmpdir(), graceMs: 2_000,
     signal: signal === undefined ? deadline : AbortSignal.any([signal, deadline]),
     // The host's PATH without the worker shims, so `sh` resolves as the executor's own preparation resolves it.
     env: { PATH: withoutShims(process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin') },
     stdio: { stdin: { data: script }, stdout: { maxBytes: STDERR_MAX_BYTES }, stderr: { maxBytes: STDERR_MAX_BYTES } } })
   const { exitCode } = await handle.done
+  // A parser the deadline stopped has produced no verdict, but a save that cannot finish checking must not store the script:
+  // the timeout is a refusal, and it is read before the exit status because the terminated child exits with no code at all.
+  if (deadline.aborted && !signal?.aborted) return `the syntax check did not finish within ${timeoutMs / 1000} seconds`
   if (exitCode === 0) return undefined
   const read = (reader: SubprocessOutputReader | undefined): string => reader?.readFrom(0).text ?? ''
   const reported = read(handle.collected.stderr).trim() || read(handle.collected.stdout).trim()
   // `sh` exits 2 for a syntax error; anything else is the parser not running as expected, which is not a verdict.
   if (exitCode !== 2) throw new Error(`sh -n exited with ${exitCode === null ? 'no code' : exitCode}: ${reported || 'no output'}`)
-  if (deadline.aborted && !signal?.aborted) return `the syntax check did not finish within ${PREPARE_SYNTAX_TIMEOUT_MS / 1000} seconds`
   // A parser that reports nothing has given no reason to refuse: the script is admitted as it was before the check existed.
   return reported ? `sh rejects it: ${reported}` : undefined
 }

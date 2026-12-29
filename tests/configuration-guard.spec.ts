@@ -432,6 +432,20 @@ it('parses prepare with the executor\'s own sh, without running any of it', asyn
   expect(existsSync(marker)).toBe(false)
 })
 
+it('refuses a prepare check that does not finish before its deadline instead of storing the script unparsed', async () => {
+  // A parser that never reports, bounded by a real short deadline: the child is terminated with no exit code, and the save
+  // must not go ahead on "no verdict" — the script is refused by naming the timeout (#345, review round 1).
+  let terminated = false
+  const hanging = { spawn: (spec: { signal?: AbortSignal }) => {
+    const done = new Promise<{ exitCode: null; signal: null }>(resolve => { spec.signal?.addEventListener('abort', () => {
+      terminated = true; resolve({ exitCode: null, signal: null })
+    }, { once: true }) })
+    return { done, collected: {}, terminate: () => {}, waitForExit: async () => true }
+  } } as never
+  expect(await prepareParseFailure(hanging, 'echo ok', undefined, 25)).toBe('the syntax check did not finish within 0.025 seconds')
+  expect(terminated).toBe(true)
+})
+
 /** A disabled Source narrows the instance, so it is a change within authority; a widening Source is not. */
 it('treats disabling a Source as a change within authority and enabling it as widening', async () => {
   const api = await management()
