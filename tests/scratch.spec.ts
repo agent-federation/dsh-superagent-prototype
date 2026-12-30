@@ -3,7 +3,7 @@
  * fails or throws, what a crash left is swept at the next startup once it is older than the bound, and a scratch root that
  * cannot take a directory is the `scratch` health entry `/status` shows.
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -52,10 +52,13 @@ it('sweeps what a crash left under the root once it is older than the bound, and
   const stale = join(root, 'runs', 'launch-000000000001'), fresh = join(root, 'runs', 'launch-000000000002')
   const staleCommand = join(root, 'command', 'prepare-000000000003'), freshCommand = join(root, 'command', 'prepare-000000000004')
   for (const path of [stale, fresh, staleCommand, freshCommand]) mkdirSync(join(path, 'tmp'), { recursive: true })
+  // A link a crash left pointing nowhere is swept as the entry it is, never followed to whatever it names.
+  symlinkSync(join(directory, 'gone'), join(root, 'runs', 'launch-000000000005'))
   const now = Date.now()
   const old = new Date(now - SCRATCH_STALE_MS - 60_000)
   for (const path of [stale, staleCommand]) utimesSync(path, old, old)
-  expect(sweepScratch(root, SCRATCH_STALE_MS, now).sort()).toEqual(['launch-000000000001', 'prepare-000000000003'])
+  expect(sweepScratch(root, SCRATCH_STALE_MS, now).sort()).toEqual(['launch-000000000001', 'launch-000000000005', 'prepare-000000000003'])
+  expect(existsSync(join(directory, 'gone'))).toBe(false)
   expect(existsSync(stale) || existsSync(staleCommand)).toBe(false)
   expect(existsSync(fresh) && existsSync(freshCommand)).toBe(true)
   // Nothing left in an area removes the area itself; the other area is untouched.

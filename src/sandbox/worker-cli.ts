@@ -87,7 +87,7 @@ const resolveOptions = (options: WorkerCliOptions): ResolvedCli => ({
   mirrorPath: options.mirrorPath ?? process.env.DSH_BROKER_MIRROR ?? DEFAULT_MIRROR_PATH,
   realGit: options.realGit ?? process.env.DSH_REAL_GIT ?? DEFAULT_REAL_GIT,
   // A push's bundle is made in the container's own tmpfs, which the container removes with itself: never the host's (#371).
-  tempRoot: options.tempRoot ?? process.env.TMPDIR ?? CONTAINER_TMP_DIRECTORY,
+  tempRoot: options.tempRoot ?? process.env.TMPDIR ?? CONTAINER_TMP_DIRECTORY, // NOSONAR(S5443): the container-private tmpfs, never a host directory
   maxStdinBytes: options.maxStdinBytes ?? DEFAULT_MAX_STDIN_BYTES,
   request: options.request ?? brokerRequest,
   runGit: options.runGit ?? runRealGit,

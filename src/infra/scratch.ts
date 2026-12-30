@@ -16,7 +16,7 @@
  * run's directory ({@link RUNS_DIRECTORY}) and the one a deployment's own command writes into ({@link COMMAND_DIRECTORY}).
  */
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 
 /** Name, under the scratch root, of the directory holding one directory per run; the sweep never leaves this name behind. */
@@ -116,7 +116,9 @@ export function sweepScratch(root: string, staleMs = SCRATCH_STALE_MS, now = Dat
     for (const entry of entries) {
       const path = join(directory, entry)
       let stats
-      try { stats = statSync(path) } catch { continue }
+      // The entry itself, never what a symbolic link points at: a dangling one left by a crash must still be swept, and a link
+      // that points outside the root is removed as the link it is.
+      try { stats = lstatSync(path) } catch { continue }
       // A run in flight has just created or just written its directory: only what has not changed for the whole bound goes,
       // and a symlink goes with everything else, because a run never makes one and only a crash would leave it.
       const stale = !stats.isDirectory() || now - stats.mtimeMs > staleMs
