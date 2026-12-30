@@ -88,14 +88,21 @@ async function later(trigger: Trigger, timeout = 5000) {
 async function asked(text: string, from = OWNER, timeout = 5000) {
   const marks = sent.length
   const trigger = message(text, from)
-  await later(trigger)
   // The answer's receipt settles once the chat has it, which says the line left through the Source's own Channel.
-  await vi.waitFor(() => expect(h.runtime.outbox.status(key('answer', trigger.id))).toBe('sent'), { timeout: 5000 }).catch(() => undefined)
-  const lines = sent.slice(marks).map(item => item.text)
-  expect(lines, `${text}: one answer`).toHaveLength(1)
-  const decision = decisionsOf(trigger).find(item => item.kind === 'answer')!
-  expect(decision, `${text} was answered`).toBeDefined()
-  return { trigger, text: lines[0]!, decision }
+  await later(trigger, timeout)
+  expect(sent.slice(marks).map(item => item.text), `${text}: one answer`).toHaveLength(1)
+  return { trigger, text: sent.at(-1)!.text, decision: decisionsOf(trigger).find(item => item.kind === 'answer')! }
+}
+/**
+ * Ask one ticket question in a chat whose last answer is old, and say what it did beyond answering: no Ticket was created,
+ * changed or ended, and beside the one answer no command was recorded.
+ */
+async function looked(text: string) {
+  const before = tickets()
+  const answer = await asked(text, OWNER, 20_000)
+  expect(tickets(), `${text}: no state`).toBe(before)
+  expect(decisionsOf(answer.trigger).map(item => item.kind), `${text}: one answer`).toEqual(['answer'])
+  return answer
 }
 /** The id a fixture Ticket is stored under, from the short stem that names it in a test. */
 const id = (stem: string) => stem.padEnd(32, '0')
@@ -203,50 +210,38 @@ it('resolves a word of a title only when exactly one live Ticket matches, and an
 
 it('answers `/status <id>` with the standing line, names what it resolved to, and changes nothing but the answer', { timeout: 60_000 }, async () => {
   const { ticket: accepted } = await h.acceptedTicket(message('please fix the README typo'))
-  const before = tickets()
-  const stem = accepted.id.slice(0, 8)
-  const answer = await asked(`/status ${accepted.id}`, OWNER, 20_000)
   // A Ticket whose Threads name no repository is named by its title: the resolution the line shows is the one it made.
-  expect(answer.text).toBe([`Ticket ${accepted.title} · Ticket ${accepted.id} · ${accepted.title}`, 'Stage: working',
-    `Holder: assignment ${accepted.assignments.at(-1)!.id}, running`, 'Last report: none yet'].join('\n'))
+  const first = `Ticket ${accepted.title} · Ticket ${accepted.id} · ${accepted.title}`
+  const answer = await looked(`/status ${accepted.id}`)
+  expect(answer.text).toBe([first, 'Stage: working', `Holder: assignment ${accepted.assignments.at(-1)!.id}, running`,
+    'Last report: none yet'].join('\n'))
   expect(answerAudit(answer.decision)).toMatchObject({ flavour: 'ticket',
     report: { resolved: accepted.id, ref: accepted.id, state: 'working', candidates: [] } })
   // A prefix of the id, in any case, resolves the same Ticket, and the reply says so in its first line.
-  const prefixed = await asked(`/status ${stem.toUpperCase()}`, OWNER, 20_000)
-  expect(prefixed.text.split('\n')[0]).toBe(`Ticket ${accepted.title} · Ticket ${accepted.id} · ${accepted.title}`)
-  // The lookup changed no Ticket, and recorded no command beside the one answer.
-  expect(tickets()).toBe(before)
-  expect(decisionsOf(answer.trigger).map(item => item.kind)).toEqual(['answer'])
+  expect((await looked(`/status ${accepted.id.slice(0, 8).toUpperCase()}`)).text.split('\n')[0]).toBe(first)
 })
 
 it('answers with the candidates when a bare number names several Tickets, and starts no work', { timeout: 60_000 }, async () => {
   for (const item of CARRIERS) h.runtime.store.tickets.save(item)
-  const before = tickets()
-  const answer = await asked('/status #346', OWNER, 20_000)
+  const answer = await looked('/status #346')
   expect(answer.text).toBe(['“#346” names 2 Tickets, so no one Ticket is answered:',
     `- widgets#350 · Ticket ${id('aaa111')} · working · Fix the login button`,
     `- gadgets#351 · Ticket ${id('bbb222')} · working · Add a retry line`,
     'Name one by its id or by its repository and number (widgets#<number>).'].join('\n'))
   expect(answerAudit(answer.decision).report).toEqual({ resolved: null, ref: '#346', candidates: [id('aaa111'), id('bbb222')] })
-  // The candidates are the answer: no Ticket was created, changed or ended, and no command was carried out.
-  expect(tickets()).toBe(before)
-  expect(decisionsOf(answer.trigger).map(item => item.kind)).toEqual(['answer'])
-  // Naming one of them is the answer the bare number withheld.
-  const one = await asked('/status widgets#346', OWNER, 20_000)
-  // The line names the Ticket by its pull request, the latest issue it is known by; the issue's number names it too.
+  // Naming one of them is the answer the bare number withheld: the line names it by its pull request, the latest issue it is
+  // known by, and the issue's number names it too.
+  const one = await looked('/status widgets#346')
   expect(one.text.split('\n')[0]).toBe(`Ticket widgets#350 · Ticket ${id('aaa111')} · Fix the login button`)
   expect(one.text).toContain('Pull request: acme/widgets#350')
 })
 
 it('refuses an unknown repository short name with the names that exist, and creates no state', { timeout: 60_000 }, async () => {
   for (const item of CARRIERS) h.runtime.store.tickets.save(item)
-  const before = tickets()
-  const answer = await asked('/status mobile#346', OWNER, 20_000)
+  const answer = await looked('/status mobile#346')
   expect(answer.text).toContain('No repository “mobile” is known to this runtime; it knows gadgets, widgets.')
   expect(answerAudit(answer.decision).report).toEqual({ resolved: null, ref: 'mobile#346', refusal: 'unknown-repository',
     known: ['gadgets', 'widgets'] })
-  expect(tickets()).toBe(before)
-  expect(decisionsOf(answer.trigger).map(item => item.kind)).toEqual(['answer'])
 })
 
 it('answers a message that names one Ticket, and keeps bare `/status` the card', { timeout: 60_000 }, async () => {
@@ -269,8 +264,8 @@ it('answers a message that names one Ticket, and keeps bare `/status` the card',
 
 it('gives a stranger no answer to a `/status <ref>` question', { timeout: 30_000 }, async () => {
   const marks = sent.length
-  const trigger = message(`/status ${TICKETS.first.id}`, STRANGER)
-  await later(trigger, 20_000)
+  const stranger = message(`/status ${TICKETS.first.id}`, STRANGER)
+  await later(stranger, 20_000)
   expect(sent.slice(marks)).toEqual([])
-  expect(decisionsOf(trigger).filter(item => item.kind === 'answer')).toEqual([])
+  expect(decisionsOf(stranger).filter(item => item.kind === 'answer')).toEqual([])
 })
