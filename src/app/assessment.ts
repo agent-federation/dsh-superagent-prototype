@@ -1,7 +1,7 @@
 /** Proactive candidate assessment for the main Session: relays candidate cards, serves bounded context reads, and records outcomes. */
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { answerReceipt, answerTo, reasonText, threadKey, UserError, type Answer, type AnswerReceipt, type AnswerRecord, type Assessor,
+import { answerReceipt, answerTo, reasonText, threadKey, UserError, type Answer, type AnswerFlavour, type AnswerReceipt, type AnswerRecord, type Assessor,
   type AssessmentOutcome, type Candidate, type Decision, type EngineForMainSession, type Outcome, replyId, type Thread, type Trigger } from '../core/index.ts'
 import { AdmissionDirectionSchema, RuleAssessmentSchema, allowedSender, assessmentOutcome, directionAllowed,
   settingsPolicy as policyOf, type Settings } from '../policy.ts'
@@ -175,8 +175,7 @@ function withinWindow(trigger: Trigger, host: AssessorHost, now: number): { last
 }
 /**
  * Compose and send the answer to `candidate`'s status question, or record why there is none: the card is read from the Store,
- * the Source's Channel sends it, and the Decision keeps the receipt its delivery settled with. A chat answered inside the
- * answering window is recorded as throttled instead, so a loop cannot stream messages into it.
+ * the Source's Channel sends it, and the Decision keeps the receipt its delivery settled with (see `sendAnswer`).
  * @returns whether the Eval ended with an answer, so its card never reaches the main Session.
  */
 function composeAnswer(candidate: Candidate, host: AssessorHost): boolean {
@@ -185,29 +184,33 @@ function composeAnswer(candidate: Candidate, host: AssessorHost): boolean {
   // the fallback line answers, which a card would answer by silence.
   if (!trigger || candidate.triggers.some(item => item.id !== trigger.id
     && (!composed(answering(item, host)) || chatCommand(item.text)))) return false
-  const window = withinWindow(trigger, host, Date.parse(host.status().now()))
   // The card, read from the Store as the answer is composed, in the question's own language.
   const card = statusCard(host.status())
-  const text = answerText(card, languageOf(trigger.text))
-  if (window) {
-    // Inside the window the question is answered, not dropped: the Decision says it was throttled, by which answer, and why.
-    host.engine.answer(answerTo('status', placeOf(trigger), text, card.report, { status: 'throttled', last: window.last }))
-    return true
-  }
-  // The Engine sends the card under the receipt of this message's answer and settles it once the Source has answered.
-  const receipt = answerReceipt(trigger)
-  try {
-    host.engine.answer(answerTo('status', placeOf(trigger), text, card.report, { id: receipt, status: 'pending' }))
-  } catch (error) {
-    // A question the Engine refuses is the assessment's, which records why it decided nothing.
-    if (error instanceof UserError) return false
-    throw error
-  }
-  host.settle(receipt)
-  return true
+  return sendAnswer('status', trigger, { text: answerText(card, languageOf(trigger.text)), report: card.report }, host)
 }
 /** Where an answer is recorded: the Trigger it replies to, and the chat, where the Trigger's own Thread is not it. */
 const placeOf = (trigger: Trigger) => ({ trigger_id: trigger.id, ...windowed(trigger) ? { thread: chatThread(trigger).ref } : {} })
+/** What an answer says: the line the chat gets and the report the Decision keeps beside it. */
+interface Said { text: string; report: Record<string, unknown> }
+/**
+ * Record and send the answer of `flavour` to `trigger`, read from the Store as it is composed: under the receipt of this
+ * message's answer, which settles once the Source has answered, or inside the answering window — recorded as throttled, so a
+ * loop cannot stream messages into the chat — with nothing sent.
+ * @returns false when the Engine refused the answer, which is then the assessment's to record.
+ */
+function sendAnswer(flavour: AnswerFlavour, trigger: Trigger, said: Said, host: AssessorHost): boolean {
+  const window = withinWindow(trigger, host, Date.parse(host.status().now()))
+  const receipt = answerReceipt(trigger)
+  try {
+    host.engine.answer(answerTo(flavour, placeOf(trigger), said.text, said.report,
+      window ? { status: 'throttled', last: window.last } : { id: receipt, status: 'pending' }))
+  } catch (error) {
+    if (error instanceof UserError) return false
+    throw error
+  }
+  if (!window) host.settle(receipt)
+  return true
+}
 /**
  * The record a Decision keeps of the answer that answered its message: `audit.answer`, as the Engine built it — the text, the
  * report, the receipt as it stood, and the flavour the answer took.
@@ -271,26 +274,8 @@ function composeFallback(trigger: Trigger, host: AssessorHost): void {
  */
 function composeTicket(trigger: Trigger, host: AssessorHost): boolean {
   const asked = statusRef(trigger.text), ref = asked.ref ?? asked.unknown!
-  const window = withinWindow(trigger, host, Date.parse(host.status().now()))
-  let line: ReturnType<typeof ticketAnswer>
-  try {
-    // The Tickets a reference names are read from the Store as the answer is composed, and nothing else in it is looked up.
-    line = ticketAnswer(resolveTicket(host.chat.state().tickets, ref), ref)
-  } catch (error) {
-    if (error instanceof UserError) return false
-    throw error
-  }
-  const receipt = answerReceipt(trigger)
-  try {
-    // Inside the window the question is answered as a card is, in the trail alone: the chat gets no second line.
-    host.engine.answer(answerTo('ticket', placeOf(trigger), line.text, line.report,
-      window ? { status: 'throttled', last: window.last } : { id: receipt, status: 'pending' }))
-  } catch (error) {
-    if (error instanceof UserError) return false
-    throw error
-  }
-  if (!window) host.settle(receipt)
-  return true
+  // The Tickets a reference names are read from the Store as the answer is composed, and nothing else in it is looked up.
+  return sendAnswer('ticket', trigger, ticketAnswer(resolveTicket(host.chat.state().tickets, ref), ref), host)
 }
 /** The Trigger of a candidate that names one Ticket, when that message is the whole of its assessment. */
 function oneTicket(candidate: Pick<Candidate, 'triggers'>, host: AssessorHost): Trigger | undefined {
