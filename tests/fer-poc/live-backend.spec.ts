@@ -10,12 +10,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { FerM2bLiveBackend, type FerM2bLiveBackendOptions } from '../../src/fer-poc/live-backend.ts'
+import { tempRoot } from '../fixtures/tmp.ts'
 
 const utf8 = (text: string): Uint8Array => new TextEncoder().encode(text)
 
 const dirs: string[] = []
 const tempDir = (): string => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-fer-live-'))
+  const dir = tempRoot('dsh-fer-live-')
   dirs.push(dir)
   return dir
 }

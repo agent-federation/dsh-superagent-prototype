@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { main, REFUSED, UsageError, USAGE, currentRules } from '../scripts/compile-policy.ts'
 import { isPolicyProposal } from '../src/policy-compile.ts'
 import { RuleSchema } from '../src/policy.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SAMPLE = join(ROOT, 'tests/fixtures/policy/sample-policy.md')
@@ -19,7 +20,7 @@ const CLI = join(ROOT, 'scripts/compile-policy.ts')
 
 let work: string = 'not started'
 // Each test body calls start() first, so no test reads another's files (or an unset variable).
-beforeEach(() => { work = mkdtempSync(join(tmpdir(), 'policy-compile-')) })
+beforeEach(() => { work = tempRoot('policy-compile-') })
 afterEach(() => { rmSync(work, { recursive: true, force: true }) })
 
 /** The modules this run was started with, so a child process loads them exactly as this suite does. */
@@ -31,7 +32,7 @@ function nodeOptions(): string[] {
 }
 
 /** Start a test with its own empty directory, and name it `work`. */
-function start(): void { work = mkdtempSync(join(tmpdir(), 'policy-compile-')) }
+function start(): void { work = tempRoot('policy-compile-') }
 
 /** Run `main` with the output captured rather than printed. */
 function run(argv: string[]): { status: number; stdout: string; stderr: string } {

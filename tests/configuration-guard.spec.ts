@@ -27,6 +27,7 @@ import { Store } from '../src/app/store.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const OPERATOR = { 'x-orchestrator-principal': 'operator' }
 const directories: string[] = []
@@ -98,7 +99,7 @@ type Routed = { kind: string; path: string; handler: (req: unknown, res: unknown
  * and an operator holding `sources:write` alone. Each response keeps its status and parsed body.
  */
 async function management() {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-config-guard-'))
+  const directory = tempRoot('dsh-config-guard-')
   directories.push(directory)
   const store = new Store(join(directory, 'orchestrator.sqlite'))
   const initial = SettingsSchema.parse({ sources: { github: { enabled: true, config: {} }, feishu: { enabled: true, config: {} } } })
@@ -305,7 +306,7 @@ it('applies a mutation whose attribution cannot be read, recording the route it 
   const operator = principals.issueOperator({ operatorId: 'zaebee', scopes: MANAGEMENT_SCOPES })
   const routes: Routed[] = []
   const saved: unknown[] = []
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-config-guard-'))
+  const directory = tempRoot('dsh-config-guard-')
   directories.push(directory)
   const store = new Store(join(directory, 'orchestrator.sqlite'))
   store.saveSettings(SettingsSchema.parse({}))

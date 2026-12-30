@@ -14,6 +14,7 @@ import {
 } from '../src/ci/action-pins.ts'
 import { main as verifyMain, workflowFiles } from '../scripts/verify-action-pins.ts'
 import { FOREIGN_SHA, INVALID_WORKFLOW, POLICIES, SHORT_SHA_WORKFLOW, UNRESOLVABLE_WORKFLOW, VALID_WORKFLOW } from './fixtures/action-pins/workflows.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const CHECKOUT = '3d3c42e5aac5ba805825da76410c181273ba90b1'
 
@@ -239,7 +240,7 @@ describe('the resolver reads its facts without a network', () => {
   const originalGit = process.env.DSH_ACTION_PINS_GIT
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'action-pins-'))
+    root = tempRoot('action-pins-')
     bin = join(root, 'bin')
     mkdirSync(join(root, '.github', 'workflows'), { recursive: true })
     mkdirSync(bin, { recursive: true })
@@ -307,15 +308,17 @@ if (args[0] === 'api') {
 process.stderr.write('unexpected ' + args.join(' ') + '\\n')
 process.exit(1)
 `
-    writeFileSync(join(bin, 'git'), script)
-    writeFileSync(join(bin, 'gh'), script)
-    chmodSync(join(bin, 'git'), 0o755)
-    chmodSync(join(bin, 'gh'), 0o755)
+    // `.cjs`, because the fixture lives in the suite's root inside this checkout, whose package is an ES module package: the
+    // script is written as a program Node runs on its own, and names its dependencies with `require`.
+    writeFileSync(join(bin, 'git.cjs'), script)
+    writeFileSync(join(bin, 'gh.cjs'), script)
+    chmodSync(join(bin, 'git.cjs'), 0o755)
+    chmodSync(join(bin, 'gh.cjs'), 0o755)
     process.env.PATH = `${bin}${delimiter}${originalPath ?? ''}`
     // The two fakes are named directly: a Worker on this fleet wraps `gh` behind a grant broker, and the resolver must run
     // the `gh` the environment names rather than whichever one `PATH` finds.
-    useTool(join(bin, 'gh'))
-    process.env.DSH_ACTION_PINS_GIT = `${process.execPath} ${join(bin, 'git')}`
+    useTool(join(bin, 'gh.cjs'))
+    process.env.DSH_ACTION_PINS_GIT = `${process.execPath} ${join(bin, 'git.cjs')}`
     process.env.GITHUB_REPOSITORY = 'agent-federation/dsh-superagent-prototype'
   }
 

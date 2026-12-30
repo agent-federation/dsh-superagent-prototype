@@ -21,6 +21,7 @@ import {
 import { MANIFEST_BUNDLE_ASSET, MANIFEST_SIGNED_ASSET, canonicalManifestText, manifestBytesDigest, manifestSignatureBytes, parseManifest, type ReleaseManifest } from '../src/release/manifest.ts'
 import { releaseManifest } from '../scripts/release-manifest.ts'
 import { COMMIT, DIGEST, IDENTITY, IMAGE } from './fixtures/release/manifest.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const REPOSITORY = 'agent-federation/dsh-superagent-prototype'
 const WORKFLOW = '.github/workflows/release.yml'
@@ -146,7 +147,7 @@ describe('de-duplication by (announcement_id, publisher, signer, key_id)', () =>
   })
   it('writes a receipt once and answers the stored one for a duplicate', () => {
     let store = 'not started'
-    store = mkdtempSync(join(tmpdir(), 'announcement-receipt-'))
+    store = tempRoot('announcement-receipt-')
     try {
       const opened = openStore(store)
       const receipt = verifiedReceipt()
@@ -164,7 +165,7 @@ describe('de-duplication by (announcement_id, publisher, signer, key_id)', () =>
   })
   it('keeps the reasons distinguishable when two refusals differ', () => {
     let store = 'not started'
-    store = mkdtempSync(join(tmpdir(), 'announcement-receipt-'))
+    store = tempRoot('announcement-receipt-')
     try {
       const opened = openStore(store)
       const unpinned = storeReceipt(opened, refusedReceipt())
@@ -187,7 +188,7 @@ describe('the retained records', () => {
   }
   it('writes a verified record that is the operand of the next replay check', () => {
     let store = 'not started'
-    store = mkdtempSync(join(tmpdir(), 'announcement-receipt-'))
+    store = tempRoot('announcement-receipt-')
     try {
       const opened = openStore(store)
       const document = announcement()
@@ -211,7 +212,7 @@ describe('the retained records', () => {
   })
   it('never writes the adopted-release record, and reads one an operator keeps', () => {
     let store = 'not started'
-    store = mkdtempSync(join(tmpdir(), 'announcement-receipt-'))
+    store = tempRoot('announcement-receipt-')
     try {
       const opened = openStore(store)
       storeReceipt(opened, verifiedReceipt())
@@ -230,7 +231,7 @@ describe('the retained records', () => {
   })
   it('fails closed on a file that is not the document it should be', () => {
     let store = 'not started'
-    store = mkdtempSync(join(tmpdir(), 'announcement-receipt-'))
+    store = tempRoot('announcement-receipt-')
     try {
       const opened = openStore(store)
       writeFileSync(join(store, ADOPTED_FILE), JSON.stringify({ schema: ADOPTED_SCHEMA, component: 'dsh-superagent-worker' }))

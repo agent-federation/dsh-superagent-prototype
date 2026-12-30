@@ -16,6 +16,7 @@ import { DEFAULT_MEMBER, MemberFileSchema, TrustAnchorSchema, main, verifyReleas
 import { releaseManifest } from '../scripts/release-manifest.ts'
 import type { z } from 'zod'
 import { COMMIT, DIGEST, IDENTITY, IMAGE, mutated, validManifest } from './fixtures/release/manifest.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const FIXTURES = join(ROOT, 'tests', 'fixtures', 'release')
@@ -202,7 +203,7 @@ describe('verify-release.ts over fixture files', () => {
     '--manifest', manifest, '--evidence', write('evidence.json', evidence), '--identity', trust,
     ...(member === null ? [] : ['--member', member]), '--json',
   ])
-  beforeAll(() => { directory = mkdtempSync(join(tmpdir(), 'verify-release-')) })
+  beforeAll(() => { directory = tempRoot('verify-release-') })
   afterAll(() => { rmSync(directory, { recursive: true, force: true }) })
 
   it('admits the valid release and records that it did nothing to the host', () => {
@@ -268,7 +269,7 @@ describe('verify-release.ts over fixture files', () => {
  */
 describe('a release signed over its asset', () => {
   const signer = generateKeyPairSync('ed25519')
-  const directory = mkdtempSync(join(tmpdir(), 'release-sign-'))
+  const directory = tempRoot('release-sign-')
   const facts = (): Parameters<typeof releaseManifest>[0] => ({
     version: '0.3.0', channel: 'production', sequence: 5, sha: COMMIT, tag: 'v0.3.0', ref: 'refs/tags/v0.3.0', sourceRef: 'refs/heads/main',
     image: IMAGE, digest: DIGEST, baseImage: `docker.io/library/node@sha256:${'b2'.repeat(32)}`, identity: IDENTITY,

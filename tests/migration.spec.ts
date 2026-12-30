@@ -10,9 +10,10 @@ import { key } from '../src/core/index.ts'
 import { issueTrigger } from '../src/sources/github-trigger.ts'
 import { Prompts, composePrompt, defaultPrompts } from '../src/app/prompts.ts'
 import { masterPrompt } from '../src/app/context.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 let directory: string
-beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'orchestrator-migration-')) })
+beforeEach(() => { directory = tempRoot('orchestrator-migration-') })
 afterEach(() => { rmSync(directory, { recursive: true, force: true }) })
 
 /** Seed a SQLite database in the schema 10 layout (including the legacy `outbox.sent` column and `inbox` table). */

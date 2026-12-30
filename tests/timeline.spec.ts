@@ -10,11 +10,12 @@ import { SettingsSchema, settingsPolicy } from '../src/policy.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { githubLink } from '../src/sources/github-channel.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 let directory: string
 let store: Store
 beforeEach(() => {
-  directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-timeline-'))
+  directory = tempRoot('dsh-superagent-timeline-')
   store = new Store(join(directory, 'orchestrator.sqlite'))
 })
 afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })

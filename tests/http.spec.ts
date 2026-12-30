@@ -16,6 +16,7 @@ import { ManagementAudit, OperatorLifecycle } from '../src/app/audit.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { approvalDigest } from '../src/app/mutation-guard.ts'
 import { SetupError } from '../src/setup.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
@@ -284,7 +285,7 @@ it('delivers the capability token only through the Peer-authenticated bootstrap 
 })
 
 it('creates the management token atomically with mode 0600, never overwrites it, and rejects malformed or insecure files', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-token-'))
+  const directory = tempRoot('dsh-superagent-token-')
   try {
     const token = new ManagementToken(directory)
     token.initialize()
@@ -340,7 +341,7 @@ it('creates the management token atomically with mode 0600, never overwrites it,
 })
 
 it('fails closed when the token file becomes malformed or insecurely permissioned while the server runs', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-token-runtime-'))
+  const directory = tempRoot('dsh-superagent-token-runtime-')
   try {
     const token = new ManagementToken(directory)
     token.initialize()
@@ -396,7 +397,7 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
 })
 
 it('streams the decision log as JSON Lines within the requested inclusive date range', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-export-'))
+  const directory = tempRoot('dsh-superagent-export-')
   const store = new Store(join(directory, 'orchestrator.sqlite'))
   try {
     const alice = { source: 'github', id: 'alice' }
@@ -455,7 +456,7 @@ it('requires the panel origin for the decision log export and rejects an invalid
 })
 
 it('exports the per-admission-rule regret aggregate as JSON under the same management boundary', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-aggregate-'))
+  const directory = tempRoot('dsh-superagent-aggregate-')
   const store = new Store(join(directory, 'orchestrator.sqlite'))
   try {
     store.saveSettings(SettingsSchema.parse({ policy: { rules: [

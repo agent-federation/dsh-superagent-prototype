@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { DEFAULT_LIMITS, GuardedCommitError, GuardedFsError, GuardedRoot, TrustedAnchor, components, mountBoundary } from '../src/app/guarded-fs.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 describe('guarded root', () => {
   let base: string
@@ -13,7 +14,7 @@ describe('guarded root', () => {
   let guarded: GuardedRoot
   let anchor: TrustedAnchor
   beforeEach(() => {
-    base = mkdtempSync(join(tmpdir(), 'guarded-fs-'))
+    base = tempRoot('guarded-fs-')
     state = join(base, 'state')
     root = join(state, 'work', 'ticket')
     outside = join(base, 'outside')

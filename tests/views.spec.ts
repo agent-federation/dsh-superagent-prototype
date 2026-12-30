@@ -23,11 +23,12 @@ import { feishuChannel, feishuTriggerId } from '../src/sources/feishu-trigger.ts
 import { githubLink } from '../src/sources/github-channel.ts'
 import { githubChannel } from '../src/sources/github-trigger.ts'
 import { followupOwners, type ChannelRef } from '../src/core/index.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 let directory: string
 let store: Store
 beforeEach(() => {
-  directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-views-'))
+  directory = tempRoot('dsh-superagent-views-')
   store = new Store(join(directory, 'orchestrator.sqlite'))
 })
 afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })

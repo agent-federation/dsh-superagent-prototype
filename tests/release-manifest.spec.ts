@@ -12,6 +12,7 @@ import {
   isPrerelease, manifestDigest, manifestSignatureBytes, parseManifest, parseManifestText, parseSemVer, satisfies, signedManifestBody,
 } from '../src/release/manifest.ts'
 import { COMMIT, DIGEST, IDENTITY, IMAGE, mutated, validManifest } from './fixtures/release/manifest.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const refusal = (value: unknown): ManifestError => {
   try { parseManifest(value) } catch (error) { if (error instanceof ManifestError) return error; throw error }
@@ -144,7 +145,7 @@ describe('release-manifest.ts, the asset writer', () => {
   ]
   /** Runs the CLI in a scratch workspace, as the workflow runs it, and answers the paths it wrote. */
   const writer = (extra: string[], body: (directory: string) => void): void => {
-    const directory = mkdtempSync(join(tmpdir(), 'release-manifest-'))
+    const directory = tempRoot('release-manifest-')
     const cwd = process.cwd()
     try {
       process.chdir(directory)

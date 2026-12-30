@@ -9,6 +9,7 @@ import { Commands } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 import { admissionImageKeys, readAdmissionImage } from '../src/sources/feishu-image.ts'
 import type { FeishuRef } from '../src/sources/feishu-read.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 let directory: string
 let agent: Agent
@@ -21,7 +22,7 @@ const text = '![Image](img_source) Plan mode'
 const ref = { attachmentId: 'image-id', mediaType: 'image/png', bytes: 4, width: 1, height: 1 }
 const signal = () => new AbortController().signal
 beforeEach(() => {
-  directory = mkdtempSync(join(tmpdir(), 'admission-image-test-'))
+  directory = tempRoot('admission-image-test-')
   saveImage = vi.fn().mockResolvedValue(ref)
   resolveModelInfo = vi.fn().mockResolvedValue({ inputModalities: ['text', 'image'] })
   const ctx = new Context()

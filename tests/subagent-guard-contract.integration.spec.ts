@@ -44,6 +44,7 @@ import { REVIEWER_PRESET, Sessions, WORKER_PRESET } from '../src/app/sessions.ts
 import type { Store } from '../src/app/store.ts'
 import { testTicket } from './fixtures/ticket.ts'
 import { sessionsHost } from './helpers/session-persistence.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 /** The exact P0 package: version, dev-dependency specifier and the SHA-256 of the vendored registry tarball. */
 const PINNED_VERSION = '0.3.0-rc.4'
@@ -161,7 +162,7 @@ describe('R2 P0: pinned dsh-tool-subagent guard boundary', () => {
   const lastAfter = (): Record<string, unknown> | undefined => seen.filter(entry => entry.via === 'after').at(-1)?.arguments
 
   beforeAll(async () => {
-    base = mkdtempSync(join(tmpdir(), 'dsh-p0-'))
+    base = tempRoot('dsh-p0-')
     stateDir = join(base, 'state')
     ticketDir = join(base, 'ticket')
     for (const directory of [stateDir, ticketDir]) mkdirSync(directory, { recursive: true, mode: 0o700 })

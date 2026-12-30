@@ -20,12 +20,13 @@ import { createModeAExecutor, type ModeAOptions } from '../src/app/diagnostics/m
 import { sqlStep } from '../src/app/diagnostics/sql-catalog.ts'
 import { DiagnosticsService } from '../src/app/diagnostics/service.ts'
 import { Store } from '../src/app/store.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 
 /** Builds the addon before the suite is declared so a missing toolchain skips instead of failing. */
 const artifact = (() => {
-  const dir = mkdtempSync(join(tmpdir(), 'diagnostics-mode-a-addon-'))
+  const dir = tempRoot('diagnostics-mode-a-addon-')
   try {
     const path = join(dir, 'mode-a.node')
     const digest = execFileSync(join(ROOT, 'scripts', 'diagnostics', 'build-mode-a.sh'), [path], {
@@ -72,7 +73,7 @@ describe.skipIf(artifact === null)('Mode A instrumented-binding executor', () =>
   let dbPath = ''
 
   beforeAll(() => {
-    dbDir = mkdtempSync(join(tmpdir(), 'diagnostics-mode-a-db-'))
+    dbDir = tempRoot('diagnostics-mode-a-db-')
     dbPath = join(dbDir, 'orchestrator.sqlite')
     const db = new DatabaseSync(dbPath)
     try {
@@ -303,7 +304,7 @@ describe.skipIf(artifact === null)('Mode A instrumented-binding executor', () =>
   })
 
   it('runs a real closed diagnostics query through Mode A against a live Store database', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'diagnostics-mode-a-store-'))
+    const dir = tempRoot('diagnostics-mode-a-store-')
     const db = join(dir, 'orchestrator.sqlite')
     const store = new Store(db)
     try {
@@ -331,7 +332,7 @@ describe.skipIf(artifact === null)('Mode A instrumented-binding executor', () =>
 
 
   it('enforces the cell/row byte cap in the native addon before creating JS values', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'diagnostics-mode-a-oversized-'))
+    const dir = tempRoot('diagnostics-mode-a-oversized-')
     const db = join(dir, 'oversized.sqlite')
     const raw = new DatabaseSync(db)
     try {

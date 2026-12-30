@@ -21,6 +21,7 @@ import { TelegramError, redactTelegram } from '../src/sources/telegram-api.ts'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const TEST_TOKEN = '123456:TEST-TOKEN'
 const BOT = { id: '999', username: 'dsh_bot' }
@@ -36,7 +37,7 @@ const message = (overrides: Record<string, unknown> = {}): TelegramMessage => ({
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 
 function makeHost(options: { empty?: boolean; configured?: () => boolean; receive?: SourceContextDeps['receive']; deployment?: ReturnType<typeof testDeployment> } = {}) {
-  const store = new Store(join(mkdtempSync(join(tmpdir(), 'telegram-')), 'db.sqlite'))
+  const store = new Store(join(tempRoot('telegram-'), 'db.sqlite'))
   stores.push(store)
   store.saveSettings(SettingsSchema.parse({
     sources: { telegram: { enabled: true, config: { chats: [{ chatId: '-100123', listen: 'mentions' }], directMessages: true } } },

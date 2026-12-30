@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { SandboxLedger, sandboxId, type SandboxGeneration } from '../src/app/sandbox.ts'
 import { DockerSandbox, NodeRunner, type SandboxSpec } from '../src/app/sandbox-docker.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const enabled = process.env.DSH_SANDBOX_DOCKER === '1'
@@ -41,7 +42,7 @@ describe.skipIf(!enabled)('DockerSandbox on real Docker', () => {
   let spec: SandboxSpec
 
   beforeAll(() => {
-    base = realpathSync(mkdtempSync(join(tmpdir(), 'sandbox-docker-')))
+    base = realpathSync(tempRoot('sandbox-docker-'))
     assignment = join(base, 'assignment')
     release = join(base, 'release')
     mkdirSync(assignment, { recursive: true })

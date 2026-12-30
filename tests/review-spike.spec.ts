@@ -17,6 +17,7 @@ import { denialOf } from '../scripts/review-spike/denial.ts'
 import { strictDiffPaths } from '../scripts/review-spike/diff.ts'
 import { CHILD_PATH, cleanGSpike, runGSpike, type GSpikeResult } from '../scripts/review-spike/g-spike.ts'
 import { verifyReviewBundle, type ReviewEvidenceBundle } from '../scripts/review-spike/verify.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const fakeBin = fileURLToPath(new URL('../scripts/review-spike/fake-pr-agent.mjs', import.meta.url))
 const fixture = fileURLToPath(new URL('./fixtures/pr-agent-review.json', import.meta.url))
@@ -281,7 +282,7 @@ describe('review micro-agent G-spike', () => {
   }, 30_000)
 
   it('refuses a producer finding outside the reviewed change', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'dsh-review-g-scope-'))
+    const root = await tempRoot('dsh-review-g-scope-')
     try {
       await mkdir(join(root, 'src'), { recursive: true })
       await writeFile(join(root, 'src/math.ts'), headFile, 'utf8')
@@ -309,7 +310,7 @@ describe('review micro-agent G-spike', () => {
   }, 30_000)
 
   it('documents that an unlisted GH_CONFIG_DIR is not stripped (the caller builds the env)', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'dsh-review-g-env-'))
+    const root = await tempRoot('dsh-review-g-env-')
     try {
       await mkdir(join(root, 'src'), { recursive: true })
       await writeFile(join(root, 'src/math.ts'), headFile, 'utf8')
@@ -341,7 +342,7 @@ describe('review micro-agent G-spike', () => {
   }, 30_000)
 
   it('refuses a review that reports more tokens than the delegated budget', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'dsh-review-g-budget-'))
+    const root = await tempRoot('dsh-review-g-budget-')
     try {
       await mkdir(join(root, 'src'), { recursive: true })
       await writeFile(join(root, 'src/math.ts'), headFile, 'utf8')

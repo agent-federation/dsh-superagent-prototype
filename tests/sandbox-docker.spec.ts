@@ -8,6 +8,7 @@ import { SandboxLedger, sandboxId } from '../src/app/sandbox.ts'
 import { DockerSandbox } from '../src/app/sandbox-docker.ts'
 import { attestationRefusal, parseMountInfo, parseProbe, releaseLine,
   type ContainerInspect, type ExpectedSandbox, type ProbeFacts, type ProcessFacts } from '../src/app/sandbox-docker.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const digest = (character: string) => character.repeat(64)
 const expected: ExpectedSandbox = {
@@ -129,7 +130,7 @@ describe('sandbox backend decisions', () => {
   it('refuses a rootful Docker daemon before creating anything', async () => {
     const calls: string[][] = []
     const runner = { run: async (argv: string[]) => { calls.push(argv); return argv[1] === 'info' ? { code: 0, stdout: '["name=seccomp"]', stderr: '' } : { code: 0, stdout: '', stderr: '' } } }
-    const directory = mkdtempSync(join(tmpdir(), 'sandbox-rootless-'))
+    const directory = tempRoot('sandbox-rootless-')
     try {
       const bootstrap = join(directory, 'bootstrap')
       writeFileSync(bootstrap, 'artifact')
@@ -189,7 +190,7 @@ describe('sandbox backend decisions', () => {
       if (argv[1] === 'run') { generation = 2; return { code: 0, stdout: 'cid-race', stderr: '' } }
       return { code: 0, stdout: '', stderr: '' }
     } }
-    const directory = mkdtempSync(join(tmpdir(), 'sandbox-race-'))
+    const directory = tempRoot('sandbox-race-')
     try {
       const bootstrap = join(directory, 'bootstrap')
       writeFileSync(bootstrap, 'artifact')
@@ -262,7 +263,7 @@ describe('sandbox ambiguous outcomes', () => {
         : { code: 1, stdout: '', stderr: 'Error: No such object: name' }
       return { code: 0, stdout: '', stderr: '' }
     } }
-    const directory = mkdtempSync(join(tmpdir(), 'sandbox-ambiguous-'))
+    const directory = tempRoot('sandbox-ambiguous-')
     try {
       const bootstrap = join(directory, 'bootstrap')
       writeFileSync(bootstrap, 'artifact')
@@ -294,7 +295,7 @@ describe('sandbox ambiguous outcomes', () => {
       }
       return { code: 0, stdout: '', stderr: '' }
     } }
-    const directory = mkdtempSync(join(tmpdir(), 'sandbox-ambiguous-'))
+    const directory = tempRoot('sandbox-ambiguous-')
     try {
       const bootstrap = join(directory, 'bootstrap')
       writeFileSync(bootstrap, 'artifact')
@@ -402,7 +403,7 @@ describe('broker mounts and capability delivery', () => {
   })
 
   it('mounts the broker directories, delivers the capability over stdin before release, and pins the Docker endpoint', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'sandbox-capability-'))
+    const directory = tempRoot('sandbox-capability-')
     try {
       const bootstrap = join(directory, 'bootstrap')
       writeFileSync(bootstrap, 'artifact')
@@ -460,7 +461,7 @@ describe('broker mounts and capability delivery', () => {
   })
 
   it('fails closed without releasing the bootstrap when capability delivery fails', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'sandbox-capability-fail-'))
+    const directory = tempRoot('sandbox-capability-fail-')
     try {
       const bootstrap = join(directory, 'bootstrap')
       writeFileSync(bootstrap, 'artifact')

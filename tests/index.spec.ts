@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { Config, type Machine } from '../src/deployment.ts'
 import { apply, operatorLine } from '../src/index.ts'
 import { testMachine } from './fixtures/deployment.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 /**
  * The stub Runtime, as the whole import path of `apply` sees it: one class with a `stop`, a `ready` and a `configured`
@@ -131,7 +132,7 @@ it('refuses keys of the previous configuration before registering anything', asy
 })
 
 it('refuses to start when the running DSH is outside engines.dsh, naming the range and version before constructing a Runtime', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'preflight-index-'))
+  const dir = tempRoot('preflight-index-')
   try {
     const manifest = join(dir, 'package.json')
     writeFileSync(manifest, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.0' }))

@@ -14,6 +14,7 @@ import { ANNOUNCEMENT_CONTENT_DOMAIN, AnnouncementSchema, announcementContentDig
   signedBody, signatureBytes, verifyAnnouncementSignature, type Announcement } from '../src/federation/announcement.ts'
 import { MemoryFederationState, observeAnnouncement, type FederationTrust } from '../src/federation/verify.ts'
 import { main } from '../scripts/federation-verify.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const NOW = Date.parse('2026-12-24T01:00:00.000Z')
 const ISSUED = '2026-12-24T00:00:00.000Z'
@@ -187,7 +188,7 @@ describe('parsing', () => {
 describe('operator CLI', () => {
   it('prints a suggested receipt and persists the observed content digest', () => {
     const k = keys()
-    const dir = mkdtempSync(join(tmpdir(), 'federation-cli-'))
+    const dir = tempRoot('federation-cli-')
     const announcementPath = join(dir, 'announcement.json')
     const trustPath = join(dir, 'trust.json')
     const statePath = join(dir, 'state.json')

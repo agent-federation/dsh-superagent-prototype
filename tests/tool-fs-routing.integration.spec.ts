@@ -30,6 +30,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { toolExecutor } from './helpers/tool-exec.ts'
 import { assertAdapterFor, GuardedFileSystem, type GuardedAdapterIdentity } from '../src/app/guarded-adapter.ts'
 import { GuardedRoot, TrustedAnchor } from '../src/app/guarded-fs.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ANCHOR_ID = 'anchor-2c3'
 const TICKET_ID = 'ticket-2c3'
@@ -97,7 +98,7 @@ describe('real tool-fs routing through the guarded adapter (2c-3)', () => {
   const wrongCwdCalls: string[] = []
 
   beforeAll(async () => {
-    base = mkdtempSync(join(tmpdir(), 'dsh-2c3-'))
+    base = tempRoot('dsh-2c3-')
     anchorDir = join(base, 'anchor')
     assignment = join(anchorDir, 'assignment')
     outsideDir = join(base, 'outside')

@@ -11,6 +11,7 @@ import { WatermarkFileProbe } from '../src/sandbox/dispatch.ts'
 import { resolveSandboxConfig, SandboxConfigSchema } from '../src/sandbox/config.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 import type { Ticket } from '../src/core/index.ts'
+import { socketDir, tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const tempDirs: string[] = []
@@ -32,11 +33,15 @@ function memoryStore(tickets: Ticket[]) {
   }
 }
 
+/** One short socket root per test process: a `sun_path` is 108 bytes, and a path under the checkout's root is longer. */
+const SOCKET_ROOT = socketDir('worker-sandbox-config-')
+
 function sandboxConfig(root: string, over: Record<string, unknown> = {}) {
   return resolveSandboxConfig(SandboxConfigSchema.parse({
     enabled: true,
     brokerFs: join(root, 'broker-fs'),
-    socketRoot: join(root, 'run'),
+    // A unix socket must fit a `sun_path`; the deployment uses /run/user/<uid> for the same reason.
+    socketRoot: SOCKET_ROOT,
     image: `worker@sha256:${'a'.repeat(64)}`,
     bootstrapPath: join(root, 'bootstrap'),
     bootstrapDigest: 'b'.repeat(64),
@@ -64,7 +69,7 @@ const ticket = (directory: string): Ticket => ({
 
 describe('WorkerSandboxes disabled', () => {
   it('does not read or adopt the watermark while the sandbox is disabled', () => {
-    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-off-wm-')); tempDirs.push(root)
+    const root = tempRoot('worker-sandbox-off-wm-'); tempDirs.push(root)
     // An absolute state directory, still disabled: the instance must not even read the credential file.
     const config = sandboxConfig(root, { enabled: false })
     const credentials = join((machine(config) as unknown as { stateDir: string }).stateDir, 'credentials')
@@ -88,7 +93,7 @@ describe('WorkerSandboxes disabled', () => {
   })
 
   it('leaves every shell on the host and does nothing on ensure/stop', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-off-')); tempDirs.push(root)
+    const root = tempRoot('worker-sandbox-off-'); tempDirs.push(root)
     const config = resolveSandboxConfig(SandboxConfigSchema.parse({}), join(root, 'state'))
     const service = new WorkerSandboxes(new Context(), {
       machine: machine(config), store: memoryStore([]) as never, environment: () => [], deployment: () => testDeployment(),
@@ -105,7 +110,7 @@ describe('WorkerSandboxes enabled', () => {
   let binaryDirectory: string
   let helperPath: string
   beforeAll(() => {
-    binaryDirectory = mkdtempSync(join(tmpdir(), 'worker-sandbox-bin-'))
+    binaryDirectory = tempRoot('worker-sandbox-bin-')
     const built = spawnSync('sh', [join(ROOT, 'scripts/broker/build.sh'), binaryDirectory], { encoding: 'utf8' })
     if (built.status !== 0) throw new Error(`broker helper build failed: ${built.stderr}`)
     helperPath = join(binaryDirectory, 'dsh-peer-helper')
@@ -163,7 +168,7 @@ describe('WorkerSandboxes enabled', () => {
   }
 
   it('adopts the persisted watermark revision and epoch at construction, before the first decision (#300)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-watermark-')); tempDirs.push(root)
+    const root = tempRoot('worker-sandbox-watermark-'); tempDirs.push(root)
     // The first instance provisions the signing key; the previous process then publishes revision 4, epoch 2.
     const first = create(root)
     const credentials = join(first.config.brokerFs, '..', 'state', 'credentials')
@@ -180,7 +185,7 @@ describe('WorkerSandboxes enabled', () => {
   })
 
   it('reports a damaged watermark after start instead of silently starting from zero', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-badwm-')); tempDirs.push(root)
+    const root = tempRoot('worker-sandbox-badwm-'); tempDirs.push(root)
     const first = create(root)
     writeFileSync(join(first.config.brokerFs, '..', 'state', 'credentials', 'freshness-watermark.json'), '{"body":', { mode: 0o600 })
     const warnings: string[] = []
@@ -192,7 +197,7 @@ describe('WorkerSandboxes enabled', () => {
   })
 
   it('reports a degraded sandbox through the logger the service log carries, so it is not silent (#319)', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-log-')); tempDirs.push(root)
+    const root = tempRoot('worker-sandbox-log-'); tempDirs.push(root)
     const first = create(root)
     writeFileSync(join(first.config.brokerFs, '..', 'state', 'credentials', 'freshness-watermark.json'), '{"body":', { mode: 0o600 })
     // DSH's logger records into memory and writes no process log; the sink installed by the plugin entry is what puts
@@ -213,7 +218,7 @@ describe('WorkerSandboxes enabled', () => {
   })
 
   it('starts reconciliation with no records and reports unavailable targets before any Assignment starts', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-start-')); tempDirs.push(root)
+    const root = tempRoot('worker-sandbox-start-'); tempDirs.push(root)
     const { service } = create(root)
     await service.start()
     expect(service.targetFor({ workdir: join(root, 'state', 'work', 'ticket-1') })).toMatchObject({ mode: 'unavailable' })
@@ -221,7 +226,7 @@ describe('WorkerSandboxes enabled', () => {
   })
 
   it('starts an Assignment sandbox, resolves its container and allowlisted environment, and tears it down', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-run-')); tempDirs.push(root)
+    const root = tempRoot('worker-sandbox-run-'); tempDirs.push(root)
     const { service, config, ticketDirectory, ledgerRecords, capturedOptions } = create(root)
     await service.start()
     await service.ensure({ ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1 })
@@ -250,7 +255,7 @@ describe('WorkerSandboxes enabled', () => {
     // With the account variable the container acts as that account; without it, as the deployment's login.
     // Either way the caller principal and the grant name one account, so requests are not principal mismatches.
     for (const [label, account, expected] of [['explicit', 'it-start', 'it-start'], ['absent', undefined, 'agent-bot']] as const) {
-      const root = mkdtempSync(join(tmpdir(), `worker-sandbox-account-${label}-`)); tempDirs.push(root)
+      const root = tempRoot(`worker-sandbox-account-${label}-`); tempDirs.push(root)
       const environment = () => [
         { key: 'DSH_SUPERAGENT_TICKET', value: 'ticket-1', description: { zh: '', en: '' }, owner: 'executor' },
         { key: 'DSH_SUPERAGENT_DIR', value: join(root, 'state', 'work', 'ticket-1'), description: { zh: '', en: '' }, owner: 'executor' },
@@ -267,7 +272,7 @@ describe('WorkerSandboxes enabled', () => {
   })
 
   it('fails closed when a sandbox prerequisite is missing', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-missing-')); tempDirs.push(root)
+    const root = tempRoot('worker-sandbox-missing-'); tempDirs.push(root)
     const { service } = create(root, { configOverrides: { helperPath: join(root, 'missing-helper') } })
     await expect(service.start()).rejects.toThrow(`U16-C sandbox is enabled but the helper path does not exist: ${join(root, 'missing-helper')}`)
     const config = sandboxConfig(root)
@@ -282,7 +287,7 @@ describe('WorkerSandboxes enabled', () => {
   })
 
   it('quarantines a record with a unit but no gate identity after a crash and blocks admissions', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-crash-')); tempDirs.push(root)
+    const root = tempRoot('worker-sandbox-crash-'); tempDirs.push(root)
     const { service, config } = create(root)
     const opId = 'crash-op'
     const operations = join(config.brokerFs, 'operations')
@@ -305,7 +310,7 @@ describe('WorkerSandboxes enabled', () => {
   })
 
   it('refuses a BROKER_FS without mode 0700', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-mode-')); tempDirs.push(root)
+    const root = tempRoot('worker-sandbox-mode-'); tempDirs.push(root)
     const config = sandboxConfig(root)
     mkdirSync(config.brokerFs, { recursive: true, mode: 0o700 })
     chmodSync(config.brokerFs, 0o755)
@@ -317,7 +322,7 @@ describe('WorkerSandboxes enabled', () => {
   })
 
   it('refuses a BROKER_FS that is not a separate filesystem mount', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'worker-sandbox-fs-')); tempDirs.push(root)
+    const root = tempRoot('worker-sandbox-fs-'); tempDirs.push(root)
     const config = sandboxConfig(root)
     mkdirSync(config.brokerFs, { recursive: true, mode: 0o700 })
     const service = new WorkerSandboxes(new Context(), {

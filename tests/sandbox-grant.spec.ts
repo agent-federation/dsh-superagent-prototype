@@ -7,6 +7,7 @@ import {
   validateGrant, type AssignmentGrantPolicy, type CallerPrincipal, type GrantRecord, type GrantTicketSource,
 } from '../src/sandbox/grant.ts'
 import { WatermarkFileProbe, type AuthorizationTuple } from '../src/sandbox/dispatch.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const NOW = 1_700_000_000_000
 const WORKER: CallerPrincipal = { kind: 'worker', instanceId: 'instance-1', accountId: 'agent' }
@@ -127,7 +128,7 @@ describe('authorization revision across restarts', () => {
   })
 
   it('survives a real restart: a store seeded from the published watermark advances and publishes N+1', () => {
-    const path = join(mkdtempSync(join(tmpdir(), 'grant-restart-')), 'credentials', 'freshness-watermark.json')
+    const path = join(tempRoot('grant-restart-'), 'credentials', 'freshness-watermark.json')
     mkdirSync(dirname(path), { recursive: true })
     const watermark = new WatermarkFileProbe(path, Buffer.alloc(32, 7))
     // The previous process advanced to revision 4 and published it with the revocation epoch 2.
@@ -151,7 +152,7 @@ describe('authorization revision across restarts', () => {
   })
 
   it('refuses to adopt a revision from a watermark it cannot verify', () => {
-    const path = join(mkdtempSync(join(tmpdir(), 'grant-restart-')), 'credentials', 'freshness-watermark.json')
+    const path = join(tempRoot('grant-restart-'), 'credentials', 'freshness-watermark.json')
     mkdirSync(dirname(path), { recursive: true })
     new WatermarkFileProbe(path, Buffer.alloc(32, 7)).publish({ revision: 4, revocationEpoch: 0 }, NOW)
     const tampered = new WatermarkFileProbe(path, Buffer.alloc(32, 9))

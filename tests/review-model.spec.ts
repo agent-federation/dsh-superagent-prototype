@@ -23,10 +23,11 @@ import { gitEnv } from './fixtures/git.ts'
 import { startRuntime } from './fixtures/host.ts'
 import { reference } from './fixtures/deployment.ts'
 import type {} from '@deepseek-ai/dsh-launch-environment'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const NO_SETTING = { model: { model: '', provider: '', reasoningEffort: '' } }
 let dir: string
-beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'review-model-')) })
+beforeEach(() => { dir = tempRoot('review-model-') })
 afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
 const resolved = (input: Parameters<typeof resolveReviewModel>[0]) => {

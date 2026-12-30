@@ -21,6 +21,7 @@ import { MANIFEST_BUNDLE_ASSET, MANIFEST_SIGNED_ASSET, canonicalManifestText, ma
 import { releaseManifest } from '../scripts/release-manifest.ts'
 import { main } from '../scripts/verify-announcement.ts'
 import { COMMIT, DIGEST, IDENTITY, IMAGE } from './fixtures/release/manifest.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const REPOSITORY = 'agent-federation/dsh-superagent-prototype'
@@ -109,8 +110,8 @@ describe('verify-announcement.ts over fixture files', () => {
     return path
   }
   beforeAll(() => {
-    directory = mkdtempSync(join(tmpdir(), 'verify-announcement-'))
-    store = mkdtempSync(join(tmpdir(), 'verify-announcement-store-'))
+    directory = tempRoot('verify-announcement-')
+    store = tempRoot('verify-announcement-store-')
   })
   afterAll(() => {
     rmSync(directory, { recursive: true, force: true })
@@ -127,7 +128,7 @@ describe('verify-announcement.ts over fixture files', () => {
   ])
 
   it('exits 0 for a valid announcement, writes one receipt and one record, and claims no effect on the host', () => {
-    const empty = mkdtempSync(join(tmpdir(), 'verify-announcement-empty-'))
+    const empty = tempRoot('verify-announcement-empty-')
     try {
       const result = verify({ store: empty })
       expect(result.status).toBe(0)
@@ -150,7 +151,7 @@ describe('verify-announcement.ts over fixture files', () => {
   })
 
   it('exits 1 for a refused announcement, records the refusal, and writes no record', () => {
-    const empty = mkdtempSync(join(tmpdir(), 'verify-announcement-refused-'))
+    const empty = tempRoot('verify-announcement-refused-')
     try {
       const result = verify({ store: empty, anchor: anchorFile(false) })
       expect(result.status).toBe(1)
@@ -163,7 +164,7 @@ describe('verify-announcement.ts over fixture files', () => {
   })
 
   it('de-duplicates a replay: a second run answers the stored receipt and writes nothing new', () => {
-    const empty = mkdtempSync(join(tmpdir(), 'verify-announcement-replay-'))
+    const empty = tempRoot('verify-announcement-replay-')
     try {
       const firstRun = verify({ store: empty })
       expect(firstRun.status).toBe(0)
@@ -182,7 +183,7 @@ describe('verify-announcement.ts over fixture files', () => {
   })
 
   it('retains an expired announcement as context: exit 1, a context record, and no receipt that could read as adoption grounds', () => {
-    const empty = mkdtempSync(join(tmpdir(), 'verify-announcement-expired-'))
+    const empty = tempRoot('verify-announcement-expired-')
     try {
       const result = verify({ store: empty, now: LATER })
       expect(result.status).toBe(1)
@@ -203,7 +204,7 @@ describe('verify-announcement.ts over fixture files', () => {
     } finally { rmSync(empty, { recursive: true, force: true }) }
   })
   it('fails closed on a store it cannot read whole: exit 1, an unreadable record cannot hide a replay or a lower sequence, and nothing is written', () => {
-    const empty = mkdtempSync(join(tmpdir(), 'verify-announcement-store-'))
+    const empty = tempRoot('verify-announcement-store-')
     try {
       // A verified run first, so the store holds the record a later run would have to agree with.
       expect(verify({ store: empty }).status).toBe(0)
@@ -223,7 +224,7 @@ describe('verify-announcement.ts over fixture files', () => {
     } finally { rmSync(empty, { recursive: true, force: true }) }
   })
   it('does not crash on a malformed adopted-release record: exit 1 with the store named, and the file is left as it is', () => {
-    const empty = mkdtempSync(join(tmpdir(), 'verify-announcement-adopted-bad-'))
+    const empty = tempRoot('verify-announcement-adopted-bad-')
     try {
       mkdirSync(empty, { recursive: true })
       writeFileSync(join(empty, ADOPTED_FILE), JSON.stringify({ schema: ADOPTED_SCHEMA, component: 'dsh-superagent-worker' }))
@@ -235,7 +236,7 @@ describe('verify-announcement.ts over fixture files', () => {
   })
 
   it('never writes the adopted-release record, and reads one the operator keeps', () => {
-    const empty = mkdtempSync(join(tmpdir(), 'verify-announcement-adopted-'))
+    const empty = tempRoot('verify-announcement-adopted-')
     try {
       mkdirSync(empty, { recursive: true })
       const adopted = { schema: ADOPTED_SCHEMA, component: 'dsh-superagent-worker', version: '0.2.0', image_repository: 'ghcr.io/agent-federation/dsh-superagent-worker', image_digest: `sha256:${'b7'.repeat(32)}`, release_sequence: 4, sequence_scope: 'repository-release-history' }
@@ -250,7 +251,7 @@ describe('verify-announcement.ts over fixture files', () => {
   })
 
   it('exits 2 for a bad invocation or unreadable input, and writes nothing', () => {
-    const empty = mkdtempSync(join(tmpdir(), 'verify-announcement-usage-'))
+    const empty = tempRoot('verify-announcement-usage-')
     try {
       expect(main([])).toBe(2)
       expect(main(['--announcement', join(directory, 'missing.json'), '--evidence', join(directory, 'evidence.json'), '--anchor', join(directory, 'anchor.json')])).toBe(2)

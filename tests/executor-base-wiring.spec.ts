@@ -34,6 +34,7 @@ import { agentVariables, runAsWorker } from '../src/infra/environment.ts'
 import { BASE_CLONE_UNUSABLE, BASE_NOT_REFERENCE, WORKSPACE_BASE_STALE, baseCloneOf, checkBaseClone, notReferenceBaseMessage,
   staleBaseMessage, unusableBaseMessage } from '../src/executor/base.ts'
 import { gitEnv } from './fixtures/git.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const exec = promisify(execFile)
 const signal = new AbortController().signal
@@ -106,7 +107,7 @@ async function advanceRemote(remote: string, name: string): Promise<string> {
 
 /** Whether `beforeEach` got as far as naming a root, so that `afterEach` knows there is one to remove. */
 let made = false
-beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'executor-base-wiring-')); made = true })
+beforeEach(() => { root = tempRoot('executor-base-wiring-'); made = true })
 // A `mkdtempSync` that throws leaves no root to remove: removing the undefined path would replace that setup error with a
 // `TypeError` in the report, which hides the reason the test did not run. The flag, not the path, says whether there is one.
 afterEach(() => { if (made) rmSync(root, { recursive: true, force: true }); made = false })

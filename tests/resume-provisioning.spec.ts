@@ -15,13 +15,14 @@ import { DshExecutor } from '../src/executor/dsh.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import type { Ticket } from '../src/core/index.ts'
 import { testDeployment } from './fixtures/deployment.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 let directory: string
 let store: Store
 let effects: Effects
 let board: HealthBoard
 beforeEach(() => {
-  directory = mkdtempSync(join(tmpdir(), 'resume-provisioning-'))
+  directory = tempRoot('resume-provisioning-')
   store = new Store(join(directory, 'db.sqlite'))
   board = new HealthBoard()
   effects = new Effects(store, board, () => Date.now())

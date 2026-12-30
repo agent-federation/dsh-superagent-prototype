@@ -22,6 +22,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { ROUTER_PRESET, Sessions, WORKER_PRESET } from '../src/app/sessions.ts'
 import type { TestAgent } from './helpers/session-persistence.ts'
 import { openPersistenceStack, readStoredSession, sessionsHost, testAgent, type PersistenceStack } from './helpers/session-persistence.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const FILE_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep']
@@ -68,7 +69,7 @@ describe('real Session persistence and cold recovery (2c-1)', () => {
   let closeHost: () => void
 
   beforeAll(async () => {
-    base = mkdtempSync(join(tmpdir(), 'dsh-2c1-'))
+    base = tempRoot('dsh-2c1-')
     root = join(base, 'sessions')
     stateDir = join(base, 'state')
     ticketDir = join(base, 'ticket')

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { BundleRefusal, isGrantedPushRef, isValidBranchName, parseBundleHeader, validateBundleRefs } from '../src/sandbox/bundle.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const GIT_ENV = {
   ...process.env, GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.com',
@@ -24,7 +25,7 @@ describe('bundle header parsing', () => {
   let oidA: string
   let oidB: string
   beforeAll(() => {
-    directory = mkdtempSync(join(tmpdir(), 'sandbox-bundle-'))
+    directory = tempRoot('sandbox-bundle-')
     git(directory, ['init', '-q', '-b', 'main', 'repo'])
     const repo = join(directory, 'repo')
     execFileSync('sh', ['-c', 'echo a > a'], { cwd: repo })

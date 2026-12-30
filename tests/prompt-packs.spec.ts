@@ -17,6 +17,7 @@ import {
   ORCHESTRATOR_PARTS, PLUGIN_VERSION, REAL_FACTS, WORKER_PARTS, manifestOf, orchestratorPayload, packOf, payloadOf,
   validOrchestratorPack, validWorkerPack, workerPayload, writeRegistry, type PackFixture,
 } from './fixtures/prompt-packs.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 /** The two files a fixture holds, as the validator reads them. */
 const of = (pack: Pick<PackFixture, 'files'>): PackSources => ({ manifest: pack.files['manifest.json'], payload: pack.files['payload.json'] })
@@ -334,7 +335,7 @@ describe('read-only surfaces', () => {
     } finally { rmSync(registry, { recursive: true, force: true }) }
   })
   it('reports a registry it cannot read instead of throwing', () => {
-    const missing = join(mkdtempSync(join(tmpdir(), 'prompt-packs-missing-')), 'not-there')
+    const missing = join(tempRoot('prompt-packs-missing-'), 'not-there')
     expect(listPacks(missing, REAL_FACTS)).toMatchObject({ packs: [], notes: [{ reason: 'registry directory is not readable' }] })
   })
 })
@@ -359,7 +360,7 @@ describe('the registry entry is an identity, and a pack file stays inside the re
   })
   it('refuses a pack whose manifest.json or payload.json is a symlink outside the registry', () => {
     const registry = registryOf()
-    const outside = mkdtempSync(join(tmpdir(), 'prompt-packs-outside-'))
+    const outside = tempRoot('prompt-packs-outside-')
     try {
       const source = join(registry, 'packs', 'worker', 'review-lens', '1.0.0')
       for (const file of ['manifest.json', 'payload.json'] as const) {

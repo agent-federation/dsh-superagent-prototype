@@ -18,6 +18,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Ticket } from '../src/core/index.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const OPERATOR_CLAIM = { 'x-orchestrator-principal': 'operator' }
 /** A Ticket as the Store returns it, with a stage an operator's stop or retry moves. */
@@ -77,7 +78,7 @@ it('digests a change of the same class per object, so two tickets stopped by one
  * objects handled by one route are told apart in the trail.
  */
 it('records each mutation with its concrete target and the digests of that object around it', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-attribution-'))
+  const directory = tempRoot('dsh-attribution-')
   const store = new Store(join(directory, 'orchestrator.sqlite'))
   store.saveSettings(SettingsSchema.parse({}))
   const principals = new ManagementPrincipals()

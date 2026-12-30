@@ -11,6 +11,7 @@ import { DiagnosticsBusyError, DiagnosticsService, type SessionProbeResult } fro
 import { SourceReadError, type DiagnosticSqlExecutor } from '../src/app/diagnostics/executor.ts'
 import { DIAGNOSTICS_FINDING_CODES, DIAGNOSTICS_QUERY_IDS } from '../src/app/diagnostics/types.ts'
 import { TestSqliteExecutor } from './fixtures/diagnostics.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const BASE = '2026-12-01T00:00:00.000Z'
 const NOW = new Date('2026-12-21T12:00:00.000Z')
@@ -20,7 +21,7 @@ let store: Store
 let path: string
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'diagnostics-core-'))
+  dir = tempRoot('diagnostics-core-')
   path = join(dir, 'orchestrator.sqlite')
   store = new Store(path)
 })

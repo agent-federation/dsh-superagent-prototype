@@ -12,6 +12,7 @@ import { lockSync } from 'proper-lockfile'
 import { describe, expect, it, vi } from 'vitest'
 import { Config } from '../src/deployment.ts'
 import { apply } from '../src/index.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 /** The process ended, and a test answers that call instead of leaving the runner. */
 class Exit extends Error {}
@@ -44,7 +45,7 @@ describe('a real start against a state directory another process holds (#332)', 
   }
 
   it('ends the process, serving nothing, while the state lock is younger than the stale window', async () => {
-    const outer = mkdtempSync(join(tmpdir(), 'orchestrator-start-'))
+    const outer = tempRoot('orchestrator-start-')
     const stateDir = join(outer, 'state')
     try {
       // The state directory, private as the management token's checks require; the lock file is created inside it.

@@ -28,6 +28,7 @@ import { buildVerifiedRecord } from '../src/release/announcement-receipt.ts'
 import { MANIFEST_BUNDLE_ASSET, MANIFEST_SIGNED_ASSET, canonicalManifestText, manifestBytesDigest, manifestSignatureBytes, parseManifest, type ReleaseManifest } from '../src/release/manifest.ts'
 import { releaseManifest } from '../scripts/release-manifest.ts'
 import { COMMIT, DIGEST, IDENTITY, IMAGE } from './fixtures/release/manifest.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const REPOSITORY = 'agent-federation/dsh-superagent-prototype'
 const WORKFLOW = '.github/workflows/release.yml'
@@ -123,7 +124,7 @@ const ATTESTATION = releaseAttestation({
 
 /** A temporary #271 store, opened and read the way a run reads it, so every case starts from a store this module already opened. */
 function withState<T>(body: (store: ReceiptStore) => T): T {
-  const root = mkdtempSync(join(tmpdir(), 'announcement-state-'))
+  const root = tempRoot('announcement-state-')
   try {
     const store = openStore(root)
     // The first read creates the two directories this slice stores into, exactly as a run's first read does.
@@ -280,7 +281,7 @@ describe('storing a revocation', () => {
     expect(assessAnnouncement(announcementState(store), { side: side(announcement()) }).refusals.map(refusal => refusal.code)).toEqual(['revocation_revoked'])
     // A store that holds no revocation revokes nothing: absence is never a withdrawal.
     expect(announcementState(store).revocations).toHaveLength(1)
-    const stale = openStore(mkdtempSync(join(tmpdir(), 'announcement-state-stale-')))
+    const stale = openStore(tempRoot('announcement-state-stale-'))
     try { expect(announcementState(stale).revocations).toEqual([]) } finally { rmSync(stale.root, { recursive: true, force: true }) }
   }))
 })

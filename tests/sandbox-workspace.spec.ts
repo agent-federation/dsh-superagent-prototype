@@ -8,6 +8,7 @@ import {
   sandboxWorkspaceProbeScript, selfContainedGitDirectory, verifySandboxWorkspace, workspaceMode, type SandboxWorkspacePlan,
 } from '../src/sandbox/workspace.ts'
 import { MIRROR_NAME } from '../src/sandbox/layout.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 // A fixed PATH with /bin, so `sh`, `grep` and `git` resolve exactly as the preparation expects them.
 const PATH = '/usr/local/bin:/usr/bin:/bin'
@@ -19,11 +20,11 @@ const git = (cwd: string, args: string[]): string => execFileSync(GIT_BIN, args,
  * The mirror fixture's parent. The preparation script reads the mirror at the path the container mounts, so the
  * unit fixture puts it at a container-like path once per run (the integration test drives the real broker instead).
  */
-const MIRROR_BASE = mkdtempSync('/tmp/dsh-git-')
+const MIRROR_BASE = tempRoot('dsh-git-')
 const tempDirs: string[] = []
 afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 afterAll(() => rmSync(MIRROR_BASE, { recursive: true, force: true }))
-const temp = (prefix: string): string => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); tempDirs.push(dir); return dir }
+const temp = (prefix: string): string => { const dir = realpathSync(tempRoot(prefix)); tempDirs.push(dir); return dir }
 
 /** A remote, a bare mirror of it at the path the container mounts, and the plan of one Assignment directory. */
 function workspaceFixture(options: { ticketBranch?: boolean } = {}) {

@@ -31,6 +31,7 @@ import { Store } from '../src/app/store.ts'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { testDeployment } from './fixtures/deployment.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const GUID = '0f8fad5b-d9cb-469f-a165-70867728950e'
 const LATER = NOW + CLAIM_LEASE_MS + 1
@@ -49,7 +50,7 @@ const openListeners: { close: () => Promise<void> }[] = []
  * GitHub lists on the branch now, read on every round: a test adds to it between rounds, as opening a pull request does.
  */
 async function ticketOnBranch(branch: string, pulls: number[]) {
-  const store = new Store(join(mkdtempSync(join(tmpdir(), 'branch-round-')), 'db.sqlite'))
+  const store = new Store(join(tempRoot('branch-round-'), 'db.sqlite'))
   openedStores.push(store)
   store.saveSettings(SettingsSchema.parse({ sources: { github: { enabled: true, config: config() } } }))
   const sources = new SourceRegistry(() => store.settings())

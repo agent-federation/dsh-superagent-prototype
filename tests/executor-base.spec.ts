@@ -24,6 +24,7 @@ import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { BASE_CLONE_UNUSABLE, BASE_NOT_REFERENCE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, baseCloneFor, baseCloneOf, baseIsBehind, checkBaseClone,
   notReferenceBaseMessage, repositoryDirectoryName, repositoryOf, staleBaseGuardNotice, staleBaseMessage, unresolvableBaseMessage, unusableBaseMessage } from '../src/executor/base.ts'
 import { gitEnv } from './fixtures/git.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 vi.setConfig({ testTimeout: 30_000 })
 const exec = promisify(execFile)
@@ -76,7 +77,7 @@ async function advanceRemote(remote: string): Promise<string> {
   return head(other)
 }
 
-beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'executor-base-')) })
+beforeEach(() => { root = tempRoot('executor-base-') })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 
 describe('baseIsBehind', () => {

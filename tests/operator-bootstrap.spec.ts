@@ -10,13 +10,14 @@ import { afterEach, expect, it } from 'vitest'
 import { bootstrapGrant } from '../src/deployment.ts'
 import { ManagementPrincipals, MUTATION_SCOPES, READ_SCOPES, type ManagementScope } from '../src/app/token.ts'
 import { startRuntime } from './fixtures/host.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const OPERATOR_CLAIM = { 'x-orchestrator-principal': 'operator' }
 const directories: string[] = []
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
 /** A deployment-owned credential file holding `secret`, readable only by this user. */
 function credentialFile(secret: string, mode = 0o600): string {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-bootstrap-'))
+  const directory = tempRoot('dsh-bootstrap-')
   directories.push(directory)
   const path = join(directory, 'bootstrap')
   writeFileSync(path, `${secret}\n`, { mode })

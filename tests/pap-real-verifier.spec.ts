@@ -18,6 +18,7 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { policyClaim, resolveVerifier, verifyPackage, verifyWindow, type AuditCheckpoint, type DecisionWindow, type ProducerIdentity, type Receipt, type VerifyOutcome } from '../src/pap/index.ts'
 import { canonicalJson } from '../src/pap/format.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const SPEC = process.env.PAP_VERIFIER
 const EXPECTED_SHA256 = process.env.PAP_VERIFIER_SHA256
@@ -56,7 +57,7 @@ const skip = configured ? undefined : 'PAP_VERIFIER and PAP_VERIFIER_SHA256 are 
 let work: string
 
 function scratch(): string {
-  work = mkdtempSync(join(tmpdir(), 'pap-real-'))
+  work = tempRoot('pap-real-')
   return work
 }
 

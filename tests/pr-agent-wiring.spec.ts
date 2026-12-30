@@ -19,13 +19,14 @@ import { KV } from '../src/kv.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { gitEnv } from './fixtures/git.ts'
 import { startRuntime } from './fixtures/host.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const FILE = 'src/app/x.ts'
 const REPOSITORY = 'acme/widgets'
 /** The Git and credential variables a child must never receive, whatever the deployment's own environment holds. */
 const GIT_SECRETS = ['GITHUB_TOKEN', 'GH_TOKEN', 'GH_CONFIG_DIR', 'GIT_ASKPASS', 'GIT_CONFIG_GLOBAL', 'SSH_AUTH_SOCK', 'DEPLOYMENT_SERVICE_SECRET'] as const
 let dir: string
-beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'pr-agent-wiring-')) })
+beforeEach(() => { dir = tempRoot('pr-agent-wiring-') })
 afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
 /** One valid PR-Agent v0.51.0 document, as the adapter's own tests build it. */

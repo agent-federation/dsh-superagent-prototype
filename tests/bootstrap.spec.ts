@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status === 0
@@ -41,7 +42,7 @@ describe.skipIf(!hasCompiler)('bootstrap release protocol', () => {
   let directory: string
   let binary: string
   beforeAll(() => {
-    directory = mkdtempSync(join(tmpdir(), 'bootstrap-'))
+    directory = tempRoot('bootstrap-')
     binary = join(directory, 'bootstrap')
     execFileSync('sh', [join(ROOT, 'scripts', 'bootstrap', 'build.sh'), binary], { stdio: 'ignore' })
   })
@@ -138,7 +139,7 @@ describe.skipIf(!hasCompiler)('bootstrap release protocol', () => {
 
 describe('capability writer (scripts/broker/write-capability.sh)', () => {
   it('writes stdin to the capability path with mode 0400 and refuses to overwrite', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'capability-writer-'))
+    const dir = tempRoot('capability-writer-')
     try {
       const path = join(dir, 'dsh-capability')
       const script = join(ROOT, 'scripts', 'broker', 'write-capability.sh')

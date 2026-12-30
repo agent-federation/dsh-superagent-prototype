@@ -32,6 +32,7 @@ import type { Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
 import { testTicket } from './fixtures/ticket.ts'
 import { sessionsHost } from './helpers/session-persistence.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const FILE_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep'] as const
 /** `WORK_TOOLS` after O3, in order. */
@@ -93,7 +94,7 @@ describe('production ToolsService dispatch for Worker file tools (2c-2)', () => 
   }
 
   beforeAll(async () => {
-    base = mkdtempSync(join(tmpdir(), 'dsh-2c2-'))
+    base = tempRoot('dsh-2c2-')
     stateDir = join(base, 'state')
     ticketDir = join(base, 'ticket')
     outsideDir = join(base, 'outside')

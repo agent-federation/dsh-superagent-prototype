@@ -14,10 +14,11 @@ import { createScratchRun, isNoSpace, SCRATCH_STALE_MS, scratchOf, sweepScratch,
 import { statusCard } from '../src/app/answer.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 let directory: string, root: string
 beforeEach(() => {
-  directory = mkdtempSync(join(tmpdir(), 'scratch-'))
+  directory = tempRoot('scratch-')
   root = join(directory, 'scratch')
 })
 afterEach(() => { rmSync(directory, { recursive: true, force: true }); vi.restoreAllMocks() })

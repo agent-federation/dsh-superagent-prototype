@@ -10,6 +10,7 @@ import {
   HarnessEvidenceError, M1_HARNESS_PROBES, readHarnessEvidence, runM1Harness, writeHarnessEvidence,
   type HarnessExecutionContext, type HarnessProbe, type WorkerHarnessRunner,
 } from '../src/app/diagnostics/harness.ts'
+import { socketDir, tempRoot } from './fixtures/tmp.ts'
 
 const NOW = '2026-12-20T00:00:00.000Z'
 const deployment: DeploymentDescriptor = {
@@ -20,7 +21,7 @@ const deployment: DeploymentDescriptor = {
 }
 
 let base: string
-beforeEach(() => { base = mkdtempSync(join(tmpdir(), 'diagnostics-harness-')) })
+beforeEach(() => { base = tempRoot('diagnostics-harness-') })
 afterEach(() => rmSync(base, { recursive: true, force: true }))
 
 function runner(overrides: Partial<WorkerHarnessRunner> = {}, context: HarnessExecutionContext = { kind: 'worker-container', uid: 1003, sandboxBackend: 'rootless-docker' }) {
@@ -174,7 +175,8 @@ describe('M1 adversarial runtime verification harness', () => {
 
   it('treats a live socket as an allowed boundary violation', async () => {
     const script = resolve(fileURLToPath(new URL('..', import.meta.url)), 'scripts/diagnostics/m1-worker-probe.ts')
-    const socketPath = join(base, 'host.sock')
+    // A unix socket path must fit a `sun_path`, so it is made in the suite's short socket root, not beside the fixture.
+    const socketPath = join(socketDir('diagnostics-harness-'), 'host.sock')
     const server = createServer()
     await new Promise<void>(resolveReady => server.listen(socketPath, resolveReady))
     try {

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { assertEngines, dshRuntimeVersion, prototypeCommit, readEngines, runtimeVersions, satisfiesRange } from '../src/preflight.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 // Mock peer package resolution so the fallback path does not depend on the ambient installed DSH version.
 const moduleResolution = vi.hoisted(() => ({
@@ -21,7 +22,7 @@ const NODE = '^24.22.3 || >=26.13.1'
 const DSH = '^0.3.0-rc.4'
 const engines = { dsh: DSH, node: NODE }
 const temporary: string[] = []
-const temp = (): string => { const dir = mkdtempSync(join(tmpdir(), 'preflight-')); temporary.push(dir); return dir }
+const temp = (): string => { const dir = tempRoot('preflight-'); temporary.push(dir); return dir }
 afterEach(() => {
   for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true })
   moduleResolution.resolve = () => { throw new Error('not installed') }

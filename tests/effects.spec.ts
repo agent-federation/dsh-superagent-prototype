@@ -7,6 +7,7 @@ import { Effects, Later } from '../src/app/effects.ts'
 import { Store } from '../src/app/store.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { deferred } from './fixtures/async.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 let directory: string
 let store: Store
@@ -15,7 +16,7 @@ let board: HealthBoard
 let health: Readonly<Record<string, unknown>>
 let effects: Effects
 beforeEach(() => {
-  directory = mkdtempSync(join(tmpdir(), 'effects-'))
+  directory = tempRoot('effects-')
   store = new Store(join(directory, 'db.sqlite'))
   clock = Date.parse('2026-09-09T00:00:00Z')
   board = new HealthBoard()

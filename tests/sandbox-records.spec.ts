@@ -5,9 +5,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { atomicWriteFile, BrokerAudit, ensurePrivateDirectory, isBrokerTempPath, OperationRecords, quarantinePath,
   sweepOperations, type OperationRecord } from '../src/sandbox/records.ts'
 import type { TerminationVerdict } from '../src/sandbox/gate.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const dirs: string[] = []
-const temp = (): string => { const dir = mkdtempSync(join(tmpdir(), 'sandbox-records-')); dirs.push(dir); return dir }
+const temp = (): string => { const dir = tempRoot('sandbox-records-'); dirs.push(dir); return dir }
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
 const statLine = (pid: number, state: string, starttime: string): string => {

@@ -5,6 +5,8 @@ lib/
 coverage/
 docs/acceptance/evidence/
 
+# The test suite's temporary root (#378): inside the checkout, so a run never fills a RAM-backed /tmp.
+.tmp/
 # Local test scratch: this sandbox mounts /tmp noexec, so fixtures run with TMPDIR here.
 .tmp-exec/
 # The workflow pin resolver's answer cache (scripts/verify-action-pins.ts).

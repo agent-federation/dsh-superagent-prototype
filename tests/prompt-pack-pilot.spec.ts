@@ -17,6 +17,7 @@ import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { verifyPack } from '../src/packs/index.ts'
 import { PILOT_DIRECTORY, PILOT_ENTRY, PILOT_PARTS, ROOT, pilotFiles } from './fixtures/worker-pilot.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 /** Each case runs the operator's command in a child `node`, which loads the repository's TypeScript once: a generous ceiling. */
 const CLI_TIMEOUT = 120_000
@@ -53,7 +54,7 @@ function files(directory: string): string[] {
 
 /** A scratch registry holding a copy of the pilot pack, and its pack directory for the test to tamper with. */
 function copiedPilot(): { registry: string; directory: string; cleanup: () => void } {
-  const registry = mkdtempSync(join(tmpdir(), 'prompt-pilot-'))
+  const registry = tempRoot('prompt-pilot-')
   const directory = join(registry, 'packs', 'worker', 'worker-pilot', '0.1.0')
   mkdirSync(directory, { recursive: true })
   cpSync(PILOT_DIRECTORY, directory, { recursive: true })

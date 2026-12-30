@@ -12,13 +12,14 @@ import { AUDIT_UNAVAILABLE, MANAGEMENT_AUDIT_FILE, UNDURABLE, UndurableAuditErro
 import { GENESIS_HASH, readChainStart, verifyChain } from '../src/app/audit-chain.ts'
 import { DEFAULT_OPERATOR_TTL_MS, MANAGEMENT_SCOPES, MAX_OPERATOR_TTL_MS, CredentialError, ManagementPrincipals, READ_SCOPES,
   MUTATION_SCOPES, type ManagementScope } from '../src/app/token.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 /** A credential administrator: `credentials:write` and, through the delegation ceiling, every scope it may hand on. */
 const ISSUER = { operatorId: 'zaebee', credentialId: 'issuer-1', scopes: MANAGEMENT_SCOPES }
 const directories: string[] = []
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
 function temporary(): string {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-lifecycle-'))
+  const directory = tempRoot('dsh-lifecycle-')
   directories.push(directory)
   return directory
 }

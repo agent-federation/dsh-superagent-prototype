@@ -34,6 +34,7 @@ import {
 } from './fixtures/lineage.ts'
 import type { PersistenceStack } from './helpers/session-persistence.ts'
 import { openPersistenceStack, readStoredSession, sessionsHost } from './helpers/session-persistence.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const FILE_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep'] as const
@@ -101,7 +102,7 @@ describe('adversarial lineage matrix on real persistence and dispatch (2c-4)', (
   let callSeq = 0
 
   beforeAll(async () => {
-    base = mkdtempSync(join(tmpdir(), 'dsh-2c4-'))
+    base = tempRoot('dsh-2c4-')
     root = join(base, 'sessions')
     stateDir = join(base, 'state')
     ticketDir = join(base, 'ticket')

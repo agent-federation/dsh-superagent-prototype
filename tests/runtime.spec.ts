@@ -42,6 +42,7 @@ import { executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets
 import { ROUTER_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
 import { standingOf } from '../src/app/ticket-status.ts'
 import { assignmentLine } from '../src/app/cards.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 /** The `GIT_CONFIG_GLOBAL` this process started with: a Worker host is started with its own, which a stop leaves as it was. */
 const ambientGitConfig = process.env.GIT_CONFIG_GLOBAL
@@ -185,7 +186,7 @@ async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归')) {
   return { trigger, ticket, sessionId: `worker-${ticket.id}` }
 }
 beforeEach(async () => {
-  directory = mkdtempSync(join(tmpdir(), 'orchestrator-runtime-'))
+  directory = tempRoot('orchestrator-runtime-')
   vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : args[1]?.includes('/pulls/') ? { state: 'open', user: { login: 'agent-bot' }, html_url: 'https://github.com/acme/widgets/pull/' + args[1].split('/').at(-1), head: { ref: `agent/${String(runtime.store.tickets.list()[0]?.execution?.name)}`, sha: 'head-1', repo: { full_name: 'acme/widgets' } } } : { default_branch: 'master', permissions: { push: true } })
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ users: [{ member_id: MEMBER, name: 'Alice' }], has_more: false })
   vi.spyOn(Commands.prototype, 'git').mockResolvedValue('')

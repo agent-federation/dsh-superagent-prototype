@@ -27,6 +27,7 @@ import { DispatchAuthority, WatermarkFileProbe } from '../src/sandbox/dispatch.t
 import { SandboxGit, fetchRefsOf, pushRefsOf, type GitGate } from '../src/sandbox/git.ts'
 import { SandboxCapacity } from '../src/sandbox/capacity.ts'
 import { prepareSandboxWorkspace, sandboxWorkspaceProbeScript, verifySandboxWorkspace } from '../src/sandbox/workspace.ts'
+import { socketDir, tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const enabled = process.env.DSH_SANDBOX_DOCKER === '1'
@@ -43,7 +44,7 @@ const docker = (args: string[], options: { timeout?: number } = {}): { code: num
 /** The check's source: the host-side refusal check, bundled before it runs beside the image's Node. */
 const CHECK_SOURCE = join(ROOT, 'tests', 'fixtures', 'sandbox-workspace-check.ts')
 /** Per-run mount copies live at a world-traversable path; the rootless container user must reach them through a bind. */
-const MOUNTS = mkdtempSync('/tmp/dsh304m-')
+const MOUNTS = tempRoot('dsh304m-')
 /** The mirror's path inside the container, the runtime's mount destination. */
 const MIRROR_PATH = '/run/dsh-git/origin.git'
 
@@ -124,7 +125,7 @@ describe.skipIf(skipped !== undefined)(`#304 sandbox workspace over the real con
   beforeAll(async () => {
     // A container this fixed generation left behind (a killed run) would block the deterministic name.
     for (const name of docker(['ps', '-aq', '--filter', 'name=dsh-sandbox']).stdout.split('\n').filter(Boolean)) docker(['rm', '-f', name])
-    base = realpathSync(mkdtempSync(join('/tmp', 'dsh304-')))
+    base = realpathSync(tempRoot('dsh304-'))
     // The fixture's containers run as this user inside the rootless user namespace; they must traverse and bind it.
     chmodSync(base, 0o755)
     // The deployment's repository: a bare remote on a host path the container never sees.
@@ -154,7 +155,7 @@ describe.skipIf(skipped !== undefined)(`#304 sandbox workspace over the real con
     // The broker layout, as the runtime lays it out: the Assignment mirror at its host path, served at `/run/dsh-git`.
     brokerFs = join(base, 'broker-fs')
     mkdirSync(brokerFs, { mode: 0o700, recursive: true })
-    layout = new BrokerLayout(brokerFs, mkdtempSync(join('/tmp', 'dsh304sock-'))).forAssignment(generation.assignmentId)
+    layout = new BrokerLayout(brokerFs, socketDir('dsh304sock-')).forAssignment(generation.assignmentId)
     const binaries = join(base, 'binaries')
     execFileSync('sh', [join(ROOT, 'scripts', 'broker', 'build.sh'), binaries], { stdio: 'ignore' })
     execFileSync('sh', [join(ROOT, 'scripts', 'bootstrap', 'build.sh'), join(binaries, 'bootstrap')], { stdio: 'ignore' })

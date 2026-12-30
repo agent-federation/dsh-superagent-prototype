@@ -22,6 +22,7 @@ import { REVIEWER_TOOLS } from '../src/app/capabilities.ts'
 import { gitEnv } from './fixtures/git.ts'
 import { startRuntime } from './fixtures/host.ts'
 import { Commands } from '../src/infra/commands.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const BASE = '9f5d2c8b1a0e4f6d8c2b0a9e7f513d4c6b8a2e10'
 const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012a3b4c5'
@@ -310,7 +311,7 @@ describe('a re-review is bound to the head SHA and reports only the delta', () =
 
   it('refuses a review rather than present a review the store did not keep', async () => {
     // A real checkout, so the run reaches the write and the conflict is what decides the answer.
-    const root = realpathSync(mkdtempSync(join(tmpdir(), 'review-conflict-')))
+    const root = realpathSync(tempRoot('review-conflict-'))
     try {
       const repo = gitRepository(root)
       commit(repo, 'src/app/x.ts', 'export const x = 1\n')
@@ -447,7 +448,7 @@ describe('the job a review runs', () => {
 describe('the reviewed head is read, never changed', () => {
   let root: string, repo: string, base: string, head: string
   beforeEach(() => {
-    root = realpathSync(mkdtempSync(join(tmpdir(), 'review-head-')))
+    root = realpathSync(tempRoot('review-head-'))
     repo = gitRepository(root)
     base = commit(repo, 'src/app/x.ts', 'export const x = 1\n')
     writeFileSync(join(repo, 'README.md'), '# widgets\n')
@@ -495,7 +496,7 @@ describe('the reviewed head is read, never changed', () => {
 })
 
 /** A git repository in `directory`, with a `main` branch and an initial commit. */
-function gitRepository(directory = realpathSync(mkdtempSync(join(tmpdir(), 'review-repo-')))): string {
+function gitRepository(directory = realpathSync(tempRoot('review-repo-'))): string {
   const run = (...args: string[]) => execFileSync('git', ['-C', directory, ...args], { env: gitEnv() }).toString()
   run('init', '-q', '-b', 'main')
   run('config', 'user.email', 'test@example.com'); run('config', 'user.name', 'Test')
@@ -514,7 +515,7 @@ function commit(repo: string, name: string, content: string): string {
 
 describe('a review\'s own housekeeping', () => {
   it('keeps git\'s own stderr in a failure, so the cause is visible, and never its stdout', async () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'review-git-')))
+    const dir = realpathSync(tempRoot('review-git-'))
     try {
       await expect(git(dir, ['rev-parse', '--verify', 'no-such-revision'])).rejects.toMatchObject({ message: expect.stringMatching(/git rev-parse failed: /) })
     } finally { rmSync(dir, { recursive: true, force: true }) }
@@ -522,7 +523,7 @@ describe('a review\'s own housekeeping', () => {
   })
 
   it('prunes what an interrupted run left behind, and only under its own root', async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), 'review-prune-')))
+    const root = realpathSync(tempRoot('review-prune-'))
     try {
       mkdirSync(join(root, 'review-abc', 'head'), { recursive: true })
       writeFileSync(join(root, 'review-abc', 'head', 'x.txt'), 'x')

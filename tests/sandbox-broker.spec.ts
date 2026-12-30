@@ -19,6 +19,7 @@ import { DispatchAuthority, DispatchRefusal, WatermarkFileProbe, type DispatchLe
 import type { SandboxGit } from '../src/sandbox/git.ts'
 import { runWorkerGh } from '../src/sandbox/worker-cli.ts'
 import { helperStartFailure, MAX_SOCKET_PATH_BYTES } from '../src/sandbox/peer-helper-guard.ts'
+import { socketDir, tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const CONTAINER = 'a'.repeat(64)
@@ -457,13 +458,13 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
     helperPid?: number; replay?: GrantReplayCache; watermark?: Buffer; dispatch?: (grants: GrantAuthorityStore) => { authority: DispatchAuthority; ledger: DispatchLedgerEntry[] }
     peerDiagnostic?: boolean; helperEnvironment?: (environment: Record<string, string>) => void
     helperAttestation?: string } = {}): Promise<Harness> {
-    const root = mkdtempSync(join(tmpdir(), 'sandbox-broker-'))
+    const root = tempRoot('sandbox-broker-')
     tempDirs.push(root)
     const brokerFs = join(root, 'broker-fs')
     mkdirSync(brokerFs, { mode: 0o700 })
     // A short socket root: AF_UNIX paths are limited to 108 bytes, and a /tmp fixture path plus an
     // Assignment id exceeds that. Production uses /run/user/<uid> for the same reason.
-    const socketRoot = mkdtempSync(join('/tmp', 'dshb-'))
+    const socketRoot = socketDir('dshb-')
     tempDirs.push(socketRoot)
     const layout = new BrokerLayout(brokerFs, socketRoot).forAssignment('assignment-1')
     const audit = new BrokerAudit(join(brokerFs, 'operations'))
@@ -638,7 +639,7 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
   let binaryDirectory: string
   let helperPath: string
   beforeAll(() => {
-    binaryDirectory = mkdtempSync(join(tmpdir(), 'sandbox-broker-bin-'))
+    binaryDirectory = tempRoot('sandbox-broker-bin-')
     const built = spawnSync('sh', [join(ROOT, 'scripts/broker/build.sh'), binaryDirectory], { encoding: 'utf8' })
     if (built.status !== 0) throw new Error(`broker helper build failed: ${built.stderr}`)
     helperPath = join(binaryDirectory, 'dsh-peer-helper')
@@ -649,7 +650,8 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
 
   it('publishes the helper listen socket only after it is listening and leaves no temporary socket', async () => {
     for (let attempt = 0; attempt < 20; attempt++) {
-      const root = mkdtempSync(join(tmpdir(), 'sandbox-helper-ready-'))
+      // The helper listens on a unix socket, whose path must stay inside the kernel's bound: a socket directory, not the root.
+      const root = socketDir('sandbox-helper-ready-')
       tempDirs.push(root)
       const socketPath = join(root, 'broker.sock')
       const internalPath = join(root, 'internal.sock')
@@ -774,11 +776,11 @@ const hasCompiler = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status =
   it('refuses a host process that is not in the container cgroup (real /proc)', async () => {
     // A broker with the real /proc reader (no injection): the helper reports this test process,
     // which is a host process, so the cgroup check must refuse it.
-    const root = mkdtempSync(join(tmpdir(), 'sandbox-broker-real-'))
+    const root = tempRoot('sandbox-broker-real-')
     tempDirs.push(root)
     const brokerFs = join(root, 'broker-fs')
     mkdirSync(brokerFs, { mode: 0o700 })
-    const socketRoot = mkdtempSync(join('/tmp', 'dshb-'))
+    const socketRoot = socketDir('dshb-')
     tempDirs.push(socketRoot)
     const layout = new BrokerLayout(brokerFs, socketRoot).forAssignment('assignment-1')
     const audit = new BrokerAudit(join(brokerFs, 'operations'))

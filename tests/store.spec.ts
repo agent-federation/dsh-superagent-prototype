@@ -10,10 +10,11 @@ import { MemoryRepositories, key, type Assignment, type Decision, type Repositor
 import { threadFacts } from '../src/app/views/records.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema } from '../src/policy.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 
 let directory: string
-beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'orchestrator-store-')) })
+beforeEach(() => { directory = tempRoot('orchestrator-store-') })
 afterEach(() => { rmSync(directory, { recursive: true, force: true }) })
 
 it('refuses databases newer than this build and rolls back failed atomic work', () => {

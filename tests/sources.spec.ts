@@ -30,13 +30,14 @@ import { SetupError, type SetupProblem } from '../src/setup.ts'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const MEMBER = 'ou_alice'
 function host(given: Partial<SourceContextDeps> = {}) {
   // The Executor's settings, which name the base clone a Ticket's branch is read from, are the fixtures' own unless a test says
   // otherwise.
   const overrides: Partial<SourceContextDeps> = { executor: { baseClone: '', baseCloneTemplate: '', baseCloneRoots: [] }, ...given }
-  const store = new Store(join(mkdtempSync(join(tmpdir(), 'sources-')), 'db.sqlite'))
+  const store = new Store(join(tempRoot('sources-'), 'db.sqlite'))
   const settings = SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [{ id: 'ou_alice', name: 'Alice' }], syncChat: 'oc_team' }, github: { allowed: [{ id: 'alice' }] } } }, eval: { mode: 'auto' }, sources: { feishu: { enabled: true, config: { chats: [{ chatId: 'oc_team', listen: 'mentions' }, { chatId: 'oc_observed', listen: 'all' }], directMessages: true } } } })
   store.saveSettings(settings)
   const board = new HealthBoard()
@@ -2492,7 +2493,7 @@ describe('feishu event consumer', () => {
   let running: Promise<unknown> | undefined
   // The fake CLI is a real process, which starts slower while the whole suite runs.
   const until = { timeout: 10_000 }
-  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'feishu-consumer-')); controller = new AbortController() })
+  beforeEach(() => { dir = tempRoot('feishu-consumer-'); controller = new AbortController() })
   afterEach(async () => {
     controller.abort()
     await running

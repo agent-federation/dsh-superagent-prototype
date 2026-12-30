@@ -10,6 +10,7 @@ import { ManagementToken } from '../src/app/token.ts'
 import { Store } from '../src/app/store.ts'
 import { consumeExport, ConsumerError, EXPORT_SCHEMA_VERSION, ExportContractError, exportUrl, formatSummary, matchesLookup, parseExportLine,
   readManagementToken, recordIdentifiers, recordOwnId, type ExportRecord } from '../scripts/decision-export-consumer.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const CONSUMER = join(import.meta.dirname, '..', 'scripts', 'decision-export-consumer.ts')
 const fixture = (name: string): string => readFileSync(join(import.meta.dirname, 'fixtures', 'decision-export', name), 'utf8')
@@ -398,7 +399,7 @@ it('builds loopback export URLs and reads the existing management token with fai
   expect(() => exportUrl('http://user:pass@127.0.0.1:3082')).toThrow('credentials')
   expect(() => exportUrl('http://127.0.0.1:3082/some/path')).toThrow('origin')
 
-  const directory = mkdtempSync(join(tmpdir(), 'export-consumer-token-'))
+  const directory = tempRoot('export-consumer-token-')
   try {
     const stateDir = join(directory, 'state')
     mkdirSync(stateDir, { mode: 0o700 })
@@ -437,7 +438,7 @@ type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
 type MountedRoute = { kind: string; path: string; handler: Handler }
 
 it('streams and validates the real export endpoint over HTTP with the existing token boundary', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'decision-export-consumer-'))
+  const directory = tempRoot('decision-export-consumer-')
   const stateDir = join(directory, 'state')
   mkdirSync(stateDir, { mode: 0o700 })
   const store = new Store(join(stateDir, 'orchestrator.sqlite'))
@@ -528,7 +529,7 @@ it('streams and validates the real export endpoint over HTTP with the existing t
 })
 
 it('fails closed from the CLI on redirects and unexpected media types', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'decision-export-http-errors-'))
+  const directory = tempRoot('decision-export-http-errors-')
   const stateDir = join(directory, 'state')
   mkdirSync(stateDir, { mode: 0o700 })
   const token = Buffer.alloc(32, 4).toString('base64url')
@@ -571,7 +572,7 @@ it('fails closed from the CLI on redirects and unexpected media types', async ()
 })
 
 it('fails clearly from the CLI on malformed or unsupported records without printing a false summary', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'decision-export-bad-server-'))
+  const directory = tempRoot('decision-export-bad-server-')
   const stateDir = join(directory, 'state')
   mkdirSync(stateDir, { mode: 0o700 })
   const token = Buffer.alloc(32, 3).toString('base64url')

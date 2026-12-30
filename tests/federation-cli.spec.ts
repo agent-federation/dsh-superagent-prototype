@@ -18,6 +18,7 @@ import { pinDigest, pinText, readPin, transitionDigest, type Pin } from '../src/
 import { readInstanceState, readState, stateDigest, stateText, type TrustState } from '../src/federation/state.ts'
 import { PIN_FILE_NAME, STATE_DIGEST_FILE_NAME, STATE_FILE_NAME } from '../src/federation/store.ts'
 import { WATCH_LOG_NAME } from '../src/federation/watch.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const FIXTURES = join(import.meta.dirname, 'fixtures', 'federation-lifecycle-state')
@@ -43,7 +44,7 @@ const STATE_OF: Record<string, string> = { 'P-1': 'S-A1', 'R-1': 'S-A1', 'P-2': 
  * (018 section 12), so a case names the state it wants or gets the fixture written against that pin.
  */
 function store(files: { pin?: string; state?: string; witness?: string; announcement?: string; proposal?: string }): string {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-federation-cli-'))
+  const directory = tempRoot('dsh-federation-cli-')
   directories.push(directory)
   if (files.pin !== undefined) writeFileSync(join(directory, PIN_FILE_NAME), fixtureText(files.pin))
   const state = files.state ?? (files.pin === undefined ? undefined : STATE_OF[files.pin])

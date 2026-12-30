@@ -10,6 +10,7 @@ import {
   CutoverError, buildBaselineInventory, classifyRecord, deploymentDescriptorDigest, establishCutover,
   evaluateCutover, projectTrustBoundary, type CutoverInvalidationEvent, type CutoverRecord, type DeploymentDescriptor,
 } from '../src/app/diagnostics/cutover.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 let dir: string
 let dbPath: string
@@ -23,7 +24,7 @@ const ticket = (id: string): Ticket => ({
 })
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'diagnostics-cutover-'))
+  dir = tempRoot('diagnostics-cutover-')
   dbPath = join(dir, 'orchestrator.sqlite')
   store = new Store(dbPath)
   store.tickets.save(ticket('t-1'))

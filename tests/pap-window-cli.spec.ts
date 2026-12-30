@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { main, releaseIdentity, UsageError } from '../scripts/pap-decision-window.ts'
 import { formatReceipt, formatRefusal } from '../src/pap/index.ts'
 import { readExport, readSettings, windowPolicyVersion } from '../scripts/pap-decision-window-support.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const FAKE = join(ROOT, 'tests/fixtures/pap/fake-pap.mjs')
@@ -36,7 +37,7 @@ const realManifest = {
 
 let work: string
 let server: Server | undefined
-beforeEach(() => { work = mkdtempSync(join(tmpdir(), 'pap-cli-')) })
+beforeEach(() => { work = tempRoot('pap-cli-') })
 afterEach(async () => {
   if (server !== undefined) { await new Promise<void>(done => { server!.close(() => done()) }); server = undefined }
   rmSync(work, { recursive: true, force: true })

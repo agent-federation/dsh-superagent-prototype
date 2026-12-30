@@ -6,6 +6,7 @@ import {
   DispatchAuthority, DispatchRefusal, WatermarkFileProbe, newDispatchNonce, newDispatchTicketId, operationDigestOf, sameSignature, sameTuple,
   signWatermark, type AuthorizationTuple, type DispatchLedgerEntry, type FreshnessProbe, type WatermarkBody,
 } from '../src/sandbox/dispatch.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const NOW = 1_700_000_000_000
 const KEY = Buffer.alloc(32, 5)
@@ -32,7 +33,7 @@ const tupleOf = (over: Partial<AuthorizationTuple> = {}): AuthorizationTuple => 
  * watermark file the authority reads under the barrier, and one dispatch authority over them.
  */
 const world = (options: { now?: () => number; probe?: FreshnessProbe; ticketTtlMs?: number } = {}) => {
-  const root = mkdtempSync(join(tmpdir(), 'sandbox-dispatch-'))
+  const root = tempRoot('sandbox-dispatch-')
   tempDirs.push(root)
   const path = join(root, 'credentials', 'freshness-watermark.json')
   const watermark = new WatermarkFileProbe(path, KEY)

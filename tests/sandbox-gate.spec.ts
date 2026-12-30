@@ -9,6 +9,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { buildScopeCommand, classifyCgroup, confirmScopeTerminated, DEFAULT_SCOPE_LIMITS, parseFileSizeLimits,
   parseSystemdTimespan, readProcessState, scopeUnitName, ScopeRunner, spawnGateChild, systemdUserScopeAvailable,
   verifyScopeLimits, type CommandResult, type GateSpawner } from '../src/sandbox/gate.ts'
+import { socketDir } from './fixtures/tmp.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const tempDirs: string[] = []
@@ -219,7 +220,7 @@ describe('scope termination predicate', () => {
 
 describe('scope runner', () => {
   const baseRunner = (over: Partial<ConstructorParameters<typeof ScopeRunner>[0]> = {}) => {
-    const controlDirectory = mkdtempSync(join(tmpdir(), 'sandbox-gate-control-'))
+    const controlDirectory = socketDir('sandbox-gate-control-')
     tempDirs.push(controlDirectory)
     return new ScopeRunner({
       systemdRunPath: '/usr/bin/systemd-run', gatePath: '/opt/broker/dsh-git-gate',
@@ -479,7 +480,7 @@ describe.skipIf(!hasCompiler || !canUseSystemd)('real gate under a real systemd 
   let directory: string
   let gatePath: string
   beforeAll(() => {
-    directory = mkdtempSync(join(tmpdir(), 'sandbox-gate-real-'))
+    directory = socketDir('sandbox-gate-real-')
     const built = spawnSync('sh', [join(ROOT, 'scripts/broker/build.sh'), join(directory, 'bin')], { encoding: 'utf8' })
     if (built.status !== 0) throw new Error(`broker helper build failed: ${built.stderr}`)
     gatePath = join(directory, 'bin', 'dsh-git-gate')

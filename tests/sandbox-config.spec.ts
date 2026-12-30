@@ -4,10 +4,11 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config, machineOf } from '../src/deployment.ts'
 import { DEFAULT_BROKER_FS_BYTES, resolveSandboxConfig, SandboxConfigSchema, validateSandboxConfig } from '../src/sandbox/config.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
-const temp = (): string => { const dir = mkdtempSync(join(tmpdir(), 'sandbox-config-')); dirs.push(dir); return dir }
+const temp = (): string => { const dir = tempRoot('sandbox-config-'); dirs.push(dir); return dir }
 
 const stateDir = '/tmp/dsh-sandbox-config-state'
 const validEnabled = () => resolveSandboxConfig(SandboxConfigSchema.parse({

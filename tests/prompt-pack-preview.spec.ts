@@ -19,6 +19,7 @@ import { RESULT_DOMAIN, resultDigest } from '../src/packs/result.ts'
 import { inspectPack } from '../src/packs/index.ts'
 import { validatePack } from '../src/packs/validate.ts'
 import { WORKER_PARTS, manifestOf, packOf, REAL_FACTS, validOrchestratorPack, validWorkerPack, writeRegistry, type PackFixture } from './fixtures/prompt-packs.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 /** A valid worker pack that omits `runtime/handoff/worker`: an allowed part the preview must remove from the role-owned set. */
 function workerPackWithoutHandoff(): PackFixture {
@@ -275,7 +276,7 @@ describe('read-only: the preview writes nothing and reaches no store', () => {
 
   it('previews a registry pack and the current config without changing either file', () => {
     const registry = writeRegistry([{ role: 'worker', name: 'review-lens', version: '1.0.0', pack: validWorkerPack() }])
-    const scratch = mkdtempSync(join(tmpdir(), 'prompt-preview-config-'))
+    const scratch = tempRoot('prompt-preview-config-')
     const configPath = join(scratch, 'config.json')
     writeFileSync(configPath, `${JSON.stringify(configOf({ 'runtime/worker': { text: 'Team worker text.' } }), null, 2)}\n`)
     try {
@@ -324,7 +325,7 @@ describe('prompt-packs preview command line', () => {
   /** A registry holding the fixture pack and a full current config, fresh for one case. */
   function scratch(): { registry: string; configPath: string; cleanup: () => void } {
     const registry = writeRegistry([{ role: 'worker', name: 'review-lens', version: '1.0.0', pack: validWorkerPack() }])
-    const directory = mkdtempSync(join(tmpdir(), 'prompt-preview-cli-'))
+    const directory = tempRoot('prompt-preview-cli-')
     const configPath = join(directory, 'config.json')
     writeFileSync(configPath, `${JSON.stringify(configOf({ 'runtime/worker': { text: 'Team worker text.' },
       'runtime/orchestrator': { text: 'Team orchestrator text.' } }), null, 2)}\n`)

@@ -5,6 +5,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { GuardedRoot, TrustedAnchor } from '../src/app/guarded-fs.ts'
 import { BufferBudget, GUARDED_FS, GuardedFileSystem, assertAdapterFor, type GuardedAdapterIdentity } from '../src/app/guarded-adapter.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const identity: GuardedAdapterIdentity = { anchorId: 'anchor-1', ticketId: 'ticket-1', assignmentId: 'assignment-1', generation: 1, workerSessionId: 'worker-ticket-1' }
 
@@ -17,7 +18,7 @@ describe('guarded DSH adapter', () => {
   let context: Context
   let adapter: GuardedFileSystem
   beforeEach(() => {
-    base = mkdtempSync(join(tmpdir(), 'guarded-adapter-'))
+    base = tempRoot('guarded-adapter-')
     state = join(base, 'state')
     root = join(state, 'work', 'ticket')
     mkdirSync(root, { recursive: true }); chmodSync(state, 0o700)

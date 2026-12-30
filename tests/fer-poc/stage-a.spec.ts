@@ -21,6 +21,7 @@ import { encodeStageARequest, requestDigestOf, sha256Digest } from '../../src/fe
 import { parseStrictJson } from '../../src/fer-poc/strict-json.ts'
 import { manifestDigest, validateStageAEvidence, type ValidationResult } from '../../src/fer-poc/validator.ts'
 import { runStageA } from '../../scripts/fer-poc/stage-a.ts'
+import { tempRoot } from '../fixtures/tmp.ts'
 
 const FIXTURES = fileURLToPath(new URL('../../fixtures/fer-poc/stage-a/', import.meta.url))
 const responseFixture = (): Uint8Array => Uint8Array.from(readFileSync(join(FIXTURES, 'response.ndjson')))
@@ -31,7 +32,7 @@ const decoder = new TextDecoder()
 
 const tickets: string[] = []
 const tempDir = (): string => {
-  const dir = mkdtempSync(join(tmpdir(), 'fer-poc-stage-a-'))
+  const dir = tempRoot('fer-poc-stage-a-')
   tickets.push(dir)
   return dir
 }

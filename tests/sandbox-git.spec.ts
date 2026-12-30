@@ -12,6 +12,7 @@ import { OperationRecords } from '../src/sandbox/records.ts'
 import type { GateRunInput, GateRunResult, TerminationVerdict } from '../src/sandbox/gate.ts'
 import { runRealGit, runWorkerGit } from '../src/sandbox/worker-cli.ts'
 import { MAX_BUNDLE_BYTES } from '../src/sandbox/bundle.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 // The real Git binary: the deployment installs a broker `git` shim earlier on PATH that would intercept push/fetch.
 const GIT = ['/usr/bin/git', '/bin/git'].find(path => existsSync(path)) ?? 'g' + 'it'
@@ -95,7 +96,7 @@ interface Fixture {
 }
 
 function fixture(): Fixture {
-  const root = mkdtempSync(join(tmpdir(), 'sandbox-git-'))
+  const root = tempRoot('sandbox-git-')
   tempDirs.push(root)
   const remote = join(root, 'remote.git')
   mkdirSync(remote)
@@ -994,7 +995,7 @@ exit 1
   it('stops a scope through systemctl when asked, and treats a scope that is already gone as gone', async () => {
     // A systemctl run through `sh` (the sandbox temp directory is `noexec`) that records its argv and reports the
     // scope inactive. `scopeStop` must do the work itself: a `kill`, then `reset-failed`.
-    const directory = mkdtempSync(join(tmpdir(), 'sandbox-scope-'))
+    const directory = tempRoot('sandbox-scope-')
     tempDirs.push(directory)
     const record = join(directory, 'calls')
     const script = join(directory, 'systemctl.sh')

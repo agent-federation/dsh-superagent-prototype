@@ -16,12 +16,13 @@ import { AUDIT_CHAIN_START_FILE, GENESIS_HASH, checkpointBodyDigest, checkpointD
 import { AUDIT_MEMORY_LIMIT, AuditRecordTooLargeError, AuditUnencodableError, MANAGEMENT_AUDIT_FILE, ManagementAudit,
   UndurableAuditError, recoverTrail } from '../src/app/audit.ts'
 import { main, verifyAudit } from '../scripts/audit-verify.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const directories: string[] = []
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
 function temporary(): string {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-audit-chain-'))
+  const directory = tempRoot('dsh-audit-chain-')
   directories.push(directory)
   return directory
 }

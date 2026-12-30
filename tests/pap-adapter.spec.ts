@@ -19,6 +19,7 @@ import {
   windowFrom, writePackage, type AuditCheckpoint, type DecisionWindow, type PackageInput, type ProducerIdentity, type VerifyOutcome,
 } from '../src/pap/index.ts'
 import { canonicalBytes, canonicalJson, digest, duplicateMembers, frameRecord, parseStrictJson, DOMAINS } from '../src/pap/format.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const FAKE = join(ROOT, 'tests/fixtures/pap/fake-pap.mjs')
@@ -74,7 +75,7 @@ let work: string
  * names it in `PAP_VERIFIER_KEEP_ENV`. Nothing else of the caller's is carried to it.
  */
 let environment: Record<string, string>
-beforeEach(() => { work = mkdtempSync(join(tmpdir(), 'pap-adapter-')); setMode('honest') })
+beforeEach(() => { work = tempRoot('pap-adapter-'); setMode('honest') })
 afterEach(() => { rmSync(work, { recursive: true, force: true }) })
 const setMode = (mode: string): void => {
   environment = { ...process.env as Record<string, string>, PAP_VERIFIER_KEEP_ENV: [...(process.env.PAP_VERIFIER_KEEP_ENV ?? '').split(','), 'FAKE_PAP_MODE'].filter(Boolean).join(','), FAKE_PAP_MODE: mode }

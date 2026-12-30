@@ -25,6 +25,7 @@ import type { ExecutionLimits, ExecutionResult, PlannedSqlStep, SqlValue } from 
 import { createModeBExecutor } from '../src/app/diagnostics/mode-b.ts'
 import type { ModeBOptions } from '../src/app/diagnostics/mode-b.ts'
 import { SQL_STEPS } from '../src/app/diagnostics/sql-catalog.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '..')
@@ -36,8 +37,8 @@ const CGROUP_MOUNT = '/sys/fs/cgroup'
 const ACCEPTED_CONNECT_FAILURES = ['ENETUNREACH', 'EHOSTUNREACH', 'ENETDOWN', 'EACCES', 'EPERM']
 const TEST_TIMEOUT_MS = 20_000
 
-const workRoot = mkdtempSync(join(tmpdir(), 'dsh-diag-mode-b-'))
-const helperDir = mkdtempSync(join(tmpdir(), 'dsh-diag-mode-b-helper-'))
+const workRoot = tempRoot('dsh-diag-mode-b-')
+const helperDir = tempRoot('dsh-diag-mode-b-helper-')
 const helperPath = join(helperDir, 'diagnostics-helper')
 let helperDigest: string | null = null
 let helperBuildFailure: string | null = null

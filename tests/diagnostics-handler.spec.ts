@@ -15,6 +15,7 @@ import { TestSqliteExecutor } from './fixtures/diagnostics.ts'
 import {
   FakeDiagnosticsVerifier, TEST_DIAGNOSTIC_TOKEN, TEST_INSTANCE_ID, TEST_PROFILE, gateFactState, validGateOptions,
 } from './fixtures/diagnostics-gate.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const NOW = new Date('2026-12-21T12:00:00.000Z')
 const MANAGEMENT_TOKEN = 'management-token-SENTINEL_DO_NOT_USE'
@@ -56,7 +57,7 @@ let executor: TestSqliteExecutor
 const querySpy = vi.fn()
 
 beforeEach(async () => {
-  dir = mkdtempSync(join(tmpdir(), 'diagnostics-handler-'))
+  dir = tempRoot('diagnostics-handler-')
   dbPath = join(dir, 'orchestrator.sqlite')
   store = new Store(dbPath)
   const ticket: Ticket = {

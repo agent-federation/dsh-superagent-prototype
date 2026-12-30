@@ -20,6 +20,7 @@ import { DiagnosticsOperatorCredentialVerifier, type DiagnosticsCredentialVerifi
 import { MANAGEMENT_SCOPES, ManagementPrincipals, READ_SCOPES, type ManagementScope } from '../src/app/token.ts'
 import { TestSqliteExecutor } from './fixtures/diagnostics.ts'
 import { FakeDiagnosticsVerifier, gateFactState, validGateOptions } from './fixtures/diagnostics-gate.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 /** Canonical 32-byte base64url secrets, the only form #35 M2 issues and adopts. */
 const ok = (byte: number) => Buffer.alloc(32, byte).toString('base64url')
@@ -65,7 +66,7 @@ let diagnosticsOnly: string
 let bootstrap: string
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'diagnostics-verifier-'))
+  dir = tempRoot('diagnostics-verifier-')
   dbPath = join(dir, 'orchestrator.sqlite')
   new Store(dbPath)
   principals = new ManagementPrincipals()

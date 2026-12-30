@@ -9,6 +9,7 @@ import { CAPABILITY_DENIED_MAX_AGGREGATE_TOOLS, CAPABILITY_DENIED_MAX_TOOLS, Cap
   readCapabilityDeniedState } from '../src/app/capability-denials.ts'
 import { Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const TICKET = 'ticket-1'
 
@@ -23,7 +24,7 @@ describe('Worker capability checks', () => {
   const check = (extra: { depth?: number } = {}) => ({ ticketId: TICKET, roots, ...extra })
 
   beforeEach(() => {
-    root = realpathSync(mkdtempSync(join(tmpdir(), 'capabilities-')))
+    root = realpathSync(tempRoot('capabilities-'))
     ticket = join(root, 'work', 'ticket-a')
     sibling = join(root, 'work', 'ticket-ab')
     stateDir = join(root, 'state')
@@ -144,7 +145,7 @@ describe('reviewer capability checks', () => {
   let outside: string
 
   beforeEach(() => {
-    root = realpathSync(mkdtempSync(join(tmpdir(), 'reviewer-capabilities-')))
+    root = realpathSync(tempRoot('reviewer-capabilities-'))
     workspace = join(root, 'repo')
     outside = join(root, 'state')
     mkdirSync(workspace, { recursive: true })
@@ -185,7 +186,7 @@ describe('Worker capability denial observation', () => {
     aggregate.tools.reduce((sum, tool) => sum + tool.count, 0) + (aggregate.other ?? 0)
 
   beforeEach(() => {
-    root = realpathSync(mkdtempSync(join(tmpdir(), 'capability-denials-')))
+    root = realpathSync(tempRoot('capability-denials-'))
     ticket = join(root, 'ticket-a')
     mkdirSync(ticket, { recursive: true })
     roots = { ticket }

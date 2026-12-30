@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { PROTOCOL_VERSION, type BrokerRequestEnvelope, type BrokerRequestHeader, type BrokerResponse } from '../src/sandbox/protocol.ts'
 import { parseLeaseFlag, parseWorkerBinding, publishedTips, pushBranchOf, readWorkerCapability, runRealGit, runWorkerGh, runWorkerGit, runWorkerLark, WorkerCliError, type GitResult } from '../src/sandbox/worker-cli.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const BASE = 'a'.repeat(40)
 
@@ -77,7 +78,7 @@ describe('worker CLI helpers', () => {
   })
 
   it('reads the capability file and refuses a missing or empty one', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-'); tempDirs.push(dir)
     const path = join(dir, 'dsh-capability')
     writeFileSync(path, 'token-123\n')
     expect(readWorkerCapability(path)).toBe('token-123')
@@ -100,7 +101,7 @@ describe('worker real git runner', () => {
 
 describe('worker gh and lark clients', () => {
   it('reads a gh body file in the Worker and sends it as stdin instead of a host path', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-'); tempDirs.push(dir)
     const body = join(dir, 'pr-body.md')
     writeFileSync(body, 'correct body\n')
     const { requests, request } = recorder()
@@ -114,7 +115,7 @@ describe('worker gh and lark clients', () => {
   })
 
   it('reads the --body-file=<path> spelling too', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-'); tempDirs.push(dir)
     const body = join(dir, 'pr-body.md')
     writeFileSync(body, 'correct body\n')
     const { requests, request } = recorder()
@@ -137,7 +138,7 @@ describe('worker gh and lark clients', () => {
   })
 
   it('refuses a body file combined with piped stdin', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-'); tempDirs.push(dir)
     const body = join(dir, 'pr-body.md')
     writeFileSync(body, 'file body\n')
     const { requests, request } = recorder()
@@ -231,7 +232,7 @@ describe('worker git client', () => {
   })
 
   it('refreshes the mirror, then creates a thin bundle of the current branch and sends it with the exact lease', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-git-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-git-'); tempDirs.push(dir)
     const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: 'pushed\n', stderr: '' })
     const git = fakeGit(argv => {
       if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
@@ -268,7 +269,7 @@ describe('worker git client', () => {
   })
 
   it('refuses an oversized push bundle by file size before reading it', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-big-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-big-'); tempDirs.push(dir)
     const { requests, request } = recorder()
     const git = fakeGit(argv => {
       if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
@@ -299,7 +300,7 @@ describe('worker git client', () => {
       writeStdout: noBareLease.writeStdout, writeStderr: noBareLease.writeStderr })
     expect(bareLease).toBe(1)
     expect(noBareLease.stderr()).toMatch(/Bare --force-with-lease is not supported/)
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-git-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-git-'); tempDirs.push(dir)
     const { request } = recorder({ ok: false, error: { code: 'lease_mismatch', message: 'The remote ref changed' } })
     const git = fakeGit(argv => {
       if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
@@ -314,7 +315,7 @@ describe('worker git client', () => {
     expect(refused.stderr()).toContain('lease_mismatch')
   })
   it('retries once after a bundle_invalid refusal and succeeds against the refreshed mirror', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-retry-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-retry-'); tempDirs.push(dir)
     const requests: { header: BrokerRequestHeader; payload?: Uint8Array }[] = []
     const request: typeof import('../src/sandbox/client.ts').brokerRequest = async (_options, header, payload) => {
       requests.push({ header, payload })
@@ -344,7 +345,7 @@ describe('worker git client', () => {
   })
 
   it('does not retry other refusals', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-noretry-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-noretry-'); tempDirs.push(dir)
     const requests: BrokerRequestHeader[] = []
     const request: typeof import('../src/sandbox/client.ts').brokerRequest = async (_options, header) => {
       requests.push(header)
@@ -364,7 +365,7 @@ describe('worker git client', () => {
   })
 
   it('refuses to push when the mirror refresh itself is refused', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-refresh-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-refresh-'); tempDirs.push(dir)
     const { requests, request } = recorder({ ok: false, error: { code: 'mirror_fetch_failed', message: 'ls-remote failed' } })
     const git = fakeGit(argv => ({ code: 0, stdout: argv[0] === 'symbolic-ref' ? 'agent/fix-it\n' : '', stderr: '' }))
     const out = outputs()
@@ -424,7 +425,7 @@ describe('push bundles and the depth of the checkout', () => {
       readCapability: () => 'cap', readBinding: () => BINDING, writeStdout: out.writeStdout, writeStderr: out.writeStderr })
 
   it('sends a complete bundle, with no prerequisite to supply, from a shallow checkout', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-shallow-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-shallow-'); tempDirs.push(dir)
     const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: 'pushed\n', stderr: '' })
     const git = pushGit({ shallow: true })
     const out = outputs()
@@ -442,7 +443,7 @@ describe('push bundles and the depth of the checkout', () => {
   })
 
   it('keeps the thin bundle and its retry for a checkout that is not shallow', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-deep-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-deep-'); tempDirs.push(dir)
     const requests: { header: BrokerRequestHeader }[] = []
     const request: typeof import('../src/sandbox/client.ts').brokerRequest = async (_options, header) => {
       requests.push({ header })
@@ -464,7 +465,7 @@ describe('push bundles and the depth of the checkout', () => {
   })
 
   it('falls back to the complete bundle when an exclusion still leaves a prerequisite', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-prereq-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-prereq-'); tempDirs.push(dir)
     const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: 'pushed\n', stderr: '' })
     // A prerequisite the bundle kept anyway, as a push above `bundle.create.maxPrerequisites` produces: the
     // broker refuses a bundle naming more than its prerequisite budget, so it is never sent.
@@ -481,7 +482,7 @@ describe('push bundles and the depth of the checkout', () => {
   })
 
   it('reports a shallow checkout that adds nothing as nothing to push', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-shallow-empty-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-shallow-empty-'); tempDirs.push(dir)
     const { requests, request } = recorder()
     const git = fakeGit(argv => {
       if (argv[0] === 'symbolic-ref') return { code: 0, stdout: 'agent/fix-it\n', stderr: '' }
@@ -499,7 +500,7 @@ describe('push bundles and the depth of the checkout', () => {
 
   it('sends the complete bundle when the checkout depth cannot be established', async () => {
     for (const shallow of [128, 'yes', '', 'True'] as const) {
-      const dir = mkdtempSync(join(tmpdir(), 'worker-cli-depth-')); tempDirs.push(dir)
+      const dir = tempRoot('worker-cli-depth-'); tempDirs.push(dir)
       const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: 'pushed\n', stderr: '' })
       const git = pushGit({ shallow })
       const out = outputs()
@@ -519,7 +520,7 @@ describe('push bundles and the depth of the checkout', () => {
 
   it('does not treat a push bundle whose header cannot be read as one with no prerequisites', async () => {
     for (const header of [Buffer.from('not a bundle'), Bundle.withNoPrerequisite('refs/heads/agent/fix-it').subarray(0, 20)]) {
-      const dir = mkdtempSync(join(tmpdir(), 'worker-cli-header-')); tempDirs.push(dir)
+      const dir = tempRoot('worker-cli-header-'); tempDirs.push(dir)
       const { requests, request } = recorder({ ok: true, exitCode: 0, stdout: 'pushed\n', stderr: '' })
       const git = pushGit({ shallow: false, header })
       const out = outputs()
@@ -566,7 +567,7 @@ describe('worker binding file', () => {
   })
 
   it('reads the capability and binding lines and refuses to build a request without them', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-cli-binding-')); tempDirs.push(dir)
+    const dir = tempRoot('worker-cli-binding-'); tempDirs.push(dir)
     const { requests, request } = recorder()
     const out = outputs()
     // A missing credential file is a local refusal (the capability line comes first): nothing reaches the broker.

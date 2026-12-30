@@ -8,13 +8,14 @@ import { DiagnosticsGate, type DiagnosticsGateOptions } from '../src/app/diagnos
 import { disabledDiagnosticsBinding } from '../src/app/diagnostics/handler.ts'
 import { ModeUnavailableError, type DiagnosticSqlExecutor } from '../src/app/diagnostics/executor.ts'
 import { FakeDiagnosticsVerifier, gateFactState, validGateOptions, type GateFactState } from './fixtures/diagnostics-gate.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 let dir: string
 let dbPath: string
 let store: Store
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'diagnostics-gate-'))
+  dir = tempRoot('diagnostics-gate-')
   dbPath = join(dir, 'orchestrator.sqlite')
   store = new Store(dbPath)
 })

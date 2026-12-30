@@ -9,6 +9,7 @@ import {
   tokenizeExpression, validateRunId, type PredicateResult,
 } from '../scripts/acceptance/run-c2.mjs'
 import { isDigestPinnedImage } from '../scripts/acceptance/image-pin.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const RUNNER = join(ROOT, 'scripts', 'acceptance', 'run-c2.mjs')
@@ -36,7 +37,7 @@ function makeWritable(path: string): void {
   }
 }
 function temp(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix))
+  const dir = tempRoot(prefix)
   tempDirs.push(dir)
   return dir
 }

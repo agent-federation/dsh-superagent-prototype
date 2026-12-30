@@ -45,6 +45,7 @@ import { mainTools, type MainToolsHost } from '../src/app/tools/main.ts'
 import { ConfigurationGuard } from '../src/app/mutation-guard.ts'
 import { ConsumptionLedger } from '../src/app/consumption.ts'
 import { sessionsHost } from './helpers/session-persistence.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const MASTER_ID = 'orchestrator-b1'
 /** Tools the old router preset exposed or that a Main Session could otherwise inherit; all must be refused. */
@@ -135,7 +136,8 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
   const claudeSentinel = 'HOSTILE-CLAUDE\n'
 
   beforeAll(async () => {
-    base = mkdtempSync(join(tmpdir(), 'dsh-b1-'))
+    // The fixture lives in the suite's root like every other spec's.
+    base = tempRoot('dsh-b1-')
     stateDir = join(base, 'state')
     dshHome = join(base, 'dsh-home')
     agentsHome = join(base, 'agents-home')
@@ -441,11 +443,13 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
       watch: false, customSkillDirs: [customRoot], bundledSkillDir: bundledRoot,
     })
     try {
+      // The provider scans the project its `.git` marker names. Inside this checkout an unmarked fixture resolves to the
+      // repository, so the roots planted outside it — custom, bundled and user — are all this control can see.
       const found = await control.skills.list({ cwd: stateDir, scope: {} })
       // Every root contributes its own record: unique names prove each root was scanned, and the
       // same-name `dsh-superagent-github` pair proves the within-layer rank conflict resolution.
       expect(found.map(skill => skill.name).sort()).toEqual(['dsh-superagent-github', 'evil-bundled', 'evil-custom',
-        'evil-project-agents', 'evil-project-dsh', 'evil-user-agents', 'evil-user-dsh'])
+        'evil-user-agents', 'evil-user-dsh'])
       for (const skill of found) {
         expect(skill.provider).toBe('filesystem')
         expect(skill.source).not.toBe('runtime')

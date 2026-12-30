@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
+import { tempRoot } from './fixtures/tmp.ts'
 
 let root: string
 let server: Server | undefined
@@ -43,7 +44,7 @@ const service = (pid: number, profile = 'superagent') => `${pid} node node /opt/
 const processes = (...lines: string[]) => writeFileSync(join(root, 'ps.txt'), lines.map(line => `${line}\n`).join(''))
 const started = (...lines: string[]) => writeFileSync(join(root, 'ps-started.txt'), lines.map(line => `${line}\n`).join(''))
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'service script '))
+  root = tempRoot('service script ')
   mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'bin'))
   copyFileSync(join(import.meta.dirname, '..', 'scripts', 'dsh-superagent'), join(root, 'scripts', 'dsh-superagent'))
   for (const profile of ['superagent', 'one', 'two']) { writeProfile(profile); writeToken(profile) }

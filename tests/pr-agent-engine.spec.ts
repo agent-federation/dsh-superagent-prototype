@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { ReviewJob } from '../src/review/contracts.ts'
 import { createPrAgentReviewEngine, PR_AGENT_ENGINE_VERSION, type PrAgentProcessResult, type PrAgentRunner } from '../src/review/engines/pr-agent.ts'
 import { reviewJobOf } from '../src/review/service.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const BASE = '9f5d2c8b1a0e4f6d8c2b0a9e7f513d4c6b8a2e10'
 const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012a3b4c5'
@@ -73,7 +74,7 @@ describe('PR-Agent engine behind ReviewEngine', () => {
   let root: string
   let headRoot: string
   beforeEach(async () => {
-    root = await mkdtemp(join(tmpdir(), 'pr-agent-engine-test-'))
+    root = await tempRoot('pr-agent-engine-test-')
     headRoot = join(root, 'head')
     await mkdir(join(headRoot, 'src/app'), { recursive: true })
     await writeFile(join(headRoot, FILE), 'export const x = 2\n', 'utf8')

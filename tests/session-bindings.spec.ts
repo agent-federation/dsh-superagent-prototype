@@ -24,6 +24,7 @@ import type { BindingOutcome } from '../src/session-bindings/reasons.ts'
 import { ROUTER_PRESET, REVIEWER_PRESET, Sessions, WORKER_PRESET } from '../src/app/sessions.ts'
 import { buildSessionHeader } from '@deepseek-ai/dsh-session'
 import { createStoredSession, openPersistenceStack, sessionsHost, testAgent } from './helpers/session-persistence.ts'
+import { tempRoot } from './fixtures/tmp.ts'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 /** A logger that records nothing: the adapter's lines are asserted in their own cases. */
@@ -33,7 +34,7 @@ const ROTATED = 'session-0c0f3d55a1b24c6e8f9d7a6b5c4d3e2f'
 const NOW = Date.parse('2026-12-28T00:41:05.000Z')
 let root: string
 
-beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'session-bindings-')) })
+beforeEach(() => { root = tempRoot('session-bindings-') })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 
 /** The configuration block a deployment enables the writer with; a test overrides one part of it. */
