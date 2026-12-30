@@ -1,5 +1,6 @@
+import { tmpdir } from 'node:os'
 import { defineConfig, type Plugin } from 'vitest/config'
-import { makeRoot, sweepRoots } from './tests/fixtures/tmp.ts'
+import { makeRoot, SOCKET_ROOTS_DIRECTORY, sweepRoots } from './tests/fixtures/tmp.ts'
 
 /**
  * The suite's temporary root (#378), owned by the process that runs the tests: it removes the roots that runs ended without
@@ -11,7 +12,11 @@ function suiteRoot(): Plugin {
   return {
     name: 'dsh-suite-root',
     configResolved() {
+      // The host's temporary directory, before any root of ours is exported as TMPDIR: the socket directories need it.
+      process.env.DSH_SUITE_HOST_TMPDIR ??= tmpdir()
+      // Both places a run leaves a root: the checkout's, and the short one the socket directories live under.
       sweepRoots()
+      sweepRoots(SOCKET_ROOTS_DIRECTORY)
       root = makeRoot()
       // A run that ends without closing its Vite servers — vitest ends one with a signal without running its hooks — still ends
       // with the code a completed or failed run ends with, and that code is what removes the root.

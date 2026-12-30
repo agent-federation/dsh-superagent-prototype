@@ -23,20 +23,29 @@
  */
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+/**
+ * The host's temporary directory, read before this module exports the run's root as `TMPDIR`: `os.tmpdir()` follows `TMPDIR`, and
+ * after the first spec runs it names the suite's own root, far too deep for a socket path. The run that starts the test processes
+ * reads `os.tmpdir()` in the Vite config, before any root exists, and passes it as `DSH_SUITE_HOST_TMPDIR`; a process the suite
+ * starts itself reads it here, while its own `TMPDIR` is still the host's.
+ */
+const HOST_TMPDIR = process.env.DSH_SUITE_HOST_TMPDIR?.trim() || tmpdir()
 
 /** The checkout a run reads, which holds the root. */
 export const CHECKOUT = fileURLToPath(new URL('../..', import.meta.url))
 /** The directory roots are made in: inside the checkout, so no run depends on the host's `/tmp` at all. */
 export const ROOTS_DIRECTORY = join(CHECKOUT, '.tmp', 'tests')
 /**
- * Where a directory that holds a unix socket is made: a socket path is a `sun_path` of {@link SOCKET_PATH_MAX} bytes, and the
- * checkout's root is too long for the names the sandbox gives its control sockets — the deployment itself puts them under
- * `/run/user/<uid>`. It is short on purpose, so it is the one thing of the suite that is not under the checkout's root; it holds
- * nothing but sockets.
+ * Where a run's socket directories are made: a socket path is a `sun_path` of {@link SOCKET_PATH_MAX} bytes, and the checkout's root
+ * is too long for the names the sandbox gives its control sockets, so this is the one thing of the suite that is not under the
+ * checkout. The system's temporary directory is the only place every machine offers that is that short, and the deployment itself
+ * puts its own sockets under `/run/user/<uid>` for the same reason. Each run makes a directory of its own under it, `0700`, so a
+ * spec's socket sits in a directory that only this run's user can enter, create in or replace.
  */
-export const SOCKET_ROOTS_DIRECTORY = '/tmp/dsh-t'
+export const SOCKET_ROOTS_DIRECTORY = join(HOST_TMPDIR, 'dsh-tests')
 
 /** How long an abandoned root survives: longer than any run of the suite takes, so a run still going is never swept. */
 export const SWEEP_AGE_MS = 60 * 60_000
@@ -57,8 +66,10 @@ export interface TempLocation {
 export function tempLocation(env: Record<string, string | undefined> = process.env): TempLocation {
   const named = env.TMPDIR?.trim()
   // A `TMPDIR` the run made points into the suite's own roots; one exported by a shell is left alone, and the placeholder a
-  // deployment sets for its own children (`/tmp` on a machine that mounts it) never places a suite's root.
-  const own = named !== undefined && named !== '' && named.startsWith(`${join(CHECKOUT, '.tmp')}/`)
+  // deployment sets for its own children (`/tmp` on a machine that mounts it) never places a suite's root. `resolve` compares the
+  // paths the way this platform writes them, so a directory the suite made is recognised on Windows too.
+  const within = named === undefined || named === '' ? undefined : relative(join(CHECKOUT, '.tmp'), resolve(named))
+  const own = within !== undefined && !within.startsWith('..') && !isAbsolute(within)
   return { parent: ROOTS_DIRECTORY, named: own ? named : undefined }
 }
 
@@ -73,13 +84,25 @@ export const socketRootOf = (env: Record<string, string | undefined> = process.e
 }
 
 /**
- * A directory that a unix socket is made in: under the run's short socket root, which the run removes with the checkout's root, so a
- * spec that needs a socket path gets one short enough for the kernel.
+ * The directory a spec makes its unix sockets in, and no other: the run's own short socket root, and a subdirectory named after the
+ * spec as far as the kernel's path bound allows. It is created empty and `0700` for this user and no other, so nothing outside this
+ * run can enter it, create in it, or replace a socket in it.
+ * @param prefix - the spec's name, which names the subdirectory.
  */
 export function socketDir(prefix: string): string {
   const root = socketRootOf()
+  // The run's own directory: never an earlier run's, so nothing an attacker could have written there is reused, and `0700` so that
+  // whatever the machine's temporary directory allows, only this user can enter it.
+  const fresh = !existsSync(root)
   mkdirSync(root, { recursive: true, mode: 0o700 })
-  return mkdtempSync(join(root, `${directoryName(prefix)}-`))
+  const stats = statSync(root)
+  if (stats.uid !== process.getuid?.() || (stats.mode & 0o077) !== 0) {
+    throw new Error(`The suite's socket root ${root} is not a directory this user owns alone`)
+  }
+  // A name this run makes in that directory, and only on the first use: a socket needs the path to stay short.
+  const directory = join(root, directoryName(prefix))
+  if (fresh || !existsSync(directory)) mkdirSync(directory, { recursive: true, mode: 0o700 })
+  return directory
 }
 
 /** The root the run made for this test process: its `TMPDIR`, made by the process that started it. */
@@ -135,7 +158,8 @@ export function rootOwnerOf(name: string): number | undefined {
 /** Whether a process with `pid` is one this host still runs, which is every root the sweep must leave alone. */
 function isAlive(pid: number): boolean {
   if (pid === process.pid) return true
-  try { process.kill(pid, 0); return true } catch (error) { return (error as { code?: string }).code === 'EPERM' }
+  // Any throw means the process is not one this user may signal; a thrown value that is not an object carries no code at all.
+  try { process.kill(pid, 0); return true } catch (error) { return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'EPERM' }
 }
 
 /**
@@ -184,7 +208,8 @@ export function makeRoot(env: Record<string, string | undefined> = process.env):
 
 /** The spec that called into this module, `sources` for `tests/sources.spec.ts`, or `test` for a file that is not a spec. */
 function callerName(): string {
-  const file = new Error().stack?.split('\n').find(line => line.includes('/tests/') && !line.includes('/tests/fixtures/tmp.'))
+  // A stack frame names the file this platform's way, with `/` or `\\` before `tests`.
+  const file = new Error().stack?.split('\n').find(line => /[\\/]tests[\\/]/.test(line) && !/[\\/]tests[\\/]fixtures[\\/]tmp\./.test(line))
   const match = /([\w.-]+\.spec\.[cm]?tsx?)/.exec(file ?? '')
   return match?.[1] ?? 'test'
 }
