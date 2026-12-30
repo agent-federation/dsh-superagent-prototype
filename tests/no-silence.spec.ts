@@ -241,13 +241,24 @@ const WINDOW = 1
 
 it('sends nothing twice inside the answering window, and records the later message as throttled', { timeout: 60_000 }, async () => {
   // A message asked past the window is answered; one that follows inside it is not sent again.
-  await asked(message('давай спланируем, что делать дальше'))
+  const answerLine = message('давай спланируем, что делать дальше')
+  await asked(answerLine)
   const marks = sent.length
   const second = message('и что теперь?')
   await ignored(second)
   expect(sent.slice(marks), 'the chat got a second answer inside the window').toEqual([])
   expect(answerOf(second).reason[0]).toMatchObject({ code: 'answerThrottled', values: { window: '30' } })
   expect((answerOf(second).audit as { answer: { receipt: { status: string } } }).answer.receipt.status).toBe('throttled')
+  // A throttled answer sent nothing, so it does not reset the window: the third message, dated inside the line's window rather
+  // than past it, is throttled by the line too — the throttled answer is never the one its Decision names.
+  const inWindow = Date.parse(answerOf(answerLine)!.at) / 1000 + 10
+  const third = message('и что теперь опять?', { date: Math.floor(inWindow) })
+  await later(async () => {
+    vi.setSystemTime(new Date(Math.floor(inWindow) * 1000))
+    await ignored(third)
+  })
+  expect(sent.slice(marks), 'the chat got a third answer inside the window').toEqual([])
+  expect(answerOf(third).reason[0]).toMatchObject({ code: 'answerThrottled', values: { at: answerOf(answerLine)!.at } })
 })
 
 it('answers a status question inside a fallback line\'s window, and the line beside a card\'s (`#364`)', { timeout: 60_000 }, async () => {
