@@ -42,14 +42,19 @@ export class Accepted extends EnginePart {
   constructor(options: ConstructorParameters<typeof EnginePart>[0], private readonly voice: AcceptedVoice) { super(options) }
   /**
    * Acknowledge the messages of `triggers` an accept made work: `opened` is the Eval's primary, whose accept started the Ticket
-   * the accept names, and it alone gets the line; every other message of the batch joined that Ticket, and adds none.
+   * the accept names, and it alone gets the line — the one message whose accept is recorded on that chat. Every other message of
+   * the batch joined that Ticket, and adds none — whether or not it is a chat's direct message, since a batch's messages make one
+   * Ticket between them.
    */
   acknowledge(triggers: readonly Trigger[], opened: Trigger, accepted: AcceptedTicket, chats: AcceptedChats,
     started?: (answer: AcceptedAnswer) => void): void {
+
+
+
     for (const trigger of triggers) {
       if (!trigger.human || !trigger.channel || !chats.windowed(trigger)) continue
       if (trigger.id === opened.id) this.opened(trigger, accepted, chats, started)
-      else this.joined(trigger, accepted, chats)
+      else this.joined(trigger, accepted, chats, opened)
     }
   }
   /** The line for the message `trigger`, whose accept opened the Ticket it names, where `started` is where it reports it. */
@@ -69,11 +74,15 @@ export class Accepted extends EnginePart {
   }
   /**
    * A message that joined a Ticket acknowledged before adds no line: its Decision says which acknowledgement the Ticket has, and
-   * sends nothing. The Ticket is the one the accept opened, which a message of its Eval that started none names by its origin.
+   * sends nothing. It is recorded on the chat it came from, as every answer is, and names the line its Ticket's own message got.
    */
-  private joined(trigger: Trigger, accepted: AcceptedTicket, chats: AcceptedChats): void {
-    const line = this.repo.decisions.byThread(accepted.threadKey).reverse().find(decision => decision.kind === 'answer'
-      && (decision.audit?.answer as { flavour?: unknown } | undefined)?.flavour === 'accepted')
+  private joined(trigger: Trigger, accepted: AcceptedTicket, chats: AcceptedChats, opened: Trigger): void {
+    // The line the Ticket has is the one recorded for its accept's message, or, where the accept names a Ticket whose line this
+    // cannot see, the one already recorded in the chat.
+    const inChat = (decision: Decision): boolean => decision.kind === 'answer'
+      && (decision.audit?.answer as { flavour?: unknown } | undefined)?.flavour === 'accepted'
+    const line = this.repo.decisions.get(acceptedId(opened.id)) ?? this.repo.decisions.byThread(accepted.threadKey).findLast(inChat)
+    // A chat the accept cannot see a line for is left alone: it is acknowledged by whichever accept made its Ticket's line.
     if (!line) return
     const said = line.audit?.answer as { text?: unknown; report?: unknown } | undefined
     this.record(trigger, accepted, chats, { status: 'throttled', last: Date.parse(line.at) },

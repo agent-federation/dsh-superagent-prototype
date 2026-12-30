@@ -7,57 +7,32 @@
  * fallback message still gets the fallback line and starts no Ticket, so it asks for no acknowledgement.
  */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { Engine, key, type Trigger } from '../src/core/index.ts'
-import { Commands } from '../src/infra/commands.ts'
-import { telegramKind, telegramTrigger } from '../src/sources/telegram.ts'
+import { key, type Trigger } from '../src/core/index.ts'
+import { telegramTrigger } from '../src/sources/telegram.ts'
 import { telegramThreadForMessage, type TelegramMessage } from '../src/sources/telegram-trigger.ts'
-import { ACCEPTED, ANSWER_WINDOW_MS, FALLBACK } from '../src/app/answer.ts'
-import { MUTATION_SCOPES } from '../src/app/token.ts'
-import { startRuntime, type Host } from './fixtures/host.ts'
-import { stubTelegram } from './fixtures/telegram.ts'
+import { ACCEPTED, FALLBACK } from '../src/app/answer.ts'
+import type { Host } from './fixtures/host.ts'
+import { BOT, CHAT, LISTED_BOT, OWNER, STRANGER, telegramChat, type TelegramChat } from './fixtures/telegram-chat.ts'
 
-const BOT = { id: '999', username: 'dsh_bot' }
-const TOKEN = '123456:TEST-TOKEN'
 /** The owner's direct chat with the bot. */
-const CHAT = 7018897067, OWNER = '7018897067', STRANGER = '555444', LISTED_BOT = '424242'
-const BOOTSTRAP_SECRET = Buffer.from('d'.repeat(32)).toString('base64url')
-const BOOTSTRAP = { operator: 'zaebee', scopes: [...MUTATION_SCOPES], credential: `management-bootstrap-${BOOTSTRAP_SECRET}`, credentialFile: '' }
-let dates = Math.floor(Date.now() / 1000) + 3600
-let h: Host
+let chat: TelegramChat
 let sent: { chat_id: string; text: string }[]
+/** The runtime this suite drives. */
+let h: Host
 beforeEach(async () => {
   sent = []
-  stubTelegram(sent)
-  // A working spy on the Engine, so a suite cannot replace one of its methods silently (vitest 4 refuses that).
-  const decide = Engine.prototype.decide
-  if (!(decide as unknown as { mock?: unknown }).mock) {
-    vi.spyOn(Engine.prototype, 'decide').mockImplementation(function (this: Engine, ...args: Parameters<Engine['decide']>) {
-      return decide.apply(this, args)
-    })
-  }
-  h = await startRuntime(undefined, undefined, { bootstrap: BOOTSTRAP })
-  vi.spyOn(Commands.prototype, 'run').mockResolvedValue('')
-  vi.spyOn(Commands.prototype, 'credential').mockImplementation(async (name: string) => name === 'TELEGRAM_BOT_TOKEN' ? TOKEN : undefined)
-  vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : {
-    default_branch: 'master', permissions: { push: true } })
-  h.runtime.sources.register(telegramKind)
-  const settings = h.runtime.store.settings()
-  // `observe` mode: a direct message is a candidate only the main Session accepts, so a test says what became work and when.
-  h.runtime.store.saveSettings({ ...settings, sources: { ...settings.sources,
-    telegram: { enabled: true, config: { chats: [], directMessages: true } } },
-  policy: { ...settings.policy, sources: { ...settings.policy.sources,
-    telegram: { allowed: [{ id: OWNER, name: 'Owner' }], bots: [{ id: LISTED_BOT, name: 'Helper bot' }] } } } })
+  chat = await telegramChat(sent)
+  h = chat.host
 })
 afterEach(async () => {
-  dates = Math.max(dates, Math.floor(Date.now() / 1000) + ANSWER_WINDOW_MS / 1000 + 1)
-  vi.unstubAllGlobals()
-  vi.useRealTimers()
-  await h.stop()
+  // Whatever this test answered, the next one asks after that window.
+  chat.later()
+  await chat.stop()
 })
 let messageId = 100
 /** One Telegram direct message to the bot, dated a second after the last unless the test passes `date`. */
 function message(text: string, options: { from?: string; bot?: boolean } = {}): Trigger {
-  const message = { message_id: ++messageId, date: dates++, chat: { id: CHAT, type: 'private' },
+  const message = { message_id: ++messageId, date: chat.next(), chat: { id: CHAT, type: 'private' },
     from: { id: Number(options.from ?? OWNER), is_bot: options.bot ?? false, first_name: 'Owner' }, text } as unknown as TelegramMessage
   return telegramTrigger(message, BOT, telegramThreadForMessage(message, () => undefined))!
 }

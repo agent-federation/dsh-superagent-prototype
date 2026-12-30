@@ -192,7 +192,7 @@ export class Evals extends EnginePart {
     if (outcome.kind === 'accept' && evaluation.strength !== 'explicit' && !this.policy().admitsInferred(outcome.rules ?? [])) {
       throw new UserError('notExplicit')
     }
-    return this.decideEval(thread, evaluation, outcome)
+    return this.decideEval(thread, evaluation, outcome, triggerId)
   }
   /**
    * Queue a stored Trigger for a fresh Eval on its primary Thread and emit `trigger.requeued`; returns false while an Eval holds it.
@@ -319,7 +319,8 @@ export class Evals extends EnginePart {
       strength: gate.strength, actor: trigger.actor, basis: gate.basis, policyVersion: policy.version, startedAt: at, deadline: at }
   }
   /** Apply an outcome to an Eval of a Thread: the one in progress, or a gate-only one. */
-  private decideEval(thread: Thread, evaluation: Evaluation, outcome: Exclude<AssessmentOutcome, { kind: 'answer' } | { kind: 'operate' }>): Decision {
+  private decideEval(thread: Thread, evaluation: Evaluation, outcome: Exclude<AssessmentOutcome, { kind: 'answer' } | { kind: 'operate' }>,
+    triggerId?: string): Decision {
     const audit = outcome.audit ? { audit: outcome.audit } : {}
     // Requeue if Policy changed without a live policyChanged call (such as across an upgrade or restart).
     if (this.policy().version !== evaluation.policyVersion) {
@@ -347,7 +348,7 @@ export class Evals extends EnginePart {
       this.tickets.end(ticket.id, 'human', 'stopped', this.now(), typeof outcome.reason === 'string' ? outcome.reason : undefined)
       return decision
     }
-    return this.accept(thread, evaluation, outcome)
+    return this.accept(thread, evaluation, outcome, triggerId)
   }
   /**
    * The host's composed answer to a person's message, as `answerTo` built it: an `answer` Decision that keeps the `answer` value
@@ -523,14 +524,17 @@ export class Evals extends EnginePart {
     return decision
   }
   /** Record an accept with the Mandate the Eval gives, and have Tickets create its ticket. */
-  private accept(thread: Thread, evaluation: Evaluation, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Decision {
+  private accept(thread: Thread, evaluation: Evaluation, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>,
+    acceptedBy?: string): Decision {
     const at = this.now()
     const basis = { ...evaluation.basis, ...(outcome.rules ? { rules: outcome.rules } : {}) }
     const { strength, policyVersion, actor } = evaluation
     const mandate: Mandate = { strength, policyVersion, basis, actor, scope: outcome.scope }
     const ticketId = key('ticket', evaluation.id)
     const audit = outcome.audit ? { audit: outcome.audit } : {}
-    const opened = this.repo.triggers.get(evaluation.primary ?? evaluation.triggerIds.at(-1)!)
+    // The message whose accept this is: the one the Decision was made for, which `execute` passes, or, where the caller names
+    // none, the Eval's primary as its Trigger. It is the message that gets the Ticket's acknowledgement, and no other of its batch.
+    const opened = this.repo.triggers.get(acceptedBy ?? evaluation.primary ?? evaluation.triggerIds.at(-1)!)
     const triggers = () => evaluation.triggerIds.map(id => this.repo.triggers.get(id)).filter((item): item is Trigger => !!item)
     // A chat's message that started this Ticket is acknowledged here, while the accept is being recorded, before any worker
     // runs (`#365`) — and while the Ticket is not yet saved, so a Decision replayed after a restart records no second line.

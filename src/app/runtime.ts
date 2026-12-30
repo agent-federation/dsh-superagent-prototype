@@ -15,8 +15,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Accepted, Engine, key, reasonText, threadKey, type AcceptedAnswer, type EngineForSettings, type ReceiveResult, type Ticket,
-  type Trigger } from '../core/index.ts'
+import { Accepted, Engine, key, reasonText, threadKey, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { WEBHOOK_HEALTH } from '../sources/github-webhook.ts'
@@ -346,23 +345,20 @@ export class Runtime extends Service implements SourceHost {
         audit: this.audit, settings: this.settings,
         get engine() { return runtime.engine } })
       const policy = () => settingsPolicy(store.settings(), sources)
-      // A pass sends what its own accepts queued before it ends, as it does for every answer it composes; an accept outside a
-      // pass, such as a routing decision read between passes, sends its line at once.
-      const passesRunning = { count: 0 }
-      const started = (answer: AcceptedAnswer): void => {
-        const line = store.decisions.get(answer.decisionId)
-        if (line) sendAnswer({ outbox, triggers: store.triggers }, line, answer.receipt)
-        if (passesRunning.count === 0) void outbox.sent()
-        assessor.settle(answer.receipt)
-      }
       // A chat's own message that starts a Ticket is acknowledged by the runtime at that moment, in the accept's transaction,
-      // before any worker runs (`#365`): the line is `acceptedText`, in the language the message was written in.
+      // before any worker runs (`#365`): the line is `acceptedText`, in the language the message was written in. It is sent as
+      // soon as that accept is committed, so the chat reads it in the same pass the Ticket starts.
       const accepted = new Accepted({ repo: store, scope: sources, policy, assessor, executor, outbox },
         (text, ticket, title) => ({ text: acceptedText(text, ticket, title),
           report: { ticketId: ticket, title, language: acceptedLanguage(text), workStarted: true }, language: acceptedLanguage(text) }))
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
-        // The acknowledgement is sent once the accept that recorded it is committed, then settled like any other answer.
-        accepted: { part: accepted, chats: { windowed, chatThread: trigger => chatThread(trigger).ref }, started },
+        accepted: { part: accepted, chats: { windowed, chatThread: trigger => chatThread(trigger).ref },
+          started: answer => {
+            const line = store.decisions.get(answer.decisionId)
+            if (line) sendAnswer({ outbox, triggers: store.triggers }, line, answer.receipt)
+            void outbox.sent()
+            assessor.settle(answer.receipt)
+          } },
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
@@ -388,11 +384,10 @@ export class Runtime extends Service implements SourceHost {
         engine.evaluateDue()
         evals.set(evalsHealth(store))
       }
-      const pass = <T>(run: () => T): T => { passesRunning.count++; try { return run() } finally { passesRunning.count-- } }
-      const passes = this.passes = new Passes({ engine: {
-        receive: trigger => pass(() => engine.receive(trigger)), evaluateDue: () => pass(evaluateDue),
-        commandDue: () => pass(() => engine.commandDue()) },
-        effects, queued: () => { void outbox.sent() },
+      // A pass counts as running until what it started to do is done, so an accept inside `commandDue`'s async work still
+      // leaves its line to the pass's own send rather than sending it twice.
+      const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue,
+        commandDue: () => engine.commandDue() }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         ringWake: () => { for (const listener of runtime.wakeListeners) listener() },

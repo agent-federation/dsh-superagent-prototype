@@ -216,12 +216,13 @@ export const acceptedText = (text: string, ticket: string, title: string): strin
 export const acceptedLanguage = (text: string): AnswerLanguage => languageOf(text)
 
 /**
- * Whether the Trigger's Thread is its whole chat, which an answer is recorded on and counted per: a Telegram direct message's
- * Thread ends with that message, so the next question opens another; a Source whose Thread holds its messages, such as GitHub's,
- * is not.
+ * Whether the Trigger is a direct message whose chat its answers are composed per, and whose Thread is the whole chat: a
+ * Telegram direct message's Thread ends with that message, so the next question opens another; a Source whose Thread holds its
+ * messages, such as GitHub's, is not, and a group is not either.
  */
-export const windowed = (trigger: Trigger): boolean =>
-  trigger.source === 'telegram' && (trigger.channel?.address.direct === 'true' || trigger.threads[0]?.id.split(':').length === 2)
+export const windowed = (trigger: Trigger): boolean => direct(trigger) && trigger.threads[0]?.id.split(':').length === 2
+/** Whether the Trigger is a direct message to the runtime, by the Source's own record of it on the Channel `#350` reads too. */
+const direct = (trigger: Trigger): boolean => trigger.channel?.address.direct === 'true'
 /**
  * The chat an answer is recorded on and counted per, when its Source keeps one Thread per chat: a Telegram Thread names its chat
  * as `<chatId>:<topic or root message>`, and the chat is where the answering window of each flavour is measured.

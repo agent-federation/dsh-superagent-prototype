@@ -13,69 +13,34 @@
  * gets no fallback line: an accepted candidate ends the Eval that would have answered it.
  */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { Engine, key, type Trigger } from '../src/core/index.ts'
-import { Commands } from '../src/infra/commands.ts'
-import { telegramKind, telegramTrigger } from '../src/sources/telegram.ts'
+import { key, type Trigger } from '../src/core/index.ts'
+import { telegramTrigger } from '../src/sources/telegram.ts'
 import { telegramThreadForMessage, type TelegramMessage } from '../src/sources/telegram-trigger.ts'
 import { ANSWER_WINDOW_MS, FALLBACK, UNKNOWN_VERB } from '../src/app/answer.ts'
-import { MUTATION_SCOPES } from '../src/app/token.ts'
-import { startRuntime, type Host } from './fixtures/host.ts'
-import { stubTelegram } from './fixtures/telegram.ts'
+import type { Host } from './fixtures/host.ts'
+import { BOT, CHAT, LISTED_BOT, OWNER, STRANGER, telegramChat, type TelegramChat } from './fixtures/telegram-chat.ts'
 
-const BOT = { id: '999', username: 'dsh_bot' }
-const TOKEN = '123456:TEST-TOKEN'
 /** The owner's direct chat with the bot. */
-const CHAT = 7018897067, OWNER = '7018897067', STRANGER = '555444', LISTED_BOT = '424242'
-/** The operator credential the deployment holds: without one `/pause` would be refused instead of acted on. */
-const BOOTSTRAP_SECRET = Buffer.from('d'.repeat(32)).toString('base64url')
-const BOOTSTRAP = { operator: 'zaebee', scopes: [...MUTATION_SCOPES], credential: `management-bootstrap-${BOOTSTRAP_SECRET}`, credentialFile: '' }
-/**
- * The next date this file gives a message, already past every answer the chat got in earlier tests: a message inside the
- * answered window is not assessed, and one answered there does not become a Ticket.
- */
-let dates = Math.floor(Date.now() / 1000) + 3600
+let chat: TelegramChat
+/** The runtime this suite drives. */
 let h: Host
+/** The messages the runtime sent. */
 let sent: { chat_id: string; text: string }[]
 beforeEach(async () => {
-  // The Telegram Bot API, answering every sendMessage with the id of the message it would create.
   sent = []
-  stubTelegram(sent)
-  // A working spy on the Engine, so the runtime's own passes still decide everything (a suite cannot replace one silently).
-  // A spy that lets the Engine decide everything the runtime's passes consider, as the whole suite relies on (a suite cannot
-  // replace one of the Engine's methods silently in vitest 4, so this observes rather than stubs).
-  const decide = Engine.prototype.decide
-  if (!(decide as unknown as { mock?: unknown }).mock) {
-    vi.spyOn(Engine.prototype, 'decide').mockImplementation(function (this: Engine, ...args: Parameters<Engine['decide']>) {
-      return decide.apply(this, args)
-    })
-  }
-  h = await startRuntime(undefined, undefined, { bootstrap: BOOTSTRAP })
-  vi.spyOn(Commands.prototype, 'run').mockResolvedValue('')
-  vi.spyOn(Commands.prototype, 'credential').mockImplementation(async (name: string) => name === 'TELEGRAM_BOT_TOKEN' ? TOKEN : undefined)
-  vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : {
-    default_branch: 'master', permissions: { push: true } })
-  h.runtime.sources.register(telegramKind)
-  const settings = h.runtime.store.settings()
-  // `observe` mode: a direct message the owner writes is an explicit candidate, which the main Session alone accepts, so a work
-  // request it takes is the Ticket path's and every other direct message is what `#354`'s fallback answers.
-  h.runtime.store.saveSettings({ ...settings, sources: { ...settings.sources,
-    telegram: { enabled: true, config: { chats: [], directMessages: true } } },
-  policy: { ...settings.policy, sources: { ...settings.policy.sources,
-    telegram: { allowed: [{ id: OWNER, name: 'Owner' }], bots: [{ id: LISTED_BOT, name: 'Helper bot' }] } } } })
+  chat = await telegramChat(sent)
+  h = chat.host
 })
 afterEach(async () => {
   // Whatever this test answered, the next one asks after that window.
-  dates = Math.max(dates, Math.floor(Date.now() / 1000) + ANSWER_WINDOW_MS / 1000 + 1)
-  vi.unstubAllGlobals()
-  // A failing assertion must not leave the fake clock of a test behind.
-  vi.useRealTimers()
-  await h.stop()
+  chat.later()
+  await chat.stop()
 })
 let messageId = 100
 /** One Telegram direct message to the bot, as the Source receives it, dated when the test asks for it unless it passes `date`. */
 function message(text: string, options: { from?: string; bot?: boolean; date?: number } = {}): Trigger {
   // Telegram dates a message in whole seconds, so each message is dated a second after the last.
-  const message = { message_id: ++messageId, date: options.date ?? dates++, chat: { id: CHAT, type: 'private' },
+  const message = { message_id: ++messageId, date: options.date ?? chat.next(), chat: { id: CHAT, type: 'private' },
     from: { id: Number(options.from ?? OWNER), is_bot: options.bot ?? false, first_name: 'Owner' }, text } as unknown as TelegramMessage
   return telegramTrigger(message, BOT, telegramThreadForMessage(message, () => undefined))!
 }
