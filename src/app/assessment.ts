@@ -1,8 +1,9 @@
 /** Proactive candidate assessment for the main Session: relays candidate cards, serves bounded context reads, and records outcomes. */
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { answerReceipt, answerTo, reasonText, threadKey, UserError, type Answer, type AnswerFlavour, type AnswerReceipt, type AnswerRecord, type Assessor,
-  type AssessmentOutcome, type Candidate, type Decision, type EngineForMainSession, type Outcome, replyId, type Thread, type Trigger } from '../core/index.ts'
+import { answerReceipt, answerTo, isAnswerFlavour, reasonText, threadKey, UserError, type Answer, type AnswerFlavour, type AnswerReceipt, type AnswerRecord,
+  type Assessor, type AssessmentOutcome, type Candidate, type Decision, type EngineForMainSession, type Outcome, replyId, type Thread,
+  type Trigger } from '../core/index.ts'
 import { AdmissionDirectionSchema, RuleAssessmentSchema, allowedSender, assessmentOutcome, directionAllowed,
   settingsPolicy as policyOf, type Settings } from '../policy.ts'
 import { checkedImText } from '../infra/text.ts'
@@ -12,7 +13,7 @@ import type { Deployment } from '../deployment.ts'
 import { admissionContext } from '../sources/admission-context.ts'
 import { readRepositoryPath } from '../sources/github-read.ts'
 import type { TriggerContext } from '../sources/kind.ts'
-import { answerText, answerThread, asksStatus, fallbackText, languageOf, recentAnswer, statusCard, statusCommand, UNKNOWN_VERB,
+import { answerText, answerThread, answerWindow, asksStatus, fallbackText, languageOf, statusCard, statusCommand, UNKNOWN_VERB,
   type AnswerLanguage, type AnswerSource } from './answer.ts'
 import { GROUP_REFUSAL, UNAVAILABLE, carryOut, chatCommand, operateOutcome, unknownCommand, type ChatCommand,
   type ChatCommandHost } from './commands-chat.ts'
@@ -154,7 +155,7 @@ function statusQuestion(host: AssessorHost, candidate: Candidate): Trigger | und
 const windowed = (trigger: Trigger): boolean => trigger.source === 'telegram'
 /**
  * The chat an answer is recorded on and counted per, when its Source keeps one Thread per chat: a Telegram Thread names its
- * chat as `<chatId>:<topic or root message>`, and the chat is what the answering window is measured in.
+ * chat as `<chatId>:<topic or root message>`, and the chat is where the answering window of each flavour is measured.
  */
 const chatThread = (trigger: Trigger): Thread => {
   const ref = trigger.threads[0]!
@@ -162,16 +163,30 @@ const chatThread = (trigger: Trigger): Thread => {
   return { key: threadKey({ source: ref.source, id }), ref: { source: ref.source, id }, createdAt: trigger.at, subscriptions: [], correlated: [],
     pending: [], meta: {} }
 }
+/** The flavour of the answer a Decision recorded, for the answering window: a record `#354` wrote keeps a bare `answerCode`. */
+const answerFlavour = (decision: { audit?: Record<string, unknown> }): AnswerFlavour | undefined => {
+  const flavour = (decision.audit?.answer as { flavour?: unknown } | undefined)?.flavour
+  return isAnswerFlavour(flavour) ? flavour : undefined
+}
+/** Where the delivery of the answer a Decision recorded stands, as the Decision kept it. */
+const answerStatus = (decision: { audit?: Record<string, unknown> }): string | undefined =>
+  (decision.audit?.answer as { receipt?: { status?: string } } | undefined)?.receipt?.status
 /**
- * Whether the chat answers inside its window, and what it got there: the last answer a chat receives is the one the window
- * counts from, so a question re-asked just after a discarded restart is still throttled by the answer a person has.
+ * Whether the chat already got an answer of `flavour` inside that flavour's window, and what it got there (`#364`): the last
+ * answer of the same flavour a chat actually received is the one the window counts from, so a question re-asked just after a
+ * discarded restart is still throttled by the answer a person has. An answer of another flavour is not that window — a
+ * fallback line spends nothing of the card's, and the card spends nothing of the line's — and neither is an answer that was
+ * itself throttled: it sent nothing, so it stands where the answer it counted stood, and a second message inside that answer's
+ * window is throttled by it, naming it rather than the throttled one.
  */
-function withinWindow(trigger: Trigger, host: AssessorHost, now: number): { last: number } | undefined {
+function withinWindow(flavour: AnswerFlavour, trigger: Trigger, host: AssessorHost, now: number): { last: number } | undefined {
   if (!windowed(trigger)) return undefined
   // Only committed Decisions count: this runs inside the transaction that started the Eval, which holds none yet.
   const all = host.store.decisions.byThread(answerThread(chatThread(trigger)))
-  const last = recentAnswer(all, now)
-  return last === undefined ? undefined : { last }
+  const received = [...all].reverse().find(decision => decision.kind === 'answer' && answerFlavour(decision) === flavour
+    && answerStatus(decision) !== 'throttled')
+  const at = received ? Date.parse(received.at) : Number.NaN
+  return Number.isFinite(at) && now - at < answerWindow(host.settings().limits?.answerWindowSeconds) ? { last: at } : undefined
 }
 /**
  * Compose and send the answer to `candidate`'s status question, or record why there is none: the card is read from the Store,
@@ -199,7 +214,7 @@ interface Said { text: string; report: Record<string, unknown> }
  * @returns false when the Engine refused the answer, which is then the assessment's to record.
  */
 function sendAnswer(flavour: AnswerFlavour, trigger: Trigger, said: Said, host: AssessorHost): boolean {
-  const window = withinWindow(trigger, host, Date.parse(host.status().now()))
+  const window = withinWindow(flavour, trigger, host, Date.parse(host.status().now()))
   const receipt = answerReceipt(trigger)
   try {
     host.engine.answer(answerTo(flavour, placeOf(trigger), said.text, said.report,
@@ -248,16 +263,17 @@ function fallbackMessage(trigger: Trigger, alone: boolean, host: AssessorHost): 
   return unknownCommand(trigger.text) || alone
 }
 /**
- * Answer `trigger` with the fixed fallback line (`#354`), unless the chat already has its answer inside the answering window:
- * then nothing is sent, and the Decision says the message was throttled, so a loop cannot stream messages into a chat and the
- * fallback is no way around the window. It creates no Ticket, starts no work and claims none.
+ * Answer `trigger` with the fixed fallback line (`#354`), unless the chat already has this line inside its own answering window
+ * (`#364`: the sentence and the verbs are two flavours, neither spending the other's window): then nothing is sent, and the
+ * Decision says the message was throttled, so a loop cannot stream messages into a chat and the line is no way around the
+ * window. It creates no Ticket, starts no work and claims none.
  */
 function composeFallback(trigger: Trigger, host: AssessorHost): void {
-  const window = withinWindow(trigger, host, Date.parse(host.status().now()))
   // An unknown slash command gets the verbs, every other message the generic sentence: two flavours of one line, and the
   // report names which line the chat got, in which language, and that no work was started.
   // `/status` is the card's question, not an unknown command: `answered()` gives it the card before this line is reached.
   const verb = unknownCommand(trigger.text)
+  const window = withinWindow(verb ? 'verb' : 'fallback', trigger, host, Date.parse(host.status().now()))
   const receipt = answerReceipt(trigger)
   // The fallback keeps the receipt every answer takes, so its delivery settles on the same Decision a card's does.
   host.engine.answer(answerTo(verb ? 'verb' : 'fallback', placeOf(trigger), verb ? UNKNOWN_VERB : fallbackText(trigger.text),

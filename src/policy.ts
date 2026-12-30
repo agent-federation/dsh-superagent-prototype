@@ -148,8 +148,19 @@ export const ExecutorConfigSchema = z.object({
   blockedCommands: z.array(CommandNameSchema).default([]),
 }).strict()
 export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
+/**
+ * The Policy's answering window (`#364`): how long a chat goes without a second answer of the same flavour. A deployment that
+ * states none gets the runtime's own default, and the length does not depend on the flavour.
+ */
+const AnswerWindowSchema = z.number().int().min(1).max(3600).default(WINDOW_MS / 1000)
+/** Runtime-wide limits a deployment states: the blocks of the settings that are policy rather than configuration or models. */
+export const LimitsSchema = z.object({
+  /** How long the answering window is, in seconds, for each flavour of answer separately. */
+  answerWindowSeconds: AnswerWindowSchema,
+}).strict().default({ answerWindowSeconds: WINDOW_MS / 1000 })
 export const SettingsSchema = z.object({
   paused: z.boolean().default(false),
+  limits: LimitsSchema,
   sources: z.record(z.string().regex(/^[a-z][a-z0-9-]*$/), SourceInstanceSchema).default({}),
   policy: PolicyConfigSchema.default(() => PolicyConfigSchema.parse({})),
   eval: EvalConfigSchema.default(() => EvalConfigSchema.parse({})),
@@ -244,7 +255,8 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
     return { admissible: true, strength: 'inferred', basis: { ...recorded, via: 'admission', cell, observation: { mode } } }
   }
   return {
-    version, paused: settings.paused, evalTimeoutMs: settings.eval.timeoutSeconds * 1000, answerWindow: { windowMs: WINDOW_MS },
+    version, paused: settings.paused, evalTimeoutMs: settings.eval.timeoutSeconds * 1000,
+    answerWindow: { windowMs: settings.limits.answerWindowSeconds * 1000 },
     gate(trigger: Trigger, thread, tickets) {
       if (!trigger.human) return machineGate(trigger)
       const allowed = allowedSender(settings, trigger.actor)

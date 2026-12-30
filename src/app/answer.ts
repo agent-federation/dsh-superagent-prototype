@@ -8,11 +8,8 @@
  * the Decision keeps. A message that asks for work, names a subject, or reads as anything else is left to the assessment and
  * the Ticket path exactly as before.
  */
-import { WINDOW_MS, threadKey, type ChannelRef, type DecisionKind, type Thread, type Ticket, type Trigger } from '../core/index.ts'
+import { threadKey, WINDOW_MS, type ChannelRef, type DecisionKind, type Thread, type Ticket, type Trigger } from '../core/index.ts'
 import type { Settings } from '../policy.ts'
-
-/** How long one Thread's chat goes without a second answer after one was composed: the window the core's answers read too. */
-export const ANSWER_WINDOW_MS = WINDOW_MS
 
 /**
  * Phrase lists of the languages a person writes a status question in. They are question matchers, not prose: a word here only
@@ -203,20 +200,19 @@ export const fallbackText = (text: string): string => FALLBACK[languageOf(text)]
 
 /** Where an answer to `trigger` goes: the Channel it came from, where the Source recorded one. */
 export const answerChannel = (trigger: Trigger): ChannelRef | undefined => trigger.channel
-/** The Thread whose answering window this answer shares, keyed as a Thread is. */
+/** The Thread whose answering windows this answer shares, keyed as a Thread is. */
 export const answerThread = (thread: Thread): string => threadKey(thread.ref)
 /**
- * The time of the answer `thread`'s chat already got, when a new answer there would land inside `window` after it and is
- * therefore throttled instead; `undefined` when the Thread may be answered now.
+ * How long one chat goes without a second answer of the same flavour after one was composed (`#364`): the runtime's own default,
+ * which a deployment states as the Policy's `limits.answerWindowSeconds`. It is one window per flavour, not one per chat — a
+ * fallback line that says nothing about the runtime must not silence the card a question after it asks for.
  */
-export function recentAnswer(decisions: readonly { kind: DecisionKind; at: string; audit?: Record<string, unknown> }[], now: number,
-  window = ANSWER_WINDOW_MS): number | undefined {
-  // An answer that was itself throttled sent nothing, so the window counts from the last answer a chat actually got.
-  const last = decisions.filter(decision => decision.kind === 'answer'
-    && (decision.audit as { answer?: { receipt?: { status?: string } } } | undefined)?.answer?.receipt?.status !== 'throttled').at(-1)
-  const at = last ? Date.parse(last.at) : Number.NaN
-  return Number.isFinite(at) && now - at < window ? at : undefined
-}
+export const ANSWER_WINDOW_MS = WINDOW_MS
+/**
+ * The window a chat's answers are measured against, in milliseconds: the seconds the Policy states, and the runtime's own
+ * default where it states none.
+ */
+export const answerWindow = (seconds?: number): number => (seconds ?? ANSWER_WINDOW_MS / 1000) * 1000
 /** What a chat gets in place of an answer its conversation can never receive. */
 export const UNDELIVERED = 'This conversation can no longer receive my answers, so the status question could not be answered here.'
 /**

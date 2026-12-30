@@ -328,10 +328,14 @@ Mirror Feishu's scope shape:
   the text, the report behind it and the delivery's **receipt**: `sent`, `queued, not
   delivered yet`, or `failed`, never a claim of an answer that did not go out. No Ticket is
   created; the main Session never sees the question, and its card is not assessed.
-- A chat gets one answer per window: 30 seconds measured from its last answer. A question
-  asked inside the window is still recorded, as an `answer` Decision whose reason
-  (`answerThrottled`) states the window, the earlier answer it counted and how far off it
-  was; nothing is sent to the chat.
+- A chat gets one answer of each kind per window: 30 seconds measured from its last answer
+  of that kind, and one window per kind of answer, not one for the chat (`#364`). A card
+  spends nothing of the fallback line's window, the line nothing of the card's, and a
+  `/status <ref>` standing line nothing of either's; a command's reply is outside them all.
+  A question asked inside its kind's window is still recorded, as an `answer` Decision whose
+  reason (`answerThrottled`) states the window, the earlier answer of that kind it counted
+  and how far off it was; nothing is sent to the chat. Only an answer that was itself
+  throttled sent nothing, so only it is left out of the window a later answer counts from.
 - A conversation that can never receive the answer (the bot was blocked, the chat is gone)
   settles the receipt as failed, the Decision's reason says why (`answerGone`), and the chat
   is sent one short line in place of the card once that conversation can take it.
