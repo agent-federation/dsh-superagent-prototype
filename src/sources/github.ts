@@ -10,7 +10,7 @@ import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddres
 import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, GithubIssue, PullRef } from './github-trigger.ts'
 import { CommitSchema, commitTime, regretFact, revertReferences } from './github-regret.ts'
-import { BRANCH_LISTING_MS, BranchListings, baseCloneOf, branchVisible, observePull, openPullsOn, pullRef, pullsOf, readPull, repositoryOf,
+import { BRANCH_LISTING_MS, BranchListings, observePull, openPullsOn, pullRef, pullsOf, readPull, repositoryOf,
   type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
 import { DEFAULT_WEBHOOK_PORT, KEEPER_INTERVAL_MS, keepDeliveries, takeWake, WEBHOOK_HEALTH, type WakeFamily, type WakeHint } from './github-webhook.ts'
@@ -418,23 +418,6 @@ export interface Round {
 }
 export const newRound = (signal?: AbortSignal): Round => ({ started: new Date().toISOString(), signal, pulls: new Map(), read: new Set(),
   failures: [], dropped: [], abandoned: [], tally: { skipped: 0 } })
-/** The base clones a round reads Ticket branches from, by repository: `executor.baseClone` for its own, else the template. */
-export function baseClonesOf(ctx: SourceContext): Map<string, string> | undefined {
-  const { repository: watched } = ctx.deployment
-  const tickets = ctx.tickets.open().flatMap(ticket => ticket.branch?.pr === undefined ? [ticket] : [])
-  const repositories = [...new Set(tickets.flatMap(ticket => {
-    const repository = repositoryOf(String(ticket.channels[0]?.address.repository ?? ''), watched)
-    return repository ? [repository] : []
-  }))]
-  if (!repositories.length) return undefined
-  // The branch's ref is read from the clone the Executor names for the repository, from the Executor's own settings.
-  const clones = new Map<string, string>()
-  for (const repository of repositories) {
-    const clone = baseCloneOf(ctx, repository)
-    if (clone) clones.set(repository, clone)
-  }
-  return clones
-}
 const stopped = (ctx: SourceContext, round: Round): boolean => !!round.signal?.aborted || !ctx.config(SOURCE)
 /** Throws once the round was stopped (signal aborted or Source switched off), so no cursor or side effect advances after it. */
 function stillRunning(ctx: SourceContext, round: Round): void {
@@ -722,7 +705,7 @@ export const ROUND_STEPS: readonly RoundStep[] = [
   { family: 'notifications', run: (ctx, round) => pollNotifications(ctx, round) },
   { family: 'repository', run: (ctx, round) => pollRepository(ctx, round) },
   { family: 'repository', run: (ctx, round, signal) => pollTicketPulls(ctx, signal, round) },
-  { family: 'repository', run: (ctx, round, signal) => pollTicketBranches(ctx, signal, round, { baseClones: baseClonesOf(ctx) }) },
+  { family: 'repository', run: (ctx, round, signal) => pollTicketBranches(ctx, signal, round) },
   { family: 'repository', run: (ctx, round, signal) => pollReverts(ctx, signal, round) },
   { family: 'threads', run: (ctx, round, signal) => pollThreads(ctx, signal, round) },
 ]
@@ -999,9 +982,7 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
  * whose pull request is known, or that was looked for in the last `BRANCH_LISTING_MS`, is left to `pollTicketPulls`, which
  * follows what it found; the listings themselves are kept on the Source's state, from one round to the next.
  */
-export async function pollTicketBranches(ctx: SourceContext, signal?: AbortSignal, round = newRound(signal),
-  /** The base clone a branch is read from, by repository: the one the deployment prepares its workspaces from. */
-  options: { baseClones?: Map<string, string> | undefined } = {}): Promise<void> {
+export async function pollTicketBranches(ctx: SourceContext, signal?: AbortSignal, round = newRound(signal)): Promise<void> {
   const branches = ctx.tickets.branches()
   if (!branches.length) return
   const listings = BranchListings.parse(ctx.state.get(KV.github.branches) ?? {})
@@ -1023,10 +1004,11 @@ export async function pollTicketBranches(ctx: SourceContext, signal?: AbortSigna
       const listed = await openPullsOn(ctx, repository, branch, round.signal, listings, olderThan)
       stillRunning(ctx, round)
       if (listed === undefined) return
-      // A list that names none is what a query sorted by creation says when it stopped early: the clone the deployment prepares
-      // workspaces from is asked whether the branch was pushed, and what it answers is what is left for now.
-      const pushed = listed.length > 0 || await branchVisible(ctx, repository, branch, { clone: options.baseClones?.get(repository), signal: round.signal })
-      if (!pushed) return
+      // Only a listed pull request is claimed: the branch being pushed says nothing about a pull request existing, and a claim
+      // of none records `#undefined`, which no merge ever closes, so the Ticket never ends (#377). A list that names none is a
+      // "not yet": the next round looks again. The clone's word stays where it is honest, deciding whether a merged pull
+      // request belongs to a Ticket's branch (see `branchVisible`), where its number is already known.
+      if (!listed.length) return
       ctx.tickets.claim(threadKey({ source: SOURCE, id: githubRefId(repository, listed[0]!) }), branch)
       // The pull request is followed now: what it holds is read as any followed one is.
       for (const number of listed) await pull(ctx, round, githubRefId(repository, number))
