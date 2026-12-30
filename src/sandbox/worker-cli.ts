@@ -21,12 +21,11 @@
  */
 import { spawn } from 'node:child_process'
 import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { brokerRequest } from './client.ts'
 import { MAX_BUNDLE_BYTES, MAX_BUNDLE_HEADER_BYTES, MAX_BUNDLE_PREREQUISITES, parseBundleHeader } from './bundle.ts'
-import { CAPABILITY_PATH } from './layout.ts'
+import { CAPABILITY_PATH, CONTAINER_TMP_DIRECTORY } from './layout.ts'
 import { PROTOCOL_VERSION, requestNonce, type BrokerRequestEnvelope, type BrokerResponse, type RequestScope } from './protocol.ts'
 
 export const DEFAULT_BROKER_SOCKET = '/run/dsh-broker/broker.sock'
@@ -87,7 +86,8 @@ const resolveOptions = (options: WorkerCliOptions): ResolvedCli => ({
   bindingPath: options.bindingPath ?? process.env.DSH_BROKER_BINDING ?? options.capabilityPath ?? process.env.DSH_BROKER_CAPABILITY ?? DEFAULT_CAPABILITY_PATH,
   mirrorPath: options.mirrorPath ?? process.env.DSH_BROKER_MIRROR ?? DEFAULT_MIRROR_PATH,
   realGit: options.realGit ?? process.env.DSH_REAL_GIT ?? DEFAULT_REAL_GIT,
-  tempRoot: options.tempRoot ?? tmpdir(),
+  // A push's bundle is made in the container's own tmpfs, which the container removes with itself: never the host's (#371).
+  tempRoot: options.tempRoot ?? process.env.TMPDIR ?? CONTAINER_TMP_DIRECTORY,
   maxStdinBytes: options.maxStdinBytes ?? DEFAULT_MAX_STDIN_BYTES,
   request: options.request ?? brokerRequest,
   runGit: options.runGit ?? runRealGit,

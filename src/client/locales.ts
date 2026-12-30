@@ -901,6 +901,8 @@ const TEXT = {
   'healthCode.pollFailures': ['连续 {count} 次轮询失败，最近一次：{error}', HEALTH_TEXT.pollFailures],
   'healthCode.rateLimit': ['GitHub 频率限制已耗尽：{error}', HEALTH_TEXT.rateLimit],
   'healthCode.budgetGuard': ['GitHub 频率限制余量较低（剩余 {remaining} 次），每 {interval} 秒轮询一次', HEALTH_TEXT.budgetGuard],
+  'healthCode.scratchFull': ['临时目录根 {path} 已满（{error}），Worker 的文件无法写入', HEALTH_TEXT.scratchFull],
+  'healthCode.scratchUnwritable': ['临时目录根 {path} 无法写入（{error}），Worker 的文件无法写入', HEALTH_TEXT.scratchUnwritable],
 } as const satisfies Record<string, readonly [string, string]>
 export type DshSuperagentKey = keyof typeof TEXT
 const language = (index: 0 | 1) => Object.fromEntries(Object.entries(TEXT).map(([key, pair]) => [key, pair[index]])) as Record<DshSuperagentKey, string>

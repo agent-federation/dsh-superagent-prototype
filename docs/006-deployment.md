@@ -104,6 +104,7 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 | Key | Required | Meaning |
 | --- | --- | --- |
 | `stateDir` | yes | Absolute path: the database, the lock, the management capability token, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. It must be a private `0700` directory owned by the service user; startup fails if an existing directory has group or other permission bits. Back it up before upgrades |
+| `scratchRoot` | no | Absolute path of the directory disposable Worker files are created in: each launch's own directory and the `TMPDIR` its prepare command is given, a review's run directory, and the directories a Worker CLI makes. Empty takes `<stateDir>/scratch`. Every run's directory is removed when the run ends, on success, failure or a thrown error; a startup removes what a crash left once it is older than 24 hours, so a run in flight is never collected. A root that cannot take a directory is the `scratch` health entry, which `/status` and the overview show. Name a directory on a disk with room larger than the host's tmpfs: a full `/tmp` fails every Worker command with `ENOSPC` while the disk that holds the state is nearly empty. Volatile: read on each use |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
 | `review.checkout` | no | Absolute path of the clone a reviewed head is read from; empty falls back to the Execution settings' directory root only when that root is itself the clone |
 | `review.model`, `review.model.provider`, `review.reasoningEffort` | no | The model reviews run on, the provider a bare model name belongs to, and the reasoning effort. Empty takes `REVIEW_MODEL`, then the session default model. See "Review model and provider" below. Volatile: read on each review |
@@ -229,7 +230,7 @@ legacy fallback to the Execution settings root, which is only correct when that 
 | `model` | no | The model recorded in the review for attribution. PR-Agent reads the model it actually uses from `CONFIG__MODEL` or its own settings |
 | `engineVersion` | no | The release recorded in the review identity and checked at startup; empty takes `0.51.0`, the shape the adapter parses |
 | `timeoutMs` | no | Ceiling of one run, default `600000`. The review job's own 900-second budget can still lower it |
-| `tempRoot` | no | Parent of the disposable run directory; the system temp directory by default |
+| `tempRoot` | no | Parent of the disposable PR-Agent run directory; a run directory of the deployment's scratch root by default |
 | `envNames` | no | **The whole environment allowlist.** The child starts with an empty environment; only these names reach it. A name that looks like a token, a credential or a Git/SSH variable (`GH_TOKEN`, `GIT_ASKPASS`, `GITHUB_TOKEN`, `SOME_SECRET`, …) is refused at startup |
 | `env` | no | Values for allowlisted names written here. Volatile: read on each review |
 | `providerEnvFiles` | no | Operator-owned `NAME=value` files. Only allowlisted names are kept, so a file that also holds a Git token hands over only what was allowlisted. Volatile: read on each review |

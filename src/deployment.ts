@@ -28,6 +28,11 @@ export const Config = s.object({
     scopes: s.array(s.string()).default([]).description('Scopes the bootstrap credential holds, which it cannot hand on beyond.'),
     credentialFile: s.string().default('').description('Absolute path of the file holding the bootstrap credential\'s secret (43 base64url characters), read at startup with the service token\'s private-file discipline.'),
   }).description('Deployment-provisioned bootstrap operator credential (C-3a.2). It admits one named operator that issues its own short-lived credentials; it is never a browser or panel credential.'),
+  scratchRoot: s.string().default('')
+    .description('Absolute path of the directory disposable Worker files are created in: each run\'s own directory is removed when it '
+      + 'ends, and a startup removes what a crash left behind. Empty takes `<stateDir>/scratch`. Name a directory on a disk with room '
+      + 'larger than the host\'s tmpfs: a full scratch root fails every Worker command (ENOSPC) and is reported as a health entry (#371).')
+    .volatile(),
   promptMaxChars: s.number().min(LIMITS.promptMaxChars.min).max(LIMITS.promptMaxChars.max).step(1).default(100000)
     .description('Largest saved prompt configuration, in characters.').volatile(),
   admissionContextMaxPages: s.number().min(LIMITS.admissionContextMaxPages.min).max(LIMITS.admissionContextMaxPages.max).step(1).default(10)
@@ -93,6 +98,8 @@ export const Config = s.object({
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
   stateDir: string
+  /** The directory disposable Worker files are created in; empty takes `<stateDir>/scratch` (#371). */
+  scratchRoot: string
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
@@ -155,11 +162,13 @@ export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
   const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
+  const scratch = String(readable(config.scratchRoot, '')).trim()
+  if (scratch !== '' && !isAbsolute(scratch)) throw new Error('dsh-superagent scratchRoot must be an absolute path, or empty for <stateDir>/scratch')
   const sandbox = resolveSandboxConfig(SandboxConfigSchema.parse(config.sandbox ?? {}), stateDir)
   const problems = validateSandboxConfig(sandbox)
   if (problems.length) throw new Error(`dsh-superagent sandbox configuration is invalid: ${problems.join('; ')}`)
   const bootstrap = bootstrapGrant(config.bootstrap ?? { operator: '', scopes: [], credentialFile: '' })
-  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, sandbox, bootstrap,
+  return { stateDir, scratchRoot: scratch, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, sandbox, bootstrap,
     prAgent: prAgentSetting(config.prAgent), review: reviewSetting(config.review), sessionBindings: config.sessionBindings }
 }
 

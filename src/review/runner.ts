@@ -15,7 +15,7 @@
  */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { ReviewEngine } from '../app/review-engine.ts'
@@ -55,7 +55,10 @@ export interface ReviewRunOptions {
    * the artifact fails `bundle/no-secrets` instead of passing unexamined.
    */
   suppliedSecrets?: readonly string[]
-  /** Parent of the private directory a repository bundle is cloned into; defaults to the system temporary directory. */
+  /**
+   * Parent of the private directories a repository bundle is cloned into and a head is checked out in; defaults to the
+   * system temporary directory. The runtime hands it the deployment's scratch root (#371).
+   */
   tempRoot?: string
 }
 /** The facts resolved before the engine runs; the CLI's dry run prints these. */
@@ -280,13 +283,22 @@ export async function resolveReviewInvocation(options: Omit<ReviewRunOptions, 'e
   const invocation = acceptInvocation(options)
   const git = gitFor(options)
   const repository = requestRepository(options)
-  const opened = openRepository(git, repository, options.tempRoot ?? tmpdir(), invocation)
+  const opened = openRepository(git, repository, preparedTempRoot(options), invocation)
   try {
     const facts = resolveFrom(git, opened.repository, invocation, options.remote)
     return { invocation, ...facts, ...opened.bundle === undefined ? {} : { bundle: opened.bundle } }
   } finally {
     disposeRepository(opened)
   }
+}
+
+/** The parent of this run's private directories: the caller's, or the system temporary directory it named nothing. */
+const tempRootOf = (options: { tempRoot?: string }): string => options.tempRoot ?? tmpdir()
+/** The same, once the directory exists: a scratch root the deployment names may not have been created yet. */
+const preparedTempRoot = (options: { tempRoot?: string }): string => {
+  const root = tempRootOf(options)
+  mkdirSync(root, { recursive: true, mode: 0o700 })
+  return root
 }
 
 /** The receipt arguments the caller supplied; `suppliedSecrets` is what lets `bundle/no-secrets` fail. */
@@ -307,7 +319,7 @@ export async function runReviewInvocation(options: ReviewRunOptions): Promise<Re
   const invocation = acceptInvocation(options)
   const git = gitFor(options)
   const repository = requestRepository(options)
-  const tempRoot = options.tempRoot ?? tmpdir()
+  const tempRoot = preparedTempRoot(options)
   const opened = openRepository(git, repository, tempRoot, invocation)
   const worktreeRoot = mkdtempSync(join(tempRoot, 'dsh-review-'))
   const worktree = join(worktreeRoot, 'head')

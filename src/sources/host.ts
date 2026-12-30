@@ -22,6 +22,8 @@ export const HEALTH_TEXT = {
   pollFailures: '{count} consecutive failed polls; last: {error}',
   rateLimit: 'GitHub rate limit exceeded: {error}',
   budgetGuard: 'GitHub rate-limit headroom is low ({remaining} remaining); polling every {interval}s',
+  scratchFull: 'The scratch root {path} is full ({error}), so Worker files cannot be written there',
+  scratchUnwritable: 'The scratch root {path} cannot be written ({error}), so Worker files cannot be written there',
 } as const
 export type HealthCode = keyof typeof HEALTH_TEXT
 /**

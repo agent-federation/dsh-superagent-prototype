@@ -18,6 +18,7 @@ import { sessionRoute, ticketRoute } from '../app/routing.ts'
 import type { Sessions } from '../app/sessions.ts'
 import type { SandboxGeneration } from '../app/sandbox.ts'
 import { sandboxGeneration, type LaunchCheck } from '../sandbox/worker.ts'
+import { SCRATCH_STALE_MS, createScratchRun, isNoSpace, removeScratch, scratchOf, sweepScratch } from '../infra/scratch.ts'
 import { WorkspaceError, prepareSandboxWorkspace, sandboxWorkspaceProbeScript, type SandboxWorkspacePlan, type WorkspaceMode } from '../sandbox/workspace.ts'
 import { BASE_CLONE_UNUSABLE, BASE_NOT_REFERENCE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, StaleBaseError, baseCloneFor, checkBaseClone,
   notReferenceBaseMessage, repositoryOf, staleBaseGuardNotice, staleBaseMessage, unresolvableBaseMessage, unusableBaseMessage, type BaseCheck } from './base.ts'
@@ -25,6 +26,7 @@ import { WorktreeNameSchema } from '../app/assessment.ts'
 import type { Commands } from '../infra/commands.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
+import { health as healthOf, type Health } from '../sources/host.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 
 const now = (): string => new Date().toISOString()
@@ -91,8 +93,13 @@ export interface ExecutorHost {
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
   /** The `worker` health entry, which reports whether background worker event handling failed. */
   readonly health: HealthEntry
-  /** The deployment's machine settings: the state directory, and the sandbox configuration the prepare variables report. */
-  readonly machine: Pick<Machine, 'stateDir' | 'sandbox'>
+  /** The deployment's machine settings: the state directory, the scratch root, and the sandbox configuration the prepare variables report. */
+  readonly machine: Pick<Machine, 'stateDir' | 'sandbox'> & Partial<Pick<Machine, 'scratchRoot'>>
+  /**
+   * The `scratch` health entry (#371): a scratch root that cannot take a Worker's directory is reported here, as a stopped
+   * Source is, instead of ending that Worker's command with a bare `ENOSPC`. A host without one reports nothing.
+   */
+  readonly scratchHealth?: HealthEntry
   readonly lifetime: AbortSignal
   /** The deployment's own GitHub CLI and the Git a Source and the Executor read the deployment's clones with. */
   readonly commands?: Pick<Commands, 'read'> & Partial<Pick<Commands, 'withSignal'>>
@@ -304,6 +311,49 @@ export class DshExecutor implements Executor {
     return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir) }
   }
   /**
+   * The deployment's scratch root (#371), the directory every disposable file of a Worker lands in rather than the host's
+   * `/tmp`: `<stateDir>/scratch` unless the deployment names one.
+   */
+  private scratch() {
+    return scratchOf(this.host.machine.scratchRoot ?? '', this.host.machine.stateDir)
+  }
+  /**
+   * Makes one run's directory under the scratch root: a launch's, removed when the launch ends, or the directory a prepare
+   * command writes its temporary files into while it runs.
+   *
+   * A scratch root that cannot take it is the `scratch` health entry, which `/status` and the overview read, and the launch
+   * fails rather than a Worker dying on a bare `ENOSPC` with nothing saying so.
+   * @throws ScratchFullError when the root is full, or ScratchUnwritableError when it is not a writable directory.
+   */
+  private scratchRun(owner: string): string {
+    const spec = this.scratch()
+    try {
+      const directory = createScratchRun(spec, owner)
+      this.host.scratchHealth?.set({ state: 'ready', detail: `The scratch root ${spec.root} takes Worker files`, at: now() })
+      return directory
+    } catch (error) {
+      this.host.scratchHealth?.set({ ...healthOf('error', isNoSpace(error) ? 'scratchFull' : 'scratchUnwritable',
+        { path: spec.root, error: (error as { code?: string } | undefined)?.code ?? String(error) }), at: now() })
+      throw error
+    }
+  }
+  /**
+   * Runs `work` with a run directory of its own under the scratch root, named after the `owner`, and removes it whether
+   * `work` returns, fails or throws: the component that creates a copy removes it. The `tmp` inside it is what a prepare
+   * command receives as `TMPDIR`, and goes with the rest.
+   */
+  private async withScratch<T>(owner: string, work: (run: { directory: string; tmp: string }) => Promise<T>): Promise<T> {
+    const directory = this.scratchRun(owner)
+    try {
+      const tmp = join(directory, 'tmp')
+      await mkdir(tmp, { recursive: true })
+      return await work({ directory, tmp })
+    } finally { removeScratch(directory) }
+  }
+  /** Removes what a previous run left under the scratch root that is older than {@link SCRATCH_STALE_MS}, keeping what runs now. */
+  sweepScratchAtStartup(): string[] { return sweepScratch(this.scratch().root) }
+
+  /**
    * Prepares a new ticket's workspace the way this deployment executes Workers (#304).
    *
    * Host mode first refuses a base clone that is not the base branch at `refs/remotes/origin/<baseBranch>` — behind that ref
@@ -320,15 +370,22 @@ export class DshExecutor implements Executor {
     await mkdir(dirname(directory), { recursive: true })
     const command = this.host.store.settings().executor.prepare.trim()
     const env = this.prepareEnvironment(ticket)
-    await this.refuseStaleBase(ticket, directory, env)
-    // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
-    const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
-    if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal, env)
-      .catch(async (error: unknown) => {
-        // Remove an empty directory left by a failed prepare command so a later retry does not treat it as already prepared.
-        await rmdir(directory).catch(() => { /* Absent, or holding what the command wrote, which the output explains. */ })
-        throw new PrepareFailed(`The prepare command failed: ${error instanceof Error ? error.message : String(error)}`)
-      })
+    // Everything the prepare command writes into $TMPDIR lands under the deployment's scratch root, never the host's tmpfs (#371),
+    // and is removed with this run whenever the command ends.
+    const scratch = this.scratchRun('prepare')
+    try {
+      const tmp = join(scratch, 'tmp')
+      await mkdir(tmp, { recursive: true })
+      await this.refuseStaleBase(ticket, directory, env)
+      // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
+      const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
+      if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal, { ...env, TMPDIR: tmp })
+        .catch(async (error: unknown) => {
+          // Remove an empty directory left by a failed prepare command so a later retry does not treat it as already prepared.
+          await rmdir(directory).catch(() => { /* Absent, or holding what the command wrote, which the output explains. */ })
+          throw new PrepareFailed(`The prepare command failed: ${error instanceof Error ? error.message : String(error)}`)
+        })
+    } finally { removeScratch(scratch) }
     await mkdir(directory, { recursive: true })
     await verifyDirectory(directory, this.host.context.subprocess, this.host.lifetime)
   }
@@ -668,7 +725,16 @@ export class DshExecutor implements Executor {
     })
   }
   private relay({ id, text }: { id: string; text: string }): void { this.host.sessions.relay(id, text) }
+  /**
+   * Starts a launch with a run directory of its own under the deployment's scratch root (#371), and removes that directory
+   * whether the launch started, failed or threw: a failed launch leaves nothing behind, and what a crash leaves is swept at
+   * the next startup, once it is older than the bound.
+   */
   private async launch(ticket: Ticket, assignment: Assignment): Promise<void> {
+    await this.withScratch('launch', () => this.launchRun(ticket, assignment))
+  }
+  /** The launch itself, inside the run directory {@link launch} makes and removes. */
+  private async launchRun(ticket: Ticket, assignment: Assignment): Promise<void> {
     const current = () => {
       if (this.host.closing()) throw new Error('dsh-superagent is stopping')
       if (this.host.paused()) throw new Later('Processing is paused')
