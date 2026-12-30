@@ -14,7 +14,8 @@ import { CLAIM_LEASE_MS, DELIVERY_MAX_RECORDS, DELIVERY_RETENTION_MS, deliveryDi
   TRACKED_RECORDS, verifySignature, WAKE_EVENTS } from '../src/sources/github-webhook.ts'
 import { acceptWebhookSave, ingressLoaded, listen as listenRaw, READ_LIMIT, rotationExpired, serve as serveRaw, webhookSaveRule,
   WebhookSettingsSchema } from '../src/sources/github-webhook-ingress.ts'
-import { pollRound, ROUND_STEPS, WAKE_POLL_MS, watch, WEBHOOK_BLOCK_DEFAULTS, WEBHOOK_FIELDS, type RoundStep } from '../src/sources/github.ts'
+import { pollRound, ROUND_STEPS, WAKE_POLL_MS, WAKE_SETTLE_MS, watch, WEBHOOK_BLOCK_DEFAULTS, WEBHOOK_FIELDS, type RoundStep } from '../src/sources/github.ts'
+import { WAKE_RETRY_MS } from '../src/sources/github-wake.ts'
 import { sourceContextOf, type SourceContextDeps } from '../src/app/source-context.ts'
 import { sourceHealth } from '../src/app/views/sources.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
@@ -284,10 +285,11 @@ describe('claim, wake and completion', () => {
     expect(order).toEqual(['threads', 'notifications', 'repository', 'repository', 'repository', 'repository'])
     expect(takeWake(h.source, NOW + 1)).toBeUndefined()
   })
-  it('degrades a stale hint to a full round', async () => {
+  it('degrades a stale hint to a full round, still answering for the wake it names', async () => {
     const h = testHost()
     h.source.state.set(KV.webhook.wake, { repository: 'acme/widgets', families: ['threads'], at: new Date(NOW).toISOString() })
-    expect(takeWake(h.source, NOW + CLAIM_LEASE_MS + 1)).toBeUndefined()
+    // Its families no longer order the round, but the poller still answers for a wake it received (#369).
+    expect(takeWake(h.source, NOW + CLAIM_LEASE_MS + 1)).toEqual({ repository: 'acme/widgets', families: [], at: new Date(NOW).toISOString() })
     const order: string[] = []
     await pollRound(h.source, undefined, steps(order))
     expect(order).toEqual(['notifications', 'repository', 'repository', 'repository', 'repository', 'threads'])
@@ -685,6 +687,68 @@ describe('the woken poller', () => {
   })
 })
 
+/**
+ * Steps the loop's fake clock until `done` holds, a few timer ticks at a time: `advanceTimersByTimeAsync` runs a microtask,
+ * a chained read and the loop's own clock together, while one instant advanced at once would jump its sleeping timer
+ * straight to its deadline. The real deadline bounds a stall, which fails as a timeout rather than hanging the worker.
+ */
+async function drive<T>(done: () => T | undefined, budget = 120_000): Promise<T | undefined> {
+  const deadline = Date.now() + budget
+  for (;;) {
+    const value = done()
+    if (value !== undefined && value !== false && value !== 0 && value !== '') return value
+    if (Date.now() > deadline) throw new Error('the polling loop made no progress the test waits for')
+    await vi.advanceTimersByTimeAsync(WAKE_POLL_MS)
+  }
+}
+
+/** A wake that finds nothing ran; its trail line's first two clauses name when it was received and when it first looked. */
+const EMPTY_WAKE = /^wake received \d{4}-\d\d-\d\dT[\d:.]+Z, looked \d{4}-\d\d-\d\dT[\d:.]+Z/
+/** One `gh` answer per call, in the shapes the poller's reads expect; the loop under test reads nothing else. */
+const reads = (answer: (path: string) => unknown) => async (schema: unknown, path?: unknown): Promise<string> => {
+  const value = answer(String(path ?? ''))
+  if (typeof schema === 'string') return JSON.stringify(value)
+  return typeof schema === 'object' && schema !== null && 'parse' in schema ? JSON.stringify(value) : JSON.stringify(value)
+}
+/** A notification whose read window covers `at`, so the poller reads the Issue it names. */
+const notifiedAt = (number: number, at: string) => ({ id: `n${number}`, updated_at: at, reason: 'mention', repository: { full_name: 'acme/widgets' },
+  subject: { url: `https://api.github.com/repos/acme/widgets/issues/${number}`, type: 'Issue', title: 'One' } })
+/** The Issue `notifiedAt` names, and nothing else: it was opened before the read window, so only its comments are read. */
+const issueOnly = (path: string): unknown => /^repos\/acme\/widgets\/issues\/\d+$/.test(path)
+  ? { number: Number(path.split('/').at(-1)), title: 'One', body: '', state: 'open', created_at: '2026-09-01T00:00:00Z',
+    html_url: 'https://github.com/acme/widgets/issues/1', user: { login: 'carol', type: 'User' } }
+  : []
+describe('a wake that finds nothing', () => {
+  afterEach(() => { vi.useRealTimers() })
+  it('writes its trail line with the instants it looked, both at once and once the next ordinary round reports', async () => {
+    vi.useFakeTimers()
+    const h = testHost({ config: config({ pollSeconds: 60 }) })
+    const seen: string[] = []
+    Object.assign(h.source, { receive: (trigger: { id: string }) => { seen.push(trigger.id); return 'stored' } })
+    const controller = new AbortController()
+    try {
+      watch(h.source, controller.signal).catch(() => {})
+      // The first round runs at once; a wake arrives inside its 60-second sleep.
+      await drive(() => h.reports.github?.detail?.includes('0 notifications'))
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(h.ingress.admit(delivery({ delivery: `${GUID}-wake` }), Date.now())).toEqual({ status: 202 })
+      // The wake retries within the first minute, and every round of it finds nothing: its record names when it was
+      // received and every instant it looked, and the wake's own report carries the record beside the reads it made.
+      await drive(() => h.stored(KV.github.wakes)?.length)
+      const [line] = h.stored(KV.github.wakes)!
+      expect(line).toMatch(EMPTY_WAKE)
+      expect(line).toContain('found nothing')
+      const instants = [...line!.matchAll(/\d{4}-\d\d-\d\dT[\d:.]+Z/g)].map(match => Date.parse(match[0]))
+      expect(instants).toHaveLength(WAKE_RETRY_MS.length + 2)
+      expect(instants).toEqual([...instants].sort((a, b) => a - b))
+      expect(seen).toEqual([])
+      expect(h.reports.github?.detail).toContain(line)
+    } finally {
+      controller.abort()
+      await vi.advanceTimersByTimeAsync(WAKE_POLL_MS * 2)
+    }
+  })
+})
 describe('a Ticket branch in a polling round', () => {
   it('finds in a round of the runtime\'s own steps the pull request the Ticket opened, and follows it', async () => {
     // The step lives in `ROUND_STEPS`, which this round runs as the poller does: drop it from the table and the Ticket

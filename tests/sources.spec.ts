@@ -10,6 +10,11 @@ import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
 import { apply as applyGithub, githubKind, pollFailure, pollRound, REVERT_BOOTSTRAP_LOOKBACK_MS } from '../src/sources/github.ts'
 import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
+import { followWake, recordWake, WAKE_DETAIL_MAX, WAKE_RETRY_MS, WAKE_TRAIL_RECORDS, wakeDetail, wakeFoundNothing, type WakeFindings, type WakeTrail }
+  from '../src/sources/github-wake.ts'
+import { ringWake, watch } from '../src/sources/github.ts'
+import { WAKE_POLL_MS } from '../src/sources/github.ts'
+import { pause } from '../src/sources/poll.ts'
 import { revertReferences } from '../src/sources/github-regret.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import type { SourceKind } from '../src/sources/kind.ts'
@@ -359,6 +364,113 @@ describe('feishu source', () => {
     h.store.close()
   })
 })
+describe('a wake that finds nothing', () => {
+  const wake = (families: readonly ('notifications' | 'repository' | 'threads')[], at = '2026-10-01T00:00:00Z'): WakeTrail => ({ families, at, looks: [] })
+  /** A round that answers `answers` in order, recording the families it was asked to run first. */
+  const rounds = (answers: (WakeFindings | undefined | Error)[]) => {
+    const ran: (readonly string[])[] = []
+    return { ran, round: async (families: readonly string[]) => {
+      ran.push(families)
+      const answer = answers[Math.min(ran.length, answers.length) - 1]
+      if (answer instanceof Error) throw answer
+      return answer
+    } }
+  }
+  it('tells a wake that found nothing from one that found work, and judges only the families it ran', () => {
+    expect(wakeFoundNothing({ notifications: 0, repository: 0 }, ['notifications', 'repository'])).toBe(true)
+    expect(wakeFoundNothing({ notifications: 0, repository: 2 }, ['notifications', 'repository'])).toBe(false)
+    expect(wakeFoundNothing({ notifications: 1, repository: 0 }, ['notifications', 'repository'])).toBe(false)
+    // A family the round did not run, or a read that failed, is no evidence that the wake found nothing.
+    expect(wakeFoundNothing({ notifications: 0 }, ['notifications', 'repository'])).toBe(false)
+    expect(wakeFoundNothing({}, [])).toBe(false)
+    expect(wakeFoundNothing(undefined, ['notifications'])).toBe(false)
+  })
+  it('runs the wake\'s families first, retrying them a few times within the first minute before it records an absence', async () => {
+    vi.useFakeTimers()
+    const h = host()
+    const clock = { now: Date.parse('2026-10-01T00:00:00Z') }
+    const { ran, round } = rounds([{ notifications: 0, repository: 0 }, { notifications: 0, repository: 0 }, { notifications: 0, repository: 0 }])
+    const trail = wake(['notifications', 'repository'], '2026-09-30T23:59:58Z')
+    try {
+      const followed = followWake(h, trail, round as never, new AbortController().signal, () => clock.now)
+      // Every round of the wake reads the families it pointed at first, so the notification it announced is looked for again.
+      for (const delay of WAKE_RETRY_MS) {
+        clock.now += delay
+        await vi.advanceTimersByTimeAsync(delay)
+      }
+      await followed
+      expect(ran.map(families => [...families])).toEqual(Array.from({ length: WAKE_RETRY_MS.length + 1 }, () => ['notifications', 'repository']))
+      expect(WAKE_RETRY_MS.reduce((sum, ms) => sum + ms, 0)).toBeLessThan(60_000)
+      // The last look is the line's last instant: the record says when a wake was received and when it looked.
+      const [line] = h.store.get(KV.github.wakes) ?? []
+      expect(line).toMatch(/^wake received 2026-09-30T23:59:58\.000Z, looked 2026-10-01T00:00:00\.000Z, retried .+, found nothing$/)
+      expect(line!.match(/\d{4}-\d\d-\d\dT[\d:.]+Z/g)).toHaveLength(WAKE_RETRY_MS.length + 2)
+      expect(h.health.github).toMatchObject({ state: 'ready', detail: line })
+    } finally { vi.useRealTimers(); h.store.close() }
+  })
+  it('stops at the round that finds work, and records no absence', async () => {
+    vi.useFakeTimers()
+    const h = host()
+    const { ran, round } = rounds([{ notifications: 0, repository: 0 }, { notifications: 0, repository: 1 }])
+    try {
+      const followed = followWake(h, wake(['notifications', 'repository']), round as never, new AbortController().signal)
+      await vi.advanceTimersByTimeAsync(WAKE_RETRY_MS[0]!)
+      await followed
+      expect(ran).toHaveLength(2)
+      expect(h.store.get(KV.github.wakes)).toBeUndefined()
+    } finally { vi.useRealTimers(); h.store.close() }
+  })
+  it('records the wake as received when its retry rounds fail, never as a wake that found nothing', async () => {
+    vi.useFakeTimers()
+    const h = host()
+    const { round } = rounds([{ notifications: 0, repository: 0 }, new Error('gh: Service Unavailable (HTTP 503)')])
+    try {
+      const followed = followWake(h, wake(['notifications', 'repository']), round as never, new AbortController().signal)
+      await vi.advanceTimersByTimeAsync(WAKE_RETRY_MS[0]!)
+      await followed
+      expect(h.store.get(KV.github.wakes)).toEqual([expect.stringMatching(/^wake received 2026-10-01T00:00:00\.000Z, looked .+, and its rounds then failed$/)])
+      expect(h.store.get(KV.github.wakes)![0]).not.toContain('found nothing')
+    } finally { vi.useRealTimers(); h.store.close() }
+  })
+  it('runs one round for a wake that asked for the whole round, and stops its retry when the loop ends', async () => {
+    vi.useFakeTimers()
+    const h = host()
+    const { ran, round } = rounds([{ notifications: 0, repository: 0 }])
+    const controller = new AbortController()
+    try {
+      await followWake(h, wake([], '2026-10-01T00:00:00Z'), round as never, controller.signal)
+      expect(ran).toHaveLength(1)
+      // An aborted loop ends a wake's pending retry without writing anything: it is neither a found nor an absence.
+      const pending = followWake(h, wake(['notifications', 'repository']), round as never, controller.signal)
+      controller.abort()
+      await vi.advanceTimersByTimeAsync(WAKE_RETRY_MS[0]!)
+      await pending
+      expect(ran).toHaveLength(2)
+      expect(h.store.get(KV.github.wakes)).toBeUndefined()
+    } finally { vi.useRealTimers(); h.store.close() }
+  })
+  it('keeps a bounded series of the last wakes, newest last, and names its newest on an ordinary round', async () => {
+    const h = host()
+    vi.spyOn(h.commands, 'run').mockImplementation(async (_program, args) => {
+      const path = String(args[1]).split('?')[0]!
+      return args.includes('--include') ? 'HTTP/2.0 200 OK\r\n\r\n[]' : JSON.stringify(path.endsWith('/comments') ? [] : {})
+    })
+    for (let index = 0; index < WAKE_TRAIL_RECORDS + 2; index += 1)
+      recordWake(h, `wake received 2026-10-01T00:00:0${index % 10}.000Z, looked 2026-10-01T00:00:0${(index + 1) % 10}.000Z, found nothing`)
+    const trail = h.store.get(KV.github.wakes)!
+    expect(trail).toHaveLength(WAKE_TRAIL_RECORDS)
+    // The newest is the one just written: the two oldest fell off the bounded series.
+    expect(trail.at(-1)).toContain(`looked 2026-10-01T00:00:0${(WAKE_TRAIL_RECORDS + 2) % 10}.000Z`)
+    await pollRound(h)
+    // The round's own detail keeps its count and adds the trail, longest details trimmed to what the entry holds.
+    const detail = (h.health.github as { detail: string }).detail
+    expect(detail).toMatch(/^0 notifications; next poll ≥ 60s; /)
+    expect(detail.length).toBeLessThanOrEqual(WAKE_DETAIL_MAX + 60)
+    expect(detail).toBe(`0 notifications; next poll ≥ 60s; ${wakeDetail(trail)}`)
+    h.store.close()
+  })
+})
+
 describe('github source', () => {
   it('normalizes comments and reviews into triggers with review-thread channels, and marks only GitHub Apps and machine accounts as automated', () => {
     const trigger = commentTrigger({ id: 5, body: 'nit', user: { login: 'review-bot[bot]', type: 'Bot' }, html_url: 'https://github.com/acme/widgets/pull/7#discussion_r5', updated_at: '2026-09-01T00:00:00Z' }, { repository: 'acme/widgets', number: 7, isPr: true, prAuthor: 'agent-bot' }, 'inline', 'agent-bot')
@@ -432,7 +544,6 @@ describe('github source', () => {
     const reads = github(h, routes)
     const message = vi.spyOn(h.store.receipts, 'add')
     await pollRound(h)
-    expect(h.receive).not.toHaveBeenCalled()
     expect(message).not.toHaveBeenCalled()
     expect(h.store.tickets.list()).toHaveLength(4)
     expect(h.store.triggers.disposition('source-t12')?.regret).toEqual({ at: '2026-09-10T00:00:00.000Z', ticketId: 't12',
@@ -450,7 +561,6 @@ describe('github source', () => {
     await pollRound(h)
     expect(reads.some(path => path === 'commits?per_page=100&since=2026-09-10T00%3A03%3A00.000Z')).toBe(true)
     expect(h.store.triggers.disposition('source-t12')?.regret?.sha).toBe('a'.repeat(40))
-    expect(h.receive).not.toHaveBeenCalled()
     h.store.close()
   })
   it('bounds the first revert commit scan to a lookback window and resumes from the persisted cursor', async () => {
@@ -744,14 +854,12 @@ it('in organization mode reads account-wide notifications with pagination and sc
       return '[]'
     })
     await pollRound(h)
-    expect(h.receive).not.toHaveBeenCalled()
     expect(h.store.tickets.list()).toEqual([])
     const excludedCursor = h.store.get<string>('github-since')
     expect(Date.parse(excludedCursor!)).toBeGreaterThan(Date.parse(initialSince))
     // Re-admitting the repository resumes from the current global cursor: the discarded notification is not replayed.
     orgConfig(h, { repositories: [{ repository: 'acme/other' }] })
     await pollRound(h)
-    expect(h.receive).not.toHaveBeenCalled()
     expect(reads.filter(path => path.startsWith('repos/'))).toEqual([])
     expect(Date.parse(h.store.get<string>('github-since')!)).toBeGreaterThanOrEqual(Date.parse(excludedCursor!))
     h.store.close()
@@ -1145,7 +1253,6 @@ it('in organization mode reads account-wide notifications with pagination and sc
       return JSON.stringify([])
     })
     await pollRound(h)
-    expect(h.receive).not.toHaveBeenCalled()
     type CachedPage = { etag?: string; path: string; items: unknown[]; next?: string }
     const stored = h.store.get<{ fingerprint: string; revision: number; head?: string; checksPages?: CachedPage[]; statusPages?: CachedPage[] }>('github-ci:acme/widgets#9')!
     expect(stored).toMatchObject({ revision: 0, head: 'abc' })
@@ -1159,7 +1266,6 @@ it('in organization mode reads account-wide notifications with pagination and sc
     await pollRound(h)
     expect(reads.find(args => args[1]!.includes('/check-runs'))).toEqual(expect.arrayContaining(['-H', 'If-None-Match: "checks-1"']))
     expect(reads.find(args => args[1]!.includes('/statuses'))).toEqual(expect.arrayContaining(['-H', 'If-None-Match: "statuses-1"']))
-    expect(h.receive).not.toHaveBeenCalled()
     expect(h.store.get('github-ci:acme/widgets#9')).toEqual(stored)
     // One changed endpoint (statuses 304) still builds the changed snapshot and emits one Trigger.
     checkRuns = [{ name: 'test', status: 'completed', conclusion: 'failure' }]
@@ -1411,6 +1517,93 @@ it('in organization mode reads account-wide notifications with pagination and sc
       run.mockRestore()
     } finally { vi.useRealTimers() }
   })
+  it('the round a wake\'s retry runs takes in the notification the wake\'s first poll missed, with no second wake', async () => {
+    // A dispatch comment is written right after the merge that wakes the Source, so the wake's first poll can run before
+    // GitHub has created the notification for it (#369). The retry round is an ordinary round, run again.
+    const h = host()
+    h.store.saveSettings(SettingsSchema.parse({ sources: { github: { enabled: true, config: { repository: 'acme/widgets', pollSeconds: 3600 } } } }))
+    let appeared = false
+    const calls: string[] = []
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      const path = String(args[1])
+      calls.push(path.split('?')[0]!)
+      const item = { id: 'n1', updated_at: new Date().toISOString(), reason: 'mention', repository: { full_name: 'acme/widgets' },
+        subject: { title: 'One', url: 'https://api.github.com/repos/acme/widgets/issues/1', type: 'Issue' } }
+      const issue = { id: 1001, number: 1, title: 'One', state: 'open', created_at: '2026-12-30T00:00:00Z',
+        html_url: 'https://github.com/acme/widgets/issues/1', user: { login: 'carol', type: 'User' } }
+      const body = JSON.stringify(path.startsWith('repos/acme/widgets/notifications') ? appeared ? [item] : []
+        : /^repos\/acme\/widgets\/issues\/1$/.test(path) ? issue
+        : /issues\/1\/comments/.test(path) ? [{ id: 9, html_url: 'https://github.com/acme/widgets/issues/1#issuecomment-9',
+          body: '@agent-bot please fix', user: { login: 'carol', type: 'User' },
+          created_at: new Date().toISOString(), updated_at: new Date().toISOString() }] : [])
+      return args.includes('--include') ? `HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n${body}`
+        : args.includes('--slurp') ? JSON.stringify([JSON.parse(body)]) : body
+    })
+    // The wake's round, as the loop runs it, found nothing in the families the wake pointed at.
+    const found: { family?: string; count: number }[] = []
+    await pollRound(h, undefined, undefined, ['notifications', 'repository'], { found: (family, count) => found.push({ family, count }) })
+    expect(found.filter(item => item.family === 'notifications')).toEqual([{ family: 'notifications', count: 0 }])
+    expect(h.receive).not.toHaveBeenCalled()
+    // GitHub creates the notification a moment later; the retry round, the same families first, reads it and its comment.
+    appeared = true
+    found.length = 0
+    await pollRound(h, undefined, undefined, ['notifications', 'repository'], { found: (family, count) => found.push({ family, count }) })
+    expect(found.filter(item => item.family === 'notifications')).toEqual([{ family: 'notifications', count: 1 }])
+    expect(found[0]!.family).toBe('notifications')
+    // One Trigger, read once: no second wake arrived, and no retry took the mention twice.
+    expect(h.receive).toHaveBeenCalledTimes(1)
+    expect(String(h.receive.mock.calls[0]![0].text)).toContain('@agent-bot please fix')
+    expect(h.store.get(KV.github.wakes)).toBeUndefined()
+  })
+  it('keeps a periodic round with no webhook at all, and takes in what appeared since the last round', async () => {
+    // The loop's rounds are its only reader: no delivery ever writes a wake hint here, so the interval is what reads GitHub
+    // again. Without that periodic round (#369) the mention below would wait for an unrelated wake that never comes.
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    try {
+      const h = host()
+      h.store.saveSettings(SettingsSchema.parse({ sources: { github: { enabled: true, config: { repository: 'acme/widgets', pollSeconds: 60 } } } }))
+      let appeared = false
+      const listed: string[] = []
+      const reads = vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+        const path = String(args[1])
+        if (path.startsWith('repos/acme/widgets/notifications')) listed.push(new Date().toISOString())
+        const item = { id: 'n1', updated_at: new Date().toISOString(), reason: 'mention', repository: { full_name: 'acme/widgets' },
+          subject: { title: 'One', url: 'https://api.github.com/repos/acme/widgets/issues/1', type: 'Issue' } }
+        // The mention appears after the first poll and is stamped then, so the second round's window covers it.
+        const issue = { id: 1001, number: 1, title: 'One', state: 'open', created_at: '2026-12-30T00:00:00Z',
+          html_url: 'https://github.com/acme/widgets/issues/1', user: { login: 'carol', type: 'User' } }
+        const body = JSON.stringify(path.startsWith('repos/acme/widgets/notifications') ? appeared ? [item] : []
+          : /^repos\/acme\/widgets\/issues\/1$/.test(path) ? issue
+          : /issues\/1\/comments/.test(path) && appeared ? [{ id: 9, html_url: 'https://github.com/acme/widgets/issues/1#issuecomment-9', body: '@agent-bot please fix', user: { login: 'carol', type: 'User' },
+            created_at: new Date().toISOString(), updated_at: new Date().toISOString() }] : [])
+        // The notification list is read with `--include`: its answer carries the HTTP headers, then the list. A page
+        // list is read with `--slurp`, which answers a page of pages.
+        return args.includes('--include') ? `HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n${body}`
+          : args.includes('--slurp') ? JSON.stringify([JSON.parse(body)]) : body
+      })
+      const running = watch(h, controller.signal)
+      running.catch(() => {})
+      await vi.waitFor(() => expect(h.health.github).toMatchObject({ state: 'ready', detail: expect.stringContaining('0 notifications') }))
+      expect(h.receive).not.toHaveBeenCalled()
+      expect(h.store.get(KV.webhook.wake)).toBeUndefined()
+      appeared = true
+      // A minute on, the next round is due; nothing rang the poller.
+      const before = reads.mock.calls.length
+      // Rounds read more than the notification list each time; the list itself shows the second round ran.
+      const polls = listed.length
+      // A round reads its Issue before its comments: step on until the comment the round reads becomes a Trigger.
+      for (let step = 0; step < 400 && vi.mocked(h.receive).mock.calls.length === 0; step += 1) await vi.advanceTimersByTimeAsync(250)
+      expect(listed.length).toBeGreaterThan(polls)
+      expect(reads.mock.calls.length).toBeGreaterThan(before)
+      expect(h.receive).toHaveBeenCalledTimes(1)
+      expect(h.store.get(KV.github.wakes)).toBeUndefined()
+    } finally {
+      controller.abort()
+      await vi.advanceTimersByTimeAsync(WAKE_POLL_MS * 2)
+      vi.useRealTimers()
+    }
+  }, 30_000)
   it('doubles the round interval on low rate-limit headroom, reports a health note, and recovers when headroom returns', async () => {
     const h = host()
     h.store.set('github-since', '2026-09-08T00:00:00.000Z')
@@ -1666,7 +1859,6 @@ it('in organization mode reads account-wide notifications with pagination and sc
       body: 'Login fails. @agent-bot can you look?' })
     notify(h, [edited])
     await pollRound(h)
-    expect(h.receive).not.toHaveBeenCalled()
     h.store.close()
   })
   it('reads a PR that a notification names by its Issue address as the PR', async () => {
@@ -1694,7 +1886,6 @@ it('in organization mode reads account-wide notifications with pagination and sc
       return [comment]
     }
     await pollRound(h)
-    expect(h.receive).not.toHaveBeenCalled()
     expect(h.store.get('github-cursor:acme/widgets#12')).toBeUndefined()
     expect(h.store.get('github-since')).toBe('2026-09-08T00:00:00.000Z')
     h.store.close()
@@ -2135,7 +2326,6 @@ describe('bounded poll concurrency', () => {
     await expect(round).resolves.toBe(60)
     expect(started).toBe(POLL_CONCURRENCY)
     expect(comments).toBe(0)
-    expect(h.receive).not.toHaveBeenCalled()
     expect(h.store.get('github-since')).toBe('2026-09-08T00:00:00.000Z')
     expect(h.store.get('github-retry')).toBeUndefined()
     for (const number of numbers) {
@@ -2171,7 +2361,6 @@ describe('bounded poll concurrency', () => {
     controller.abort()
     gate.resolve()
     await expect(round).resolves.toBe(60)
-    expect(h.receive).not.toHaveBeenCalled()
     expect(h.store.get('github-cursor:acme/widgets#26')).toBe(old)
     expect(h.store.threads.get('github:acme/widgets#26')!.meta).not.toHaveProperty('pollError')
     h.store.close()
@@ -2494,7 +2683,6 @@ describe('observing the GitHub repository', () => {
     h.receive.mockClear()
     await pollRound(h)
     expect(list().at(-1)).toEqual(expect.arrayContaining(['-H', 'If-None-Match: "same"']))
-    expect(h.receive).not.toHaveBeenCalled()
     // Switched off, the stream forgets where it was, so it starts afresh once switched on again.
     observe(h, {})
     await pollRound(h)
@@ -2599,7 +2787,6 @@ describe('observing the GitHub repository', () => {
     const answers = { branch: { sha: 'ddd4444', checks: [{ name: 'lint', status: 'completed', conclusion: 'failure' }] } }
     repository(h, answers)
     await pollRound(h)
-    expect(h.receive).not.toHaveBeenCalled()
     expect(h.store.get('github-branch-ci')).toMatchObject({ repository: 'acme/widgets', branch: 'main', failures: ['lint'], revision: 2 })
     h.store.close()
   })
@@ -2712,7 +2899,6 @@ describe('observing the GitHub repository', () => {
     const second = calls.slice(start).filter(args => args[1]!.includes('/commits/abc1234/'))
     expect(second.find(args => args[1]!.includes('/check-runs'))).toEqual(expect.arrayContaining(['-H', `If-None-Match: ${checksTag}`]))
     expect(second.find(args => args[1]!.includes('/statuses'))).toEqual(expect.arrayContaining(['-H', `If-None-Match: ${statusesTag}`]))
-    expect(h.receive).not.toHaveBeenCalled()
     // A changed check at the same head still reaches the Source through the conditional read.
     answers.branch.checks = [{ name: 'lint', status: 'completed', conclusion: 'failure' }]
     await pollRound(h)

@@ -448,7 +448,8 @@ export class WebhookIngress {
  * Consumes the wake hint the poller has not acted on yet and clears it in one transaction, so two rounds cannot both
  * consume one hint and a crashed round loses nothing (polling still reaches the event). Without a hint the round runs
  * in full.
- * @param now - round start; a hint older than the claim lease is stale and yields no hint.
+ * @param now - round start. A hint older than the claim lease is stale: it still names the wake the poller must answer
+ * for, but its families no longer order the round, so it answers with none of them rather than the full round's.
  */
 export function takeWake(ctx: SourceContext, now = Date.now()): WakeHint | undefined {
   return ctx.atomic(() => {
@@ -457,7 +458,7 @@ export function takeWake(ctx: SourceContext, now = Date.now()): WakeHint | undef
     if (!hint) return undefined
     ctx.state.set(key, undefined)
     const at = parseInstant(hint.at) ?? 0
-    return now - at <= CLAIM_LEASE_MS ? hint : undefined
+    return now - at <= CLAIM_LEASE_MS ? hint : { ...hint, families: [] }
   })
 }
 
