@@ -6,10 +6,10 @@ import type { Reason, ReasonCode } from './reasons.ts'
 
 /**
  * The kind of answer a chat gets, which is all that tells one from another: a status question's card, `#354`'s fallback line,
- * the verbs line an unknown slash command gets, and an operator command's reply. A further kind is a member of this union and
- * its entry in `SAYS` below, and nothing else.
+ * the verbs line an unknown slash command gets, an operator command's reply, and `#359`'s standing line for one named Ticket.
+ * A further kind is a member of this union and its entry in `SAYS` below, and nothing else.
  */
-export type AnswerFlavour = 'status' | 'fallback' | 'verb' | 'operate'
+export type AnswerFlavour = 'status' | 'fallback' | 'verb' | 'operate' | 'ticket'
 /**
  * What each flavour of answer says: the reason code it takes for each way its delivery can end. One table, so an answer's kind
  * is carried nowhere else, and a flavour missing from it is a type error rather than a code that falls through at runtime.
@@ -17,6 +17,8 @@ export type AnswerFlavour = 'status' | 'fallback' | 'verb' | 'operate'
 const SAYS: Readonly<Record<AnswerFlavour, { sent: ReasonCode; gone: ReasonCode; failed: ReasonCode }>> = {
   status: { sent: 'answeredStatus', gone: 'answerGone', failed: 'answerFailed' },
   fallback: { sent: 'answeredFallback', gone: 'fallbackGone', failed: 'fallbackFailed' },
+  // A standing line is read from the Store as the card is, and is no claim of work: it says how one named Ticket stands.
+  ticket: { sent: 'answeredTicket', gone: 'ticketGone', failed: 'ticketFailed' },
   // A verbs line is the fallback's own sentence in its other shape: a person asking for a command learns what this runtime does.
   verb: { sent: 'answeredFallback', gone: 'fallbackGone', failed: 'fallbackFailed' },
   // A command's reply stands whatever its delivery settles as: what it did is the `operate` Decision's to say, and its own

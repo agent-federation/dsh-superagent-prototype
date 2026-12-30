@@ -12,10 +12,11 @@ import type { Deployment } from '../deployment.ts'
 import { admissionContext } from '../sources/admission-context.ts'
 import { readRepositoryPath } from '../sources/github-read.ts'
 import type { TriggerContext } from '../sources/kind.ts'
-import { answerText, answerThread, asksStatus, fallbackText, languageOf, recentAnswer, statusCard, UNKNOWN_VERB, type AnswerLanguage,
-  type AnswerSource } from './answer.ts'
+import { answerText, answerThread, asksStatus, fallbackText, languageOf, recentAnswer, statusCard, statusCommand, UNKNOWN_VERB,
+  type AnswerLanguage, type AnswerSource } from './answer.ts'
 import { GROUP_REFUSAL, UNAVAILABLE, carryOut, chatCommand, operateOutcome, unknownCommand, type ChatCommand,
   type ChatCommandHost } from './commands-chat.ts'
+import { resolveTicket, statusRef, ticketAnswer } from './ticket-status.ts'
 import { relatedTickets } from './cards.ts'
 import { textPage } from './context.ts'
 import { AcknowledgementSchema } from './tools/tool.ts'
@@ -123,12 +124,28 @@ export type EvalRead = z.infer<typeof EvalReadSchema>
 
 /** How often, and how many times, an answer waits for its receipt to settle before recording it as still queued. */
 const SETTLE_INTERVAL_MS = 100, SETTLE_ROUNDS = 50
+/**
+ * What answering a Trigger is: `status`, the runtime's card for a status question or a bare `/status`; `ticket`, one named
+ * Ticket's standing (`#359`); or none, for a message another path answers.
+ */
+type Kind = 'status' | 'ticket'
+/** Whether `kind` is one `answered()` composes itself, before any assessment or fallback line could answer the message. */
+const composed = (kind: Kind | undefined): kind is Kind => kind !== undefined
+/** The kind `trigger` is answered as, under the Policy's own admissions, or undefined when it is no question answered here. */
+function answering(trigger: Trigger, host: AssessorHost): Kind | undefined {
+  // `/status` is this runtime's own question, never another verb's command: `/stop all` is a command, `/status` is not.
+  if (!trigger.human || (chatCommand(trigger.text) && !statusCommand(trigger.text))) return undefined
+  const policy = policyOf(host.settings(), { scope: () => ({ listened: true, observed: false }) })
+  const asked = statusRef(trigger.text)
+  // `#359`: `/status <ref>`, or the one issue-style reference a direct message names, is a question about that Ticket.
+  if ((asked.ref || asked.unknown) && policy.answersTicket(trigger)) return 'ticket'
+  // A bare `/status` is the card, as it was before `#354` made an unknown command a verbs line.
+  if (asksStatus(trigger.text) && policy.answersStatus(trigger)) return 'status'
+  return undefined
+}
 /** The Trigger of a candidate that asks the runtime for its status: see `composeAnswer`. */
 function statusQuestion(host: AssessorHost, candidate: Candidate): Trigger | undefined {
-  const policy = policyOf(host.settings(), { scope: () => ({ listened: true, observed: false }) })
-  // A slash command is `#350`'s or `#354`'s, whatever its word reads as: `/status` is a question, `/stop all` is not.
-  return candidate.triggers.find(trigger => trigger.human && !chatCommand(trigger.text) && !unknownCommand(trigger.text)
-    && asksStatus(trigger.text) && policy.answersStatus(trigger))
+  return candidate.triggers.find(trigger => answering(trigger, host) === 'status')
 }
 /**
  * Whether the Trigger's Thread is its whole chat, which an answer is recorded on: a Telegram direct message's Thread ends with
@@ -167,7 +184,7 @@ function composeAnswer(candidate: Candidate, host: AssessorHost): boolean {
   // Anything else in the batch that is not such a question may be a work request, which the Ticket path decides — or a message
   // the fallback line answers, which a card would answer by silence.
   if (!trigger || candidate.triggers.some(item => item.id !== trigger.id
-    && (!asksStatus(item.text) || chatCommand(item.text) || unknownCommand(item.text)))) return false
+    && (!composed(answering(item, host)) || chatCommand(item.text)))) return false
   const window = withinWindow(trigger, host, Date.parse(host.status().now()))
   // The card, read from the Store as the answer is composed, in the question's own language.
   const card = statusCard(host.status())
@@ -221,9 +238,11 @@ function onTicketThread(trigger: Trigger, host: AssessorHost): boolean {
 function fallbackMessage(trigger: Trigger, alone: boolean, host: AssessorHost): boolean {
   if (trigger.addressed !== 'direct' || !trigger.human || !trigger.channel) return false
   if (!allowedSender(host.settings(), trigger.actor)) return false
-  if (chatCommand(trigger.text)) return false
+  if (chatCommand(trigger.text) && !statusCommand(trigger.text)) return false
   if (onTicketThread(trigger, host)) return false
-  return unknownCommand(trigger.text) || (alone && !asksStatus(trigger.text))
+  // A question this runtime answers itself — the card, or a Ticket's standing — is no message for the fallback line.
+  if (composed(answering(trigger, host))) return false
+  return unknownCommand(trigger.text) || alone
 }
 /**
  * Answer `trigger` with the fixed fallback line (`#354`), unless the chat already has its answer inside the answering window:
@@ -234,12 +253,49 @@ function composeFallback(trigger: Trigger, host: AssessorHost): void {
   const window = withinWindow(trigger, host, Date.parse(host.status().now()))
   // An unknown slash command gets the verbs, every other message the generic sentence: two flavours of one line, and the
   // report names which line the chat got, in which language, and that no work was started.
+  // `/status` is the card's question, not an unknown command: `answered()` gives it the card before this line is reached.
   const verb = unknownCommand(trigger.text)
   const receipt = answerReceipt(trigger)
   // The fallback keeps the receipt every answer takes, so its delivery settles on the same Decision a card's does.
   host.engine.answer(answerTo(verb ? 'verb' : 'fallback', placeOf(trigger), verb ? UNKNOWN_VERB : fallbackText(trigger.text),
     fallbackReport(trigger.text), window ? { status: 'throttled', last: window.last } : { id: receipt, status: 'pending' }))
   if (!window) host.settle(receipt)
+}
+/**
+ * Answer `trigger` with the standing of the one Ticket it names (`#359`), read from the Store as the answer is composed: an id
+ * or a prefix of one, `<repo>#<number>`, a bare `#<number>` only when exactly one Ticket has it, or a word of a title only when
+ * exactly one live Ticket matches. A reference naming several resolves to none and the chat gets the candidates; an unknown
+ * repository short name is refused with the names that exist. Nothing in it changes a Ticket, carries out a command or consults
+ * a model, and the answer is recorded and delivered exactly as a card is, under the receipt of this message's answer.
+ * @returns whether the Eval ended with an answer, so its card never reaches the main Session.
+ */
+function composeTicket(trigger: Trigger, host: AssessorHost): boolean {
+  const asked = statusRef(trigger.text), ref = asked.ref ?? asked.unknown!
+  const window = withinWindow(trigger, host, Date.parse(host.status().now()))
+  let line: ReturnType<typeof ticketAnswer>
+  try {
+    // The Tickets a reference names are read from the Store as the answer is composed, and nothing else in it is looked up.
+    line = ticketAnswer(resolveTicket(host.chat.state().tickets, ref), ref)
+  } catch (error) {
+    if (error instanceof UserError) return false
+    throw error
+  }
+  const receipt = answerReceipt(trigger)
+  try {
+    // Inside the window the question is answered as a card is, in the trail alone: the chat gets no second line.
+    host.engine.answer(answerTo('ticket', placeOf(trigger), line.text, line.report,
+      window ? { status: 'throttled', last: window.last } : { id: receipt, status: 'pending' }))
+  } catch (error) {
+    if (error instanceof UserError) return false
+    throw error
+  }
+  if (!window) host.settle(receipt)
+  return true
+}
+/** The Trigger of a candidate that names one Ticket, when that message is the whole of its assessment. */
+function oneTicket(candidate: Pick<Candidate, 'triggers'>, host: AssessorHost): Trigger | undefined {
+  const only = candidate.triggers.length === 1 ? candidate.triggers[0] : undefined
+  return only && answering(only, host) === 'ticket' ? only : undefined
 }
 /**
  * The refusal a command gets for reasons that need no carrying out — no operator credential, a group, a sender the Policy
@@ -432,7 +488,7 @@ export class MasterAssessor implements Assessor {
     // status question either, and left to the assessment it would only ever be ignored. Every other message is answered as it
     // always was: a status question by its card, and the rest by the assessment's `answers`.
     const only = candidate.triggers.length === 1 ? candidate.triggers[0] : undefined
-    if (only && unknownCommand(only.text) && fallbackMessage(only, true, this.host)) {
+    if (only && unknownCommand(only.text) && !statusCommand(only.text) && fallbackMessage(only, true, this.host)) {
       try { composeFallback(only, this.host) } catch (error) {
         if (error instanceof UserError) return
         throw error
@@ -440,6 +496,14 @@ export class MasterAssessor implements Assessor {
       return
     }
     if (composeAnswer(candidate, this.host)) return
+    // A message that only asks about one named Ticket is answered from the Store, before an assessment could make it work.
+    const ticket = oneTicket(candidate, this.host)
+    if (ticket) {
+      try { composeTicket(ticket, this.host) } catch (error) {
+        if (error instanceof UserError) return
+        throw error
+      }
+    }
   }
   /** Whether the Trigger carries a command the runtime refuses: it is answered in its chat, not ignored in silence. */
   commands(trigger: Trigger): boolean { return answerCommands(trigger, this.host) }
@@ -687,7 +751,19 @@ export class MasterAssessor implements Assessor {
   answers(triggerId: string): boolean {
     const candidate = this.host.engine.candidate(triggerId)
     const trigger = candidate?.triggers.find(item => item.id === triggerId)
-    if (!trigger || unknownCommand(trigger.text) || !fallbackMessage(trigger, candidate!.triggers.length === 1, this.host)) return false
+    if (!trigger || (unknownCommand(trigger.text) && !statusCommand(trigger.text))
+      || !fallbackMessage(trigger, candidate!.triggers.length === 1, this.host)) return false
+    // A message that names one Ticket is `#359`'s question, answered from the Store rather than with the fallback line.
+    if (answering(trigger, this.host) === 'ticket') {
+      const ticket = oneTicket(candidate!, this.host)
+      if (ticket) {
+        try { composeTicket(ticket, this.host) } catch (error) {
+          if (error instanceof UserError) return false
+          throw error
+        }
+        return true
+      }
+    }
     try { composeFallback(trigger, this.host) } catch (error) {
       // A message the Engine refuses is the assessment's, which records why it decided nothing.
       if (error instanceof UserError) return false

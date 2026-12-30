@@ -37,6 +37,7 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, l
     revalidate: () => version !== 'revoked',
     admitsInferred: rules => rules.length > 0,
     answersStatus: () => false,
+    answersTicket: () => false,
     ...policyOverrides,
   }
   let clock = 0

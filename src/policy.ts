@@ -269,6 +269,8 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
     // The admission that makes a request explicit: a person addressing the instance directly, which the gate alone admits in
     // this form. A bot, a mention among others and a message on a Thread that has Tickets as follow-ups keep the path they had.
     answersStatus: trigger => trigger.human && trigger.addressed === 'direct',
+    // `#359`: a message about one named Ticket is answered from the Store, in a direct message from a listed sender.
+    answersTicket: trigger => trigger.human && trigger.addressed === 'direct',
     admitsInferred: rules => mode === 'auto' && rules.length > 0 && rules.every(id => settings.policy.rules.some(rule => rule.enabled && rule.id === id)),
     revalidate(mandate: Mandate) {
       // Revalidation rules follow docs/002 (Eval path; Resume revalidates).

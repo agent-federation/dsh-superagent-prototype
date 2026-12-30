@@ -169,8 +169,8 @@ it('states both sentences verbatim, and the verbs one names only the verbs that 
       + 'плана заведите issue с целью и критериями приёмки или спросите статус названного тикета.',
     zh: '本运行时只把 issue 或直接指令中的工作作为 Ticket 处理，并回答状态问题；像这样的计划，请建一个写明目标和验收标准的 issue，或询问某个 Ticket 的状态。',
   })
-  expect(UNKNOWN_VERB).toBe('I know /pause, /resume, /stop <ticket>, /stop all and /retry <ticket>; for anything else, write what '
-    + 'you want done and I will take it as a Ticket, or ask for the status of the runtime.')
+  expect(UNKNOWN_VERB).toBe('I know /pause, /resume, /stop <ticket>, /stop all and /retry <ticket>, and /status for the runtime or '
+    + '/status <ticket> for one Ticket; for anything else, write what you want done and I will take it as a Ticket.')
 })
 
 
@@ -200,6 +200,16 @@ it('answers the owner\'s real message, a plan, with the generic sentence and sta
   // The card reached the main Session, and the assessment of it became the answer: no Ticket exists.
   expect(h.candidates()).toContain(asked.id)
   expect(h.runtime.store.tickets.list()).toEqual([])
+})
+
+it('answers bare `/status` with the card, which `#354` had made the verbs line', { timeout: 60_000 }, async () => {
+  // `/status` is this runtime's own question though it is no verb of `#350`'s, so an unknown slash command is no longer what it
+  // reads as: the card answers it, as it did before the fallback line existed.
+  const bare = message('/status')
+  await later(() => intake(bare, 'sent'))
+  expect(sent.at(-1)!.text).toContain('Runtime status')
+  expect(sent.at(-1)!.text).not.toBe(UNKNOWN_VERB)
+  expect((answerOf(bare).audit as { answer: { flavour: string } }).answer.flavour).toBe('status')
 })
 
 it('answers a question about a subject with the generic sentence, a question the card\'s recognition refuses by design', async () => {
