@@ -384,17 +384,25 @@ describe('a wake that finds nothing', () => {
     expect(wakeFoundNothing({ notifications: 0 }, ['notifications', 'repository'])).toBe(false)
     expect(wakeFoundNothing({}, [])).toBe(false)
     expect(wakeFoundNothing(undefined, ['notifications'])).toBe(false)
-    // `threads` reports no count, so a pull request wake is judged by the families beside it (#373 review).
+    // `threads` reports no count, so a pull request wake is judged by the families beside it.
     expect(wakeFoundNothing({ notifications: 0 }, ['notifications', 'threads'])).toBe(true)
     expect(wakeFoundNothing({ notifications: 2 }, ['notifications', 'threads'])).toBe(false)
     expect(wakeFoundNothing({ repository: 0 }, ['threads', 'repository'])).toBe(true)
-    // A wake that points at threads alone has nothing to judge: it runs one round, and records no absence.
+  })
+  it('does not judge, and so does not retry, a wake that points at threads alone', async () => {
+    // A Thread's read reports no count yet, so a wake that points at `threads` and nothing countable cannot tell a round
+    // that found nothing from one that failed to read: it runs one round and records no absence rather than retrying
+    // blindly. The periodic round is what covers such a wake, since `pollTicketBranches` reads every open Ticket's branch on it.
     expect(wakeFoundNothing({}, ['threads'])).toBe(false)
-    const onlyThreads: { calls: number } = { calls: 0 }
-    const trail = wake(['threads'])
-    await followWake(host(), trail, async () => { onlyThreads.calls += 1; return {} }, new AbortController().signal)
-    expect(onlyThreads.calls).toBe(1)
+    expect(wakeFoundNothing({ notifications: 0 }, ['threads'])).toBe(false)
+    const h = host()
+    const ran: (readonly string[])[] = []
+    const trail = wake(['threads'], '2026-10-01T00:00:00Z')
+    await followWake(h, trail, async families => { ran.push(families); return {} }, new AbortController().signal)
+    expect(ran).toHaveLength(1)
     expect(trail.looks).toHaveLength(1)
+    expect(h.store.get(KV.github.wakes)).toBeUndefined()
+    h.store.close()
   })
   it('retries a pull request wake that found nothing, judged by the families beside its threads', async () => {
     vi.useFakeTimers()

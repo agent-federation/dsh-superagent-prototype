@@ -32,9 +32,11 @@ const COUNTED: ReadonlySet<WakeFamily> = new Set(['notifications', 'repository']
  */
 export const wakeCounted = (wake: readonly WakeFamily[]): WakeFamily[] => wake.filter(family => COUNTED.has(family))
 /**
- * True when the round ran a counted family of `wake` and every one of them found nothing. A `threads` step reports no count,
- * so it is judged by the families beside it; a family the round did not run (its read failed) is not judged, so a failure
- * is never mistaken for a wake that found nothing.
+ * True when the round ran a counted family of `wake` and every one of them found nothing. A `threads` step reports no count
+ * yet, so a `pull_request` wake is judged by the families beside its threads, and a wake that points at threads alone is not
+ * judged at all: it runs one round and records no absence rather than retrying blindly. Such a wake is not lost meanwhile,
+ * because the periodic round runs regardless and `pollTicketBranches` reads every open Ticket's branch on it. A family the
+ * round did not run (its read failed) is not judged either, so a failure is never mistaken for a wake that found nothing.
  */
 export function wakeFoundNothing(findings: WakeFindings | undefined, wake: readonly WakeFamily[]): boolean {
   const counted = wakeCounted(wake)
