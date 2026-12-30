@@ -16,6 +16,7 @@ import { CHAT_ORIGIN } from '../src/app/settings.ts'
 import { GROUP_REFUSAL, UNAVAILABLE, chatCommand, targetOf } from '../src/app/commands-chat.ts'
 import { commandsRemembered } from '../src/app/assessment.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
+import { stubTelegram } from './fixtures/telegram.ts'
 
 const BOT = { id: '999', username: 'dsh_bot' }
 const TOKEN = '123456:TEST-TOKEN'
@@ -27,15 +28,7 @@ let h: Host
 let sent: { chat_id: string; text: string }[]
 beforeEach(async () => {
   sent = []
-  vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
-    const url = new URL(String(input))
-    if (url.pathname.endsWith('/sendMessage')) {
-      const payload = JSON.parse(String(init?.body ?? '{}')) as { chat_id?: string; text?: string }
-      sent.push({ chat_id: String(payload.chat_id ?? ''), text: payload.text ?? '' })
-      return new Response(JSON.stringify({ ok: true, result: { message_id: 9000 + sent.length } }), { status: 200 })
-    }
-    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 })
-  }))
+  stubTelegram(sent)
   h = await startRuntime(undefined, undefined, { bootstrap: BOOTSTRAP })
   vi.spyOn(Commands.prototype, 'run').mockResolvedValue('')
   vi.spyOn(Commands.prototype, 'credential').mockImplementation(async (name: string) => name === 'TELEGRAM_BOT_TOKEN' ? TOKEN : undefined)

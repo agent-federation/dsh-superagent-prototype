@@ -19,6 +19,7 @@ import { telegramThreadForMessage, type TelegramMessage } from '../src/sources/t
 import { ANSWER_WINDOW_MS, FALLBACK, UNKNOWN_VERB } from '../src/app/answer.ts'
 import { MUTATION_SCOPES } from '../src/app/token.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
+import { stubTelegram } from './fixtures/telegram.ts'
 
 const BOT = { id: '999', username: 'dsh_bot' }
 const TOKEN = '123456:TEST-TOKEN'
@@ -37,15 +38,7 @@ let sent: { chat_id: string; text: string }[]
 beforeEach(async () => {
   // The Telegram Bot API, answering every sendMessage with the id of the message it would create.
   sent = []
-  vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
-    const url = new URL(String(input))
-    if (url.pathname.endsWith('/sendMessage')) {
-      const payload = JSON.parse(String(init?.body ?? '{}')) as { chat_id?: string; text?: string }
-      sent.push({ chat_id: String(payload.chat_id ?? ''), text: payload.text ?? '' })
-      return new Response(JSON.stringify({ ok: true, result: { message_id: 9000 + sent.length } }), { status: 200 })
-    }
-    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 })
-  }))
+  stubTelegram(sent)
   // A working spy on the Engine, so the runtime's own passes still decide everything (a suite cannot replace one silently).
   // A spy that lets the Engine decide everything the runtime's passes consider, as the whole suite relies on (a suite cannot
   // replace one of the Engine's methods silently in vitest 4, so this observes rather than stubs).
