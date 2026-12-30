@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { Engine, MemoryRepositories, UserError, canRetry, followupOwners, key, runningAssignment, ticketOutcome, ticketStage,
-  waitsForPerson } from '../src/core/index.ts'
+import { Accepted, Engine, MemoryRepositories, UserError, answerReceipt, canRetry, followupOwners, key, runningAssignment, ticketOutcome,
+  ticketStage, waitsForPerson } from '../src/core/index.ts'
 import type { Assessor, Assignment, Candidate, EngineOptions, Executor, Launchability, OutboundMessage, Outcome, Policy, Ticket,
   Trigger } from '../src/core/index.ts'
 
@@ -94,6 +94,55 @@ describe('intake', () => {
     h.engine.receive(trigger('1', { threads: [{ source: 'gh', id: 'pr-7' }, { source: 'gh', id: 'run-9' }] }))
     expect(h.repo.threads.get('gh:pr-7')).toMatchObject({ pending: ['1'], correlated: ['gh:run-9'] })
     expect(h.repo.threads.get('gh:run-9')).toMatchObject({ pending: [], correlated: ['gh:pr-7'] })
+  })
+})
+describe('the acknowledgement of a chat\'s work (#365)', () => {
+  it('acknowledges the one message whose accept started the Ticket, and a message that joined it adds none', () => {
+    const repo = new MemoryRepositories()
+    const outbox: OutboundMessage[] = []
+    const started: { receipt: string; decisionId: string }[] = []
+    const requests: Candidate[] = []
+    const policy: Policy = { version: 'v1', paused: false, evalTimeoutMs: 60_000,
+      gate: (t, thread) => !t.human ? { admissible: false, reason: 'not human' }
+        : t.actor.id === 'alice' ? { admissible: true, strength: 'explicit', basis: { via: 'listed' } }
+          : thread.subscriptions.length ? { admissible: true, strength: 'inferred', basis: { via: 'followup' } } : { admissible: false, reason: 'not a member' },
+      revalidate: () => true, admitsInferred: rules => rules.length > 0, answersStatus: () => false, answersTicket: () => false }
+    const outboxPort = { send: (message: OutboundMessage) => { outbox.push(message) },
+      status: (id: string): 'pending' | undefined => outbox.some(item => item.id === id) ? 'pending' : undefined,
+      dropped: () => undefined, withdraw: () => undefined }
+    // The line a deployment composes: the Ticket's id and its title, in the language the message was written in.
+    const accepted = new Accepted({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy: () => policy,
+      assessor: { request: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }, outbox: outboxPort },
+    (text, ticket, title) => ({ text: `Взял: ${ticket} · ${title}.`, report: { ticketId: ticket, title, language: 'ru' }, language: 'ru' }))
+    const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy: () => policy,
+      assessor: { request: (candidate: Candidate) => { requests.push(candidate) } }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
+      outbox: outboxPort,
+      accepted: { part: accepted, chats: { windowed: () => true, chatThread: () => ({ source: 'chat', id: 't1:7' }) },
+        started: answer => { started.push(answer) } } })
+    // Two messages of one chat arrive before a pass runs, so one Eval holds both, and its accept starts the Ticket.
+    engine.receive(trigger('1', { text: 'исправь опечатку' }))
+    engine.receive(trigger('2', { text: 'и вторую тоже' }))
+    engine.evaluateDue()
+    expect(requests[0]!.triggers.map(item => item.id)).toEqual(['1', '2'])
+    const decision = engine.decide('1', { kind: 'accept', direction: { implementation_requested: true }, title: 'Fix', scope: 'small',
+      reason: 'requested', evalId: requests[0]!.evalId })
+    expect(decision.kind).toBe('accept')
+    const ticketId = decision.ticketId!, receipt = answerReceipt({ id: '1' } as Trigger)
+    // The message whose accept started the Ticket has the line, naming the Ticket and its title, on the chat's own answer Thread
+    // rather than the message's. (`Tickets.create` also names the Eval's last message as the Ticket's origin Trigger, `2` here.)
+    expect(repo.tickets.get(ticketId)!.origin).toMatchObject({ triggerIds: ['1', '2'] })
+    const line = repo.decisions.get(key('accepted', '1'))!
+    expect(line.audit).toMatchObject({ answer: { flavour: 'accepted', text: `Взял: ${ticketId} · Fix.`,
+      report: { ticketId, language: 'ru' }, receipt: { id: receipt, status: 'pending' } } })
+    expect(line.reason[0]!.code).toBe('answeredAccepted')
+    // The other message of the same Eval joined that Ticket: it adds no line, and its Decision names the acknowledgement the Ticket
+    // has and sends nothing.
+    const joined = repo.decisions.get(key('accepted', '2'))!
+    expect(joined.audit).toMatchObject({ answer: { report: { ticketId }, receipt: { status: 'throttled' } } })
+    expect(joined.reason[0]).toEqual({ code: 'acknowledgedBefore', values: { ticket: ticketId, ack: line.id } })
+    // The host is told of the one line only, once the accept is committed.
+    expect(started).toEqual([{ receipt, decisionId: line.id }])
+    expect([line.threadKey, joined.threadKey]).toEqual(['chat:t1:7', 'chat:t1:7'])
   })
 })
 describe('eval', () => {

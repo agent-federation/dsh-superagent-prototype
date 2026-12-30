@@ -4,6 +4,7 @@ import { UserError } from './errors.ts'
 import { latestAssignment, liveTicket, ticketOutcome } from './model.ts'
 import type { ChannelRef, Ticket, Trigger } from './model.ts'
 import type { ReplyStatus } from './ports.ts'
+import { answerReceipt } from './answers.ts'
 import { EnginePart } from './part.ts'
 
 /**
@@ -43,14 +44,25 @@ export class Replies extends EnginePart {
   }
   /**
    * Queue the acknowledgement an accept carries where the message that started the ticket was written, if it has a Channel
-   * and a person wrote it.
+   * and a person wrote it; where the runtime acknowledged that Ticket itself (`#365`), it takes that one line's place.
    */
   acknowledgeAccepted(ticketId: string, trigger: Trigger, text: string): void {
-    if (trigger.channel && trigger.human) this.options.outbox.send({ id: key('ack', trigger.id), channel: trigger.channel, text, kind: 'acknowledgement', ticketId })
+    if (trigger.channel && trigger.human) this.options.outbox.send({ id: this.ackId(trigger), channel: trigger.channel, text, kind: 'acknowledgement', ticketId })
+  }
+  /**
+   * The Outbox place a message's acknowledgement takes: the runtime's own acknowledgement of the Ticket it started (`#365`)
+   * where that line exists, so a person never reads two acknowledgements of one Ticket, and the worker's own otherwise.
+   */
+  private ackId(trigger: Trigger): string {
+    return this.options.accepted && this.options.outbox.status(answerReceipt(trigger)) !== undefined ? answerReceipt(trigger) : key('ack', trigger.id)
   }
   /** Withdraw a ticket's question for a person from the outbox, unless it went out already. */
   withdrawAttention(attentionId: string): void { this.options.outbox.withdraw(key('attention-reply', attentionId)) }
   private acknowledge(request: Extract<ReplyRequest, { purpose: 'acknowledgement' }>): Reply {
+    // The runtime acknowledged this Ticket itself (`#365`) where its line is still on its way, so a worker's acknowledgement of
+    // the same message reuses that line: one acknowledgement per Ticket in the chat, and its receipt is settled as it goes.
+    const line = answerReceipt({ id: request.triggerId } as Trigger)
+    if (this.options.accepted && this.options.outbox.status(line) === 'pending') return { id: line, status: 'pending', reused: true }
     const ticket = this.require(request.ticketId)
     if (!liveTicket(ticket)) throw new UserError('ackEnded')
     const trigger = this.repo.triggers.get(request.triggerId)
@@ -58,7 +70,7 @@ export class Replies extends EnginePart {
     // Context-only threads are read-only and cannot receive acknowledgements.
     if (!this.reaches(ticket, trigger, false)) throw new UserError('notReached')
     if (!trigger.channel) throw new UserError('ackNoChannel')
-    const id = key('ack', trigger.id)
+    const id = this.ackId(trigger)
     const existing = this.options.outbox.status(id)
     if (!existing && !trigger.human) throw new UserError('ackNotPerson')
     // Preserve the automatic or first queued acknowledgement.

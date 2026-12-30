@@ -13,7 +13,7 @@ import type { Deployment } from '../deployment.ts'
 import { admissionContext } from '../sources/admission-context.ts'
 import { readRepositoryPath } from '../sources/github-read.ts'
 import type { TriggerContext } from '../sources/kind.ts'
-import { answerText, answerThread, answerWindow, asksStatus, fallbackText, languageOf, statusCard, statusCommand, UNKNOWN_VERB,
+import { answerText, answerThread, answerWindow, asksStatus, chatThread, fallbackText, languageOf, statusCard, statusCommand, UNKNOWN_VERB, windowed,
   type AnswerLanguage, type AnswerSource } from './answer.ts'
 import { GROUP_REFUSAL, UNAVAILABLE, carryOut, chatCommand, operateOutcome, unknownCommand, type ChatCommand,
   type ChatCommandHost } from './commands-chat.ts'
@@ -147,21 +147,6 @@ function answering(trigger: Trigger, host: AssessorHost): Kind | undefined {
 /** The Trigger of a candidate that asks the runtime for its status: see `composeAnswer`. */
 function statusQuestion(host: AssessorHost, candidate: Candidate): Trigger | undefined {
   return candidate.triggers.find(trigger => answering(trigger, host) === 'status')
-}
-/**
- * Whether the Trigger's Thread is its whole chat, which an answer is recorded on: a Telegram direct message's Thread ends with
- * that message, so the next question opens another; a Source whose Thread holds its messages, such as GitHub's, is not.
- */
-const windowed = (trigger: Trigger): boolean => trigger.source === 'telegram'
-/**
- * The chat an answer is recorded on and counted per, when its Source keeps one Thread per chat: a Telegram Thread names its
- * chat as `<chatId>:<topic or root message>`, and the chat is where the answering window of each flavour is measured.
- */
-const chatThread = (trigger: Trigger): Thread => {
-  const ref = trigger.threads[0]!
-  const id = windowed(trigger) ? ref.id.split(':')[0]! : ref.id
-  return { key: threadKey({ source: ref.source, id }), ref: { source: ref.source, id }, createdAt: trigger.at, subscriptions: [], correlated: [],
-    pending: [], meta: {} }
 }
 /** The flavour of the answer a Decision recorded, for the answering window: a record `#354` wrote keeps a bare `answerCode`. */
 const answerFlavour = (decision: { audit?: Record<string, unknown> }): AnswerFlavour | undefined => {

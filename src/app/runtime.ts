@@ -15,7 +15,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, threadKey, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Accepted, Engine, key, reasonText, threadKey, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { WEBHOOK_HEALTH } from '../sources/github-webhook.ts'
@@ -28,6 +28,7 @@ import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
+import { acceptedLanguage, acceptedText, chatThread, sendAnswer, windowed } from './answer.ts'
 import { CHAT_SCOPES, OperatorPath, type Operator } from './operator-path.ts'
 import { ConsumptionLedger } from './consumption.ts'
 import { RequestLedger } from './requests.ts'
@@ -344,7 +345,20 @@ export class Runtime extends Service implements SourceHost {
         audit: this.audit, settings: this.settings,
         get engine() { return runtime.engine } })
       const policy = () => settingsPolicy(store.settings(), sources)
+      // A chat's own message that starts a Ticket is acknowledged by the runtime at that moment, in the accept's transaction,
+      // before any worker runs (`#365`): the line is `acceptedText`, in the language the message was written in. It is sent as
+      // soon as that accept is committed, so the chat reads it in the same pass the Ticket starts.
+      const accepted = new Accepted({ repo: store, scope: sources, policy, assessor, executor, outbox },
+        (text, ticket, title) => ({ text: acceptedText(text, ticket, title),
+          report: { ticketId: ticket, title, language: acceptedLanguage(text), workStarted: true }, language: acceptedLanguage(text) }))
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
+        accepted: { part: accepted, chats: { windowed, chatThread: trigger => chatThread(trigger).ref },
+          started: answer => {
+            const line = store.decisions.get(answer.decisionId)
+            if (line) sendAnswer({ outbox, triggers: store.triggers }, line, answer.receipt)
+            void outbox.sent()
+            assessor.settle(answer.receipt)
+          } },
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
@@ -370,6 +384,8 @@ export class Runtime extends Service implements SourceHost {
         engine.evaluateDue()
         evals.set(evalsHealth(store))
       }
+      // A pass counts as running until what it started to do is done, so an accept inside `commandDue`'s async work still
+      // leaves its line to the pass's own send rather than sending it twice.
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue,
         commandDue: () => engine.commandDue() }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })

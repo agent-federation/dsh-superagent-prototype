@@ -2,7 +2,8 @@
 import { UserError } from './errors.ts'
 import { followupOwners, reached, threadKey } from './model.ts'
 import type { Thread, ThreadRef, Ticket, Trigger } from './model.ts'
-import type { Assessor, AssessmentOutcome, DomainEvent, DomainEvents, Executor, Outbox, Policy, Repositories, SourceScope } from './ports.ts'
+import type { AcceptedAnswer, Assessor, AssessmentOutcome, DomainEvent, DomainEvents, Executor, Outbox, Policy, Repositories, SourceScope } from './ports.ts'
+import type { Accepted, AcceptedChats } from './accepted.ts'
 
 export interface EngineOptions {
   repo: Repositories
@@ -13,6 +14,12 @@ export interface EngineOptions {
   executor: Executor
   outbox: Outbox
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
+  /**
+   * The acknowledgement a chat's own message gets when its accept starts a Ticket (`#365`), and how that chat is read; a
+   * deployment without one leaves a chat's work unacknowledged by the runtime, and a worker's own acknowledgement is the only one.
+   * It is used inside the accept's transaction, where the Ticket exists and no worker has run.
+   */
+  accepted?: { part: Accepted; chats: AcceptedChats; started?: (answer: AcceptedAnswer) => void }
   now?: () => string
   emit?: (event: DomainEvent) => void
 }
