@@ -63,9 +63,9 @@ export const answerReceipt = (trigger: Trigger): string => key('answer', trigger
 /** The reason codes an answer of `flavour` takes, by how its delivery ended. */
 export const answerCodes = (flavour: AnswerFlavour): (typeof SAYS)[AnswerFlavour] => SAYS[flavour]
 /**
- * How long one Thread's chat goes without a second answer after one was composed: a re-ask within half a minute gets none, so a
- * stuck loop or a doubled command cannot turn into a stream of messages, while a person who asks again once the work has moved
- * still hears back promptly.
+ * How long one Thread's chat goes without a second answer of the same flavour after one was composed: a re-ask within half a
+ * minute gets none, so a stuck loop or a doubled command cannot turn into a stream of messages, while a person who asks again
+ * once the work has moved still hears back promptly.
  */
 export const WINDOW_MS = 30_000
 /** A throttled answer's window: its length in milliseconds, as the Policy states it. */

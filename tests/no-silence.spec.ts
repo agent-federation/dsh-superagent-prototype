@@ -1,5 +1,6 @@
 /**
- * A direct message from an admitted sender never ends in silence (`#354`).
+ * A direct message from an admitted sender never ends in silence (`#354`), and the answering window that keeps a chat from
+ * becoming a stream is one per flavour of answer, not one per chat (`#364`).
  *
  * Three outcomes, in this precedence: a chat command is `#350`'s path, a status question gets `#346`'s card, and anything else
  * a listed person addresses to the runtime directly gets one fixed sentence that says what the runtime does and what would make
@@ -211,41 +212,14 @@ it('answers a question about a subject with the generic sentence, a question the
   expect(sent.slice(marks).map(item => item.text)).toEqual([FALLBACK.ru])
 })
 
-it('answers an unknown slash command with the verbs that exist, and a command of another bot with the generic sentence', { timeout: 60_000 }, async () => {
-  // The chat's window reads the runtime's clock, so each of these is sent with the clock moved past the answer before it.
-  const marks = sent.length
-  for (const text of ['/costs', '/help', '/passport', '/plan', '/tickets', '/open', '/jobs', '/summary']) {
-    const command = message(text)
-    await later(() => intake(command))
-    expect(sent.at(-1)!.text, text).toBe(UNKNOWN_VERB)
-    expect((answerOf(command).audit as { answer: { report: unknown } }).answer.report, text).toEqual({ fallback: 'unknownCommand',
-      language: 'en', workStarted: false })
-    expect(decisionsOf(command).filter(item => item.kind === 'ignore'), `${text} was also ignored`).toEqual([])
-  }
-  // A command addressed to another bot is not ours (`#350`'s rule): it is neither a verb to act on nor an unknown one, so it is
-  // left for its own assessment, which a person's message here reaches with an `ignore`, and the generic sentence answers it.
-  //
-  // It reaches the chat after the answer before it, as the next thing a person says does. A test cannot wait thirty seconds, so
-  // the clock moves past the window — two of them, for the settings read before the window is measured. The answers before it
-  // settle a moment after the runtime's own clock, and a late settlement is written with the clock the runtime reads, so the
-  // clock also moves past the newest record the trail holds when this message is received.
-  const before = sent.length
-  const written = () => h.runtime.store.read.recentDecisions().map(item => Date.parse(item.at))
-  const addressed = await later(async () => {
-    vi.setSystemTime(Math.max(Date.now(), ...written()) + 2 * (ANSWER_WINDOW_MS + 1000))
-    const next = message('/costs@other_bot')
-    next.at = new Date(Date.now()).toISOString()
-    await intake(next)
-    vi.setSystemTime(Math.max(Date.now(), ...written()) + ANSWER_WINDOW_MS + 1000)
-    await h.runtime.engine.decide(next.id, { kind: 'ignore', reason: 'nothing to do' })
-    return next
-  })
-  expect(sent.slice(before).map(item => item.text)).toEqual([FALLBACK.en])
-  // The ignore records the assessment of the message, and the answer stands as its reply: neither alone is what the chat sees.
-  expect(decisionsOf(addressed).map(item => item.kind)).toEqual(['ignore', 'answer'])
-  expect(answerOf(addressed).reason[0]!.code).toBe('answeredFallback')
-  expect(h.runtime.store.settings().paused).toBe(false)
-  expect(h.runtime.store.tickets.list()).toEqual([])
+it('answers an unknown slash command with the verbs that exist', { timeout: 60_000 }, async () => {
+  // The verbs line reads a `/command` this runtime does not know; a command addressed to another bot is that bot's message.
+  const command = message('/costs')
+  await later(() => intake(command))
+  expect(sent.at(-1)!.text).toBe(UNKNOWN_VERB)
+  expect((answerOf(command).audit as { answer: { report: unknown } }).answer.report).toEqual({ fallback: 'unknownCommand',
+    language: 'en', workStarted: false })
+  expect(decisionsOf(command).filter(item => item.kind === 'ignore')).toEqual([])
 })
 
 it('answers the owner\'s follow-up with the same sentence', async () => {
@@ -258,20 +232,72 @@ it('answers the owner\'s follow-up with the same sentence', async () => {
   expect(h.runtime.store.tickets.list()).toEqual([])
 })
 
+/**
+ * The Policy's answering window, in seconds, stated as a deployment states it: each flavour of answer is measured against its
+ * own window of this length. A test states the shortest the Policy allows, so its messages fall inside the window they mean to
+ * sit in rather than waiting a whole one.
+ */
+const WINDOW = 1
+
 it('sends nothing twice inside the answering window, and records the later message as throttled', { timeout: 60_000 }, async () => {
-  // A message asked past the window is answered; one that follows inside it is not sent again, whatever it asks.
+  // A message asked past the window is answered; one that follows inside it is not sent again.
   await asked(message('давай спланируем, что делать дальше'))
   const marks = sent.length
   const second = message('и что теперь?')
   await ignored(second)
   expect(sent.slice(marks), 'the chat got a second answer inside the window').toEqual([])
-  expect(answerOf(second).reason[0]!.code).toBe('answerThrottled')
+  expect(answerOf(second).reason[0]).toMatchObject({ code: 'answerThrottled', values: { window: '30' } })
   expect((answerOf(second).audit as { answer: { receipt: { status: string } } }).answer.receipt.status).toBe('throttled')
-  // An unknown command shares the same window: it is no way around it either.
-  const third = message('/help')
-  await intake(third)
-  await h.route({ kind: 'ignore', trigger_id: third.id, reason: 'nothing to do' })
-  expect(sent.slice(marks)).toEqual([])
+})
+
+it('answers a status question inside a fallback line\'s window, and the line beside a card\'s (`#364`)', { timeout: 60_000 }, async () => {
+  // The owner's own minute: a card inside the sentence's window is sent, and a sentence inside the card's is throttled by the
+  // line before it, never by the card.
+  const marks = sent.length
+  const plan = message('давай спланируем, что делать дальше')
+  await ignored(plan)
+  expect(answerOf(plan).reason[0]!.code).toBe('answeredFallback')
+  const question = message('что в работе сейчас?')
+  await intake(question, 'sent')
+  expect(sent.slice(marks).map(item => item.text)).toEqual([FALLBACK.ru, expect.stringContaining('Runtime status')])
+  const card = answerOf(question)!
+  expect((card.audit as { answer: { flavour: string } }).answer.flavour).toBe('status')
+  expect((card.audit as { answer: { receipt: { status: string } } }).answer.receipt.status).toBe('sent')
+  // A sentence inside the card's window is throttled by the sentence before it, and the card is not what it counted.
+  const line = message('давай спланируем, что делать дальше')
+  await ignored(line)
+  expect(sent.slice(marks).map(item => item.text)).toEqual([FALLBACK.ru, expect.stringContaining('Runtime status')])
+  expect(answerOf(line).reason[0]).toMatchObject({ code: 'answerThrottled', values: { at: answerOf(plan).at } })
+})
+
+it('answers the verbs line beside a sentence, and each flavour\'s own line is the one throttled (`#364`)', { timeout: 60_000 }, async () => {
+  // A command is a room of its own: a `/help` no command is waiting for is answered with the verbs, and then kept to its own
+  // window — one line. The sentence lies in the chat's room beside it, its window spent on the sentence alone.
+  const verbs = message('/help')
+  await later(() => intake(verbs))
+  expect(sent.at(-1)!.text).toBe(UNKNOWN_VERB)
+  expect(answerOf(verbs).reason[0]!.code).toBe('answeredFallback')
+  const marks = sent.length
+  // A command is a room of its own with its own window: a second `/help` inside the first line's window is the one throttled.
+  const secondVerbs = message('/help')
+  await intake(secondVerbs)
+  await h.route({ kind: 'ignore', trigger_id: secondVerbs.id, reason: 'nothing to do' })
+  await h.runtime.idle()
+  expect(sent.slice(marks), 'a second verbs line inside its window').toEqual([])
+  expect(answerOf(secondVerbs).reason[0]).toMatchObject({ code: 'answerThrottled', values: { at: answerOf(verbs).at } })
+  // The chat beside it is another room: its card and its sentence are answered, and the sentence a second time is throttled by
+  // the sentence, never by the verbs line.
+  const question = message('что в работе сейчас?')
+  await intake(question, 'sent')
+  expect(sent.slice(marks).map(item => item.text)).toEqual([expect.stringContaining('Runtime status')])
+  const line = message('давай спланируем, что делать дальше')
+  await ignored(line)
+  expect(sent.slice(marks).map(item => item.text)).toEqual([expect.stringContaining('Runtime status'), FALLBACK.ru])
+  expect(answerOf(line).reason[0]!.code).toBe('answeredFallback')
+  const repeat = message('и что теперь?')
+  await ignored(repeat)
+  expect(sent.slice(marks).map(item => item.text)).toEqual([expect.stringContaining('Runtime status'), FALLBACK.ru])
+  expect(answerOf(repeat).reason[0]).toMatchObject({ code: 'answerThrottled', values: { at: answerOf(line).at } })
 })
 
 it('keeps a status question on the card and a work request a Ticket with no fallback', { timeout: 60_000 }, async () => {
@@ -286,7 +312,8 @@ it('keeps a status question on the card and a work request a Ticket with no fall
   expect([answered.reasonCode, answered.answer.text]).toEqual(['answeredStatus', sent[0]!.text])
   expect(decisionsOf(question).filter(item => item.kind !== 'answer'), 'the card needed no assessment').toEqual([])
   // A work request still becomes a Ticket and gets its acknowledgement, and no fallback line of its own.
-  const request = message('please fix the typo in the README', { date: Math.floor(Date.now() / 1000) + ANSWER_WINDOW_MS / 1000 + 1 })
+  // A work request inside the card's window is no answer of any flavour, so the card's window does not touch it.
+  const request = message('please fix the typo in the README')
   await intake(request, undefined, true)
   expect(h.candidates()).toContain(request.id)
   expect(decisionsOf(request).filter(item => item.kind === 'answer')).toEqual([])

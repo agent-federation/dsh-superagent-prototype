@@ -147,6 +147,23 @@ it('answers two questions inside the window once, and records the second as thro
   expect(h.runtime.store.read.recentDecisions().find(item => item.triggerIds.includes(third!.id))).toMatchObject({ kind: 'answer' })
 })
 
+it('answers a status question inside another chat\'s card window, since each chat keeps its own (`#364`)', async () => {
+  // The window is per chat, now per flavour within it: a card in another chat spends nothing of this chat's window, so a status
+  // question here is answered even though the other chat got its card a moment ago.
+  const other = ownerMessage('status?', { chat: { id: CHAT + 1, type: 'private' } })
+  await intake(other, 'sent')
+  const marks = sent.length
+  // The question here is dated past every answer this chat got, as a person's next message is, while the other chat's card is
+  // a moment old: the two chats' windows do not meet.
+  const elsewhere = Date.now() + 2 * ANSWER_WINDOW_MS
+  vi.useFakeTimers({ toFake: ['Date'], now: elsewhere })
+  let question: Trigger | undefined
+  try { question = ownerMessage('что в работе'); await intake(question) } finally { vi.useRealTimers() }
+  // The card went out, and its Decision settled as sent: another chat's card spent no window of this one.
+  await vi.waitFor(() => expect(sent.slice(marks).map(item => item.text)).toEqual([expect.stringContaining('Runtime status')]), { timeout: 3000 })
+  await vi.waitFor(() => expect(h.runtime.outbox.status(key('answer', question!.id))).toBe('sent'), { timeout: 3000 })
+})
+
 it('keeps one answer per message, and counts the window from it once its delivery settled', async () => {
   const first = ownerMessage('status?')
   await intake(first, 'sent')

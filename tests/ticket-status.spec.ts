@@ -235,6 +235,25 @@ it('refuses an unknown repository short name with the names that exist, and crea
     known: ['gadgets', 'widgets'] })
 })
 
+it('keeps the standing line to its own window, which spends nothing of the card\'s (`#364`)', { timeout: 60_000 }, async () => {
+  for (const item of CARRIERS) h.runtime.store.tickets.save(item)
+  // One standing line, one card: the two flavours are answered side by side, and a second question inside a flavour's window
+  // is throttled by that flavour's answer — never by the other's.
+  const first = await asked('/status widgets#346', OWNER, 20_000)
+  const marks = sent.length
+  const again = message('/status widgets#346')
+  // The same moved clock the line was asked on: the chat's window is read from its answers, not from the clock the test waits on.
+  vi.setSystemTime(Date.parse(first.decision.at))
+  await intake(again)
+  expect(sent.slice(marks).map(item => item.text), 'a second standing line inside its window').toEqual([])
+  expect(decisionsOf(again).find(item => item.kind === 'answer')!.reason[0]).toMatchObject({ code: 'answerThrottled',
+    values: { at: first.decision.at } })
+  const card = await asked('/status', OWNER, 20_000)
+  expect(card.text).toContain('Runtime status')
+  expect(answerAudit(card.decision).flavour).toBe('status')
+  expect(sent.slice(marks).map(item => item.text)).toEqual([card.text])
+})
+
 it('answers a message that names one Ticket, and keeps bare `/status` the card', { timeout: 60_000 }, async () => {
   for (const item of CARRIERS) h.runtime.store.tickets.save(item)
   const named = await asked(`what is the state of widgets#346? let me know`, OWNER, 20_000)

@@ -12,8 +12,8 @@ import type { Deployment } from '../deployment.ts'
 import { admissionContext } from '../sources/admission-context.ts'
 import { readRepositoryPath } from '../sources/github-read.ts'
 import type { TriggerContext } from '../sources/kind.ts'
-import { answerText, answerThread, asksStatus, fallbackText, languageOf, recentAnswer, statusCard, statusCommand, UNKNOWN_VERB,
-  type AnswerLanguage, type AnswerSource } from './answer.ts'
+import { answerText, answerThread, answerWindow, asksStatus, fallbackText, languageOf, recentAnswer, statusCard, statusCommand,
+  UNKNOWN_VERB, type AnswerLanguage, type AnswerSource } from './answer.ts'
 import { GROUP_REFUSAL, UNAVAILABLE, carryOut, chatCommand, operateOutcome, unknownCommand, type ChatCommand,
   type ChatCommandHost } from './commands-chat.ts'
 import { resolveTicket, statusRef, ticketAnswer } from './ticket-status.ts'
@@ -154,7 +154,7 @@ function statusQuestion(host: AssessorHost, candidate: Candidate): Trigger | und
 const windowed = (trigger: Trigger): boolean => trigger.source === 'telegram'
 /**
  * The chat an answer is recorded on and counted per, when its Source keeps one Thread per chat: a Telegram Thread names its
- * chat as `<chatId>:<topic or root message>`, and the chat is what the answering window is measured in.
+ * chat as `<chatId>:<topic or root message>`, and the chat is where the answering window of each flavour is measured.
  */
 const chatThread = (trigger: Trigger): Thread => {
   const ref = trigger.threads[0]!
@@ -163,15 +163,20 @@ const chatThread = (trigger: Trigger): Thread => {
     pending: [], meta: {} }
 }
 /**
- * Whether the chat answers inside its window, and what it got there: the last answer a chat receives is the one the window
- * counts from, so a question re-asked just after a discarded restart is still throttled by the answer a person has.
+ * Whether the chat already got an answer of `flavour` inside that flavour's window, and what it got there (`#364`): the last
+ * answer of the same flavour a chat receives is the one the window counts from, so a question re-asked just after a discarded
+ * restart is still throttled by the answer a person has. An answer of another flavour is not that window — a fallback line
+ * spends nothing of the card's, and the card spends nothing of the line's — and neither is an answer that was itself throttled,
+ * which sent nothing.
  */
-function withinWindow(trigger: Trigger, host: AssessorHost, now: number): { last: number } | undefined {
+function withinWindow(flavour: AnswerFlavour, trigger: Trigger, host: AssessorHost, now: number): { last: number } | undefined {
   if (!windowed(trigger)) return undefined
   // Only committed Decisions count: this runs inside the transaction that started the Eval, which holds none yet.
   const all = host.store.decisions.byThread(answerThread(chatThread(trigger)))
-  const last = recentAnswer(all, now)
-  return last === undefined ? undefined : { last }
+  const last = recentAnswer(all, flavour)
+  const at = last ? Date.parse(last.at) : Number.NaN
+  return last && !last.throttled && Number.isFinite(at) && now - at < answerWindow(host.settings().limits?.answerWindowSeconds)
+    ? { last: at } : undefined
 }
 /**
  * Compose and send the answer to `candidate`'s status question, or record why there is none: the card is read from the Store,
@@ -199,7 +204,7 @@ interface Said { text: string; report: Record<string, unknown> }
  * @returns false when the Engine refused the answer, which is then the assessment's to record.
  */
 function sendAnswer(flavour: AnswerFlavour, trigger: Trigger, said: Said, host: AssessorHost): boolean {
-  const window = withinWindow(trigger, host, Date.parse(host.status().now()))
+  const window = withinWindow(flavour, trigger, host, Date.parse(host.status().now()))
   const receipt = answerReceipt(trigger)
   try {
     host.engine.answer(answerTo(flavour, placeOf(trigger), said.text, said.report,
@@ -248,16 +253,17 @@ function fallbackMessage(trigger: Trigger, alone: boolean, host: AssessorHost): 
   return unknownCommand(trigger.text) || alone
 }
 /**
- * Answer `trigger` with the fixed fallback line (`#354`), unless the chat already has its answer inside the answering window:
- * then nothing is sent, and the Decision says the message was throttled, so a loop cannot stream messages into a chat and the
- * fallback is no way around the window. It creates no Ticket, starts no work and claims none.
+ * Answer `trigger` with the fixed fallback line (`#354`), unless the chat already has this line inside its own answering window
+ * (`#364`: the sentence and the verbs are two flavours, neither spending the other's window): then nothing is sent, and the
+ * Decision says the message was throttled, so a loop cannot stream messages into a chat and the line is no way around the
+ * window. It creates no Ticket, starts no work and claims none.
  */
 function composeFallback(trigger: Trigger, host: AssessorHost): void {
-  const window = withinWindow(trigger, host, Date.parse(host.status().now()))
   // An unknown slash command gets the verbs, every other message the generic sentence: two flavours of one line, and the
   // report names which line the chat got, in which language, and that no work was started.
   // `/status` is the card's question, not an unknown command: `answered()` gives it the card before this line is reached.
   const verb = unknownCommand(trigger.text)
+  const window = withinWindow(verb ? 'verb' : 'fallback', trigger, host, Date.parse(host.status().now()))
   const receipt = answerReceipt(trigger)
   // The fallback keeps the receipt every answer takes, so its delivery settles on the same Decision a card's does.
   host.engine.answer(answerTo(verb ? 'verb' : 'fallback', placeOf(trigger), verb ? UNKNOWN_VERB : fallbackText(trigger.text),
