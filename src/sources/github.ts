@@ -367,11 +367,13 @@ export async function watch(ctx: SourceContext, signal: AbortSignal): Promise<vo
       waking = { families: hint.families, at: new Date(Number.isFinite(at) ? at : Date.now()).toISOString(), looks: [] }
     }
     // A wake waits a second so a burst of deliveries shares one round; a rate-limited round already waited, and the
-    // loop's own first round waits its interval alone.
+    // loop's own first round, whose round started at once, waits its interval alone. A zero wait is no wait at all.
     const settle = waking && settled ? WAKE_SETTLE_MS : 0
     settled = true
-    if (!rateHit) await sleepUntilWake(ctx, settle || Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60) * 1000,
-      signal, () => awakened, () => { awakened = false })
+    if (!rateHit) {
+      const wait = waking ? settle : Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60) * 1000
+      if (wait > 0) await sleepUntilWake(ctx, wait, signal, () => awakened, () => { awakened = false })
+    }
   }
   unsubscribe?.()
 }

@@ -376,7 +376,7 @@ describe('a wake that finds nothing', () => {
       return answer
     } }
   }
-  it('tells a wake that found nothing from one that found work, and judges only the families it ran', () => {
+  it('tells a wake that found nothing from one that found work, and judges only the families it ran', async () => {
     expect(wakeFoundNothing({ notifications: 0, repository: 0 }, ['notifications', 'repository'])).toBe(true)
     expect(wakeFoundNothing({ notifications: 0, repository: 2 }, ['notifications', 'repository'])).toBe(false)
     expect(wakeFoundNothing({ notifications: 1, repository: 0 }, ['notifications', 'repository'])).toBe(false)
@@ -384,6 +384,30 @@ describe('a wake that finds nothing', () => {
     expect(wakeFoundNothing({ notifications: 0 }, ['notifications', 'repository'])).toBe(false)
     expect(wakeFoundNothing({}, [])).toBe(false)
     expect(wakeFoundNothing(undefined, ['notifications'])).toBe(false)
+    // `threads` reports no count, so a pull request wake is judged by the families beside it (#373 review).
+    expect(wakeFoundNothing({ notifications: 0 }, ['notifications', 'threads'])).toBe(true)
+    expect(wakeFoundNothing({ notifications: 2 }, ['notifications', 'threads'])).toBe(false)
+    expect(wakeFoundNothing({ repository: 0 }, ['threads', 'repository'])).toBe(true)
+    // A wake that points at threads alone has nothing to judge: it runs one round, and records no absence.
+    expect(wakeFoundNothing({}, ['threads'])).toBe(false)
+    const onlyThreads: { calls: number } = { calls: 0 }
+    const trail = wake(['threads'])
+    await followWake(host(), trail, async () => { onlyThreads.calls += 1; return {} }, new AbortController().signal)
+    expect(onlyThreads.calls).toBe(1)
+    expect(trail.looks).toHaveLength(1)
+  })
+  it('retries a pull request wake that found nothing, judged by the families beside its threads', async () => {
+    vi.useFakeTimers()
+    const h = host()
+    const { ran, round } = rounds([{ notifications: 0 }, { notifications: 0 }])
+    try {
+      const followed = followWake(h, wake(['threads', 'notifications']), round as never, new AbortController().signal)
+      for (const delay of WAKE_RETRY_MS) await vi.advanceTimersByTimeAsync(delay)
+      await followed
+      // Every round reads the wake's own families first, threads included: a pull request wake retries like any other.
+      expect(ran.map(families => [...families])).toEqual(Array.from({ length: WAKE_RETRY_MS.length + 1 }, () => ['threads', 'notifications']))
+      expect(h.store.get(KV.github.wakes)).toHaveLength(1)
+    } finally { vi.useRealTimers(); h.store.close() }
   })
   it('runs the wake\'s families first, retrying them a few times within the first minute before it records an absence', async () => {
     vi.useFakeTimers()

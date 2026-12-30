@@ -23,12 +23,23 @@ export const WAKE_DETAIL_MAX = 240
 /** What one round of a wake found among the families the wake pointed at. */
 export interface WakeFindings { notifications?: number; repository?: number }
 /**
- * True when the round ran every family of `wake` and each one found nothing. A family the round did not run (a failed
- * read, a family with no count) is not judged, so a failure is never mistaken for a wake that found nothing.
+ * The families whose reads answer with what they found: the notification stream and the repository streams. A wake that
+ * points at nothing else has a countable round.
+ */
+const COUNTED: ReadonlySet<WakeFamily> = new Set(['notifications', 'repository'])
+/**
+ * The countable families of `wake`: a `threads` wake, the common `pull_request` case, is judged by its other families.
+ */
+export const wakeCounted = (wake: readonly WakeFamily[]): WakeFamily[] => wake.filter(family => COUNTED.has(family))
+/**
+ * True when the round ran a counted family of `wake` and every one of them found nothing. A `threads` step reports no count,
+ * so it is judged by the families beside it; a family the round did not run (its read failed) is not judged, so a failure
+ * is never mistaken for a wake that found nothing.
  */
 export function wakeFoundNothing(findings: WakeFindings | undefined, wake: readonly WakeFamily[]): boolean {
-  if (!findings || !wake.length) return false
-  return wake.every(family => family === 'notifications' ? findings.notifications === 0 : family === 'repository' ? findings.repository === 0 : false)
+  const counted = wakeCounted(wake)
+  if (!findings || !counted.length) return false
+  return counted.every(family => family === 'notifications' ? findings.notifications === 0 : findings.repository === 0)
 }
 /** Joins the trail lines into one entry detail, keeping the newest lines when all of them would exceed `WAKE_DETAIL_MAX`. */
 export function wakeDetail(lines: readonly string[]): string {
@@ -75,7 +86,8 @@ export interface WakeTrail {
  */
 export async function followWake(ctx: SourceContext, trail: WakeTrail,
   round: (families: readonly WakeFamily[]) => Promise<WakeFindings | undefined>, signal: AbortSignal, now: () => number = Date.now): Promise<void> {
-  const retry = trail.families.length ? Math.min(WAKE_RETRY_ROUNDS, WAKE_RETRY_MS.length + 1) : 1
+  // A wake that points at no countable family has nothing to judge its rounds by: it runs one round, like a call without a hint.
+  const retry = wakeCounted(trail.families).length ? Math.min(WAKE_RETRY_ROUNDS, WAKE_RETRY_MS.length + 1) : 1
   const stamp = (): string => new Date(now()).toISOString()
   try {
     for (let index = 0; index < retry; index += 1) {
