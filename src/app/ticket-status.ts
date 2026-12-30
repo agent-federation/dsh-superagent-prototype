@@ -40,6 +40,8 @@ const repositories = (ticket: Ticket): string[] => pulled(ticket).map(ref => ref
   const repository = channel.address.repository
   return typeof repository === 'string' ? [repository] : []
 }))
+/** Names in the runtime's own alphabetical order, whatever a locale would make of them: the one a reply lists them in. */
+const byName = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0
 /** The distinct short names of `repositories`, in order: what an unknown short name is answered with. */
 const shortNames = (repositories: readonly string[]): string[] =>
   repositories.map(repository => repository.split('/').at(-1)!).filter((name, index, all) => all.indexOf(name) === index)
@@ -108,9 +110,10 @@ const REFERENCE = /^(?:([\w.-]+)\/)?(?:([\w.-]+))?(#[1-9]\d*)$/u
  * the runtime's card, as it always was.
  */
 export function statusRef(text: string): Asked {
-  const command = /^\s*\/status(?:@[\w]+)?(?:\s+(.*))?$/isu.exec(text)
-  if (command) {
-    const rest = (command[1] ?? '').trim()
+  // A command is its first word, and the reference is the next one: no expression here has to scan a message's whole length.
+  const opened = text.trim().match(/^\/status(?:@\w+)?/iu)
+  if (opened) {
+    const rest = text.trim().slice(opened[0].length).trim()
     if (!rest) return {}
     // `/status` takes one reference: a usage line, a second word or a verb is a command this runtime does not carry out.
     return REFERENCE.test(rest) || (rest.split(/\s+/u).length === 1 && !/[#/]/u.test(rest)) ? { ref: rest } : { unknown: rest }
@@ -145,7 +148,7 @@ export function resolveTicket(tickets: readonly Ticket[], ref: string): Found {
     // The number the reference ends in: what a Ticket carrying it is named by.
     const number = Number(hash.slice(1))
     const short = name?.toLowerCase(), target = owner && name ? `${owner}/${name}`.toLowerCase() : undefined
-    const known = [...new Set(tickets.flatMap(repositories))].sort()
+    const known = [...new Set(tickets.flatMap(repositories))].sort(byName)
     // 2. `<repo>#<number>`: the repository short name the Source reports it by. An unknown or ambiguous one is refused with the
     // names there are rather than searched for in a repository that may not be meant.
     if (short) {
@@ -191,7 +194,7 @@ function candidates(what: string, list: readonly TicketStanding[]): string {
 export function ticketAnswer(found: Found, ref: string): TicketAnswer {
   // Candidates are read in a fixed order, the one the Store keeps them in whatever order a caller listed them, so a reply is
   // the same answer every time it is composed from the same store.
-  const list = found.candidates.slice().sort((a, b) => a.ticket.localeCompare(b.ticket))
+  const list = found.candidates.slice().sort((a, b) => byName(a.ticket, b.ticket))
   // A resolution is named: what the reference became is read in the reply, never taken on faith.
   if (found.standing) return { text: standingLine(found.standing), report: { resolved: found.standing.ticket, ref,
     known: found.standing.known, state: found.standing.state, candidates: [] } }
