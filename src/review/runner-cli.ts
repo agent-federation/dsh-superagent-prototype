@@ -200,9 +200,15 @@ function writeOutputs(out: string, artifact: ReviewArtifact, receiptText: string
   return { receipt }
 }
 
-/** A new private directory for one run: created `0700` under this process's temporary directory, removed with the run. */
+/**
+ * A new private directory for one run: created `0700` under this process's temporary directory, removed with the run. A
+ * deployment that names a scratch root hands the runner `TMPDIR` of its own, so the run's worktree never lands on the host's
+ * small tmpfs (#371).
+ */
 function mkdtempPrivate(prefix: string): string {
-  const root = join(tmpdir(), `${prefix}-${process.pid}-${Date.now().toString(36)}`)
+  const parent = tmpdir()
+  mkdirSync(parent, { recursive: true, mode: 0o700 })
+  const root = join(parent, `${prefix}-${process.pid}-${Date.now().toString(36)}`)
   mkdirSync(root, { recursive: false, mode: 0o700 })
   chmodSync(root, 0o700)
   return root

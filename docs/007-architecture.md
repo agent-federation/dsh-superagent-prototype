@@ -271,7 +271,7 @@ Each model request binds the Session to the current prompt revision. The revisio
   | Prompt versions | Prompts |
   | Effect rows | Effects |
   | Outbox receipts | The Outbox: the Engine's messages and Sources' `notify` go through its `send`, and its `reply` effects mark them |
-  | A health entry | The part that claimed it on the `HealthBoard` (`src/infra/health.ts`), which refuses a second claim: `runtime` the Runtime, which Passes report through, `evals` the Runtime after each pass, `models` Sessions, each effect kind Effects, `worker` the DshExecutor, a Source kind's entries the SourceRegistry for that kind's Source, `sync:<id>` Settings |
+  | A health entry | The part that claimed it on the `HealthBoard` (`src/infra/health.ts`), which refuses a second claim: `runtime` the Runtime, which Passes report through, `evals` the Runtime after each pass, `models` Sessions, each effect kind Effects, `worker` the DshExecutor, `scratch` the DshExecutor, which reports a scratch root that cannot take a Worker's files (#371), a Source kind's entries the SourceRegistry for that kind's Source, `sync:<id>` Settings |
 
   A Source changes a Ticket only through `SourceContext.tickets.bindThread`, `threadClosed` and `recordRegret`, which call the Engine.
 - **Requests and facts.** A method that asks for something is named by an imperative verb and its object, such as `stopTicket` or `bindThread`, and may be refused; a method that records what an adapter did is named in the past tense, such as `assignmentStarted` or `deliveryFailed`. Each host receives the Engine as the role type it needs.
@@ -467,6 +467,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/infra/paths.ts` | The package's root, where packaged files are |
 | `src/infra/text.ts` | Word counts and the chat message limit, `fill` and `sameName` |
 | `src/infra/health.ts` | The `HealthBoard`, every part's health entry, each claimed by its one writer |
+| `src/infra/scratch.ts` | Where a Worker's disposable files live (#371): the deployment's scratch root and the two directories under it, one run directory named after its owner, the startup sweep that removes what a crash left once it is older than the bound, and the full-or-unwritable errors a launch reports instead of dying of `ENOSPC` |
 | `src/infra/log-sink.ts` | #319: the plugin's one process-log exporter. DSH's `ctx.logger` fans out to its memory buffer and no console sink, so a plugin's records reached no log; this sink writes each `dsh-superagent` record to stdout as one level-prefixed line, proves itself at startup with `LOG_SINK_SELFTEST`, and reports `LOG_SINK_UNPROVEN` instead of failing silent |
 | `src/sources/kind.ts` | The `SourceKind` protocol |
 | `src/sources/registry.ts` | `SourceRegistry` |
@@ -589,6 +590,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/ticket-status.spec.ts` | A named Ticket's standing in a chat (#359): the four resolution orders and their refusals, the candidates an ambiguous reference answers with, the standing line verbatim, a bare `/status` still the card, and no state created (#359) |
 | `tests/operator-commands.spec.ts` | Operator commands in a Telegram chat (#350): pause, resume, stop by id or title word, `/stop all`, retry, an ambiguous or missing target, a group, an unlisted sender, no operator credential, two commands in a row, and a command that never becomes a Ticket |
 | `tests/accepted.spec.ts` | The runtime acknowledges a chat's work itself (#365): the acknowledgement verbatim in each language, the line recorded in the accept's transaction with the Ticket's id and title, once per Ticket with a follow-up adding none, and no line for a stranger, a bot, a status question or a fallback message |
+| `tests/scratch.spec.ts` | Scratch has a root the deployment names (#371): the default `<stateDir>/scratch`, a Worker launch's and prepare command's directories under it and not `/tmp`, removed when the session ends or its start throws, the startup sweep that keeps a run in flight, and a scratch root that cannot be written as the `scratch` health entry `/status` shows |
 | `tests/no-silence.spec.ts` | A direct message from a listed person never ends in silence (#354): both fallback sentences verbatim, a plan, a question with a subject, an unknown slash command, a command of another bot, the answering window of each flavour and the flavours not sharing one (#364), a stranger and a bot left unanswered, a status question still the card and a work request still a Ticket |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, a host that stops, and stopping the whole tree without closing the worker's admission |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |

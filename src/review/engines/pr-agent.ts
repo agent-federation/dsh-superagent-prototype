@@ -266,6 +266,8 @@ export function createPrAgentReviewEngine(options: PrAgentEngineOptions = {}): R
       const started = now()
       let workdir: string | undefined
       try {
+        // The parent is the deployment's scratch root, made on demand so a first review never fails on a missing directory.
+        await mkdir(tempRoot, { recursive: true, mode: 0o700 })
         workdir = await mkdtemp(join(tempRoot, 'dsh-pr-agent-'))
         const workspace = join(workdir, 'workspace')
         const home = join(workdir, 'home')

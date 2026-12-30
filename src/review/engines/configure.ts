@@ -157,7 +157,12 @@ export function prAgentEngine(setting: PrAgentSetting, options: { runner?: PrAge
   /** The review model the deployment resolved (#299), which replaces the block's own attribution `model`. */
   reviewModel?: Pick<ResolvedReviewModel, 'finderModel' | 'reasoningEffort'>
   /** Credential values resolved from the DSH credential store for the variables a review model's provider reads. */
-  reviewCredentials?: Readonly<Record<string, string>> } = {}): PrAgentComposition {
+  reviewCredentials?: Readonly<Record<string, string>>
+  /**
+   * Parent of the run's disposable directory when the block names none: the deployment's scratch root (#371), so a review's
+   * copy does not land on the host's tmpfs. Empty (or absent) leaves the system temporary directory.
+   */
+  tempRoot?: string } = {}): PrAgentComposition {
   const version = setting.engineVersion.trim() || PR_AGENT_ENGINE_VERSION
   // The model the deployment configured: `review.model`, resolved with its provider, wins over the block's own `model`,
   // which stays the attribution label of a deployment that configures no review model (#299).
@@ -174,7 +179,7 @@ export function prAgentEngine(setting: PrAgentSetting, options: { runner?: PrAge
   const adapter: PrAgentEngineOptions = {
     command, commandArgs: [...setting.commandArgs], env: environment.env, engineVersion: version,
     ...finderModel === undefined ? {} : { model: finderModel },
-    timeoutMs: setting.timeoutMs, ...setting.tempRoot ? { tempRoot: setting.tempRoot } : {},
+    timeoutMs: setting.timeoutMs, ...setting.tempRoot || options.tempRoot ? { tempRoot: setting.tempRoot || options.tempRoot! } : {},
     ...options.runner ? { runner: options.runner } : {},
   }
   const engine = createPrAgentReviewEngine(adapter)

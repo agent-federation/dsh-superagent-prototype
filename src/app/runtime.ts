@@ -49,6 +49,7 @@ import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
+import { scratchOf } from '../infra/scratch.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
@@ -277,7 +278,8 @@ export class Runtime extends Service implements SourceHost {
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       // The composed engine: PR-Agent when the deployment names an executable for it, Guardian otherwise. Its identity is
       // the review job's engine, so a stored review is keyed on the engine and version that produced it.
-      const prAgent = prAgentEngine(machine.prAgent)
+      // A review's disposable copy lands under the deployment's scratch root (#371) unless its block names one.
+      const prAgent = prAgentEngine(machine.prAgent, { tempRoot: scratchOf(machine.scratchRoot ?? '', machine.stateDir).runs })
       this.reviewEngine = prAgent.engine
       // An invalid PR-Agent block leaves its engine refusing every request with the reason; it is recorded here so startup
       // can report it once. It never stops the deployment, which keeps running with Guardian otherwise.
@@ -309,6 +311,9 @@ export class Runtime extends Service implements SourceHost {
         requestPass: () => { this.passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine, sources,
+        // A scratch root that cannot take a Worker's files (#371) is reported like a stopped Source, so a Worker never dies of
+        // `ENOSPC` with nothing saying why; `/status` lists the failing parts and the overview names this one.
+        scratchHealth: this.board.claim('scratch', { state: 'starting', detail: 'Waiting for the deployment check' }),
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link, commands,
         // The branch a Ticket's work is on, recorded as its Worker starts, so the pull request opened from it is the one its
         // merge ends the Ticket through (#362).
@@ -484,7 +489,8 @@ export class Runtime extends Service implements SourceHost {
     if (!this.machine.prAgent.command.trim()) return this.reviewEngine.run(job, head)
     // The composed engine is the deployment's own PR-Agent block; only the model and the credential come from the review
     // setting. The adapter is built from that same block, so nothing else about the run changes.
-    const composed = prAgentEngine(this.machine.prAgent, { reviewModel: { finderModel: resolved.finderModel, ...resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort } }, reviewCredentials: resolved.env })
+    const composed = prAgentEngine(this.machine.prAgent, { reviewModel: { finderModel: resolved.finderModel, ...resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort } }, reviewCredentials: resolved.env,
+      tempRoot: scratchOf(this.machine.scratchRoot ?? '', this.machine.stateDir).runs })
     if (composed.problem) return { ok: false, refusal: { reason: 'evidence_unavailable', message: composed.problem } }
     return composed.engine.run(job, head)
   }
@@ -663,6 +669,9 @@ export class Runtime extends Service implements SourceHost {
     this.executor.install()
     // Reconciles containers and broker operations from a previous run before any Worker starts.
     await this.sandboxes.start()
+    // Disposable files a run ended by a crash left behind are removed now, once they are older than the bound, so a run still
+    // in flight is never collected (#371). A sweep that cannot read the root reports nothing: the next run reports it.
+    this.executor.sweepScratchAtStartup()
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
