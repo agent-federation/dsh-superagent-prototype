@@ -16,6 +16,7 @@ import { acceptWebhookSave, ingressLoaded, listen as listenRaw, READ_LIMIT, rota
   WebhookSettingsSchema } from '../src/sources/github-webhook-ingress.ts'
 import { pollRound, ROUND_STEPS, WAKE_POLL_MS, WAKE_SETTLE_MS, watch, WEBHOOK_BLOCK_DEFAULTS, WEBHOOK_FIELDS, type RoundStep } from '../src/sources/github.ts'
 import { WAKE_RETRY_MS } from '../src/sources/github-wake.ts'
+import { BRANCH_LISTING_MS, observePull } from '../src/sources/github-pull.ts'
 import { sourceContextOf, type SourceContextDeps } from '../src/app/source-context.ts'
 import { sourceHealth } from '../src/app/views/sources.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
@@ -43,8 +44,11 @@ const save = (store: { saveSettings: (value: ReturnType<typeof SettingsSchema.pa
   store.saveSettings(SettingsSchema.parse({ sources: { github: { enabled: true, config: value } } }))
 }
 const openListeners: { close: () => Promise<void> }[] = []
-/** A store whose one Ticket has recorded the branch of its own work, over a deployment's own GitHub Source. */
-async function ticketOnBranch(branch: string, pull: number) {
+/**
+ * A store whose one Ticket has recorded the branch of its own work, over a deployment's own GitHub Source. `pulls` is what
+ * GitHub lists on the branch now, read on every round: a test adds to it between rounds, as opening a pull request does.
+ */
+async function ticketOnBranch(branch: string, pulls: number[]) {
   const store = new Store(join(mkdtempSync(join(tmpdir(), 'branch-round-')), 'db.sqlite'))
   openedStores.push(store)
   store.saveSettings(SettingsSchema.parse({ sources: { github: { enabled: true, config: config() } } }))
@@ -65,11 +69,13 @@ async function ticketOnBranch(branch: string, pull: number) {
     // The read `gh api --include` makes: a path and flags, whose answer is raw HTTP.
     if (typeof first === 'string') return String(first).startsWith('notifications') ? 'HTTP/2.0 200 OK\r\n\r\n[]' : '[]'
     const path = String(second)
-    if (path.startsWith('pulls?state=open')) return [{ number: pull, head: { ref: branch, repo: { full_name: 'acme/widgets' } } }]
-    // Anything else is a single pull request the round reads by its ref, such as the one a revert scan looks at: it is open, so
-    // what the round found on the branch stays the ticket's.
-    return (first as { parse(value: unknown): unknown }).parse({ state: 'open', html_url: `https://github.com/acme/widgets/pull/${pull}`,
-      user: { login: 'agent-bot' }, head: { sha: 'head-1', ref: branch, repo: { full_name: 'acme/widgets' } } })
+    if (path.startsWith('pulls?state=open')) return pulls.map(number => ({ number, head: { ref: branch, repo: { full_name: 'acme/widgets' } } }))
+    // Anything else is a single pull request the round reads by its ref: one of those listed is open, so what the round found on
+    // the branch stays the ticket's; any other merged from a branch that is not the ticket's, which only a phantom claim takes.
+    const number = Number(path.split('/').at(-1))
+    return (first as { parse(value: unknown): unknown }).parse({ state: 'open', html_url: `https://github.com/acme/widgets/pull/${number}`,
+      user: { login: 'agent-bot' }, head: { sha: 'head-1', ref: pulls.includes(number) ? branch : 'agent/elsewhere',
+        repo: { full_name: 'acme/widgets' } } })
   }) as never)
   vi.spyOn(Commands.prototype, 'run').mockResolvedValue('[]')
   const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
@@ -753,10 +759,61 @@ describe('a Ticket branch in a polling round', () => {
   it('finds in a round of the runtime\'s own steps the pull request the Ticket opened, and follows it', async () => {
     // The step lives in `ROUND_STEPS`, which this round runs as the poller does: drop it from the table and the Ticket
     // never follows the pull request its Worker opened, which is the state #354's Ticket was left in.
-    const { store, ticket, context } = await ticketOnBranch('fix-regression-abc123', 42)
+    const { store, ticket, context } = await ticketOnBranch('fix-regression-abc123', [42])
     await pollRound(context)
     expect(store.tickets.get(ticket.id)!.branch).toEqual({ name: 'fix-regression-abc123', at: expect.any(String), pr: 'github:acme/widgets#42' })
     expect(store.tickets.get(ticket.id)!.follows).toEqual([{ thread: 'github:acme/widgets#42', own: true }])
     expect(store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  })
+
+  it('claims nothing for a pushed branch whose listing names no pull request, and claims the real number on the next round', async () => {
+    // #377: the round took `branchVisible` — "the branch was pushed", which the Worker's push makes true long before any pull
+    // request — as a pull request, and claimed `listed[0]` of a list that names none, so the Ticket followed `#undefined`.
+    const branch = 'fix-regression-abc123'
+    const pulls: number[] = []
+    const { store, ticket, context } = await ticketOnBranch(branch, pulls)
+    // A listing answers for `BRANCH_LISTING_MS`: the rounds below are the Source's own clock, past each answer it kept.
+    const round = async (at: number) => {
+      vi.useFakeTimers({ toFake: ['Date'], now: at })
+      try { await pollRound(context) } finally { vi.useRealTimers() }
+    }
+    const start = Date.now()
+    await round(start)
+    const waiting = store.tickets.get(ticket.id)!
+    expect(waiting.branch).toEqual({ name: branch, at: expect.any(String) })
+    expect(waiting.branch!.pr).toBeUndefined()
+    expect(waiting.follows).toBeUndefined()
+    expect(waiting.ended).toBeUndefined()
+    // The Worker opens #43 from its branch. The next round past the empty answer claims that number, and no other.
+    pulls.push(43)
+    await round(start + BRANCH_LISTING_MS + 1)
+    const claimed = store.tickets.get(ticket.id)!
+    expect(claimed.branch).toMatchObject({ name: branch, pr: 'github:acme/widgets#43' })
+    expect(claimed.follows).toEqual([{ thread: 'github:acme/widgets#43', own: true }])
+    expect(claimed.ended).toBeUndefined()
+    // It merges, and the Ticket is done with the one pull request it followed: the phantom sibling #377 left would still be open.
+    const at = new Date().toISOString()
+    await observePull(context, { repository: 'acme/widgets', number: 43, state: 'closed', merged: true, merged_at: at,
+      html_url: 'https://github.com/acme/widgets/pull/43', user: { login: 'agent-bot' },
+      head: { sha: 'head-1', ref: branch, repo: { full_name: 'acme/widgets' } } } as never)
+    const ended = store.tickets.get(ticket.id)!
+    expect(ended.follows).toEqual([{ thread: 'github:acme/widgets#43', own: true, closed: { at: expect.any(String), outcome: 'merged' } }])
+    expect(ended.ended).toMatchObject({ by: 'executor', outcome: 'merged' })
+  })
+
+  it('ends a Ticket whose real pull request merged as merged, with no phantom sibling to wait on', async () => {
+    // The state #377 left a Ticket in: an `#undefined` follow that never closes, next to the real one, so the merge of #376 left
+    // `ended` empty. A store the guard did not reach is not this test's: `follows` here holds only what a round claimed.
+    const branch = 'scratch-off-tmpfs-1cdde3ae6d7b'
+    const { store, ticket, context } = await ticketOnBranch(branch, [376])
+    await pollRound(context)
+    expect(store.tickets.get(ticket.id)!.follows).toEqual([{ thread: 'github:acme/widgets#376', own: true }])
+    // Its pull request merges, from the branch the Ticket's own work is on.
+    await observePull(context, { repository: 'acme/widgets', number: 376, state: 'closed', merged: true,
+      merged_at: new Date().toISOString(), html_url: 'https://github.com/acme/widgets/pull/376', user: { login: 'agent-bot' },
+      head: { sha: 'head-1', ref: branch, repo: { full_name: 'acme/widgets' } } } as never)
+    const ended = store.tickets.get(ticket.id)!
+    expect(ended.follows).toEqual([{ thread: 'github:acme/widgets#376', own: true, closed: { at: expect.any(String), outcome: 'merged' } }])
+    expect(ended.ended).toMatchObject({ by: 'executor', outcome: 'merged' })
   })
 })

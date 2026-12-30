@@ -164,8 +164,6 @@ const relays = (sessionId: string) => deliveries.mock.calls.map(([call]) => call
 })
 const MEMBER = 'ou_alice'
 const CHAT = 'oc_team'
-/** A base clone the test below names for the watched repository: a clone belongs to it exactly when it is that repository's. */
-const CLONE = '/src/widgets'
 function feishu(id: string, text: string, overrides: Record<string, unknown> = {}): Trigger {
   return feishuTrigger({ message_id: `om_${id}`, chat_id: CHAT, chat_type: 'group', sender_id: MEMBER, sender_type: 'user', content: text, create_time: String(Date.parse('2026-09-09T00:00:00Z') + Number(id.replace(/\D/g, '') || 0) * 1000), mentions: [{ id: 'ou_bot' }], ...overrides }, 'ou_bot', 'cli_bot')!
 }
@@ -2119,11 +2117,11 @@ it('ends a dispatched Ticket merged from its own branch, with no report and no h
   /** One polling round, taken `ms` from now: a branch's listing answers for `BRANCH_LISTING_MS`. */
   const round = async (ms = 0) => {
     vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ms })
-    try { await pollTicketBranches(runtime.context(githubKind), undefined, newRound(), { baseClones: new Map([[CLONE, CLONE]]) }) }
+    try { await pollTicketBranches(runtime.context(githubKind), undefined, newRound()) }
     finally { vi.useRealTimers() }
   }
   const opening = { number: 42, head: { ref: branch, repo: { full_name: 'acme/widgets' } } }
-  // The first round finds no pull request on the branch and no clone to read one from, which is all that is known yet.
+  // The first round finds no pull request on the branch, which is all that is known yet: it claims nothing.
   await round()
   expect(runtime.store.tickets.get(ticket.id)!.follows).toBeUndefined()
   expect(runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
