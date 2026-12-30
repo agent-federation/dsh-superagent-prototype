@@ -791,8 +791,8 @@ describe('interrupted assignments', () => {
     h.engine.receive(trigger('3', { threads: [{ source: 'chat', id: 't2' }] }))
     vi.mocked(h.executor.start).mockClear(); vi.mocked(h.executor.deliver).mockClear()
     // The Executor reports each Assignment that was running; a fact about one that no longer runs is dropped.
-    for (const id of [interrupted, waiting]) h.engine.assignmentInterrupted(id, runningAssignment(h.repo.tickets.get(id)!)!.id)
-    h.engine.assignmentInterrupted(interrupted, first.id)
+    for (const id of [interrupted, waiting]) h.engine.assignmentInterrupted(id, runningAssignment(h.repo.tickets.get(id)!)!.id, true)
+    h.engine.assignmentInterrupted(interrupted, first.id, true)
     const ticket = h.repo.tickets.get(interrupted)!
     expect(ticket.assignments).toEqual([expect.objectContaining({ id: first.id, state: 'ended', endedReason: 'hostRestarted' }),
       expect.objectContaining({ state: 'pending' })])
@@ -802,6 +802,24 @@ describe('interrupted assignments', () => {
     // A worker that waits keeps its Session and gets what waits for it.
     expect(h.repo.tickets.get(waiting)!.assignments).toHaveLength(1)
     expect(h.executor.deliver).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: waiting }), expect.objectContaining({ state: 'running' }))
+  })
+  it('ends an Assignment no worker reports on as interrupted, leaving its Ticket open for a deliberate start, and starts none (#380)', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    const running = runningAssignment(h.repo.tickets.get(ticketId)!)!
+    vi.mocked(h.executor.start).mockClear(); vi.mocked(h.executor.deliver).mockClear()
+    h.engine.assignmentInterrupted(ticketId, running.id, false)
+    const ticket = h.repo.tickets.get(ticketId)!
+    expect(ticket.ended).toBeUndefined()
+    expect(ticket.assignments).toEqual([expect.objectContaining({ id: running.id, state: 'ended', endedAt: expect.any(String), endedReason: 'interrupted' })])
+    expect(ticket.inputs).toEqual([])
+    expect(ticketStage(ticket)).toEqual({ stage: 'person', action: 'interrupted' })
+    expect(h.executor.start).not.toHaveBeenCalled()
+    expect(h.executor.deliver).not.toHaveBeenCalled()
+    expect(h.executor.stop).toHaveBeenCalledExactlyOnceWith(ticket, expect.objectContaining({ id: running.id }), 'interrupted')
+    // A retry starts the work again; nothing resumed it on its own, and a repeated report changes nothing.
+    expect(h.engine.assignmentInterrupted(ticketId, running.id, false)).toBeUndefined()
+    expect(h.repo.tickets.get(ticketId)!.assignments).toHaveLength(1)
   })
   it('ends a running Assignment that startup reconciliation finds stale with its reason, leaving the Ticket idle', () => {
     const h = harness()
@@ -826,7 +844,7 @@ describe('interrupted assignments', () => {
     expect(h.repo.tickets.get(ticketId)!.ended).toBeUndefined()
     const running = runningAssignment(h.repo.tickets.get(ticketId)!)!
     expect(h.engine.closedThreadReason(ticketId, running.id)).toBeUndefined()
-    h.engine.assignmentInterrupted(ticketId, running.id)
+    h.engine.assignmentInterrupted(ticketId, running.id, true)
     expect(h.repo.tickets.get(ticketId)!.assignments).toEqual([expect.objectContaining({ id: running.id, state: 'ended',
       endedReason: 'hostRestarted' }), expect.objectContaining({ state: 'pending' })])
   })
@@ -858,7 +876,7 @@ describe('interrupted assignments', () => {
     h.tick(1); h.engine.receive(trigger('3', { actor: guest, threads: [{ source: 'chat', id: 't2' }] })); h.settle()
     const running = runningAssignment(h.repo.tickets.get(other)!)!
     expect(running.deliveredAt! > running.report!.at).toBe(true)
-    h.engine.assignmentInterrupted(other, running.id)
+    h.engine.assignmentInterrupted(other, running.id, true)
     expect(h.repo.tickets.get(other)!.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
   })
 })
@@ -1718,7 +1736,7 @@ describe('what a worker read', () => {
       h.engine.report(ticketId, { state: 'progress', summary: 'working' })
       h.tick(1); h.engine.receive(trigger('2')); h.settle(); h.read(ticketId)
       // The Assignment starts again with a recovery note, in the same Session, which holds the message.
-      h.tick(1); h.engine.assignmentInterrupted(ticketId, runningAssignment(h.repo.tickets.get(ticketId)!)!.id); h.settle()
+      h.tick(1); h.engine.assignmentInterrupted(ticketId, runningAssignment(h.repo.tickets.get(ticketId)!)!.id, true); h.settle()
       if (reported) { h.tick(1); h.engine.report(ticketId, { state: 'progress', summary: 'Recovered' }) }
       h.tick(1); h.engine.stopTicket(ticketId, 'not needed')
       expect(h.repo.threads.get('chat:t1')!.pending).toEqual(reported ? [] : ['2'])
@@ -1763,7 +1781,7 @@ describe('read claims review: restarts', () => {
     const inputOf = (triggerId: string) => ticket().inputs.find(input => input.kind === 'trigger' && input.triggerId === triggerId)!.id
     h.tick(1); h.engine.receive(trigger('2')); h.settle()
     // The host restarts mid-work before a step took the message, which a cancel may have dropped: the new Assignment gets it.
-    h.tick(1); h.engine.assignmentInterrupted(ticketId, runningAssignment(ticket())!.id)
+    h.tick(1); h.engine.assignmentInterrupted(ticketId, runningAssignment(ticket())!.id, true)
     expect(ticket().undelivered[0]).toBe(inputOf('2'))
     h.settle()
     // That Assignment blocks before a step took it, and a person retries: the retry's Assignment gets it too.

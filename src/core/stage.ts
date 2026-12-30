@@ -2,7 +2,7 @@
 import { latestAssignment, waitsForPerson, type Ticket } from './model.ts'
 
 /** High-level execution stage of a ticket: waiting on a person, actively working or queued, idle between turns, or ended. */
-export type TicketStage = { stage: 'person'; action: 'delivery' | 'answer' | 'review' | 'blocked' | 'failed' }
+export type TicketStage = { stage: 'person'; action: 'delivery' | 'answer' | 'review' | 'blocked' | 'failed' | 'interrupted' }
   | { stage: 'working'; action?: 'queued' } | { stage: 'idle' } | { stage: 'ended' }
 
 /** Classifies a ticket's stage; the rules follow the table in docs/003 in order, where the first matching row wins. */
@@ -15,6 +15,8 @@ export function ticketStage(ticket: Ticket): TicketStage {
   if (report === 'ready') return { stage: 'person', action: 'review' }
   // A human follow-up after a blocked or failed report returns the ticket to the executor.
   if ((report === 'blocked' || report === 'failed') && waitsForPerson(ticket)) return { stage: 'person', action: report }
+  // A restart recorded its Assignment interrupted: the Ticket is open and idle, waiting for a person to start it again.
+  if (assignment?.state === 'ended' && assignment.endedReason === 'interrupted') return { stage: 'person', action: 'interrupted' }
   if (!assignment || assignment.state === 'pending') return { stage: 'working', action: 'queued' }
   if (report === 'waiting' || assignment.state === 'ended') return { stage: 'idle' }
   return { stage: 'working' }

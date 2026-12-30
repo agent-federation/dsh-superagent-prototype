@@ -328,7 +328,8 @@ function projectAssignmentState(stepsById: ReadonlyMap<string, ExecutedStep>, op
         const reason = asString(assignment.endedReason)
         const code: AssignmentStateCode | undefined = reason === 'hostRestarted' ? 'interrupted_by_restart'
           : reason === 'threadMerged' || reason === 'threadClosed' ? 'reconciled_closed_thread'
-          : reason === 'sessionMissing' ? 'reconciled_session_missing' : undefined
+          : reason === 'sessionMissing' ? 'reconciled_session_missing'
+          : reason === 'interrupted' ? 'interrupted_no_worker' : undefined
         if (!code) continue
         const assignmentId = safeInternalId(assignmentIdRaw)
         findings.push(makeFinding({

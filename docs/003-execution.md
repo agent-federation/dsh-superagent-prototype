@@ -12,11 +12,12 @@ Each open Ticket has one stage, determined by what it is waiting for. Read the t
 | person / answer | It has an Attention | Awaiting answer |
 | person / review | The latest Report is `ready` | Awaiting review |
 | person / blocked, failed | The latest Report is `blocked` or `failed`, and no person's message reached the Ticket since | Blocked · Failed |
+| person / interrupted | The latest Assignment ended as `interrupted` by a runtime start that found no verifiably alive turn (#380) | Interrupted by a restart |
 | working / queued | No Assignment, or a pending one | Queued |
 | idle | The latest Report is `waiting`, or the Assignment ended | Waiting for a Trigger |
 | working | Everything else | Working |
 
-A `person` stage means the Ticket cannot continue without human input. A new human message releases a `blocked` or `failed` Ticket to its Executor, so it moves to the next matching stage, usually `working`.
+A `person` stage means the Ticket cannot continue without human input. A new human message releases a `blocked` or `failed` Ticket to its Executor, so it moves to the next matching stage, usually `working`. An `interrupted` Ticket starts a new Assignment when a person's message or a Source Input reaches it, since nothing resumes it on its own.
 
 An `idle` Ticket has finished its turn without an outstanding question. A Trigger on a subscribed Thread can continue it.
 
@@ -171,7 +172,7 @@ A retry ends the current Assignment and starts a new one in the same Executor Se
 The Executor model applies only when a Session is created; an existing Session keeps its model.
 ### Restart
 
-At startup, a running Assignment whose followed Threads have all closed with its work finished, or whose worker Session no longer exists, is stale: it ends with an explicit reason (`threadMerged`, `threadClosed`, or `sessionMissing`), its Ticket stays open and idle, and one line is logged for that Ticket. A closed followed Thread whose work is still unfinished (see `Tickets.unfinished`, including work resumed after the close in a later Assignment) does not end the Assignment for the Thread reason: with its Session it uses normal restart recovery, and without its Session it ends as `sessionMissing`. Other running Assignments end with "host restarted" and new ones start with a recovery note that tells the Executor to check its directory, git history and GitHub before repeating any outside action, oldest Ticket first.
+At startup, a running Assignment whose followed Threads have all closed with its work finished, or whose worker Session no longer exists, is stale: it ends with an explicit reason (`threadMerged`, `threadClosed`, or `sessionMissing`), its Ticket stays open and idle, and one line is logged for that Ticket. A closed followed Thread whose work is still unfinished (see `Tickets.unfinished`, including work resumed after the close in a later Assignment) does not end the Assignment for the Thread reason: with its Session it uses normal restart recovery, and without its Session it ends as `sessionMissing`. Other running Assignments are decided by whether a turn of them verifiably survived the runtime (#380). The worker's turn records itself on the Assignment (its start, the last message of its own that reached it, and the end the runtime that ran it recorded), and a turn the runtime recorded ending after it began is one a process outlived the restart: its worker is stopped, and the Assignment ends with "host restarted" and a new one starts with a recovery note that tells the Executor to check its directory, git history and GitHub before repeating any outside action, oldest Ticket first. A turn no runtime recorded ending did not survive: its Assignment ends with `interrupted`, nothing starts for it, its slot is released, and the Ticket stays open, shown as `person/interrupted` in the panel and `/status`, until a person's message or Source Input starts a new Assignment there. The installed DSH exposes no liveness for the tools a worker runs (an Agent's status is the wrapper, and the job registry is DSH's own jobs), so the record is the evidence the rule uses.
 
 Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, in which case they start again too.
 

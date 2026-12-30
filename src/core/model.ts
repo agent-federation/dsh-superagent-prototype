@@ -261,6 +261,23 @@ export interface Assignment {
    * into a step before, the worker read.
    */
   idleAt?: string
+  /**
+   * What the worker's turn recorded about itself, which a runtime start reads to decide whether that turn survived it: when
+   * it began (`turnAt`, the message that began it after the Assignment's, or a runtime's, previous turn ended; absent for the
+   * turn the Assignment's launch starts, and for one its message began before this runtime recorded the previous one ending,
+   * in `begunAt`), when the last message of its own reached it (`turnMessageAt`), and when the runtime that ran it recorded
+   * it ending (`turnEndedAt`). A message this runtime took in after `turnEndedAt` began a turn this runtime never ran.
+   */
+  turn?: AssignmentTurn
+}
+
+/** The facts a worker's turn records about itself (see `Assignment.turn`). */
+export interface AssignmentTurn {
+  turnAt?: string
+  /** The message that began a turn of the worker's own, before this runtime recorded the previous turn ending. */
+  begunAt?: string
+  turnMessageAt?: string
+  turnEndedAt?: string
 }
 
 export type TicketInput =

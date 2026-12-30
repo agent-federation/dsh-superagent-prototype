@@ -29,6 +29,22 @@ import type { HealthEntry } from '../infra/health.ts'
 import { health as healthOf, type Health } from '../sources/host.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 
+/**
+ * Whether the recorded facts say a worker's turn outlived the runtime that stored them: the runtime recorded its end after
+ * the turn began, so the work continued in a process this start did not see die (#380). A turn whose end no runtime
+ * recorded, such as one recorded running when the process went down, is not verifiably alive.
+ */
+function survived(assignment: Assignment): boolean {
+  const turn = assignment.turn
+  const ended = turn?.turnEndedAt
+  if (!ended) return false
+  // A message this runtime took in after that end began a turn after it, which no runtime here recorded ending.
+  if (turn.turnMessageAt !== undefined && turn.turnMessageAt > ended) return false
+  // A message before it is this runtime's own delivery for the Assignment, or one that began a turn it did not see end.
+  return ended >= (turn.turnAt ?? turn.turnMessageAt ?? assignment.startedAt ?? assignment.createdAt)
+}
+/** How long a recovery waits for this runtime's own launch to load the worker Session it starts. */
+const COLD_WAIT_MS = 2_000
 const now = (): string => new Date().toISOString()
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
 export const workerSessionId = (ticketId: string): string => `worker-${ticketId}`
@@ -86,7 +102,7 @@ export interface ExecutorHost {
   /** DSH Cordis context: agents and their events, and the subprocess service used to run prepare commands. */
   readonly context: Context
   /** Where the Executor reports what happened to Assignments and Inputs. */
-  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
+  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'turnMessage' | 'deliveryFailed' | 'report'
     | 'assignmentInterrupted' | 'closedThreadReason' | 'assignmentReconciled'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
@@ -294,6 +310,8 @@ export class DshExecutor implements Executor {
   private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
   private readonly personal = new Map<string, string>()
+  /** Whether `dispose()` ran, after which a recovery that waits for a cold Session changes nothing more. */
+  private disposed = false
   /** The timers of workers that go on after a passing failure, which dispose clears. */
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
@@ -817,10 +835,19 @@ export class DshExecutor implements Executor {
       const assignment = ticket && runningAssignment(ticket)
       if (ticket && assignment && liveTicket(ticket)) void this.background(this.workerIdle(ticket, assignment, agent))
     }))
-    // A person's message typed into a worker's Session, which the ticket does not record.
+    // A message reached a worker's turn: dsh-superagent's own, from the Assignment's launch to a wake-up, or a person's typed
+    // into its Session. A person's marks the turn as theirs, and the ticket's running turn is on record, which a runtime
+    // start reads to tell a turn that survived it (#374, #380).
     this.disposers.push(ctx.on('agent/inbox/claimed', ({ agent, message }) => {
       const ticketId = ticketOfSession(agent.id)
-      if (ticketId !== undefined && message.source.kind === 'user') this.personal.set(ticketId, now())
+      if (ticketId === undefined || this.host.closing()) return
+      if (message.source.kind === 'user') this.personal.set(ticketId, now())
+      const ticket = this.host.store.tickets.get(ticketId)
+      const running = ticket && runningAssignment(ticket)
+      if (!running || !liveTicket(ticket)) return
+      // A turn whose end the runtime recorded has begun again with this message; one that has begun keeps its start.
+      const turn = running.turn, begun = turn?.turnMessageAt !== undefined || turn?.turnEndedAt !== undefined
+      this.host.engine.turnMessage(ticketId, begun)
     }))
     // The Inputs a message of dsh-superagent's carries, which its worker reads once the Session took the message into its
     // history: a step that claimed it may be cancelled or fail before, which drops it.
@@ -844,6 +871,7 @@ export class DshExecutor implements Executor {
   }
   /** Unsubscribes from host agent events and clears any pending transient-retry timers. */
   dispose(): void {
+    this.disposed = true
     for (const dispose of this.disposers.splice(0)) dispose()
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear()
@@ -865,6 +893,8 @@ export class DshExecutor implements Executor {
       else this.host.context.logger.info('%s', staleBaseGuardNotice({ settings, branch: settings.baseBranch, ...this.watchedRepositories() }))
     } catch { /* a host without a logger */ }
     const cold: { ticketId: string; assignmentId: string }[] = []
+    // Whether a launch is enqueued below: the worker it starts is not cold, even before that launch loads it.
+    const loading: string[] = []
     for (const ticket of this.host.store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
       // Only the latest Assignment can be pending or running: the Engine closes the current one before adding the next.
       const latest = latestAssignment(ticket)
@@ -872,31 +902,76 @@ export class DshExecutor implements Executor {
       if (running) {
         const closed = this.host.engine.closedThreadReason(ticket.id, running.id)
         if (closed) { this.reconcile(ticket, running, closed); continue }
-        // A restart within this process may have left DSH's Sessions, jobs and subagents running: live assignments are
-        // reported interrupted, while cold Sessions are checked for existence before deciding.
-        if (this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)) this.interrupted(ticket, running)
-        else cold.push({ ticketId: ticket.id, assignmentId: running.id })
+        const sessionId = workerSessionId(ticket.id)
+        // A restart inside a running runtime, which leaves a launch or wake under way at work in DSH's registry, or a Session
+        // a run that died still loaded: handed to the recovery below, which continues a worker at work as a restart that
+        // survived interrupts it and decides one at rest as a cold Session's turn is decided.
+        const agent = this.host.context.agents.get(sessionId as SessionId)
+        // A worker at work is continued; one whose turn death left running in a Session this runtime runs, and which
+        // recorded no end, is decided like a Session DSH holds (see `cold`).
+        if (agent?.status === 'running' && survived(running)) {
+          this.previous(ticket, running); this.host.engine.assignmentInterrupted(ticket.id, running.id, true)
+        } else cold.push({ ticketId: ticket.id, assignmentId: running.id })
       }
-      else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, latest)
+      else if (latest?.state === 'pending' && !waitsForPerson(ticket)) { this.start(ticket, latest); loading.push(workerSessionId(ticket.id)) }
     }
     if (!cold.length) return Promise.resolve()
     return (async () => {
-      for (const { ticketId, assignmentId } of cold) {
-        const existing = await this.host.sessions.exists(workerSessionId(ticketId))
-        const ticket = this.host.store.tickets.get(ticketId)
-        const latest = ticket && liveTicket(ticket) ? latestAssignment(ticket) : undefined
-        const running = latest?.state === 'running' && latest.id === assignmentId ? latest : undefined
-        if (!ticket || !running) continue
-        if (existing) this.interrupted(ticket, running)
-        else this.reconcile(ticket, running, 'sessionMissing')
-      }
+      for (const { ticketId, assignmentId } of cold) await this.cold(ticketId, assignmentId, loading)
     })()
   }
-  /** Reports a live running Assignment interrupted by the restart, cancelling a loaded Session's turn while keeping its inbox. */
+  /**
+   * Records that a Session DSH holds is answered, so it is not cold while DSH finishes loading it, and waits until it is or
+   * `COLD_WAIT_MS` passes.
+   */
+  private async loaded(sessionId: string): Promise<void> {
+    let waited = 0
+    while (!this.host.context.agents.get(sessionId as SessionId) && waited < COLD_WAIT_MS && !this.disposed) {
+      await new Promise<void>(resolve => { setTimeout(resolve, 5) }); waited += 5
+    }
+  }
+  /**
+   * Decides a running Assignment whose worker Session is not loaded: whether a turn of it outlived this runtime (see
+   * `resume`). A Session `loading` holds is one this runtime's own launch starts, which loads it before that check ends.
+   */
+  private async cold(ticketId: string, assignmentId: string, loading: string[]): Promise<void> {
+    if (loading.includes(workerSessionId(ticketId))) await this.loaded(workerSessionId(ticketId))
+    if (this.disposed) return
+    const existing = await this.host.sessions.exists(workerSessionId(ticketId))
+    if (this.disposed) return
+    const ticket = this.host.store.tickets.get(ticketId)
+    const latest = ticket && liveTicket(ticket) ? latestAssignment(ticket) : undefined
+    const running = latest?.state === 'running' && latest.id === assignmentId ? latest : undefined
+    if (!ticket || !running) return
+    // A turn this runtime has no record of ending did not survive it, so it is recorded interrupted and the Ticket is left
+    // idle for a deliberate retry; resuming whatever was recorded running silently invented work (#380).
+    if (!existing) this.reconcile(ticket, running, 'sessionMissing')
+    else if (survived(running)) { this.previous(ticket, running); this.host.engine.assignmentInterrupted(ticket.id, running.id, true) }
+    else this.interrupted(ticket, running)
+  }
+  /**
+   * Stops what a turn that survived a restart left running in this runtime, as the restart interrupts it: its Session's open
+   * turn is cancelled keeping its inbox, and its shell jobs and subagents stop, as an Assignment ending stops them. The
+   * launch or wake of its replacement then starts on a Session at rest, with no second turn beside the one it replaces.
+   */
+  private previous(ticket: Ticket, running: Assignment): void {
+    const agent = this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)
+    if (!agent) return
+    agent.cancel({ kind: 'user' }, { keepInbox: true })
+    this.track(ticket.id, stopBackground(this.host.context, agent.id, 'dsh-superagent restarted', true))
+  }
+  /**
+   * Records a running Assignment whose turn did not survive this runtime as interrupted, logging one line for its Ticket: the
+   * Assignment ends, so the slot it counted is released, and no turn is started for it -- now or when its Session next says
+   * its turn ended, which is no turn of it.
+   */
   private interrupted(ticket: Ticket, running: Assignment): void {
-    this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
-    this.stopWork(ticket.id, 'dsh-superagent restarted', true)
-    this.host.engine.assignmentInterrupted(ticket.id, running.id)
+    const agent = this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)
+    if (agent) cancelled.add(agent)
+    this.settling.get(ticket.id)?.abort()
+    this.host.engine.assignmentInterrupted(ticket.id, running.id, false)
+    this.host.context.logger.info('dsh-superagent interrupted Ticket %s: ended Assignment %s (interrupted: %s)', ticket.id, running.id,
+      reasonText({ code: 'interrupted' }))
   }
   /** Ends a stale running Assignment with `reason`, logging one line per reconciled Ticket. */
   private reconcile(ticket: Ticket, running: Assignment, reason: string): void {

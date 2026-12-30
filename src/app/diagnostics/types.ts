@@ -59,7 +59,7 @@ export type TicketInvariantCode = typeof TICKET_INVARIANT_CODES[number]
 
 export const ASSIGNMENT_STATE_CODES = [
   'blocked_report_awaiting_person', 'failed_report_awaiting_person', 'input_delivery_failed', 'report_superseded_by_delivery',
-  'worker_session_not_found', 'interrupted_by_restart', 'reconciled_closed_thread', 'reconciled_session_missing',
+  'worker_session_not_found', 'interrupted_by_restart', 'interrupted_no_worker', 'reconciled_closed_thread', 'reconciled_session_missing',
 ] as const
 export type AssignmentStateCode = typeof ASSIGNMENT_STATE_CODES[number]
 

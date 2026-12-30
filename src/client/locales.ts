@@ -447,6 +447,7 @@ const TEXT = {
   'stage.answer': ['待回答', 'Awaiting answer'],
   'stage.review': ['待验收', 'Awaiting review'],
   'stage.blocked': ['待处理受阻', 'Blocked'],
+  'stage.interrupted': ['重启中断，待处理', 'Interrupted by a restart'],
   'stage.failed': ['待处理失败', 'Failed'],
   'stage.delivery': ['输入未送达', 'Input undelivered'],
   'stage.queued': ['排队中', 'Queued'],
@@ -737,6 +738,7 @@ const TEXT = {
   'reason.channelGone': ['对话已无法接收消息', 'The conversation can no longer receive messages'],
   'reason.channelIgnored': ['来源已不再监听这个对话', 'The Source no longer listens to this conversation'],
   'reason.hostRestarted': ['dsh-superagent 重启', 'dsh-superagent restarted'],
+  'reason.interrupted': ['dsh-superagent 重启后没有可确认存活的 Worker 进程，本轮已中断；工单仍打开，等人工重试', 'dsh-superagent restarted and no worker process was verifiably alive, so this Assignment ended interrupted; the Ticket stays open for a deliberate retry'],
   'reason.retried': ['人工重试', 'Retried by a person'],
   'reason.threadMerged': ['关注的线程已合并', 'The followed Thread merged'],
   'reason.threadClosed': ['关注的线程已关闭', 'The followed Thread closed'],
@@ -918,7 +920,7 @@ export const GLOSSARY = {
 } as const
 export const GLOSSARY_VALUES = {
   decision: ['decision.accept', 'decision.reopen', 'decision.stop', 'decision.ignore', 'decision.unavailable', 'decision.answer', 'decision.operate'], strength: ['strength.explicit', 'strength.inferred'],
-  ticket: ['stage.answer', 'stage.review', 'stage.blocked', 'stage.failed', 'stage.delivery', 'stage.queued', 'stage.working', 'stage.idle', 'ticket.ended'],
+  ticket: ['stage.answer', 'stage.review', 'stage.blocked', 'stage.failed', 'stage.interrupted', 'stage.delivery', 'stage.queued', 'stage.working', 'stage.idle', 'ticket.ended'],
   assignment: ['assignment.pending', 'assignment.running', 'assignment.ended'], report: ['report.progress', 'report.waiting', 'report.ready', 'report.blocked', 'report.failed', 'report.dropped'],
 } as const
 

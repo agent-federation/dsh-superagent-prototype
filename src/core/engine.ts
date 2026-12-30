@@ -267,6 +267,13 @@ export class Engine {
   turnEnded(ticketId: string, assignmentId: string): void {
     this.repo.atomic(() => { this.assignments.turnEnded(ticketId, assignmentId) })
   }
+  /**
+   * The Executor's fact that a message reached the turn of the worker of the Assignment that runs the ticket, and whether it
+   * began that turn: a person's message or a wake-up after the previous turn ended, unlike the launch's own (#374).
+   */
+  turnMessage(ticketId: string, begun: boolean): void {
+    this.repo.atomic(() => { this.assignments.turnMessage(ticketId, begun) })
+  }
   /** The Executor's fact that delivering Inputs to the Assignment that runs the ticket failed; the ticket shows it until a delivery succeeds. */
   deliveryFailed(ticketId: string, assignmentId: string, error: string): void {
     this.repo.atomic(() => { this.assignments.deliveryFailed(ticketId, assignmentId, error) })
@@ -312,12 +319,13 @@ export class Engine {
    */
   report(ticketId: string, report: WorkerReport): Ticket { return this.repo.atomic(() => this.assignments.report(ticketId, report)) }
   /**
-   * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
-   * `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after that report, in which case it keeps its
-   * Session and state and gets the Inputs that wait for it.
+   * Handles an Assignment recorded running when the runtime started, with whether a turn of it verifiably survived that start
+   * (`survived`): one that did not is ended as `interrupted` with its Ticket open and idle, and one that did is restarted with a
+   * recovery note unless its latest report is `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after
+   * that report, in which case it keeps its Session and state and gets the Inputs that wait for it (#380).
    */
-  assignmentInterrupted(ticketId: string, assignmentId: string): void {
-    this.repo.atomic(() => { this.assignments.interrupted(ticketId, assignmentId) })
+  assignmentInterrupted(ticketId: string, assignmentId: string, survived: boolean): void {
+    this.repo.atomic(() => { this.assignments.interrupted(ticketId, assignmentId, survived) })
   }
   /**
    * Whether startup reconciliation may end an open Ticket's running Assignment because its followed Threads are all
@@ -359,5 +367,5 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
-export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
+export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'turnMessage' | 'deliveryFailed'
   | 'assignmentInterrupted' | 'closedThreadReason' | 'assignmentReconciled' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
