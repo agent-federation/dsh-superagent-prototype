@@ -37,8 +37,10 @@ const pulled = (ticket: Ticket): { repository: string; number: number }[] =>
  * own Threads do not qualify is still named by the repository its origin was reported in.
  */
 const repositories = (ticket: Ticket): string[] => pulled(ticket).map(ref => ref.repository).concat(ticket.channels.flatMap(channel => {
-  const repository = channel.address.repository
-  return typeof repository === 'string' ? [repository] : []
+  // A Ticket is read back from the Store as JSON, where the shape is a claim rather than a guarantee: a channel a migration or a
+  // hand-edited row left without its address names no repository, rather than throwing inside a handler that must answer.
+  const repository = channel.address?.repository
+  return typeof repository === 'string' && repository ? [repository] : []
 }))
 /** Names in the runtime's own alphabetical order, whatever a locale would make of them: the one a reply lists them in. */
 const byName = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0
