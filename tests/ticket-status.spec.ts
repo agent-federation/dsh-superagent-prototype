@@ -22,11 +22,9 @@ let sent: { chat_id: string; text: string }[]
 beforeEach(async () => {
   sent = []
   stubTelegram(sent)
-  h = await startRuntime(undefined, undefined, undefined)
-  vi.spyOn(Commands.prototype, 'run').mockResolvedValue('')
-  vi.spyOn(Commands.prototype, 'credential').mockImplementation(async (name: string) => name === 'TELEGRAM_BOT_TOKEN' ? TOKEN : undefined)
-  vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : {
-    default_branch: 'master', permissions: { push: true } })
+  h = await startRuntime()
+  // The Bot API token reaches the runtime through the credential seam, and its chat settings admit the owner's direct messages.
+  vi.spyOn(Commands.prototype, 'credential').mockImplementation(async name => name === 'TELEGRAM_BOT_TOKEN' ? TOKEN : undefined)
   h.runtime.sources.register(telegramKind)
   const settings = h.runtime.store.settings()
   h.runtime.store.saveSettings({ ...settings, sources: { ...settings.sources, telegram: { enabled: true, config: { chats: [], directMessages: true } } },
