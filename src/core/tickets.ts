@@ -166,6 +166,15 @@ export class Tickets extends EnginePart {
     return true
   }
   /**
+   * Ends the running Assignment `assignmentId` of an open Ticket as interrupted by a runtime start that found no verifiable
+   * worker for it, recording `reason` (by default `interrupted`) and leaving the Ticket open and idle for a deliberate retry
+   * or a person's message; it starts no Assignment of its own. Returns false when the Ticket has ended or that Assignment no
+   * longer runs it.
+   */
+  interrupted(ticketId: string, assignmentId: string, reason = 'interrupted'): boolean {
+    return this.reconciled(ticketId, assignmentId, reason)
+  }
+  /**
    * The Trigger to attach to a ticket, once the ticket may take it.
    * @throws UserError when the trigger or ticket is unknown, a ticket's worker still decides the trigger, a person stopped the ticket, or an ended ticket's Mandate no longer revalidates.
    */
@@ -322,6 +331,14 @@ export class Tickets extends EnginePart {
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
     if (running) this.options.executor.deliver(ticket, running)
     else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.options.executor.start(ticket, latest)
+    // A restart recorded its Assignment interrupted, and a person's or Source's message now waits: it starts a new Assignment
+    // through the Executor's launch alone, where a resumed Ticket would start a second one (#380).
+    else if (latest?.state === 'ended' && latest.endedReason === 'interrupted' && !waitsForPerson(ticket) && !this.policy().paused) {
+      const assignment = this.newAssignment(ticket)
+      ticket.updatedAt = this.now()
+      this.repo.tickets.save(ticket)
+      this.options.executor.start(ticket, assignment)
+    }
   }
   /**
    * Resume an ended ticket under its unchanged Mandate when a person's message on one of its Threads waits for it: no Eval

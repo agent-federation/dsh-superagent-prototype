@@ -70,7 +70,7 @@ describe('closed diagnostics surface and parameters', () => {
     expect([...DIAGNOSTICS_QUERY_IDS]).toEqual(['ticket_invariants', 'assignment_state', 'capability_denials', 'regrets', 'operational_queue'])
     expect(Object.keys(DIAGNOSTICS_FINDING_CODES).sort((left, right) => String(left).localeCompare(String(right)))).toEqual([...DIAGNOSTICS_QUERY_IDS].sort((left, right) => String(left).localeCompare(String(right))))
     expect(DIAGNOSTICS_FINDING_CODES.ticket_invariants).toHaveLength(15)
-    expect(DIAGNOSTICS_FINDING_CODES.assignment_state).toHaveLength(8)
+    expect(DIAGNOSTICS_FINDING_CODES.assignment_state).toHaveLength(9)
     expect(DIAGNOSTICS_FINDING_CODES.capability_denials).toEqual(['capability_denials_repeated'])
     expect(DIAGNOSTICS_FINDING_CODES.regrets).toEqual(['reverted_pull_request'])
     expect(DIAGNOSTICS_FINDING_CODES.operational_queue).toHaveLength(9)

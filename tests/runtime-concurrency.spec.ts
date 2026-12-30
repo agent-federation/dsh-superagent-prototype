@@ -1,6 +1,6 @@
 /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
+import { latestAssignment, ticketStage, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
 import { reportRelay } from '../src/app/notices.ts'
 import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
@@ -642,13 +642,43 @@ describe('a worker whose work runs in the background', () => {
     await vi.waitFor(() => expect(h.subagents.service.waitForTreeWork).toHaveBeenCalled())
     await vi.waitFor(() => expect(other.cancel.mock.invocationCallOrder.at(-1)).toBeGreaterThan(h.subagents.service.waitForTreeWork.mock.invocationCallOrder.at(-1)!))
   })
-  it('stops the jobs and the turn of a worker a restart in this process left running, before its Assignment starts again', async () => {
+  it('stops the jobs and the turn of a worker whose turn survived a restart in this process, before its Assignment starts again', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const job = h.jobs.run(one.sessionId)
+    // The turn the runtime stored is the one it recorded ending after beginning, as a process that outlived the runtime says (#380).
+    h.runtime.engine.turnEnded(one.ticket.id, h.runtime.store.tickets.get(one.ticket.id)!.assignments.at(-1)!.id)
     h.runtime.executor.resume()
     expect(h.agents.get(one.sessionId)!.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
     await vi.waitFor(() => expect(h.jobs.service.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String)))
     expect(h.runtime.store.tickets.get(one.ticket.id)!.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
+  })
+  it('records an Assignment interrupted, releasing its slot and starting nothing, when a restart finds no turn that survived it (#380)', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const job = h.jobs.run(one.sessionId)
+    h.deliveries.mockClear()
+    // The process that ran the turn went down mid-work: DSH loads its Session again at rest for this runtime, whose load ends
+    // after the pass that checks, and no process reports a turn ending it.
+    const left = h.agents.get(one.sessionId)!
+    h.agents.delete(one.sessionId); left.status = 'running'
+    const resolve = h.controller.resolveAgent.getMockImplementation()!
+    h.controller.resolveAgent.mockImplementation(async (id: string) => {
+      if (id === one.sessionId && !h.agents.has(one.sessionId)) h.agents.set(one.sessionId, left)
+      return resolve(id)
+    })
+    h.runtime.executor.resume()
+    await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)!.state).toBe('ended'))
+    expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)).toMatchObject({ endedReason: 'interrupted' })
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.inputs).toEqual([])
+    expect(h.runtime.executor.activeCount()).toBe(0)
+    expect(h.deliveries).not.toHaveBeenCalled()
+    expect(h.jobs.service.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String))
+    // A person's message starts the work again, deliberately, where nothing resumed it on its own.
+    expect(ticketStage(h.runtime.store.tickets.get(one.ticket.id)!)).toEqual({ stage: 'person', action: 'interrupted' })
+    h.runtime.receive(feishu('2', '再试一次', { mentions: [], root_id: 'om_1' }))
+    await vi.waitFor(() => expect(h.runtime.store.tickets.get(one.ticket.id)!.assignments).toHaveLength(2))
+    await h.runtime.idle()
+    expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)).toMatchObject({ state: expect.stringMatching(/^(pending|running)$/) })
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.assignments[0]).toMatchObject({ endedReason: 'interrupted' })
   })
   it('reports the inner cause of a failed background stop in the worker health detail', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -732,17 +762,24 @@ describe('what a worker read', () => {
     h.claim(one.sessionId); await h.runtime.idle(); await later()
     expect(input().readAt).toBe(null)
   })
-  it('keeps a note waiting in a worker\'s Session across an in-process restart, for the next Assignment\'s first step', async () => {
+  it('keeps a note waiting in a worker\'s Session across a restart whose turn died, for the Assignment a person starts next', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     h.runtime.engine.note(one.ticket.id, 'Ticket B changes the same page.'); await h.runtime.idle()
     const copies = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === one.sessionId && call.text.includes('Ticket B changes the same page.'))
     await vi.waitFor(() => expect(copies()).toHaveLength(1))
     const claimed: string[] = []
     h.ctx.on('agent/inbox/claimed', ({ message }) => { claimed.push(message.id) })
-    // The restart cancels the worker's turn and keeps its inbox, where the note waits.
+    // The process that ran its turn went down: DSH holds the Session and its inbox, where the note waits, while the turn
+    // recorded no end any runtime could have run. The restart starts nothing for it: a turn does not survive the runtime (#380).
     h.runtime.executor.resume()
-    await vi.waitFor(() => expect(claimed).toContain(copies()[0]![0].id))
+    await vi.waitFor(() => expect(h.runtime.store.tickets.get(one.ticket.id)!.assignments.at(-1)).toMatchObject({ endedReason: 'interrupted' }))
     expect(copies()).toHaveLength(1)
+    // A person's message starts the Ticket again, a deliberate start rather than a silent one.
+    h.runtime.receive(feishu('2', '继续', { mentions: [], root_id: 'om_1' }))
+    await vi.waitFor(() => expect(h.runtime.store.tickets.get(one.ticket.id)!.assignments).toHaveLength(2))
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.assignments[1]).toMatchObject({ state: expect.stringMatching(/^(pending|running)$/) })
+    await vi.waitFor(() => expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toEqual([]))
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.inputs).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'note' })]))
   })
   it('delivers once a message a crash left waiting in a worker\'s Session, which the restart puts back for the next Assignment', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -756,6 +793,9 @@ describe('what a worker read', () => {
     h.controller.resolveAgent.mockImplementation(async (id: string) => { if (id === one.sessionId) h.agents.set(id, agent); return h.resolveDefault(id) })
     const waiting: string[][] = [], launch = agent.followup.getMockImplementation()!
     agent.followup.mockImplementation(message => { waiting.push([...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(item => item.id)); launch(message) })
+    // A worker this runtime runs resumed its turn: the runtime that stored the facts recorded it ending after it began (#380).
+    const turn = () => h.runtime.store.tickets.get(one.ticket.id)!.assignments.at(-1)!
+    h.runtime.engine.turnEnded(one.ticket.id, turn().id)
     h.runtime.executor.resume()
     await vi.waitFor(() => expect(copies()).toHaveLength(2))
     // The launch's message found no copy of it waiting, which its step would take beside the copy delivered after.
@@ -766,8 +806,10 @@ describe('what a worker read', () => {
     h.runtime.receive(feishu('2', '再改一下', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
     const sent = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === one.sessionId && call.text.includes('再改一下')).length
     await vi.waitFor(() => expect(sent()).toBe(1))
-    // A step claims it and the restart cuts the step off before the Session took it, which drops it.
+    // A step claims it and the restart cuts the step off before the Session took it, which drops it. The turn it belonged to
+    // ended on record, so the worker this runtime runs is verifiably alive and continues after the restart (#380).
     h.claim(one.sessionId)
+    h.runtime.engine.turnEnded(one.ticket.id, h.runtime.store.tickets.get(one.ticket.id)!.assignments.at(-1)!.id)
     h.runtime.executor.resume()
     await vi.waitFor(() => expect(sent()).toBe(2))
     await h.runtime.idle(); await later()

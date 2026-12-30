@@ -62,8 +62,9 @@ it('ends stale running Assignments on startup with explicit reasons, preserves u
   }, ctx => {
     vi.spyOn(ctx.logger, 'info').mockImplementation((...args: unknown[]) => { logs.push(args) })
     const agents = ctx.agents as unknown as Map<string, { id: string; status: string; cancel: ReturnType<typeof vi.fn>; whenIdle: () => Promise<void> }>
+    // A restart within the process leaves its Sessions loaded at work; an Executor's own Session is at rest.
     for (const id of ['live', 'followup-live', 'resumed-live']) {
-      const agent = { id: workerSessionId(id), status: 'idle', cancel: vi.fn(), whenIdle: async () => {} }
+      const agent = { id: workerSessionId(id), status: id === 'live' ? 'idle' : 'running', cancel: vi.fn(), whenIdle: async () => {} }
       agents.set(agent.id, agent)
     }
   })
@@ -79,25 +80,33 @@ it('ends stale running Assignments on startup with explicit reasons, preserves u
     expect(item.assignments).toEqual([expect.objectContaining({ state: 'ended', endedReason: reason, endedAt: expect.any(String) })])
     expect(ticketCard(item)).toMatchObject({ state: 'idle', ended_reason: text })
   }
-  // Unfinished closed-Thread work keeps normal restart recovery when its Session exists, and sessionMissing when it does not.
+  // The Sessions DSH still holds are decided by a probe that may finish after `startRuntime` returns, so the start's own
+  // recovery is awaited by asking again: it changes nothing a second time.
+  await h!.runtime.executor.resume()
+  await h!.runtime.executor.resume()
+  // Unfinished closed-Thread work whose Session is still at work, with its turn's end on record, keeps normal restart
+  // recovery; a turn no runtime recorded ending did not survive, and its restarted Ticket is recorded interrupted (#380).
   for (const id of ['followup-live', 'resumed-live']) {
     const item = state(id)
     expect(item.ended).toBeUndefined()
-    expect(item.assignments[0]).toMatchObject({ state: 'ended', endedReason: 'hostRestarted' })
-    expect(item.assignments[1]).toMatchObject({ state: 'pending' })
-    expect(item.inputs).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'text', text: expect.stringContaining('The host restarted') })]))
-    expect(ticketCard(item)).not.toHaveProperty('ended_reason')
+    if (item.assignments[0]!.endedReason === 'hostRestarted') {
+      expect(item.assignments[1]).toMatchObject({ state: 'pending' })
+      expect(item.inputs).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'text', text: expect.stringContaining('The host restarted') })]))
+      expect(ticketCard(item)).not.toHaveProperty('ended_reason')
+    } else expect(item.assignments).toEqual([
+      { ...item.assignments[0]!, state: 'ended', endedReason: 'interrupted' }])
   }
   // A closed Thread with unfinished work and no worker Session still reconciles as sessionMissing.
   expect(state('followup-gone').ended).toBeUndefined()
   expect(state('followup-gone').assignments).toEqual([expect.objectContaining({ state: 'ended', endedReason: 'sessionMissing' })])
   expect(state('followup-gone').inputs).toEqual([followGone.input])
-  // A running Assignment with an open followed Thread and an existing worker Session is left untouched.
+  // A running Assignment with an open followed Thread whose Session is at rest runs in no worker: nothing resumes it, and it is
+  // recorded interrupted, leaving the Ticket open and idle for a deliberate retry (#380).
   const liveTicket = state('live')
   expect(liveTicket.ended).toBeUndefined()
-  expect(liveTicket.assignments).toEqual([expect.objectContaining({ id: 'assignment:live:0', state: 'running' })])
-  expect(liveTicket.assignments[0]).not.toHaveProperty('endedReason')
-  expect(ticketCard(liveTicket)).not.toHaveProperty('ended_reason')
+  expect(liveTicket.assignments).toEqual([expect.objectContaining({ id: 'assignment:live:0', state: 'ended', endedReason: 'interrupted' })])
+  expect(liveTicket.inputs).toEqual([])
+  expect(ticketCard(liveTicket)).toMatchObject({ state: 'person/interrupted', ended_reason: 'dsh-superagent restarted and no worker process was verifiably alive' })
   expect(reconciled().map(args => args[1])).toEqual(['stale-merged', 'stale-closed', 'stale-gone', 'followup-gone'])
   expect(reconciled().map(args => args[3])).toEqual([
     'threadMerged: The followed Thread merged', 'threadClosed: The followed Thread closed',
@@ -106,5 +115,5 @@ it('ends stale running Assignments on startup with explicit reasons, preserves u
   logs.length = 0
   await h!.runtime.executor.resume()
   expect(reconciled()).toEqual([])
-  expect(state('live').assignments).toEqual([expect.objectContaining({ id: 'assignment:live:0', state: 'running' })])
+  expect(state('live').assignments).toEqual([expect.objectContaining({ id: 'assignment:live:0', state: 'ended', endedReason: 'interrupted' })])
 })

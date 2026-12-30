@@ -63,10 +63,32 @@ export class Assignments extends EnginePart {
     for (const input of ticket.inputs) if (input.kind === 'trigger' && inputIds.includes(input.id)) input.readAt ||= this.now()
     this.repo.tickets.save(ticket)
   }
+  /**
+   * Records that a turn of the worker ended: the Assignment's `idleAt`, and the runtime that ran the turn, as its last one
+   * ending now (`turn.turnEndedAt`, which replaces when that turn began). A start of this runtime reads it to tell a turn
+   * that survived it from one that did not.
+   */
   turnEnded(ticketId: string, assignmentId: string): void {
     const ticket = this.running(ticketId, assignmentId)
     if (!ticket) return
-    runningAssignment(ticket)!.idleAt = this.now()
+    const assignment = runningAssignment(ticket)!, at = this.now()
+    assignment.idleAt = at
+    assignment.turn = { turnEndedAt: at }
+    this.repo.tickets.save(ticket)
+  }
+  /**
+   * A message reached the worker, and whether it begins a turn of its own (`begun`): the turn then records when it began
+   * (`turn.turnAt`) and when the message reached it (`turn.turnMessageAt`). A turn the Assignment's launch starts records
+   * only its first message, and one this runtime begins waits (`begunAt`) until the runtime records its previous turn's end.
+   */
+  turnMessage(ticketId: string, begun: boolean): void {
+    const ticket = this.require(ticketId)
+    const assignment = liveTicket(ticket) ? runningAssignment(ticket) : undefined
+    if (!assignment) return
+    const at = this.now(), turn = assignment.turn
+    if (!begun) assignment.turn = { ...turn, turnMessageAt: at }
+    else if (turn?.turnEndedAt !== undefined) assignment.turn = { turnAt: at, turnMessageAt: at }
+    else assignment.turn = { begunAt: at, turnMessageAt: at }
     this.repo.tickets.save(ticket)
   }
   deliveryFailed(ticketId: string, assignmentId: string, error: string): void {
@@ -76,14 +98,20 @@ export class Assignments extends EnginePart {
     this.repo.tickets.save(ticket)
   }
   /**
-   * Handles a running assignment interrupted by a host restart: restarts it with a recovery note unless its latest report is
-   * `waiting`, `ready`, `blocked`, or `failed` and no input was delivered after that report, in which case it keeps its
-   * session and flushes any waiting undelivered inputs.
+   * Handles an Assignment that was recorded running when the runtime started, with whether a turn of it verifiably survived
+   * that start (`survived`). A turn does not survive the runtime: one that did not is recorded `interrupted`, and its Ticket
+   * is left open and idle for a deliberate start (#380). One that survived, whose runtime the Executor stops before it
+   * restarts the Assignment, is restarted here with a recovery note unless its latest report is `waiting`, `ready`,
+   * `blocked`, or `failed` with no input delivered after it, in which case it keeps its Session and gets the waiting
+   * undelivered inputs. A message this runtime took in after that turn ended began a turn it did not see end.
    */
-  interrupted(ticketId: string, assignmentId: string): void {
+  interrupted(ticketId: string, assignmentId: string, survived: boolean): void {
     const ticket = this.running(ticketId, assignmentId)
     const running = ticket && runningAssignment(ticket)
     if (!ticket || !running) return
+    const turn = running.turn
+    const later = !survived || (turn?.turnEndedAt !== undefined && turn.turnMessageAt !== undefined && turn.turnMessageAt > turn.turnEndedAt)
+    if (later) { this.tickets.interrupted(ticket.id, running.id, 'interrupted'); return }
     const report = running.report
     const busy = !!running.deliveredAt && !!report && running.deliveredAt >= report.at
     const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy

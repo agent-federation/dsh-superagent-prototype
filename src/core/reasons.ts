@@ -17,6 +17,7 @@ export const REASONS = {
   senderNotMember: 'The sender is not on the Source\'s list',
   retried: 'Retried by a person',
   hostRestarted: 'dsh-superagent restarted',
+  interrupted: 'dsh-superagent restarted and no worker process was verifiably alive',
   threadMerged: 'The followed Thread merged',
   threadClosed: 'The followed Thread closed',
   sessionMissing: 'The worker Session no longer exists',

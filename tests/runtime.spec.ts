@@ -40,6 +40,8 @@ import { preview, readable } from '../src/app/views/text.ts'
 import { decisionList, search, threadDetail, threadList } from '../src/app/views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
 import { ROUTER_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
+import { standingOf } from '../src/app/ticket-status.ts'
+import { assignmentLine } from '../src/app/cards.ts'
 
 /** The `GIT_CONFIG_GLOBAL` this process started with: a Worker host is started with its own, which a stop leaves as it was. */
 const ambientGitConfig = process.env.GIT_CONFIG_GLOBAL
@@ -636,8 +638,15 @@ it('keeps Issue Triggers stored before Issues arrived through notifications read
   expect(thread).toMatchObject({ timeline: [expect.objectContaining({ id: stored.id, source: 'github-issue' })] })
 })
 
-it('relaunches running assignments after a restart with a recovery note', async () => {
+/** Records the turn of the Assignment that runs `ticketId` ending after it began, as a process that outlived a restart says (#380). */
+async function turnEnded(ticketId: string): Promise<void> {
+  runtime.engine.turnEnded(ticketId, runningAssignment(runtime.store.tickets.get(ticketId)!)!.id)
+  await new Promise(resolve => setTimeout(resolve, 5))
+}
+
+it('relaunches running assignments whose turn survived a restart with a recovery note', async () => {
   const { ticket } = await acceptedTicket()
+  await turnEnded(ticket.id)
   runtime.executor.resume()
   const recovered = runtime.store.tickets.get(ticket.id)!
   expect(recovered.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
@@ -930,14 +939,16 @@ it('reads resources recorded under the pre-vocabulary names', async () => {
   expect(await runTool(sessionId, 'orchestrator_read', { resource: `task/${ticket.id}/assignment` })).toMatchObject({ resource: `ticket/${ticket.id}/assignment` })
 })
 
-it('leaves waiting and blocked assignments alone after a restart and keeps blocked workers paused', async () => {
+it('leaves waiting and blocked assignments whose turn survived alone after a restart and keeps blocked workers paused', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'need credentials' })
+  await turnEnded(ticket.id)
   runtime.executor.resume()
   expect(runtime.store.tickets.get(ticket.id)!.assignments).toHaveLength(1)
   expect(waitsForPerson(runtime.store.tickets.get(ticket.id)!)).toBe(true)
   const other = await acceptedTicket(feishu('12', '@bot 另一个', { root_id: undefined }))
   await runTool(other.sessionId, 'orchestrator_report', { state: 'progress', summary: 'midway' })
+  await turnEnded(other.ticket.id)
   runtime.executor.resume()
   expect(runtime.store.tickets.get(other.ticket.id)!.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
 })
@@ -1565,12 +1576,78 @@ it('releases the database and the state directory lock when it fails to start, s
   expect(runtime.store.get(KV.store.schema)).toBe(SCHEMA_VERSION)
 })
 
+it('records as interrupted, and starts nothing for, an Assignment no worker reports to be running after a restart (#380)', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'midway' })
+  // The process dies mid-turn: the stored turn has no end the runtime recorded, and nothing says a worker still runs it. A
+  // turn does not survive the runtime, so the restart starts none for it.
+  await reached(sessionId, 1)
+  const stored = runtime.store.tickets.get(ticket.id)!.assignments[0]!
+  expect(stored).toMatchObject({ state: 'running', turn: { turnMessageAt: expect.any(String) } })
+  expect(stored.turn).not.toHaveProperty('turnEndedAt')
+  deliveries.mockClear()
+  const next = await restart()
+  await next.ready
+  await next.idle()
+  const interrupted = next.store.tickets.get(ticket.id)!
+  expect(interrupted.ended).toBeUndefined()
+  expect(interrupted.assignments).toEqual([expect.objectContaining({ state: 'ended', endedReason: 'interrupted', endedAt: expect.any(String) })])
+  expect(interrupted.inputs).toEqual([])
+  expect(next.executor.activeCount()).toBe(0)
+  expect((await api('GET', 'state')).body).toMatchObject({ load: { running: 0, queued: 0 } })
+  expect(deliveries.mock.calls.filter(([call]) => call.sessionId === `worker-${ticket.id}`)).toEqual([])
+  // The panel shows the Ticket open and idle, with what its Assignment says happened; `/status` says the same.
+  expect(ticketList(viewsOf(next), 'open', 0, 20).items).toEqual([expect.objectContaining({ id: ticket.id, stage: 'person', action: 'interrupted' })])
+  expect(ticketList(viewsOf(next), 'working', 0, 20).items).toEqual([])
+  expect(ticketDetail(viewsOf(next), ticket.id)!.assignments[0]).toMatchObject({ state: 'ended', endedReason: 'interrupted' })
+  expect(assignmentLine(interrupted, interrupted.assignments[0]!)).toMatchObject({ state: 'ended',
+    ended_reason: 'dsh-superagent restarted and no worker process was verifiably alive' })
+  expect(standingOf(interrupted)).toMatchObject({ state: 'person/interrupted', holder: `assignment ${interrupted.assignments[0]!.id}, ended` })
+})
+
+it('resumes the Assignment of a turn a worker reported ending after the restart stored it, and no other (#380)', async () => {
+  const one = await acceptedTicket()
+  await runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'midway' })
+  const two = await acceptedTicket(feishu('2', '@bot 修另一个', { root_id: undefined }))
+  await runTool(two.sessionId, 'orchestrator_report', { state: 'progress', summary: 'also midway' })
+  await reached(one.sessionId, 1); await reached(two.sessionId, 1)
+  // The worker of the first Ticket outlived the runtime: a process reported its turn ending after the turn began there.
+  const stored = runtime.store.tickets.get(one.ticket.id)!
+  const turn = stored.assignments[0]!.turn!
+  runtime.store.tickets.save({ ...stored, assignments: [{ ...stored.assignments[0]!, state: 'running',
+    turn: { ...turn, turnEndedAt: new Date(Date.parse(turn.turnMessageAt!) + 1000).toISOString() } }] })
+  deliveries.mockClear()
+  const next = await restart()
+  await next.ready
+  await next.idle()
+  expect(next.store.tickets.get(one.ticket.id)!.assignments).toEqual([expect.objectContaining({ state: 'ended', endedReason: 'hostRestarted' }),
+    expect.objectContaining({ state: expect.stringMatching(/^(pending|running)$/) })])
+  expect(next.store.tickets.get(one.ticket.id)!.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('The host restarted') })])
+  expect(next.store.tickets.get(two.ticket.id)!.assignments).toEqual([expect.objectContaining({ state: 'ended', endedReason: 'interrupted' })])
+  expect(next.store.tickets.get(two.ticket.id)!.inputs).toEqual([])
+  expect(deliveries.mock.calls.filter(([call]) => call.sessionId === two.sessionId)).toEqual([])
+  expect(next.executor.activeCount()).toBe(1)
+})
+
+/**
+ * Runs `turns` steps of a worker's Session as DSH's agent loop does, each claiming the message the launch delivered, which the
+ * fixture's agents never take into one: the first message of the Assignment's launch begins no turn of its own, and each
+ * later one begins one after the runtime recorded the previous turn ending.
+ */
+async function reached(sessionId: string, turns: number): Promise<void> {
+  const agent = agents.get(sessionId)!
+  const message = agent.inbox.nextTurn[0]!
+  for (let turn = 0; turn < turns; turn++) {
+    (runtime as unknown as { ctx: Context }).ctx.emit('agent/inbox/claimed', { agent, message, turn: turn + 2 } as never)
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
 it('tells the conversation that the PR merged when work a restart recovered ends with it later', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 42 })
   // The host restarted with the worker mid-work: its Assignment starts again with a recovery note.
   const before = runtime.store.tickets.get(ticket.id)!
-  runtime.engine.assignmentInterrupted(ticket.id, runningAssignment(before)!.id)
+  runtime.engine.assignmentInterrupted(ticket.id, runningAssignment(before)!.id, true)
   await runtime.idle()
   expect(runtime.store.tickets.get(ticket.id)!.assignments).toHaveLength(2)
   // The PR merged before the restart; the recovered work goes on, and nothing is said yet.
@@ -1588,7 +1665,7 @@ it('tells the conversation that the PR merged when work a restart recovered ends
   expect(agents.get(sessionId)!.cancel).not.toHaveBeenCalled()
 })
 
-it('restarts a worker that was mid-work when the host stopped with the recovery note, and records no end of its turn', async () => {
+it('records a worker that was mid-work when the host went down as interrupted, and starts nothing for it', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'halfway' })
   // Stopping cancels the worker's turn: it goes idle and reports the abort as an error, which a stopping host takes as no end.
@@ -1602,10 +1679,12 @@ it('restarts a worker that was mid-work when the host stopped with the recovery 
   const next = await restart()
   await next.ready
   const recovered = next.store.tickets.get(ticket.id)!
-  expect(recovered.assignments.map(item => item.state)).toEqual(['ended', expect.stringMatching(/^(pending|running)$/)])
+  // Its turn has no end a runtime recorded, and nothing says a worker still runs it: it is recorded interrupted, and its
+  // Ticket is left open for a deliberate start rather than resumed for work that may already have landed (#380).
+  expect(recovered.assignments).toEqual([expect.objectContaining({ state: 'ended', endedReason: 'interrupted' })])
   expect(recovered.assignments[0]!.report).toMatchObject({ state: 'progress', summary: 'halfway' })
-  expect(recovered.assignments.flatMap(item => item.report ? [item.report.state] : [])).toEqual(['progress'])
-  expect(recovered.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
+  expect(recovered.inputs).toEqual([])
+  expect(next.executor.activeCount()).toBe(0)
 })
 
 it('keeps the report of a blocked, failed or ready worker whose turn ends, and relays nothing more', async () => {
@@ -1887,8 +1966,9 @@ it('restarts a worker whose shell job the host stop ended with the recovery note
   const next = await restart()
   await next.ready
   const recovered = next.store.tickets.get(ticket.id)!
-  expect(recovered.assignments.map(item => item.state)).toEqual(['ended', expect.stringMatching(/^(pending|running)$/)])
-  expect(recovered.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
+  // Its turn ended before the host went down, and a job it left is not a process: the restart starts nothing for it (#380).
+  expect(recovered.assignments).toEqual([expect.objectContaining({ state: 'ended', endedReason: 'interrupted' })])
+  expect(recovered.inputs).toEqual([])
 })
 
 it('creates an Executor Session under the bundle\'s worker preset, and the main Session under its router preset', async () => {
@@ -1973,6 +2053,8 @@ it('gives the Assignment a restart starts the messages the replaced one had deli
   expect(sent()).toBe(1)
   const inbox = (agents.get(sessionId)! as unknown as { inbox: { nextTurn: unknown[]; nextStep: unknown[] } }).inbox
   inbox.nextTurn.length = 0; inbox.nextStep.length = 0
+  // Its turn's end is on record, as a process that outlived the restart says, so the restart starts the Assignment again (#380).
+  await turnEnded(ticket.id)
   const next = await restart()
   await next.ready; await next.idle()
   expect(next.store.tickets.get(ticket.id)!.assignments.map(item => item.state)).toEqual(['ended', 'running'])
