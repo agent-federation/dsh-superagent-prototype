@@ -9,6 +9,7 @@ import { telegramKind, telegramTrigger } from '../src/sources/telegram.ts'
 import { telegramThreadForMessage, type TelegramMessage } from '../src/sources/telegram-trigger.ts'
 import { ANSWER_WINDOW_MS, asksStatus, UNDELIVERED } from '../src/app/answer.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
+import { stubTelegram } from './fixtures/telegram.ts'
 
 const BOT = { id: '999', username: 'dsh_bot' }
 const TOKEN = '123456:TEST-TOKEN'
@@ -19,19 +20,11 @@ let sent: { chat_id: string; text: string; reply_to_message_id?: string }[]
 let status: number
 let body: unknown
 beforeEach(async () => {
-  // The Telegram Bot API, answering every sendMessage with the id of the message it would create.
-  sent = []
   status = 200
   body = undefined
-  vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
-    const url = new URL(String(input))
-    if (url.pathname.endsWith('/sendMessage')) {
-      const payload = JSON.parse(String(init?.body ?? '{}')) as { chat_id?: string; text?: string }
-      sent.push({ chat_id: String(payload.chat_id ?? ''), text: payload.text ?? '' })
-      return new Response(JSON.stringify({ ok: true, result: { message_id: 9000 + sent.length } }), { status: 200 })
-    }
-    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 })
-  }))
+  // The Telegram Bot API, answering every sendMessage with the id of the message it would create.
+  sent = []
+  stubTelegram(sent)
   h = await startRuntime(undefined, undefined, undefined)
   vi.spyOn(Commands.prototype, 'run').mockResolvedValue('')
   // The runtime reads its Telegram token through the credential seam, as the plugin does.

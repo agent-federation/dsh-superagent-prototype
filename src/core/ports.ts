@@ -27,6 +27,11 @@ export interface Policy {
    * are its follow-ups, as they always were).
    */
   answersStatus(trigger: Trigger): boolean
+  /**
+   * Whether this message may be answered with one named Ticket's standing (`#359`) without an assessment: the status
+   * question's own admission — a direct request from a listed sender who addresses the instance.
+   */
+  answersTicket(trigger: Trigger): boolean
   /** Whether an inferred candidate may be accepted on the rules its assessment matched: assessments accept, and each rule is enabled. */
   admitsInferred(rules: readonly string[]): boolean
   /** How long an assessor may take before an eval is recorded as unavailable. */

@@ -73,12 +73,16 @@ const has = (text: string, list: readonly string[]): boolean => {
 /** Whether every word of `text` is one of `known` or begins one of them, as `has` reads a list. */
 const allKnown = (text: string, known: readonly string[]): boolean =>
   words(text).every(word => known.includes(word) || known.some(entry => entry.length >= 4 && /^[a-z]+$/.test(entry) && word.startsWith(entry)))
+/** Whether `text` is the status command itself, `/status`: the runtime's card, whichever command word a Source prefixes it with. */
+export const statusCommand = (text: string): boolean => /^\s*\/status(?:@[\w]+)?\s*$/iu.test(text)
 /**
  * Whether `text` asks the runtime itself for its current state. It needs a word of the load or state lists, must leave out
  * words that ask for work or name a subject ("status of #346", "статус PR 123"), and may use only those and the filler words:
- * anything else ("что с источником Telegram?", "what about the deploy?") asks about a subject rather than the runtime.
+ * anything else ("что с источником Telegram?", "what about the deploy?") asks about a subject rather than the runtime. The
+ * `/status` command is the question spelled as a command, and asks it without the lists' words.
  */
 export function asksStatus(text: string): boolean {
+  if (statusCommand(text)) return true
   const named = has(text, LISTS.load) || has(text, LISTS.state)
   if (!named) return false
   if (has(text, LISTS.work) || has(text, LISTS.subject)) return false
@@ -192,8 +196,8 @@ export const FALLBACK: Readonly<Record<AnswerLanguage, string>> = {
  * The sentence a person who typed a slash command this runtime does not know gets (`#354`): the verbs that exist, and the two
  * ways to make the runtime act, in one line. Standing text like `FALLBACK`, asserted verbatim by the same test.
  */
-export const UNKNOWN_VERB = 'I know /pause, /resume, /stop <ticket>, /stop all and /retry <ticket>; for anything else, write what '
-  + 'you want done and I will take it as a Ticket, or ask for the status of the runtime.'
+export const UNKNOWN_VERB = 'I know /pause, /resume, /stop <ticket>, /stop all and /retry <ticket>, and /status for the runtime or '
+  + '/status <ticket> for one Ticket; for anything else, write what you want done and I will take it as a Ticket.'
 /** The fallback line a message written in `text`'s language gets. */
 export const fallbackText = (text: string): string => FALLBACK[languageOf(text)]
 

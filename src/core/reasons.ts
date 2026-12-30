@@ -46,6 +46,12 @@ export const REASONS = {
   fallbackGone: 'The conversation can never receive the fallback line ({reason}); the chat got the undelivered line',
   /** The fallback line could not be sent for another reason. */
   fallbackFailed: 'The fallback line could not be sent: {reason}',
+  /** The runtime answered a reference to one Ticket with its standing (`#359`): `receipt` names the delivery, `state` says how it went. */
+  answeredTicket: 'Answered the status of the named Ticket from the Store: receipt {receipt} is {state}',
+  /** The standing line's chat can never receive it, so the chat got the undelivered line instead. */
+  ticketGone: 'The conversation can never receive the standing line ({reason}); the chat got the undelivered line',
+  /** The standing line could not be sent for another reason. */
+  ticketFailed: 'The standing line could not be sent: {reason}',
   /** A chat carried out an operator command on the runtime: `who` sent it, `what` it commands and `did` what it did. */
   operatedChat: 'Operator command {what} from {who} in a chat: {did}',
   /** A command changed nothing: the runtime or the Ticket already stood where the command would put it. */

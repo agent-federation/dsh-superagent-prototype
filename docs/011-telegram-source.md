@@ -338,10 +338,17 @@ Mirror Feishu's scope shape:
 - A message that asks for work, or that is not such a question, keeps the path it always
   had: it becomes a candidate and the Ticket path decides it. A follow-up in the same chat
   as a Ticket's question still reaches that Ticket, as before.
-- A question that references a PR/issue/Ticket ("статус #346") cannot be matched to a Ticket
-  without an explicit reference or a lookup rule: attach it explicitly to the Ticket when it
-  belongs there. A read-only "ticket status lookup" tool for the orchestrator remains a
-  possible follow-up.
+- `/status` with no reference is the card, as it was before the fallback line existed; it is
+  this runtime's own question, never an unknown command.
+- `/status <ref>`, and a direct message that names one issue-style reference, is answered
+  with that one Ticket's standing (`#359`, `src/app/ticket-status.ts`): its stage, who holds
+  it, its last report, its pull request and how it ended, and the line names what the
+  reference resolved to. The reference is resolved in code and never guessed: a Ticket's id
+  or an unambiguous prefix of one; `<repo>#<number>` by the repository short name, where an
+  unknown or ambiguous one is refused with the names that exist; a bare `#<number>` only
+  when exactly one Ticket in the runtime has it; and a word of a title only when exactly one
+  live Ticket matches. A reference that names several Tickets answers with the candidates,
+  never a pick. The lookup is read-only: it changes no Ticket and carries out no command.
 
 ### Operator commands in a chat (#350)
 
