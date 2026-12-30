@@ -62,6 +62,11 @@ export interface ThreadDescription { label?: string; url?: string; facts?: Recor
 export interface SourceContext {
   readonly deployment: Deployment
   readonly commands: Commands
+  /**
+   * The Executor's own settings: the base clone it prepares each Ticket workspace from, whose `origin/<branch>` the Source reads a
+   * Ticket's branch from (#362). A host without one, such as a test fixture, reads branches from GitHub's pull requests alone.
+   */
+  readonly executor?: { baseClone: string; baseCloneTemplate: string; baseCloneRoots: string[] }
   readonly ready: Promise<void>
   /**
    * Rings the poller that waits on this context — the Webhook plugin calls it once a wake hint has committed, so the
@@ -100,6 +105,20 @@ export interface SourceContext {
     threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void
     /** Records a revert fact on a ticket's disposition; observational only, with no new ticket and no notification. */
     recordRegret(id: string, regret: Regret): void
+    /**
+     * Records that the branch a Ticket's own work is on is `branch`, and, once known, the pull request (`prThread`) it opened: a
+     * merge of that pull request ends the Ticket whether or not anything followed it first (see `merged`).
+     */
+    branch(id: string, branch: string, prThread?: string): void
+    /** Records that the open pull request `prThread` was opened from `branch`, an open Ticket's own, which then follows it. */
+    claim(prThread: string, branch: string): boolean
+    /**
+     * Reports that a pull request closed merged, and that its branch is an open Ticket's own work (`claimed`): the Ticket that
+     * follows it, or opened it from its branch, ends with it once its work is finished.
+     */
+    merged(thread: ThreadRef, prThread: string, branch: string, at: string, claimed: boolean): void
+    /** The branches open Tickets' own work is on, each once: the ones a Source looks for open pull requests on. */
+    branches(): string[]
   }
   triggers: { get(id: string): Trigger | undefined; /** The newest Trigger on a Thread. */ latest(thread: string): Trigger | undefined }
   notify(message: OutboundMessage): void

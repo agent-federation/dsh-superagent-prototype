@@ -22,6 +22,7 @@ import { WorkspaceError, prepareSandboxWorkspace, sandboxWorkspaceProbeScript, t
 import { BASE_CLONE_UNUSABLE, BASE_NOT_REFERENCE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, StaleBaseError, baseCloneFor, checkBaseClone,
   notReferenceBaseMessage, repositoryOf, staleBaseGuardNotice, staleBaseMessage, unresolvableBaseMessage, unusableBaseMessage, type BaseCheck } from './base.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
+import type { Commands } from '../infra/commands.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
@@ -93,6 +94,8 @@ export interface ExecutorHost {
   /** The deployment's machine settings: the state directory, and the sandbox configuration the prepare variables report. */
   readonly machine: Pick<Machine, 'stateDir' | 'sandbox'>
   readonly lifetime: AbortSignal
+  /** The deployment's own GitHub CLI and the Git a Source and the Executor read the deployment's clones with. */
+  readonly commands?: Pick<Commands, 'read'> & Partial<Pick<Commands, 'withSignal'>>
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
   readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds' | 'exists'>
   closing(): boolean
@@ -100,6 +103,11 @@ export interface ExecutorHost {
   paused(): boolean
   /** Execution environment variables for `ticket`, passed to its workspace prepare command. */
   environment(ticket: Ticket): Variable[]
+  /**
+   * Records the branch `ticket`'s own work is on, which the Source that watches its repository then holds the pull request of:
+   * a pull request opened from that branch is the one the Ticket is done through, reported or not (#362).
+   */
+  recordBranch?(ticket: Ticket, branch: string): void
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
   /** Stored Trigger of the message `trigger` replies to, when it replies to one. */
   repliedTo(trigger: Trigger): Trigger | undefined
@@ -271,6 +279,8 @@ export class DshExecutor implements Executor {
    * runs again or its Assignment ends.
    */
   private readonly settling = new Map<string, AbortController>()
+  /** The base clone refs the Executor writes for Ticket branches, one at a time (see `writeBranchRef`). */
+  private branchRefs: Promise<void> = Promise.resolve()
   /** The stops of tickets' background work that run, by ticket, which a launch or a delivery of the ticket waits for. */
   private readonly stopping = new Map<string, Promise<void>>()
   /** The jobs workers left to a person when they handed off, by ticket, and the collecting of their ends. */
@@ -391,7 +401,34 @@ export class DshExecutor implements Executor {
   private prepareEnvironment(ticket: Ticket): Record<string, string> {
     return Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
   }
+  /**
+   * The base clone the deployment's settings name for a Ticket's repository, as an absolute path, so the Source that watches
+   * that repository can read the refs the Worker pushed there through the deployment's own Git, as the deployment.
+   */
+  private baseClonePath(ticket: Ticket): string | undefined {
+    const choice = baseCloneFor(repositoryOf(this.prepareEnvironment(ticket)), this.host.store.settings().executor)
+    return choice.kind === 'base' ? choice.base.directory : undefined
+  }
 
+  /**
+   * Points `refs/remotes/origin/<branch>` in the deployment's base clone at the commit the prepared workspace starts from, so the
+   * branch is one `rev-parse` reads there before the Worker pushes anything: the Source finds the pull request of a Ticket's
+   * branch from this clone, and holds what the branch opened once the Worker has pushed it (#362). The ref is written only while
+   * the clone lacks it, so a branch the Worker has pushed since is the clone's own to keep.
+   */
+  private writeBranchRef(ticket: Ticket, branch: string): void {
+    const clone = this.baseClonePath(ticket)
+    const workspace = ticket.execution?.directory
+    const commands = this.host.commands
+    if (!clone || !workspace || !commands) return
+    const reading = commands.withSignal?.(AbortSignal.any([this.host.lifetime, AbortSignal.timeout(30_000)])) ?? commands
+    // Queued behind the launch so no test or host sees a Git child outlive it; a failure leaves the ref as the clone had it.
+    this.branchRefs = this.branchRefs.then(async () => {
+      if (await reading.read(clone, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}^{commit}`]) !== undefined) return
+      const commit = await reading.read(workspace, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'])
+      if (commit) await reading.read(clone, ['update-ref', `refs/remotes/origin/${branch}`, commit.trim()])
+    }).catch(() => undefined)
+  }
   /**
    * Prepares a ticket's workspace for sandbox execution (#304), before any container exists: the Assignment mirror
    * is refreshed through the broker, and a self-contained checkout of it is created inside the Assignment
@@ -650,6 +687,12 @@ export class DshExecutor implements Executor {
       if (!current()) return
     }
     if (!current()) return
+    // The Ticket's own branch is recorded before its Worker runs, so the pull request the Worker opens from it belongs to the
+    // Ticket from the first upstream fetch that holds it, reported by the Worker or not.
+    if (ticket.execution?.name) {
+      this.host.recordBranch?.(ticket, ticket.execution.name)
+      this.writeBranchRef(ticket, ticket.execution.name)
+    }
     // When the U16-C Worker sandbox is enabled, the container is started and released before
     // the Worker Session can run a shell command; the shell executor fails closed without it.
     await this.host.sandbox?.ensure(sandboxGeneration(ticket, assignment.id))

@@ -27,22 +27,25 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const MEMBER = 'ou_alice'
-function host(overrides: Partial<SourceContextDeps> = {}) {
+function host(given: Partial<SourceContextDeps> = {}) {
+  // The Executor's settings, which name the base clone a Ticket's branch is read from, are the fixtures' own unless a test says
+  // otherwise.
+  const overrides: Partial<SourceContextDeps> = { executor: { baseClone: '', baseCloneTemplate: '', baseCloneRoots: [] }, ...given }
   const store = new Store(join(mkdtempSync(join(tmpdir(), 'sources-')), 'db.sqlite'))
   const settings = SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [{ id: 'ou_alice', name: 'Alice' }], syncChat: 'oc_team' }, github: { allowed: [{ id: 'alice' }] } } }, eval: { mode: 'auto' }, sources: { feishu: { enabled: true, config: { chats: [{ chatId: 'oc_team', listen: 'mentions' }, { chatId: 'oc_observed', listen: 'all' }], directMessages: true } } } })
   store.saveSettings(settings)
   const board = new HealthBoard()
   const sources = new SourceRegistry(() => store.settings(), board)
   // The deployment resolves before the Commands do, so an override reaches every scope check.
-  const deployment = overrides.deployment ?? testDeployment()
+  const deployment = given.deployment ?? testDeployment()
   // The harness simulates a long-running deployment: its watermark predates every fixture timestamp, so seeded cursors
   // and fixture dates inside the simulated past are never clamped by the creation watermark.
   store.set(KV.migration.watermark, '2026-09-01T00:00:00.000Z')
   sources.register(feishuKind); sources.register(githubKind)
   const assessor: Assessor = { request: vi.fn(async () => {}) }
-  const executor: Executor = { start: vi.fn(async () => {}), deliver: vi.fn(async () => {}), stop: vi.fn(async () => {}) }
+  const worker: Executor = { start: vi.fn(async () => {}), deliver: vi.fn(async () => {}), stop: vi.fn(async () => {}) }
   const outbox = { send: () => {}, status: () => undefined, dropped: () => undefined, withdraw: () => {} }
-  const engine = new Engine({ repo: store, scope: sources, policy: () => settingsPolicy(store.settings(), sources), assessor, executor, outbox })
+  const engine = new Engine({ repo: store, scope: sources, policy: () => settingsPolicy(store.settings(), sources), assessor, executor: worker, outbox })
   const commands = new Commands(() => deployment, {}, new AbortController().signal)
   const receive = vi.fn(async (trigger: Trigger) => { const result = engine.receive(trigger); engine.evaluateDue(); return result })
   // Record outbound messages in the store without sending them.
@@ -52,7 +55,8 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
   const value = { ...parts, context: (kind: SourceKind) => sourceContextOf(parts, { kind: kind.kind, health: sources.entryNames(kind) }) }
   const context = sourceContextOf(parts, { kind: 'feishu', health: ['github', 'feishu', 'history'] })
   const health = overrides.sources ? healthOf.get(overrides.sources)!.all : board.all
-  return { ...value, ...context, health, store, engine, commands: parts.commands, receive, executor }
+  // `worker` is the Executor the Engine drives; `executor` on the returned host is the Context's, the settings a Source reads.
+  return { ...value, ...context, health, store, engine, commands: parts.commands, receive, worker }
 }
 const healthOf = new WeakMap<SourceRegistry, HealthBoard>()
 function emptyRegistry(): SourceRegistry {
@@ -542,7 +546,7 @@ describe('github source', () => {
     // The notice its end gives follows the language of the source request.
     const notices = pullEndNotices(h.store.tickets.get('t1')!, request.text)
     expect(notices).toEqual([expect.objectContaining({ kind: 'notice', channel: expect.objectContaining({ source: 'feishu' }), text: expect.stringContaining('已合并') })])
-    expect(h.executor.stop).toHaveBeenCalledOnce()
+    expect(h.worker.stop).toHaveBeenCalledOnce()
     // Resumed after the merge, the ticket works on: a later look at the merged PR reports nothing again.
     h.store.tickets.save({ ...h.store.tickets.get('t1')!, ended: undefined, assignments: [...h.store.tickets.get('t1')!.assignments, { id: 'a2', state: 'pending', createdAt: '2026-09-03T00:00:00Z' }] })
     expect(await observePull(h, endedPull(9, '2026-09-02T00:00:00Z'))).toBe(true)
@@ -565,7 +569,7 @@ describe('github source', () => {
       { thread: 'github:acme/widgets#22', own: true, closed: { at: '2026-09-02T00:00:00.000Z', outcome: 'merged' } }] })
     expect(h.store.tickets.get('t3')).not.toHaveProperty('ended')
     expect(pullOf(h.store.tickets.get('t3')!)).toEqual({ repository: 'acme/widgets', number: 21 })
-    expect(h.executor.stop).not.toHaveBeenCalled()
+    expect(h.worker.stop).not.toHaveBeenCalled()
     expect(await observePull(h, endedPull(21, '2026-09-03T00:00:00Z'))).toBe(true)
     expect(h.store.tickets.get('t3')).toMatchObject({ ended: { outcome: 'merged', at: '2026-09-03T00:00:00.000Z' } })
     // A PR's end is kept on the tickets that follow it, so binding and closing write no key-value record.

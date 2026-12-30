@@ -326,6 +326,12 @@ export interface Ticket {
    * `Tickets.unfinished`), and then its next `ready` or `dropped` report ends it.
    */
   follows?: Follow[]
+  /**
+   * The branch the Ticket's own work is on, and the pull request it opened once a Source held that branch for it. A merge of
+   * that pull request ends the Ticket whether or not anything followed it first (see `Tickets.merged`): the branch is what the
+   * Source looks a Ticket's own pull request up by, so a Worker that opens one without reporting it is not left running.
+   */
+  branch?: { name: string; at: string; pr?: string }
   /** People's questions the worker answered, whose answers the main Session may send. */
   answers?: string[]
   createdAt: string
@@ -383,12 +389,14 @@ export const latestAssignment = (ticket: Ticket): Assignment | undefined => tick
  * How a ticket that follows Threads is done with them: once no Thread it opened (`own`) is still open, or, when it opened none,
  * once every one it follows closed. It ends as the latest close among those Threads did; undefined while it is not done.
  */
-export function followsDone(ticket: Pick<Ticket, 'follows'>): Follow['closed'] {
-  const follows = ticket.follows ?? []
+const countedDone = (follows: Follow[]): Follow['closed'] => {
   const own = follows.filter(item => item.own)
   const counted = own.length ? own : follows
   if (!counted.length || counted.some(item => !item.closed)) return undefined
   return counted.map(item => item.closed!).sort((a, b) => a.at.localeCompare(b.at)).at(-1)
+}
+export function followsDone(ticket: Pick<Ticket, 'follows'>): Follow['closed'] {
+  return countedDone(ticket.follows ?? [])
 }
 /** The latest report any of a ticket's Assignments made, which is what the ticket last said. */
 export const latestReport = (ticket: Pick<Ticket, 'assignments'>): Assignment['report'] => ticket.assignments.findLast(assignment => assignment.report)?.report

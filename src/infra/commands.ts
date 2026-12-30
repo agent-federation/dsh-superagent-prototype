@@ -181,4 +181,12 @@ export class Commands {
   }
   /** Runs `git` on PATH using the agent's isolated git environment and credential helper. */
   async git(args: string[], cwd: string): Promise<string> { return this.run('git', args, cwd) }
+  /**
+   * Runs one read-only `git` in `cwd` through this process's own file system, for the Sources, which have no Worker
+   * subprocess service of their own: the deployment's clone is theirs to read, as the Executor reads it before a launch.
+   * @returns the command's output, or `undefined` when it fails for any reason.
+   */
+  async read(cwd: string, args: string[]): Promise<string | undefined> {
+    return this.git(['--no-pager', ...args], cwd).then(stdout => stdout, () => undefined)
+  }
 }

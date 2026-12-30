@@ -3,7 +3,7 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { ModelController } from '@deepseek-ai/dsh-api-settings-controller'
 import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/dsh.ts'
-import { readGithub } from '../sources/github-read.ts'
+import { readGithub, recordsBranch } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
 import { feishuRef } from '../sources/feishu.ts'
 import { feishuTriggerId } from '../sources/feishu-trigger.ts'
@@ -69,6 +69,13 @@ export interface ResourceHost {
   mayRead(sessionId: string, revision: number): boolean
   feishuPageSize(): number
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
+  /**
+   * The core a resource reaches to record a Worker's own fact about its Ticket, such as its branch; a host that keeps it to
+   * the panels' reads leaves it out, and only the resources that change a Ticket need it.
+   */
+  readonly core?: { engine: { branch(ticketId: string, branch: string): void } }
+  /** Asks for an orchestration pass, which finds what a recorded fact makes due, such as the pull request of a branch. */
+  requestPass(): void
 }
 export interface MainResourceHost extends ResourceHost {
   readonly sessions: Pick<Sessions, 'status' | 'modelRetry'>
@@ -228,7 +235,21 @@ const ROUTES: readonly Route[] = [
     const commands = read.host.commands.withSignal(read.signal)
     return sourcePage(read, 'feishu', () => feishuRead(commands, ref, read.resource, read.host.feishuPageSize()))
   }],
-  ['github/', read => sourcePage(read, 'github', () => readGithub(read.host.commands.withSignal(read.signal), read.resource))],
+  ['github/', async read => {
+    // A Worker records the branch its Ticket's work is on through the Source that watches it: a pull request opened from that
+    // branch binds to the Ticket, and its merge ends the Ticket whether or not anybody reported it first.
+    if (!recordsBranch(read.resource)) return sourcePage(read, 'github', () => readGithub(read.host.commands.withSignal(read.signal), read.resource))
+    const { host, ticketId, resource, signal } = read
+    if (!ticketId) throw new Error('github/branch is a Ticket worker\'s resource: name the Ticket it records the branch of')
+    const ticket = host.store.tickets.get(ticketId)
+    const branch = ticket?.execution?.name
+    if (!ticket || !branch) throw new Error(`${ticketId} has no execution branch to record`)
+    // The branch is the Ticket's Source's to hold: a pull request opened from it binds to the Ticket, and its merge ends the
+    // Ticket whether or not anybody reported that pull request first.
+    host.core?.engine.branch(ticket.id, branch)
+    host.requestPass()
+    return readGithub(host.commands.withSignal(signal), resource)
+  }],
   ['trigger/', async read => {
     const { host, rest, ticketId, offset, signal } = read
     if (!rest || rest.includes('/')) throw new Error('Unknown context resource')

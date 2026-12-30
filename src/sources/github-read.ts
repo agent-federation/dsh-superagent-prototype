@@ -248,6 +248,8 @@ function threadMessages(thread: GithubComment[], id: (comment: GithubComment) =>
     : { ...githubMessage(item, item.body ?? '', id(item)), ...first ? { reply_to: id(first) } : {} })
 }
 
+/** Whether `resource` is the Worker's record of its Ticket branch (`github/branch`), which changes the Ticket and reads GitHub for nothing. */
+export const recordsBranch = (resource: string): boolean => resource === 'github/branch'
 /**
  * Reads an Issue or PR, a page of its comments or reviews, a review thread, or a CI snapshot as model-facing
  * `{ id, from, at, text, reply_to?, path?, line?, url }` messages rather than raw GitHub API records.
@@ -256,6 +258,12 @@ export async function readGithub(commands: Commands, resource: string): Promise<
   // A commit's CI, such as the default branch's, which no PR names.
   const commit = /^github\/commits\/([0-9a-f]{7,40})\/checks$/.exec(resource)
   if (commit) return pullChecks(commands, commit[1]!)
+  if (resource === 'github/branch') {
+    const branch = process.env.DSH_SUPERAGENT_NAME
+    if (!branch) throw new Error('github/branch records the Ticket branch of this Worker Session, and this Session has no DSH_SUPERAGENT_NAME')
+    const recorded = `Recorded: pull requests opened from ${branch} are this Ticket's, and this Ticket ends when that branch's pull request merges.`
+    return { branch, recorded }
+  }
   // The org form names its repository; the bare form reads the deployment's repository. Two simple patterns instead of one
   // with an optional group: `github/issues/9` can never read `issues` as an owner.
   const org = /^github\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/(issues|pulls)\/([1-9]\d*)(?:\/(comments|reviews|checks|thread)(?:\/([1-9]\d*))?)?$/.exec(resource)

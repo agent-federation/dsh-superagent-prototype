@@ -17,10 +17,18 @@ import { acceptWebhookSave, ingressLoaded, listen as listenRaw, READ_LIMIT, rota
 import { pollRound, ROUND_STEPS, WAKE_POLL_MS, watch, WEBHOOK_BLOCK_DEFAULTS, WEBHOOK_FIELDS, type RoundStep } from '../src/sources/github.ts'
 import { sourceContextOf, type SourceContextDeps } from '../src/app/source-context.ts'
 import { sourceHealth } from '../src/app/views/sources.ts'
+import { SourceRegistry } from '../src/sources/registry.ts'
+import { settingsPolicy } from '../src/policy.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { ROTATION_GRACE_MS } from '../src/sources/github-webhook.ts'
 import { APP_IDS, body, closeTestHosts, config, delivery, NOW, SECRETS, sign, testHost } from './fixtures/webhook.ts'
 import { SettingsSchema } from '../src/policy.ts'
+import { Engine, type Assessor, type Executor, type Ticket } from '../src/core/index.ts'
+import { Commands } from '../src/infra/commands.ts'
+import { Store } from '../src/app/store.ts'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { testDeployment } from './fixtures/deployment.ts'
 
 const GUID = '0f8fad5b-d9cb-469f-a165-70867728950e'
 const LATER = NOW + CLAIM_LEASE_MS + 1
@@ -34,6 +42,43 @@ const save = (store: { saveSettings: (value: ReturnType<typeof SettingsSchema.pa
   store.saveSettings(SettingsSchema.parse({ sources: { github: { enabled: true, config: value } } }))
 }
 const openListeners: { close: () => Promise<void> }[] = []
+/** A store whose one Ticket has recorded the branch of its own work, over a deployment's own GitHub Source. */
+async function ticketOnBranch(branch: string, pull: number) {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'branch-round-')), 'db.sqlite'))
+  openedStores.push(store)
+  store.saveSettings(SettingsSchema.parse({ sources: { github: { enabled: true, config: config() } } }))
+  const sources = new SourceRegistry(() => store.settings())
+  const worker: Executor = { start: vi.fn(async () => {}), deliver: vi.fn(async () => {}), stop: vi.fn(async () => {}) }
+  const engine = new Engine({ repo: store, scope: sources, policy: () => settingsPolicy(store.settings(), sources),
+    assessor: { request: vi.fn(async () => {}) } as Assessor, executor: worker, outbox: { send: () => {}, status: () => undefined,
+      dropped: () => undefined, withdraw: () => {} } })
+  const ticket: Ticket = { id: 't1', title: 'one', decisionId: 'd', mandate: { strength: 'explicit', policyVersion: '',
+    basis: { via: 'listed' }, actor: { source: 'github', id: 'alice' }, scope: '' }, channels: [], assignments: [], inputs: [], undelivered: [],
+    createdAt: '2026-09-01T00:00:00.000Z', updatedAt: '2026-09-01T00:00:00.000Z', origin: { triggerId: 'x', triggerIds: [] },
+    execution: { name: branch, directory: `/w/${branch}`, assignment: '' } }
+  sources.register(githubKind)
+  store.tickets.save(ticket)
+  engine.branch(ticket.id, branch)
+  // GitHub answers the branch's open pull requests, and every other read of a round with nothing.
+  vi.spyOn(Commands.prototype, 'api').mockImplementation((async (first: unknown, second?: unknown) => {
+    // The read `gh api --include` makes: a path and flags, whose answer is raw HTTP.
+    if (typeof first === 'string') return String(first).startsWith('notifications') ? 'HTTP/2.0 200 OK\r\n\r\n[]' : '[]'
+    const path = String(second)
+    if (path.startsWith('pulls?state=open')) return [{ number: pull, head: { ref: branch, repo: { full_name: 'acme/widgets' } } }]
+    // Anything else is a single pull request the round reads by its ref, such as the one a revert scan looks at: it is open, so
+    // what the round found on the branch stays the ticket's.
+    return (first as { parse(value: unknown): unknown }).parse({ state: 'open', html_url: `https://github.com/acme/widgets/pull/${pull}`,
+      user: { login: 'agent-bot' }, head: { sha: 'head-1', ref: branch, repo: { full_name: 'acme/widgets' } } })
+  }) as never)
+  vi.spyOn(Commands.prototype, 'run').mockResolvedValue('[]')
+  const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
+  const deps: SourceContextDeps = { store, engine, outbox: { send: () => {} }, commands, sources, deployment: testDeployment(),
+    ready: Promise.resolve(), configured: () => true, receive: () => 'stored',
+    executor: { baseClone: '', baseCloneTemplate: '', baseCloneRoots: [] } }
+  return { store, ticket, context: sourceContextOf(deps, { kind: 'github', health: sources.entryNames(githubKind) }) }
+}
+const openedStores: Store[] = []
+afterEach(() => { for (const store of openedStores.splice(0)) store.close() })
 const openStops = new Set<() => Promise<void>>()
 /** Track servers/stops so a test failure cannot leave a listener holding the worker open. */
 const listen = (...args: Parameters<typeof listenRaw>): ReturnType<typeof listenRaw> => {
@@ -234,8 +279,9 @@ describe('claim, wake and completion', () => {
     h.source.state.set(KV.webhook.wake, { repository: 'acme/widgets', families: ['threads'], at: new Date(NOW).toISOString() })
     const order: string[] = []
     await pollRound(h.source, undefined, steps(order), takeWake(h.source, NOW)!.families)
-    // The woken family goes first and every other step still runs: a wake reorders reads, it never skips one.
-    expect(order).toEqual(['threads', 'notifications', 'repository', 'repository', 'repository'])
+    // The woken family goes first and every other step still runs, the repository family's four reads included (streams, ticket
+    // pull requests, ticket branches, reverts): a wake reorders reads, it never skips one.
+    expect(order).toEqual(['threads', 'notifications', 'repository', 'repository', 'repository', 'repository'])
     expect(takeWake(h.source, NOW + 1)).toBeUndefined()
   })
   it('degrades a stale hint to a full round', async () => {
@@ -244,7 +290,7 @@ describe('claim, wake and completion', () => {
     expect(takeWake(h.source, NOW + CLAIM_LEASE_MS + 1)).toBeUndefined()
     const order: string[] = []
     await pollRound(h.source, undefined, steps(order))
-    expect(order).toEqual(['notifications', 'repository', 'repository', 'repository', 'threads'])
+    expect(order).toEqual(['notifications', 'repository', 'repository', 'repository', 'repository', 'threads'])
   })
 })
 describe('retention and the cap', () => {
@@ -447,7 +493,7 @@ describe('the two enable switches', () => {
     // The Source's own polling is untouched by an ingress failure: a round still runs over the same store.
     const order: string[] = []
     await pollRound(h.source, undefined, steps(order))
-    expect(order).toEqual(['notifications', 'repository', 'repository', 'repository', 'threads'])
+    expect(order).toEqual(['notifications', 'repository', 'repository', 'repository', 'repository', 'threads'])
     await stop()
     await busy!.close()
   })
@@ -636,5 +682,17 @@ describe('the woken poller', () => {
       await vi.advanceTimersByTimeAsync(WAKE_POLL_MS * 2)
       vi.useRealTimers()
     }
+  })
+})
+
+describe('a Ticket branch in a polling round', () => {
+  it('finds in a round of the runtime\'s own steps the pull request the Ticket opened, and follows it', async () => {
+    // The step lives in `ROUND_STEPS`, which this round runs as the poller does: drop it from the table and the Ticket
+    // never follows the pull request its Worker opened, which is the state #354's Ticket was left in.
+    const { store, ticket, context } = await ticketOnBranch('fix-regression-abc123', 42)
+    await pollRound(context)
+    expect(store.tickets.get(ticket.id)!.branch).toEqual({ name: 'fix-regression-abc123', at: expect.any(String), pr: 'github:acme/widgets#42' })
+    expect(store.tickets.get(ticket.id)!.follows).toEqual([{ thread: 'github:acme/widgets#42', own: true }])
+    expect(store.tickets.get(ticket.id)!.ended).toBeUndefined()
   })
 })

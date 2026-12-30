@@ -11,6 +11,8 @@ import type { Replies } from './replies.ts'
 import { canRetry } from './stage.ts'
 
 const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a) === JSON.stringify(b)
+/** Whether a report says a Ticket's work is done: `ready`, whose result a person reviews, or `dropped`, which found nothing to do. */
+const reported = (state: string | undefined): boolean => state === 'ready' || state === 'dropped'
 /** Whether an Input is a message no person wrote, such as CI's, a bot's, or the main Session's note. */
 export const automatic = (input: TicketInput | undefined): boolean => input?.kind === 'note' || (input?.kind === 'trigger' && !input.human)
 /**
@@ -72,6 +74,51 @@ export class Tickets extends EnginePart {
     return ticket
   }
   /**
+   * Record that the branch a Ticket's own work is on is `branch`, and, once known, the pull request `prThread` it opened from it:
+   * a pull request of that branch then ends the Ticket, followed or not (see `merged`).
+   */
+  branch(ticketId: string, branch: string, prThread?: string): void {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket) || !branch) return
+    const at = this.now()
+    // The same branch recorded again, as a retry's launch or a Worker's own call asks, keeps the pull request it opened.
+    const pr = prThread ?? (ticket.branch?.name === branch ? ticket.branch.pr : undefined)
+    ticket.branch = { name: branch, at, ...pr ? { pr } : {} }
+    ticket.updatedAt = at
+    this.repo.tickets.save(ticket)
+  }
+  /** Whether open tickets follow `thread`, as the pull request a Ticket is done through. */
+  followed(thread: string): boolean { return this.repo.tickets.open().some(ticket => ticket.follows?.some(item => item.thread === thread)) }
+  /**
+   * A Source's fact that `prThread`, still open, was opened from the branch `branch` that is an open Ticket's own work: the Ticket
+   * then follows that pull request, so its merge ends the Ticket, and remembers it, so that no later pull request of the branch
+   * takes its place.
+   * @returns whether an open Ticket follows that pull request now: false when none names the branch.
+   */
+  claim(prThread: string, branch: string): boolean {
+    const ticket = this.repo.tickets.open().find(item => item.branch?.name === branch)
+    if (!ticket) return false
+    if (ticket.follows?.some(item => item.thread === prThread)) return true
+    ticket.branch = { name: branch, at: ticket.branch!.at, pr: prThread }
+    ticket.follows = [...ticket.follows ?? [], { thread: prThread, own: true }]
+    ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
+    return true
+  }
+  /**
+   * Record that a pull request `thread` closed merged, and end each open Ticket it is the end of: one that follows it, or one
+   * whose own branch it was opened from, which a Source that held the branch at that moment says through `claim` when it only
+   * learns of the merge now. Such a Ticket follows it from then on, so the end is decided against it like any Ticket's that
+   * follows its pull request.
+   * @param claimed - whether the Source holds the branch the pull request was opened from as this Ticket's own.
+   */
+  merged(thread: ThreadRef, prThread: string, branch: string, at: string, claimed: boolean): boolean {
+    const followed = this.followed(threadKey(thread))
+    if (!followed && (!claimed || !this.claim(prThread, branch))) return false
+    this.threadClosed(thread, 'merged', at)
+    return true
+  }
+  /**
    * Record that a Thread open tickets follow closed, and end each one done with its Threads (see `followsDone`), unless its
    * work has not finished (see `unfinished`); such work ends the ticket once it reports ready.
    */
@@ -80,8 +127,7 @@ export class Tickets extends EnginePart {
     for (const ticket of this.repo.tickets.open()) {
       const follow = ticket.follows?.find(item => item.thread === closed && !item.closed)
       if (!follow) continue
-      follow.closed = { at, outcome }
-      this.repo.tickets.save(ticket)
+      follow.closed = { at, outcome }; this.repo.tickets.save(ticket)
       const done = this.followsDone(ticket)
       if (!done || this.unfinished(ticket, at)) continue
       // Work resumed after the close and finished ends now.
@@ -418,10 +464,13 @@ export class Tickets extends EnginePart {
     const taken = this.triggersOf(ticket, ticket.inputs.flatMap(input => input.kind === 'trigger' && !readBefore(input, until) ? [input.id] : []))
       .some(trigger => this.owners(trigger).includes(ticket.id) && this.takenUp(ticket, trigger))
     const latest = latestAssignment(ticket)
-    if (taken || !(Date.parse(latest?.createdAt ?? '') > Date.parse(at))) return taken
+    // A person's message its worker took up and has not moved on from since is work the ticket still owes them.
+    if (taken) return true
+    // Work resumed after the close is unfinished until it reports ready, unless the Input that came after its report is a Policy change.
+    if (!(Date.parse(latest?.createdAt ?? '') > Date.parse(at))) return false
     const report = latest?.report
     const later = ticket.inputs.some(input => input.kind !== 'policy-changed' && Date.parse(input.at) > Date.parse(report?.at ?? ''))
-    return report?.state !== 'ready' || ticket.undelivered.length > 0 || later
+    return !reported(report?.state) || ticket.undelivered.length > 0 || later
   }
   /** Add a pending Assignment; a failed delivery to the one before it no longer concerns the ticket. */
   private newAssignment(ticket: Ticket): Assignment {

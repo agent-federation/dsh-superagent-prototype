@@ -129,6 +129,8 @@ export interface BaseCloneSettings {
   baseClone: string
   /** The template `{repo}` expands in, for a deployment that serves several repositories. */
   baseCloneTemplate: string
+  /** The branch the clones are compared against; optional so a caller that only resolves which clone it is names none. */
+  baseBranch?: string
   /** The directories a template may expand into; empty allows every absolute expansion. */
   baseCloneRoots: readonly string[]
 }
@@ -166,7 +168,7 @@ const within = (root: string, path: string): boolean => {
  *
  * @param settings - the executor settings, whose `baseBranch` names the branch the resolved clone is compared against.
  */
-export function baseCloneFor(repository: string | undefined, settings: BaseCloneSettings & { baseBranch: string }): BaseCloneChoice {
+export function baseCloneFor(repository: string | undefined, settings: BaseCloneSettings): BaseCloneChoice {
   if (settings.baseClone) {
     if (repository === undefined) {
       return { kind: 'miss', miss: { reason: 'unlisted', detail: `this Ticket names no repository, so it cannot be the repository ${settings.baseClone} belongs to` } }
@@ -175,7 +177,7 @@ export function baseCloneFor(repository: string | undefined, settings: BaseClone
     // layout a deployment that clones each repository into one directory per name already has.
     const name = repositoryDirectoryName(repository)
     return name !== undefined && resolve(settings.baseClone) === resolve(join(dirname(settings.baseClone), name))
-      ? { kind: 'base', base: baseCloneOf(settings.baseClone, settings.baseBranch), repository, source: 'baseClone' }
+      ? { kind: 'base', base: baseCloneOf(settings.baseClone, settings.baseBranch ?? ''), repository, source: 'baseClone' }
       : { kind: 'miss', miss: { reason: 'unlisted', detail: `executor.baseClone is not the clone of ${repository}` } }
   }
   if (!settings.baseCloneTemplate) return { kind: 'miss', miss: { reason: 'unset', detail: 'neither executor.baseClone nor executor.baseCloneTemplate is set' } }
@@ -193,7 +195,7 @@ export function baseCloneFor(repository: string | undefined, settings: BaseClone
   if (settings.baseCloneRoots.length > 0 && !settings.baseCloneRoots.some(root => within(root, directory))) {
     return { kind: 'miss', miss: { reason: 'invalid', detail: `executor.baseCloneTemplate expands to ${directory} for ${repository}, which is outside executor.baseCloneRoots (${settings.baseCloneRoots.join(', ')})` } }
   }
-  return { kind: 'base', base: { directory, branch: baseCloneOf(directory, settings.baseBranch).branch }, repository, source: 'template' }
+  return { kind: 'base', base: { directory, branch: baseCloneOf(directory, settings.baseBranch ?? '').branch }, repository, source: 'template' }
 }
 
 /** Runs one Git command in a base clone with the worker's environment; its trimmed output, or `undefined` when it fails. */

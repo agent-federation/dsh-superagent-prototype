@@ -240,7 +240,9 @@ export class Runtime extends Service implements SourceHost {
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
-        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
+        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link,
+        // The core, reached through a `get` because the Engine is built after the resources that record a Worker's own facts.
+        core: { get engine() { return runtime.engine } }, requestPass: () => { this.passes.request() } }
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, changes) => { this.engine.policyChanged(from, to, changes) }
       // The settings service is built before the Sessions, and reaches them through late lookups: a save made while startup is
       // still running records and returns before any notice exists to deliver.
@@ -307,7 +309,10 @@ export class Runtime extends Service implements SourceHost {
         requestPass: () => { this.passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine, sources,
-        lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
+        lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link, commands,
+        // The branch a Ticket's work is on, recorded as its Worker starts, so the pull request opened from it is the one its
+        // merge ends the Ticket through (#362).
+        recordBranch: (ticket, branch) => { runtime.engine.branch(ticket.id, branch) },
         sandbox: this.sandboxes, repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(),
@@ -359,7 +364,11 @@ export class Runtime extends Service implements SourceHost {
             void outbox.sent()
             assessor.settle(answer.receipt)
           } },
-        outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+        outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
+        // The branch a Ticket's work is on is recorded as its Worker starts: a pull request opened from it is the one the Ticket
+        // is done through, so the Source polls that branch for it and its merge ends the Ticket (#362).
+        recordBranch: (ticket, branch) => { engine.branch(ticket.id, branch) },
+        emit: event => {
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
@@ -390,6 +399,8 @@ export class Runtime extends Service implements SourceHost {
         commandDue: () => engine.commandDue() }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
+        get executor() { const { baseClone, baseCloneTemplate, baseCloneRoots } = store.settings().executor
+          return { baseClone, baseCloneTemplate, baseCloneRoots } },
         ringWake: () => { for (const listener of runtime.wakeListeners) listener() },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }

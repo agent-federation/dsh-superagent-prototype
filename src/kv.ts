@@ -85,6 +85,8 @@ export const KV = {
     stream: family<{ since: string; started: Record<string, string>; etag?: string }, [stream: string]>('github-stream:'),
     commits: family<{ since: string }, [repository: string]>('github-commits:'),
     branchCi: record<{ repository?: string; branch?: string; failures?: string[]; revision: number } & CiCache>('github-branch-ci'),
+    /** The open pull requests each Ticket branch had, and when that listing answered, from one polling round to the next. */
+    branches: record<Record<string, { at: string; branch: string; pulls: { number: number; head: string }[] }>>('github-branches'),
     ci: family<{ fingerprint: string; revision: number } & CiCache, [ref: string]>('github-ci:'),
     budget: record<number>('github-rate-remaining') },
   /**
