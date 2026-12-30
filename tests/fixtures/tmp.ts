@@ -210,6 +210,8 @@ export function makeRoot(env: Record<string, string | undefined> = process.env):
 function callerName(): string {
   // A stack frame names the file this platform's way, with `/` or `\\` before `tests`.
   const file = new Error().stack?.split('\n').find(line => /[\\/]tests[\\/]/.test(line) && !/[\\/]tests[\\/]fixtures[\\/]tmp\./.test(line))
-  const match = /([\w.-]+\.spec\.[cm]?tsx?)/.exec(file ?? '')
-  return match?.[1] ?? 'test'
+  // The file name, not the directory names around it, and without the `:line:column` a stack frame appends: the last path segment
+  // and the position after it, matched one at a time so no part of the pattern backtracks over the other.
+  const [, name] = /([^\\/]+?):\d+:\d+\)?$/.exec(file ?? '') ?? []
+  return name !== undefined && /\.spec\.[cm]?tsx?$/.test(name) ? name : 'test'
 }
