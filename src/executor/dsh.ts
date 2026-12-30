@@ -926,7 +926,7 @@ export class DshExecutor implements Executor {
    */
   private async loaded(sessionId: string): Promise<void> {
     let waited = 0
-    while (!this.host.context.agents.get(sessionId as SessionId) && waited < COLD_WAIT_MS) {
+    while (!this.host.context.agents.get(sessionId as SessionId) && waited < COLD_WAIT_MS && !this.disposed) {
       await new Promise<void>(resolve => { setTimeout(resolve, 5) }); waited += 5
     }
   }
@@ -936,7 +936,9 @@ export class DshExecutor implements Executor {
    */
   private async cold(ticketId: string, assignmentId: string, loading: string[]): Promise<void> {
     if (loading.includes(workerSessionId(ticketId))) await this.loaded(workerSessionId(ticketId))
+    if (this.disposed) return
     const existing = await this.host.sessions.exists(workerSessionId(ticketId))
+    if (this.disposed) return
     const ticket = this.host.store.tickets.get(ticketId)
     const latest = ticket && liveTicket(ticket) ? latestAssignment(ticket) : undefined
     const running = latest?.state === 'running' && latest.id === assignmentId ? latest : undefined
