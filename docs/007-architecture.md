@@ -478,6 +478,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/github-regret.ts` | Revert commit parsing: the pull request references a revert message makes (`revertReferences`) and the regret fact for one Ticket (`regretFact`) |
 | `src/sources/github-channel.ts` | The GitHub Channel: comments and review thread replies, `sent` or `gone` |
 | `src/sources/github-webhook.ts` | The wake-only webhook ingress core: HMAC admission, the atomic `in_flight → wake → done` delivery claim, the wake hint and its families, the 24-hour retention and the 4096-record cap (docs/018) |
+| `src/sources/github-wake.ts` | What a webhook wake leaves behind (#369): the retry rounds a wake that found nothing runs within the first minute, whether a round found anything, and the bounded trail of empty wakes the `github` entry reports (docs/018 §6) |
 | `src/sources/github-webhook-ingress.ts` | The optional `github-webhook` plugin entry, exported as `./github-webhook`: the settings form and its rotation rule, the loopback `http.Server`, and the Webhook health entry |
 | `src/sources/github-read.ts` | CI snapshots, repository reads, the `github/` resources, and `githubThreadContext`: an Issue's or pull request's conversation by page |
 | `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |

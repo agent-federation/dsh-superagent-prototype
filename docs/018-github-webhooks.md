@@ -100,7 +100,17 @@ A delivery that wakes writes `{ repository, families, at }`. `families` is a sch
 | `pull_request_review/*`, `pull_request_review_comment/*` | `notifications`, `threads` |
 | `ping`, `issues/closed`, `issues/deleted`, `*/deleted` | no wake; the delivery is recorded as ignored |
 
-The poller consumes the hint atomically with its read, so two rounds cannot both consume one hint, and a hint older than the claim lease degrades to a full round. An unknown event or a hint that names nothing is a full round: a wake can only bring reads forward, never skip one.
+The poller consumes the hint atomically with its read, so two rounds cannot both consume one hint, and a hint older than the claim lease degrades to a full round: it still answers for the wake it names, but its families no longer order the round. An unknown event or a hint that names nothing is a full round: a wake can only bring reads forward, never skip one.
+
+### What a wake that finds nothing does
+
+A dispatch comment is written right after a merge or a CI event — exactly what wakes the Source — so the poll that follows a wake can run before GitHub has created the notification for the new comment. Two things answer that, and a third records it (#369):
+
+- **The wake retries.** The round a wake starts reads its families first and reports what its notification and repository reads found. If every countable family of the wake — `notifications` and `repository`; a `threads` step reports no count and is judged by the families beside it — found nothing, the loop runs that round again after `WAKE_RETRY_MS`: 3 s, then 6 s, then 12 s, a few rounds within the first minute. A retry that finds work ends the wake, a round that failed is a failure (reported on the Source's health), never a wake that found nothing, and a wake that points at no countable family runs one round.
+- **A periodic round always runs.** Polling never depended on webhooks: the loop's sleep is its `pollSeconds` interval whatever woke it. A wake only shortens one sleep; a lost or late delivery leaves work until the next interval, never until an unrelated wake.
+- **The absence is recorded.** A wake that found nothing after its retries writes a line to the wake trail (`github-wakes`, the newest 100): `wake received <at>, looked <at>, retried <at>, …, found nothing`. The wake's own health report carries the trail, and every later round's `github` entry ends with it, so an absence is a gap in a series rather than a silence in the log.
+
+The filter is unchanged by any of this: a retry is an ordinary round, so what becomes a Trigger is decided by the same notification, comment and admission reads as a periodic round.
 
 `issues/edited` and `issue_comment/edited` keep the poller's existing semantics. An Issue Trigger's ID is computed from the repository and number, so an edit re-read by the poller produces the same Trigger ID and `Intake.receive` answers `duplicate`: editing a mention into an old Issue body does not create new work, exactly as today. A comment Trigger's ID includes `updated_at`, so a comment edit is a new Trigger for the edited message and a no-op edit is a duplicate — again exactly as the poller computes it, because the wake never computes a Trigger ID at all.
 

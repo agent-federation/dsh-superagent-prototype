@@ -14,6 +14,7 @@ import { KV, type Key } from '../../src/kv.ts'
 import { SettingsSchema } from '../../src/policy.ts'
 import { githubKind, WEBHOOK_BLOCK_DEFAULTS, webhookAdmission } from '../../src/sources/github.ts'
 import { keepDeliveries, WebhookIngress, WEBHOOK_HEALTH, type DeliveryRecord, type DeliveryRequest } from '../../src/sources/github-webhook.ts'
+import { onWake } from '../../src/sources/github.ts'
 import { SourceRegistry } from '../../src/sources/registry.ts'
 import { listen } from '../../src/sources/github-webhook-ingress.ts'
 import type { SourceContext } from '../../src/sources/host.ts'
@@ -27,7 +28,10 @@ const openStores = new Set<Store>()
 export function closeTestHosts(): void {
   for (const store of openStores) { try { store.close() } catch { /* already closed */ } }
   openStores.clear()
+  for (const stop of openRings.splice(0)) stop()
 }
+/** Stops the wake rings open hosts registered, so no ring of one test reaches a context of the next. */
+const openRings: (() => void)[] = []
 /** The admission instant every test works from. */
 export const NOW = Date.parse('2026-10-01T00:00:00Z')
 /** GitHub Source settings: repository mode on `acme/widgets`, the App's ids, the ingress on, fixed port. */
@@ -50,7 +54,9 @@ export function delivery(overrides: Partial<DeliveryRequest> = {}): DeliveryRequ
  * The Webhook health entry's owner: a `SourceContext` shaped like the one the host builds, over the registry's stored
  * settings, whose `report` writes the entry and whose state IS the store's KV.
  */
-function webhookSource(store: Store, sources: SourceRegistry, health: { value?: unknown }, commands: object, ring: () => void): SourceContext {
+function webhookSource(store: Store, sources: SourceRegistry, health: { value?: unknown }, commands: object, ring: () => void,
+  /** Every report by entry, the GitHub Source's own included, as a polling loop writes it (#369). */
+  reports: Record<string, unknown> = {}): SourceContext {
   return {
     get deployment() { return { repository: 'acme/widgets', github: { cli: '', login: 'agent-bot', noreply: '' } } as never },
     commands: commands as never,
@@ -70,7 +76,7 @@ function webhookSource(store: Store, sources: SourceRegistry, health: { value?: 
     notify: () => {},
     // The GitHub Source's own entries are not this fixture's: a pass reporting them is ignored, and the Webhook entry is
     // the one this context owns.
-    report: (entry, value) => { if (entry === WEBHOOK_HEALTH) health.value = value },
+    report: (entry, value) => { reports[entry] = value; if (entry === WEBHOOK_HEALTH) health.value = value },
   }
 }
 /** A webhook test host over one store: the registry, the admission, the Webhook context, and helpers over the family. */
@@ -95,7 +101,12 @@ export function testHost(options: { config?: Record<string, unknown>; secrets?: 
     withSignal: vi.fn(function (this: unknown) { return this }) }
   const ring = (): void => { for (const listener of wakeListeners) listener() }
   let settingsChanged: (() => void) | undefined
-  const source = webhookSource(store, sources, health, commands, ring)
+  /** Every report by entry, so a test reads the GitHub Source's own entries as its loop wrote them. */
+  const reports: Record<string, { state?: string; detail?: string; code?: string }> = {}
+  const source = webhookSource(store, sources, health, commands, ring, reports)
+  // The plugin's wake ring reaches the pollers a host started: a delivery rings them the way the real host does.
+  const stopRinging = onWake(source, ring)
+  openRings.push(stopRinging)
   const secrets = options.secrets ?? SECRETS
   const ingress = new WebhookIngress(source, webhookAdmission(sources, secrets))
   // DSH's context shape: `get('credentials')` answers the fixture's credential store, which the ingress resolves into.
@@ -104,7 +115,7 @@ export function testHost(options: { config?: Record<string, unknown>; secrets?: 
     get: (name: string) => name === 'credentials' ? credentials : undefined,
     logger: { warn: vi.fn(), info: vi.fn() } }
   return {
-    sources, source, ingress, store, dsh: dsh as never, values, commands, wakeListeners,
+    sources, source, ingress, store, dsh: dsh as never, values, commands, wakeListeners, reports, stopRinging,
     /** Rings the settings notification the host sends after a save, as the real settings service does. */
     settingsChanged: (): void => { settingsChanged?.() },
     records: (): DeliveryRecord[] => store.keys(KV.webhook.delivery).flatMap(key => { const record = store.get(key); return record ? [record] : [] }),

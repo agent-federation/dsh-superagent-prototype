@@ -13,7 +13,9 @@ import { CommitSchema, commitTime, regretFact, revertReferences } from './github
 import { BRANCH_LISTING_MS, BranchListings, baseCloneOf, branchVisible, observePull, openPullsOn, pullRef, pullsOf, readPull, repositoryOf,
   type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
-import { DEFAULT_WEBHOOK_PORT, KEEPER_INTERVAL_MS, keepDeliveries, takeWake, WEBHOOK_HEALTH, type WakeFamily } from './github-webhook.ts'
+import { DEFAULT_WEBHOOK_PORT, KEEPER_INTERVAL_MS, keepDeliveries, takeWake, WEBHOOK_HEALTH, type WakeFamily, type WakeHint } from './github-webhook.ts'
+// What a wake leaves behind when it finds nothing, and the rounds it retries (#369): kept with the Source's polling state.
+import { emptyWakes, followWake, wakeDetail, type WakeFindings, type WakeTrail } from './github-wake.ts'
 import type { SourceRegistry } from './registry.ts'
 import { ingressLoaded } from './github-webhook-ingress.ts'
 import { KV, type Key } from '../kv.ts'
@@ -296,25 +298,31 @@ export function reportIngress(ctx: SourceContext): void {
 }
 /** The plugin row that binds the ingress: while this profile does not load it, the Webhook entry is `absent`. */
 export const WEBHOOK_ROW = 'dsh-superagent-github-webhook'
-/** The GitHub poll loop: one round, then a sleep a webhook wake can cut short. */
+/**
+ * The GitHub poll loop: one round, then a sleep a webhook wake can cut short. After a wake the loop follows it with its
+ * retry rounds, and whatever wakes it the loop keeps its periodic round (#369): a lost or late delivery leaves a gap in
+ * the wake trail, never a queue that stops until something else happens.
+ */
 export async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   let interval = 60
   let failures = 0
-  /** Families the next round reads first, from a webhook wake; empty means a round in its normal order. */
-  let woken: WakeFamily[] = []
+  /** The wake the next round follows, from a webhook wake; absent means a round in its normal order. */
+  let waking: WakeTrail | undefined
   /** Set by the Webhook plugin when it writes a wake hint, so the sleep ends early instead of at the interval. */
   let awakened = false
   const unsubscribe = onWake(ctx, () => { awakened = true })
-  await ctx.ready
-  reportIngress(ctx)
-  // Setup restarts dsh-superagent once it resolves the accounts; until then nothing is polled.
-  if (!ctx.configured()) { ctx.report('github', health('paused', 'setupPending')); return }
-  while (!signal.aborted) {
+  /** True when a rate-limited round already slept its woken interval, so the loop does not sleep again for it. */
+  let rateHit = false
+  /** One round on behalf of a wake: its families read first, and what their notification and repository reads found. */
+  const round = async (wake: readonly WakeFamily[]): Promise<WakeFindings> => {
     const config = ctx.config<GithubConfig>(SOURCE)
-    const wokenNow = woken
-    woken = []
+    const findings: WakeFindings = {}
     try {
-      if (config) interval = await pollRound(ctx, signal, undefined, wokenNow)
+      // The steps run within this one tick up to their first read: the wake's progress does not wait on a later timer.
+      if (config) interval = await pollRound(ctx, signal, undefined, wake, { found: (family, count) => {
+        if (family === 'notifications') findings.notifications = count
+        else findings.repository = (findings.repository ?? 0) + count
+      } })
       else ctx.report('github', health('paused', 'sourceOff'))
       failures = 0
     } catch (error) {
@@ -324,15 +332,48 @@ export async function watch(ctx: SourceContext, signal: AbortSignal): Promise<vo
       if (rateLimited(error)) {
         ctx.report('github', health('error', 'rateLimit', { error: String(error) }))
         failures = 0
+        rateHit = true
         await sleepUntilWake(ctx, Math.max(interval, config?.pollSeconds ?? 60) * 1000, signal, () => awakened, () => { awakened = false })
-        continue
+        return findings
       }
       const failed = pollFailure(failures, config?.failuresBeforeError ?? 1, error)
       if (!signal.aborted && failed) ctx.report('github', failed)
     }
-    woken = takeWake(ctx)?.families ?? []
-    await sleepUntilWake(ctx, woken.length ? WAKE_SETTLE_MS : Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60) * 1000,
-      signal, () => awakened, () => { awakened = false })
+    return findings
+  }
+  await ctx.ready
+  reportIngress(ctx)
+  // Setup restarts dsh-superagent once it resolves the accounts; until then nothing is polled.
+  if (!ctx.configured()) { ctx.report('github', health('paused', 'setupPending')); return }
+  /** Starts a round on this tick and answers it once it settles; the next round reads its result when it is there. */
+  const start = (wake: readonly WakeFamily[]): Promise<WakeFindings> => {
+    const pending: Promise<WakeFindings> = Promise.resolve().then(() => round(wake))
+    return pending.catch(() => ({}))
+  }
+  /** False until the first round has begun, whose sleep is its interval alone: the loop's first round starts at once. */
+  let settled = false
+  while (!signal.aborted) {
+    const followed = waking
+    waking = undefined
+    rateHit = false
+    if (followed) await followWake(ctx, followed, wake => start(wake), signal)
+    else await start([])
+    if (signal.aborted) break
+    // A hint written while the loop was not looking is still found by `takeWake`: the ring ends the sleep early, the
+    // hint itself is the durable signal.
+    const hint: WakeHint | undefined = takeWake(ctx)
+    if (hint) {
+      const at = Date.parse(hint.at)
+      waking = { families: hint.families, at: new Date(Number.isFinite(at) ? at : Date.now()).toISOString(), looks: [] }
+    }
+    // A wake waits a second so a burst of deliveries shares one round; a rate-limited round already waited, and the
+    // loop's own first round, whose round started at once, waits its interval alone. A zero wait is no wait at all.
+    const settle = waking && settled ? WAKE_SETTLE_MS : 0
+    settled = true
+    if (!rateHit) {
+      const wait = waking ? settle : Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60) * 1000
+      if (wait > 0) await sleepUntilWake(ctx, wait, signal, () => awakened, () => { awakened = false })
+    }
   }
   unsubscribe?.()
 }
@@ -685,7 +726,17 @@ export const ROUND_STEPS: readonly RoundStep[] = [
   { family: 'repository', run: (ctx, round, signal) => pollReverts(ctx, signal, round) },
   { family: 'threads', run: (ctx, round, signal) => pollThreads(ctx, signal, round) },
 ]
-export async function pollRound(ctx: SourceContext, signal?: AbortSignal, steps?: readonly RoundStep[], wake: readonly WakeFamily[] = []): Promise<number> {
+/** What one round observed for the poller that follows a wake (#369). */
+export interface RoundObserver {
+  /**
+   * Called once a step answered: the step's family (`undefined` for one a wake cannot name), and the count it found, a
+   * Trigger count on a repository stream or a notification count. A read that threw calls it not at all, so a failure is
+   * never mistaken for a wake that found nothing.
+   */
+  found?: (family: WakeFamily | undefined, count: number) => void
+}
+export async function pollRound(ctx: SourceContext, signal?: AbortSignal, steps?: readonly RoundStep[], wake: readonly WakeFamily[] = [],
+  observer: RoundObserver = {}): Promise<number> {
   const round = newRound(signal)
   // The keeper: a record past its retention is dropped about once a minute and at startup, so storage stays bounded
   // after a restart, and the delivery family's own cap refuses rather than this sweep racing it.
@@ -701,8 +752,13 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal, steps?
   try {
     for (const step of ordered) {
       if (stopped(ctx, round)) break
-      if (step.family === 'notifications') notified = await step.run(ctx, round).then(value => ({ value: value as { count: number; interval: number } }), (error: unknown) => ({ error }))
-      else await step.run(ctx, round)
+      if (step.family === 'notifications') {
+        notified = await step.run(ctx, round).then(value => ({ value: value as { count: number; interval: number } }), (error: unknown) => ({ error }))
+        if ('value' in notified) observer.found?.(step.family, notified.value.count)
+      } else {
+        const found = await step.run(ctx, round)
+        if (observer.found) observer.found(step.family, Array.isArray(found) ? found.length : 0)
+      }
     }
   } finally {
     // Both follow the round however it ends, a read that threw included: the budget it observed, and the Webhook entry,
@@ -728,7 +784,11 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal, steps?
   }
   // A round's outcome replaces the `starting` claim with a static entry that carries no code, like the guarded one above:
   // a code would read as a part that has not run yet, or as a pause, on a Source that is simply polling.
-  ctx.report('github', { state: 'ready', detail: `${count} notifications; next poll ≥ ${base}s${dropped}`, at: round.started })
+  // The wake trail follows the round in the same entry, so a wake that found nothing is a gap in a series rather than a
+  // silence, and the next ordinary round shows it beside the reads it made (#369).
+  const trail = emptyWakes(ctx)
+  ctx.report('github', { state: 'ready', detail: `${count} notifications; next poll ≥ ${base}s${dropped}${trail.length ? `; ${wakeDetail(trail)}` : ''}`,
+    at: round.started })
   return base
 }
 /** Reads notifications since the cursor and each Issue or PR they name, advancing the cursor atomically with the retry map for failed reads; deleted (410) Issues are dropped once their error is recorded. */

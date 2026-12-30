@@ -78,7 +78,7 @@ export const KV = {
    * per-stream cursor, start times by kind, and ETag; default-branch CI state; per-PR CI fingerprint and revision (`revision`
    * counts reported CI changes so each produces a distinct Trigger ID); per-page CI caches with their ETags, next links and topology validation time;
    * and the last observed rate-limit remaining for the budget guard; per-repository default-branch commit read position for
-   * revert detection.
+   * revert detection; and the trail of webhook wakes that found nothing, oldest first (docs/018 §6).
    */
   github: { since: record<string>('github-since'), retries: record<Record<string, Retry>>('github-retry'),
     cursor: family<string, [ref: string]>('github-cursor:'),
@@ -88,7 +88,9 @@ export const KV = {
     /** The open pull requests each Ticket branch had, and when that listing answered, from one polling round to the next. */
     branches: record<Record<string, { at: string; branch: string; pulls: { number: number; head: string }[] }>>('github-branches'),
     ci: family<{ fingerprint: string; revision: number } & CiCache, [ref: string]>('github-ci:'),
-    budget: record<number>('github-rate-remaining') },
+    budget: record<number>('github-rate-remaining'),
+    /** The wake trail: one line per wake that looked and found nothing, with the instants it looked. */
+    wakes: record<string[]>('github-wakes') },
   /**
    * Webhook ingress: one delivery record per claimed delivery, the wake hint a delivery leaves for the poller, and the
    * ingress's own counters for retention and rejections. `delivery` is keyed by the family plus the full SHA-256 of the
