@@ -81,7 +81,9 @@ export class Tickets extends EnginePart {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket) || !branch) return
     const at = this.now()
-    ticket.branch = { name: branch, at, ...prThread ? { pr: prThread } : {} }
+    // The same branch recorded again, as a retry's launch or a Worker's own call asks, keeps the pull request it opened.
+    const pr = prThread ?? (ticket.branch?.name === branch ? ticket.branch.pr : undefined)
+    ticket.branch = { name: branch, at, ...pr ? { pr } : {} }
     ticket.updatedAt = at
     this.repo.tickets.save(ticket)
   }

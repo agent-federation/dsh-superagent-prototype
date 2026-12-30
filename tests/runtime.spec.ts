@@ -2136,6 +2136,9 @@ it('ends a dispatched Ticket merged from its own branch, with no report and no h
   // The Worker's turn is over, with no report of it, as #354's was.
   runtime.engine.turnEnded(ticket.id, runningAssignment(runtime.store.tickets.get(ticket.id)!)!.id)
   await runtime.idle()
+  // The Worker asks for its branch again, as a Worker or a retry's launch may: the pull request it holds stays the same.
+  runtime.engine.branch(ticket.id, branch)
+  expect(runtime.store.tickets.get(ticket.id)!.branch).toMatchObject({ name: branch, pr: 'github:acme/widgets#42' })
   // It merges while the Worker is idle, and nothing reported it: the Ticket ends with its work, in this one pass.
   await observePull(runtime.context(githubKind), { repository: 'acme/widgets', number: 42, state: 'closed', merged: true,
     merged_at: new Date().toISOString(), html_url: 'https://github.com/acme/widgets/pull/42', user: { login: 'agent-bot' },

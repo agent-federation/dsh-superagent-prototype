@@ -38,7 +38,7 @@ export const ticketBranch = (ticket: Pick<Ticket, 'execution'>, ref: string): bo
   !!ticket.execution?.name && ref.split('/').at(-1) === ticket.execution.name
 const AUTO_MERGE_ON: ThreadFact = { label: { zh: '自动合并', en: 'Auto-merge' }, value: { zh: '已开启', en: 'on' } }
 /** One open pull request of a repository, as the list that finds a branch's names it. */
-const OpenPullsSchema = z.looseObject({ head: z.looseObject({ ref: z.string(), repo: z.looseObject({ full_name: z.string() }).nullish() }) })
+const OpenPullsSchema = z.looseObject({ number: z.number(), head: z.looseObject({ ref: z.string(), repo: z.looseObject({ full_name: z.string() }).nullish() }) })
 /**
  * Listings of a repository's open pull requests, kept on the Source's state between polling rounds: what a Ticket's branch
  * opened, and the time that listing answered for, because opening a pull request moves nothing the list is sorted by (#362).
@@ -86,7 +86,7 @@ export async function openPullsOn(ctx: SourceContext, repository: string, branch
   const listed = await ctx.commands.at(repository).withSignal(signal).api(z.array(OpenPullsSchema), path).catch(() => undefined)
   if (!listed) return undefined
   const pulls = listed.filter(pull => pull.head.ref === branch && (!pull.head.repo || sameName(pull.head.repo.full_name, repository)))
-    .map(pull => ({ number: Number(pull.number ?? 0), head: pull.head.ref }))
+    .map(pull => ({ number: pull.number, head: pull.head.ref }))
     .filter(pull => Number.isSafeInteger(pull.number) && pull.number > 0)
   if (listings) listings[id] = { at: new Date().toISOString(), branch, pulls }
   return pulls.map(pull => pull.number)
@@ -101,10 +101,19 @@ const current = (signals?: { now?(): string }): string => signals?.now?.() ?? ne
 /** The one Git read that says a branch was pushed: the commit its remote-tracking ref names in the deployment's clone. */
 export const REF = (branch: string): string[] => ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}^{commit}`]
 /**
+ * The base clone the deployment prepares this repository's workspaces from: `executor.baseClone` when it is that repository's,
+ * else the one `executor.baseCloneTemplate` expands to. Undefined when the deployment names none for it.
+ */
+export function baseCloneOf(ctx: SourceContext, repository: string): string | undefined {
+  const choice = ctx.executor ? baseCloneFor(repository, ctx.executor) : { kind: 'miss' as const }
+  return choice.kind === 'base' ? choice.base.directory : undefined
+}
+/**
  * Whether the deployment holds the branch `branch` of `repository` as one of its own, which says the Ticket was pushed and its
  * pull request belongs to it whether or not anything reported that pull request. A clone the deployment prepares workspaces
  * from names it when it has `origin/<branch>`; a pull request GitHub lists on the branch names it otherwise, and only a listed
- * one does, because a list that names nothing is also what a query that stopped early says.
+ * one does, because a list that names nothing is also what a query that stopped early says. A merged pull request names nothing
+ * there, so the clone is what says its branch was the Ticket's.
  * @param options.clone - the directory of that clone, when the deployment's Executor names one for this repository.
  */
 export async function branchVisible(ctx: SourceContext, repository: string, branch: string,
@@ -157,7 +166,8 @@ async function closePull(ctx: SourceContext, pr: Pull,
   // that its end is decided against that PR, as a followed one's is. Only a merge says so: a closed, unmerged pull request of a
   // branch may be a draft the Worker abandoned, and the Ticket goes on with what its worker reports.
   const claimed = pr.merged === true && ctx.tickets.branches().includes(branch)
-    && await (signals?.branchHeld?.(pr.repository, branch) ?? branchVisible(ctx, pr.repository, branch)) === true
+    && await (signals?.branchHeld?.(pr.repository, branch) ?? branchVisible(ctx, pr.repository, branch,
+      { clone: baseCloneOf(ctx, pr.repository) })) === true
   if (pr.merged) ctx.tickets.merged({ source: SOURCE, id: githubRefId(pr.repository, pr.number) }, thread, branch, at, claimed)
   // Otherwise a Ticket that follows it keeps the close, which is the fact its unfinished work ends with later.
   else ctx.tickets.threadClosed({ source: SOURCE, id: githubRefId(pr.repository, pr.number) }, 'closed', at)

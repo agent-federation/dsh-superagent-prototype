@@ -4,14 +4,13 @@ import { key, liveTicket, threadKey, type Thread, type Ticket } from '../core/in
 import { sameName } from '../infra/text.ts'
 import { GithubAccountsSchema } from '../deployment.ts'
 import { CliError, validItems, type Commands, type Tally } from '../infra/commands.ts'
-import { baseCloneFor } from '../executor/base.ts'
 import { ciCounts, ciFact, ciFailures, ciSummary, githubThreadContext, includedResponse, pullChecksConditional, remainingRateLimit, type CiCache } from './github-read.ts'
 import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, githubRefId, issueTrigger, IssueSchema, mentions, parseGithubThread, pullTrigger, SOURCE }
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, GithubIssue, PullRef } from './github-trigger.ts'
 import { CommitSchema, commitTime, regretFact, revertReferences } from './github-regret.ts'
-import { BRANCH_LISTING_MS, BranchListings, branchVisible, observePull, openPullsOn, pullRef, pullsOf, readPull, repositoryOf,
+import { BRANCH_LISTING_MS, BranchListings, baseCloneOf, branchVisible, observePull, openPullsOn, pullRef, pullsOf, readPull, repositoryOf,
   type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
 import { DEFAULT_WEBHOOK_PORT, KEEPER_INTERVAL_MS, keepDeliveries, takeWake, WEBHOOK_HEALTH, type WakeFamily } from './github-webhook.ts'
@@ -388,12 +387,10 @@ export function baseClonesOf(ctx: SourceContext): Map<string, string> | undefine
   }))]
   if (!repositories.length) return undefined
   // The branch's ref is read from the clone the Executor names for the repository, from the Executor's own settings.
-  const executor = ctx.executor
-  if (!executor) return undefined
   const clones = new Map<string, string>()
   for (const repository of repositories) {
-    const choice = baseCloneFor(repository, executor)
-    if (choice.kind === 'base') clones.set(repository, choice.base.directory)
+    const clone = baseCloneOf(ctx, repository)
+    if (clone) clones.set(repository, clone)
   }
   return clones
 }
@@ -950,17 +947,18 @@ export async function pollTicketBranches(ctx: SourceContext, signal?: AbortSigna
   const listings = BranchListings.parse(ctx.state.get(KV.github.branches) ?? {})
   const before = JSON.stringify(listings)
   const olderThan = new Date(Date.now() - BRANCH_LISTING_MS).toISOString()
-  const branchesOf = new Map<string, Ticket>()
+  // Keyed by repository and branch: two Tickets' branches of the same name in different repositories are different branches.
+  const pending = new Map<string, { repository: string; branch: string; ticket: Ticket }>()
+  const { repository: watched } = ctx.deployment
   for (const ticket of ctx.tickets.open()) {
     const branch = ticket.branch
     // A branch whose pull request is known is no more looked for: `pollTicketPulls` follows what was found.
-    if (branch && branch.pr === undefined) branchesOf.set(branch.name, ticket)
-  }
-  const { repository: watched } = ctx.deployment
-  await bounded([...branchesOf], POLL_CONCURRENCY, () => stopped(ctx, round), async ([branch, ticket]) => {
+    if (branch?.pr !== undefined) continue
     // The repository the Ticket was dispatched in is the one its origin names; a Ticket from a chat is in the one watched.
     const repository = repositoryOf(String(ticket.channels[0]?.address.repository ?? ''), watched)
-    if (!repository) return
+    if (branch && repository) pending.set(`${repository}#${branch.name}`, { repository, branch: branch.name, ticket })
+  }
+  await bounded([...pending.values()], POLL_CONCURRENCY, () => stopped(ctx, round), async ({ repository, branch }) => {
     try {
       const listed = await openPullsOn(ctx, repository, branch, round.signal, listings, olderThan)
       stillRunning(ctx, round)
