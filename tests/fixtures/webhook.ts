@@ -64,7 +64,8 @@ function webhookSource(store: Store, sources: SourceRegistry, health: { value?: 
     state: { store, get: name => store.get(name), set: (name, value) => { if (value === undefined) store.delete(name); else store.set(name, value) },
       keys: family => store.keys(family) as never },
     threads: { get: () => undefined, subscribed: () => [], describe: () => {}, patch: () => {} },
-    tickets: { get: () => undefined, open: () => [], list: () => [], bindThread: () => {}, threadClosed: () => {}, recordRegret: () => {} },
+    tickets: { get: () => undefined, open: () => [], list: () => [], bindThread: () => {}, threadClosed: () => {}, recordRegret: () => {},
+      branch: () => {}, claim: () => false, merged: () => {}, branches: () => [] },
     triggers: { get: () => undefined, latest: () => undefined },
     notify: () => {},
     // The GitHub Source's own entries are not this fixture's: a pass reporting them is ignored, and the Webhook entry is

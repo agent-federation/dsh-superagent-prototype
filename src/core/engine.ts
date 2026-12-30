@@ -62,6 +62,29 @@ export class Engine {
     return this.repo.atomic(() => this.tickets.bind(ticketId, thread, own))
   }
   /**
+   * The branch a Ticket's own work is on, and the pull request it opened from that branch once that is known: a merge of that
+   * pull request ends the Ticket whether or not anything followed it first (see `Tickets.merged`).
+   */
+  branch(ticketId: string, branch: string, prThread?: string): void {
+    this.repo.atomic(() => { this.tickets.branch(ticketId, branch, prThread) })
+  }
+  /**
+   * A Source's fact that `prThread` was opened from the branch `branch` that is an open Ticket's own work: the Ticket then
+   * follows that pull request, so its merge ends the Ticket even when nothing followed it first.
+   * @returns whether an open Ticket follows it now.
+   */
+  claim(prThread: string, branch: string): boolean {
+    return this.repo.atomic(() => this.tickets.claim(prThread, branch))
+  }
+  /**
+   * A Source's fact that a pull request `thread` closed merged, and that `claimed` says the branch `branch` it was opened from
+   * is an open Ticket's own work: the Ticket that follows it, or that opened it from its branch, ends with it when its work is
+   * finished. With nothing following it and `claimed` false, nothing changes.
+   */
+  merged(thread: ThreadRef, prThread: string, branch: string, at: string, claimed: boolean): void {
+    this.repo.atomic(() => { this.tickets.merged(thread, prThread, branch, isoTime(at), claimed) })
+  }
+  /**
    * A Source's fact that a Thread closed, such as its pull request's merge, at the time it happened. An open ticket that
    * follows it ends once it is done with the Threads it follows, unless work resumed since the close has not finished, or
    * its worker took up a person's message the ticket decides after its latest report.
@@ -326,7 +349,7 @@ export class Engine {
 }
 
 /** What Sources ask and tell the Engine. */
-export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed' | 'recordRegret'>
+export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed' | 'recordRegret' | 'branch' | 'claim' | 'merged'>
 /** What the main Session asks of the Engine. */
 /** What the main Session and its assessor ask of the Engine: the Evals, routing, replies, and a chat status answer's delivery. */
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'

@@ -234,8 +234,9 @@ describe('claim, wake and completion', () => {
     h.source.state.set(KV.webhook.wake, { repository: 'acme/widgets', families: ['threads'], at: new Date(NOW).toISOString() })
     const order: string[] = []
     await pollRound(h.source, undefined, steps(order), takeWake(h.source, NOW)!.families)
-    // The woken family goes first and every other step still runs: a wake reorders reads, it never skips one.
-    expect(order).toEqual(['threads', 'notifications', 'repository', 'repository', 'repository'])
+    // The woken family goes first and every other step still runs, the repository family's four reads included (streams, ticket
+    // pull requests, ticket branches, reverts): a wake reorders reads, it never skips one.
+    expect(order).toEqual(['threads', 'notifications', 'repository', 'repository', 'repository', 'repository'])
     expect(takeWake(h.source, NOW + 1)).toBeUndefined()
   })
   it('degrades a stale hint to a full round', async () => {
@@ -244,7 +245,7 @@ describe('claim, wake and completion', () => {
     expect(takeWake(h.source, NOW + CLAIM_LEASE_MS + 1)).toBeUndefined()
     const order: string[] = []
     await pollRound(h.source, undefined, steps(order))
-    expect(order).toEqual(['notifications', 'repository', 'repository', 'repository', 'threads'])
+    expect(order).toEqual(['notifications', 'repository', 'repository', 'repository', 'repository', 'threads'])
   })
 })
 describe('retention and the cap', () => {
@@ -447,7 +448,7 @@ describe('the two enable switches', () => {
     // The Source's own polling is untouched by an ingress failure: a round still runs over the same store.
     const order: string[] = []
     await pollRound(h.source, undefined, steps(order))
-    expect(order).toEqual(['notifications', 'repository', 'repository', 'repository', 'threads'])
+    expect(order).toEqual(['notifications', 'repository', 'repository', 'repository', 'repository', 'threads'])
     await stop()
     await busy!.close()
   })

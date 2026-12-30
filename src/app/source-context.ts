@@ -14,8 +14,10 @@ export interface SourceContextDeps {
   readonly ringWake?: (() => void) | undefined
   readonly store: Pick<Store, 'atomic' | 'get' | 'set' | 'delete' | 'keys' | 'threads' | 'tickets' | 'triggers' | 'read'>
   readonly outbox: Pick<Outbox, 'send'>
-  readonly engine: Pick<EngineForSources, 'bindThread' | 'threadClosed' | 'recordRegret'>
+  readonly engine: Pick<EngineForSources, 'bindThread' | 'threadClosed' | 'recordRegret' | 'branch' | 'claim' | 'merged'>
   readonly commands: Commands
+  /** The base clone the Executor prepares each Ticket workspace from, by repository (see `SourceContext.executor`). */
+  readonly executor?: { baseClone: string; baseCloneTemplate: string; baseCloneRoots: string[] }
   readonly sources: SourceRegistry
   /** Throws when accessed before initial setup completes. */
   readonly deployment: Deployment
@@ -39,6 +41,7 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
   return {
     get deployment() { return deps.deployment },
     commands: deps.commands,
+    ...deps.executor ? { executor: deps.executor } : {},
     ready: deps.ready,
     // Only a GitHub context rings the poller: the host wires that ring, the Webhook plugin rings it after a wake write.
     ...kind.kind === 'github' && deps.ringWake ? { ringWake: () => deps.ringWake?.() } : {},
@@ -71,6 +74,10 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       bindThread: (id, thread, own) => { deps.engine.bindThread(id, thread, own) },
       threadClosed: (thread, outcome, at) => { deps.engine.threadClosed(thread, outcome, at) },
       recordRegret: (id, regret) => { deps.engine.recordRegret(id, regret) },
+      branch: (id, name, prThread) => { deps.engine.branch(id, name, prThread) },
+      claim: (prThread, name) => deps.engine.claim(prThread, name),
+      merged: (thread, prThread, name, at, claimed) => { deps.engine.merged(thread, prThread, name, at, claimed) },
+      branches: () => [...new Set(store.tickets.open().flatMap(ticket => ticket.branch?.name ?? []))],
     },
     triggers: { get: id => store.triggers.get(id), latest: thread => store.read.threadTriggers(thread, 1)[0] },
     notify: message => { deps.outbox.send(message) },

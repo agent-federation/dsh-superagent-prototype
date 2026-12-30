@@ -24,14 +24,15 @@ import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
-import { githubKind, pollRound, watch } from '../src/sources/github.ts'
+import { githubKind, newRound, pollRound, watch } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
 import { IM_WORDS } from '../src/infra/text.ts'
-import { observePull, pullOf } from '../src/sources/github-pull.ts'
+import { BRANCH_LISTING_MS, observePull, pullOf } from '../src/sources/github-pull.ts'
+import { pollTicketBranches } from '../src/sources/github.ts'
 import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
 import { policyHistory } from '../src/app/settings-history.ts'
 import { overview } from '../src/app/views/overview.ts'
@@ -40,6 +41,8 @@ import { decisionList, search, threadDetail, threadList } from '../src/app/views
 import { executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
 import { ROUTER_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
 
+/** The `GIT_CONFIG_GLOBAL` this process started with: a Worker host is started with its own, which a stop leaves as it was. */
+const ambientGitConfig = process.env.GIT_CONFIG_GLOBAL
 let runtime: Runtime
 const viewsOf = (value: Runtime) => ({ store: value.store, sources: value.sources, links: value.links() })
 const overviewOf = (value: Runtime) => overview(viewsOf(value), value.health, policyVersion(value.store.settings()), executorLoad(value.store, value.executor.activeCount()), value.setupProblem ?? value.feishuProblem)
@@ -161,6 +164,8 @@ const relays = (sessionId: string) => deliveries.mock.calls.map(([call]) => call
 })
 const MEMBER = 'ou_alice'
 const CHAT = 'oc_team'
+/** A base clone the test below names for the watched repository: a clone belongs to it exactly when it is that repository's. */
+const CLONE = '/src/widgets'
 function feishu(id: string, text: string, overrides: Record<string, unknown> = {}): Trigger {
   return feishuTrigger({ message_id: `om_${id}`, chat_id: CHAT, chat_type: 'group', sender_id: MEMBER, sender_type: 'user', content: text, create_time: String(Date.parse('2026-09-09T00:00:00Z') + Number(id.replace(/\D/g, '') || 0) * 1000), mentions: [{ id: 'ou_bot' }], ...overrides }, 'ou_bot', 'cli_bot')!
 }
@@ -1109,7 +1114,8 @@ it('runs setup again while the Feishu bot check failed, and restores the process
   const broken = await restart()
   await broken.ready
   expect(broken.setupProblem).toMatchObject({ place: 'deployment', code: 'gitTooOld' })
-  expect(process.env.GIT_CONFIG_GLOBAL).toBeUndefined()
+  // The environment is the one this host had: a host started by dsh-superagent itself keeps the variables it was given.
+  expect(process.env.GIT_CONFIG_GLOBAL).toBe(ambientGitConfig)
   expect(process.env.PATH?.split(':')).not.toContain(join(directory, 'worker-bin'))
 })
 
@@ -1129,7 +1135,7 @@ it('writes worker shims and the agent environment from the configuration only, a
   expect(process.env.GIT_AUTHOR_NAME).toBeUndefined()
   expect(process.env.PATH?.split(':')[0]).toBe(bin)
   await next.stop()
-  expect(process.env.GIT_CONFIG_GLOBAL).toBeUndefined()
+  expect(process.env.GIT_CONFIG_GLOBAL).toBe(ambientGitConfig)
   expect(process.env.PATH?.split(':')).not.toContain(bin)
 })
 
@@ -2097,4 +2103,58 @@ describe('Worker file-tool removal (O3)', () => {
     expect(restricts.get('leaf-master')).toEqual([{ allow: [] }])
   })
 
+})
+
+it('ends a dispatched Ticket merged from its own branch, with no report and no human, and records no missing ack', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const branch = ticket.execution!.name
+  // Launch recorded the Ticket's own branch as its Worker started, before it pushes anything. This test drives the round that
+  // looks its pull request up itself, over a clone it names, so a round takes exactly what the deployment's own would deliver.
+  await runtime.idle()
+  expect(runtime.store.tickets.get(ticket.id)!.branch).toEqual({ name: branch, at: expect.any(String) })
+  /** The open pull requests this test's GitHub lists on the branch, and what it states about #42. */
+  const listed: unknown[] = []
+  const reading = vi.spyOn(Commands.prototype, 'api').mockImplementation((async (schema: unknown, path: string) =>
+    String(path).startsWith('pulls?state=open') ? listed : { state: 'closed', user: { login: 'agent-bot' }, merged: true }) as never)
+  /** One polling round, taken `ms` from now: a branch's listing answers for `BRANCH_LISTING_MS`. */
+  const round = async (ms = 0) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ms })
+    try { await pollTicketBranches(runtime.context(githubKind), undefined, newRound(), { baseClones: new Map([[CLONE, CLONE]]) }) }
+    finally { vi.useRealTimers() }
+  }
+  const opening = { number: 42, head: { ref: branch, repo: { full_name: 'acme/widgets' } } }
+  // The first round finds no pull request on the branch and no clone to read one from, which is all that is known yet.
+  await round()
+  expect(runtime.store.tickets.get(ticket.id)!.follows).toBeUndefined()
+  expect(runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  // The Worker opens #42 from its branch, which moves nothing GitHub notifies of: the first round past the listing's answer holds it.
+  listed.push(opening)
+  await round(BRANCH_LISTING_MS + 1)
+  expect(runtime.store.tickets.get(ticket.id)!.branch).toMatchObject({ name: branch, pr: 'github:acme/widgets#42' })
+  expect(runtime.store.tickets.get(ticket.id)!.follows).toEqual([{ thread: 'github:acme/widgets#42', own: true }])
+  expect(runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  // The Worker's turn is over, with no report of it, as #354's was.
+  runtime.engine.turnEnded(ticket.id, runningAssignment(runtime.store.tickets.get(ticket.id)!)!.id)
+  await runtime.idle()
+  // It merges while the Worker is idle, and nothing reported it: the Ticket ends with its work, in this one pass.
+  await observePull(runtime.context(githubKind), { repository: 'acme/widgets', number: 42, state: 'closed', merged: true,
+    merged_at: new Date().toISOString(), html_url: 'https://github.com/acme/widgets/pull/42', user: { login: 'agent-bot' },
+    head: { sha: 'head-1', ref: branch, repo: { full_name: 'acme/widgets' } } } as never)
+  reading.mockRestore()
+  const ended = runtime.store.tickets.get(ticket.id)!
+  expect(ended.ended).toMatchObject({ by: 'executor', outcome: 'merged' })
+  expect(Date.parse(ended.ended!.at)).toBeGreaterThanOrEqual(Date.parse(ticket.createdAt))
+  // No worker reported it and nothing retried it, and the only line its message got is the runtime's own acknowledgement.
+  expect(ended.assignments.map(assignment => assignment.report)).toEqual([undefined])
+  expect(relays(sessionId).filter(item => item.kind === 'worker_report')).toEqual([])
+  expect(runtime.store.replyStatus(key('ack', ended.origin.triggerId))).toBe('sent')
+  // An ended Ticket is no missing acknowledgement: nothing recorded one for it to be missing.
+  expect(runtime.store.keys('missing_ack' as never).length).toBe(0)
+  // The panel shows it ended with its result, not as a stopped Worker, and it is no longer among the open work.
+  expect(ticketList(viewsOf(runtime), 'ended', 0, 20).items.find(row => row.id === ticket.id)).toMatchObject({ stage: 'ended' })
+  expect(ticketList(viewsOf(runtime), 'open', 0, 20).items.some(row => row.id === ticket.id)).toBe(false)
+  expect(ticketDetail(viewsOf(runtime), ticket.id)!.ended).toMatchObject({ outcome: 'merged' })
+  // The end stops its Worker, which had not reported: the session it may still be turning in is cancelled, not a person stopped it.
+  expect(agents.get(sessionId)!.cancel).toHaveBeenCalledOnce()
+  expect(ended.ended!.by).toBe('executor')
 })

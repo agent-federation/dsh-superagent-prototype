@@ -15,6 +15,11 @@ export interface EngineOptions {
   outbox: Outbox
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
   /**
+   * Records the branch a Ticket's own work is on as its Worker starts, which the Source that watches its repository holds the
+   * pull request of (`#362`); a deployment without one records it when a Worker asks (`github/branch`).
+   */
+  recordBranch?: (ticket: Ticket, branch: string) => void
+  /**
    * The acknowledgement a chat's own message gets when its accept starts a Ticket (`#365`), and how that chat is read; a
    * deployment without one leaves a chat's work unacknowledged by the runtime, and a worker's own acknowledgement is the only one.
    * It is used inside the accept's transaction, where the Ticket exists and no worker has run.
