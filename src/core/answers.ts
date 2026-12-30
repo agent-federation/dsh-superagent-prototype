@@ -6,10 +6,11 @@ import type { Reason, ReasonCode } from './reasons.ts'
 
 /**
  * The kind of answer a chat gets, which is all that tells one from another: a status question's card, `#354`'s fallback line,
- * the verbs line an unknown slash command gets, an operator command's reply, and `#359`'s standing line for one named Ticket.
- * A further kind is a member of this union and its entry in `SAYS` below, and nothing else.
+ * the verbs line an unknown slash command gets, an operator command's reply, `#359`'s standing line for one named Ticket, and
+ * `#365`'s acknowledgement of the Ticket a message started. A further kind is a member of this union and its entry in `SAYS`
+ * below, and nothing else.
  */
-export type AnswerFlavour = 'status' | 'fallback' | 'verb' | 'operate' | 'ticket'
+export type AnswerFlavour = 'status' | 'fallback' | 'verb' | 'operate' | 'ticket' | 'accepted'
 /**
  * What each flavour of answer says: the reason code it takes for each way its delivery can end. One table, so an answer's kind
  * is carried nowhere else, and a flavour missing from it is a type error rather than a code that falls through at runtime.
@@ -19,6 +20,8 @@ const SAYS: Readonly<Record<AnswerFlavour, { sent: ReasonCode; gone: ReasonCode;
   fallback: { sent: 'answeredFallback', gone: 'fallbackGone', failed: 'fallbackFailed' },
   // A standing line is read from the Store as the card is, and is no claim of work: it says how one named Ticket stands.
   ticket: { sent: 'answeredTicket', gone: 'ticketGone', failed: 'ticketFailed' },
+  // An acknowledgement reports the Ticket a message started, at the moment it starts: it claims no work beyond that.
+  accepted: { sent: 'answeredAccepted', gone: 'acknowledgedGone', failed: 'acknowledgedFailed' },
   // A verbs line is the fallback's own sentence in its other shape: a person asking for a command learns what this runtime does.
   verb: { sent: 'answeredFallback', gone: 'fallbackGone', failed: 'fallbackFailed' },
   // A command's reply stands whatever its delivery settles as: what it did is the `operate` Decision's to say, and its own

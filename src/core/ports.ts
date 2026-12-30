@@ -201,6 +201,12 @@ export interface Outbox {
   withdraw(id: string): void
 }
 
+/**
+ * A Decision an answer of a chat's work was recorded on as the Ticket started (`#365`), by the receipt its delivery settles
+ * under: read by the host once the whole accept is committed, so a line whose accept was refused is never delivered.
+ */
+export interface AcceptedAnswer { receipt: string; decisionId: string }
+
 /** What the Engine reports after a change, by event type. */
 export interface DomainEvents {
   'trigger.received': { triggerId: string; threads: string[] }

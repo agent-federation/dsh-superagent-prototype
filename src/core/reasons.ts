@@ -52,6 +52,17 @@ export const REASONS = {
   ticketGone: 'The conversation can never receive the standing line ({reason}); the chat got the undelivered line',
   /** The standing line could not be sent for another reason. */
   ticketFailed: 'The standing line could not be sent: {reason}',
+  /**
+   * The runtime acknowledged a message that started a Ticket, at the moment it started (`#365`): `ticket` and `title` name it,
+   * `language` the language the line was written in, `receipt` names the delivery and `state` says how it went.
+   */
+  answeredAccepted: 'Acknowledged the Ticket {ticket} the message started ({title}), in {language}: receipt {receipt} is {state}',
+  /** The acknowledgement's chat can never receive it, so the chat got the undelivered line instead. */
+  acknowledgedGone: 'The conversation can never receive the acknowledgement of {ticket} ({reason}); the chat got the undelivered line',
+  /** The acknowledgement could not be sent for another reason. */
+  acknowledgedFailed: 'The acknowledgement of {ticket} could not be sent: {reason}',
+  /** A message that joined a Ticket already acknowledged adds no second line: `ticket` is that Ticket, `ack` the acknowledgement. */
+  acknowledgedBefore: 'Not acknowledged again: the message joined {ticket}, already acknowledged by {ack}',
   /** A chat carried out an operator command on the runtime: `who` sent it, `what` it commands and `did` what it did. */
   operatedChat: 'Operator command {what} from {who} in a chat: {did}',
   /** A command changed nothing: the runtime or the Ticket already stood where the command would put it. */

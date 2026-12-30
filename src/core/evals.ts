@@ -530,6 +530,12 @@ export class Evals extends EnginePart {
     const mandate: Mandate = { strength, policyVersion, basis, actor, scope: outcome.scope }
     const ticketId = key('ticket', evaluation.id)
     const audit = outcome.audit ? { audit: outcome.audit } : {}
+    const opened = this.repo.triggers.get(evaluation.primary ?? evaluation.triggerIds.at(-1)!)
+    const triggers = () => evaluation.triggerIds.map(id => this.repo.triggers.get(id)).filter((item): item is Trigger => !!item)
+    // A chat's message that started this Ticket is acknowledged here, while the accept is being recorded, before any worker
+    // runs (`#365`) — and while the Ticket is not yet saved, so a Decision replayed after a restart records no second line.
+    if (opened) this.options.accepted?.part.acknowledge(triggers(), opened, { decisionId: key('decision', evaluation.id), ticketId,
+      threadKey: thread.key, title: outcome.title }, this.options.accepted.chats, this.options.accepted.started)
     const decision = this.finish(thread, evaluation, { kind: 'accept', reason: reasonOf(outcome.reason), ...audit, mandate, ticketId })
     this.tickets.create(ticketId, decision.id, mandate, evaluation, outcome, at)
     return decision

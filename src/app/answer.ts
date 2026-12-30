@@ -8,7 +8,7 @@
  * the Decision keeps. A message that asks for work, names a subject, or reads as anything else is left to the assessment and
  * the Ticket path exactly as before.
  */
-import { threadKey, WINDOW_MS, type ChannelRef, type DecisionKind, type Thread, type Ticket, type Trigger } from '../core/index.ts'
+import { threadKey, WINDOW_MS, type ChannelRef, type Decision, type DecisionKind, type Outbox, type Repositories, type Thread, type Ticket, type Trigger } from '../core/index.ts'
 import type { Settings } from '../policy.ts'
 
 /**
@@ -198,6 +198,40 @@ export const UNKNOWN_VERB = 'I know /pause, /resume, /stop <ticket>, /stop all a
 /** The fallback line a message written in `text`'s language gets. */
 export const fallbackText = (text: string): string => FALLBACK[languageOf(text)]
 
+/**
+ * What a message that starts a Ticket is acknowledged with (`#365`), in the language the message was written in: the Ticket's
+ * id and its title as the Ticket has it, and where the result will come. It is standing text like `FALLBACK` — no model composes
+ * it, and nothing in it depends on the Store — and it says what the runtime took, never that it will succeed. The `ticket` and
+ * `title` are the whole line's data; the rest is fixed, so `tests/accepted.spec.ts` asserts each language's shape verbatim.
+ */
+export const ACCEPTED = {
+  en: (ticket: string, title: string) => `Took ${ticket} · ${title}. I will send the result here.`,
+  // i18n-exempt: this sentence is written in the language it names.
+  ru: (ticket: string, title: string) => `Взял: ${ticket} · ${title}. Ответ пришлю сюда, когда будет результат.`,
+  zh: (ticket: string, title: string) => `已接下 ${ticket} · ${title}，有结果就发到这里。`,
+} as const
+/** The acknowledgement line a message written in `text`'s language gets for the Ticket `ticket` its title names. */
+export const acceptedText = (text: string, ticket: string, title: string): string => ACCEPTED[languageOf(text)](ticket, title)
+/** The language an acknowledgement line is written in, for its Decision's report: the one the message was written in. */
+export const acceptedLanguage = (text: string): AnswerLanguage => languageOf(text)
+
+/**
+ * Whether the Trigger's Thread is its whole chat, which an answer is recorded on and counted per: a Telegram direct message's
+ * Thread ends with that message, so the next question opens another; a Source whose Thread holds its messages, such as GitHub's,
+ * is not.
+ */
+export const windowed = (trigger: Trigger): boolean =>
+  trigger.source === 'telegram' && (trigger.channel?.address.direct === 'true' || trigger.threads[0]?.id.split(':').length === 2)
+/**
+ * The chat an answer is recorded on and counted per, when its Source keeps one Thread per chat: a Telegram Thread names its chat
+ * as `<chatId>:<topic or root message>`, and the chat is where the answering window of each flavour is measured.
+ */
+export const chatThread = (trigger: Trigger): Thread => {
+  const ref = trigger.threads[0]!
+  const id = windowed(trigger) ? ref.id.split(':')[0]! : ref.id
+  return { key: threadKey({ source: ref.source, id }), ref: { source: ref.source, id }, createdAt: trigger.at, subscriptions: [], correlated: [],
+    pending: [], meta: {} }
+}
 /** Where an answer to `trigger` goes: the Channel it came from, where the Source recorded one. */
 export const answerChannel = (trigger: Trigger): ChannelRef | undefined => trigger.channel
 /** The Thread whose answering windows this answer shares, keyed as a Thread is. */
@@ -213,6 +247,18 @@ export const ANSWER_WINDOW_MS = WINDOW_MS
  * default where it states none.
  */
 export const answerWindow = (seconds?: number): number => (seconds ?? ANSWER_WINDOW_MS / 1000) * 1000
+/**
+ * Send the answer a Decision already records, under the receipt it was recorded with: the line goes to the Channel of the
+ * message the answer replied to, as the assessor's own answers are queued. A runtime that acknowledges a chat's Ticket
+ * (`#365`) sends that line once the accept that recorded it is committed, and sends nothing for one whose accept was refused.
+ */
+export function sendAnswer(host: { outbox: Pick<Outbox, 'send'>; triggers: Pick<Repositories['triggers'], 'get'> },
+  decision: Decision, receipt: string): void {
+  const trigger = decision.triggerIds[0] ? host.triggers.get(decision.triggerIds[0]) : undefined
+  const text = (decision.audit?.answer as { text?: unknown } | undefined)?.text
+  if (!trigger?.channel || typeof text !== 'string') return
+  host.outbox.send({ id: receipt, channel: trigger.channel, text, kind: 'answer', decisionId: decision.id })
+}
 /** What a chat gets in place of an answer its conversation can never receive. */
 export const UNDELIVERED = 'This conversation can no longer receive my answers, so the status question could not be answered here.'
 /**

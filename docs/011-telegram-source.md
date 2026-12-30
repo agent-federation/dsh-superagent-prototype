@@ -340,7 +340,13 @@ Mirror Feishu's scope shape:
   settles the receipt as failed, the Decision's reason says why (`answerGone`), and the chat
   is sent one short line in place of the card once that conversation can take it.
 - A message that asks for work, or that is not such a question, keeps the path it always
-  had: it becomes a candidate and the Ticket path decides it. A follow-up in the same chat
+  had: it becomes a candidate and the Ticket path decides it. When the accept starts its Ticket,
+  the runtime acknowledges it itself, at that moment and before any worker runs (`#365`): one
+  line in the message's language, `Взял: <ticket> · <title>. Ответ пришлю сюда, когда будет
+  результат.` (and its English and Chinese forms), delivered through the same chat under a
+  receipt of its own, so it spends no other kind of answer's window. It is one line per
+  Ticket: a follow-up that joins an already acknowledged Ticket adds none, and where a worker's
+  own acknowledgement of the Ticket is queued the chat still reads one line. A follow-up in the same chat
   as a Ticket's question still reaches that Ticket, as before.
 - `/status` with no reference is the card, as it was before the fallback line existed; it is
   this runtime's own question, never an unknown command.

@@ -322,7 +322,7 @@ it('keeps a status question on the card and a work request a Ticket with no fall
   // The card was answered and settled as the card: its Decision states the text the chat got, not a fallback line.
   expect([answered.reasonCode, answered.answer.text]).toEqual(['answeredStatus', sent[0]!.text])
   expect(decisionsOf(question).filter(item => item.kind !== 'answer'), 'the card needed no assessment').toEqual([])
-  // A work request still becomes a Ticket and gets its acknowledgement, and no fallback line of its own.
+  // A work request still becomes a Ticket and gets the runtime's own acknowledgement of it, and no fallback line of its own.
   // A work request inside the card's window is no answer of any flavour, so the card's window does not touch it.
   const request = message('please fix the typo in the README')
   await intake(request, undefined, true)
@@ -331,9 +331,15 @@ it('keeps a status question on the card and a work request a Ticket with no fall
   const marks = sent.length
   await h.route({ kind: 'accept', trigger_id: request.id, title: 'Fix the README typo', worktree_name: 'fix-readme-typo',
     acknowledgement: 'On it: fixing the README typo.' })
-  await vi.waitFor(() => expect(sent.slice(marks).map(item => item.text)).toEqual(['On it: fixing the README typo.']), { timeout: 3000 })
+  // `#365`: the runtime acknowledged the Ticket itself at accept, so that is the one line the chat reads — the worker's own
+  // acknowledgement, queued with the accept, takes its place rather than adding a second.
+  const ticket = decisionsOf(request).find(item => item.kind === 'accept')!.ticketId!
+  await vi.waitFor(() => expect(sent.slice(marks).map(item => item.text))
+    .toEqual([`Took ${ticket} · Fix the README typo. I will send the result here.`]), { timeout: 5000 })
   expect(decisionsOf(request).map(item => item.kind)).toContain('accept')
-  expect(decisionsOf(request).some(item => item.kind === 'answer'), 'a work request got a fallback line').toBe(false)
+  // The work request's one `answer` Decision is the acknowledgement the runtime wrote; no fallback line answered it.
+  const answers = decisionsOf(request).filter(item => item.kind === 'answer')
+  expect(answers.map(item => (item.audit as { answer: { flavour: string } }).answer.flavour)).toEqual(['accepted'])
 })
 
 it('acts on a command, which never gets the fallback, even inside the window of an answer', { timeout: 60_000 }, async () => {

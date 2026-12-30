@@ -10,6 +10,8 @@ export interface PassesHost {
   readonly lifetime: AbortSignal
   configured(): boolean
   closing(): boolean
+  /** What the pass' accepts queued for a Channel, sent once its own writes are committed: the runtime's own outbox. */
+  queued?(): void
 }
 
 const now = (): string => new Date().toISOString()
@@ -71,5 +73,8 @@ export class Passes {
     this.host.engine.evaluateDue()
     // A chat command is an operator's own action on the runtime, which a pause never holds: it is carried out even while work waits.
     await this.host.engine.commandDue()
+    // The answers a pass's own accepts queued go out with the pass, as the answers it composed do
+    // (a chat's Ticket acknowledged as it starts, `#365`), not a delivery later.
+    this.host.queued?.()
   }
 }
