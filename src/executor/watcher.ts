@@ -47,6 +47,8 @@ export interface TurnSubject {
   readonly intervalMs: number
   /** The clock the bounds are read against. */
   readonly now: () => number
+  /** The watcher's own failure on one Ticket: recorded where a person can see it, and the watch kept for the next sweep. */
+  readonly failed?: (ticketId: string, error: unknown) => void
   /** The deployment's bounds, read on each sweep so a saved setting applies to the turns that run now. */
   readonly bounds: () => TurnBounds
 }
@@ -135,8 +137,10 @@ export class TurnWatcher {
    */
   sweep(): void {
     const at = this.subject.now()
+    // A failure keeps the watch: one unreadable look must not drop the bound from a turn that is still running, and the next
+    // sweep reads it again. What it does not do is stay silent — a bound the watcher could not read is a fact a person sees.
     for (const ticketId of [...this.tickets]) try { this.look(ticketId, at) }
-    catch { this.forget(ticketId) }
+    catch (error) { this.subject.failed?.(ticketId, error) }
   }
   /** The look at one followed turn: what has to hold, and the ending when a bound has passed. */
   private look(ticketId: string, at: number): void {

@@ -340,6 +340,9 @@ export class DshExecutor implements Executor {
       const { stallTimeoutMinutes, turnTimeoutMinutes } = this.host.store.settings().executor
       return { stallTimeoutMinutes, turnTimeoutMinutes }
     },
+    // A sweep that could not read one Ticket's bound says so where a person looks, and keeps watching that turn.
+    failed: (ticketId, error) => this.host.health.set({ state: 'error', at: now(),
+      detail: `The turn watcher could not bound Ticket ${ticketId}: ${error instanceof Error ? error.message : String(error)}` }),
   })
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
   constructor(private readonly host: ExecutorHost) {
