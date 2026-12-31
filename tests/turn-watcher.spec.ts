@@ -112,6 +112,29 @@ describe('the turn watcher', () => {
     expect(ends).toBe(0)
     expect(state.ended).toEqual([])
   })
+  it('does not let a Ticket whose bound cannot be read escape the sweep, and keeps bounding the others', () => {
+    // A sweep runs from a timer: an exception that escapes it ends the process, and with it every other turn's bound.
+    const failures: string[] = []
+    const ended: TurnBound[] = []
+    const state = subject({
+      // One Ticket throws when its turn is read; the other is a plain hung wrapper the same sweep must still end.
+      running: (ticketId: string) => {
+        if (ticketId === 'broken') throw new Error('the turn facts could not be read')
+        return assignment('2026-12-31T09:00:00.000Z')
+      },
+      end: (_ticketId: string, _assignment: Assignment, bound: TurnBound) => { ended.push(bound); return true },
+      failed: (ticketId: string) => { failures.push(ticketId) },
+    })
+    const watcher = new TurnWatcher(state.reads)
+    watcher.watch('broken')
+    watcher.watch('t')
+    state.advance(31 * MINUTE)
+    expect(() => watcher.sweep()).not.toThrow()
+    // The failure is named, the watch is dropped rather than retried forever, and the other Ticket was still ended.
+    expect(failures).toEqual(['broken'])
+    expect(watcher.watching('broken')).toBe(false)
+    expect(ended).toEqual(['stalled'])
+  })
   it('stops following a turn whose Assignment no longer runs', () => {
     const state = subject()
     state.setRunning(undefined)
