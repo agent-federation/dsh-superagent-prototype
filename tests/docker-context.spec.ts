@@ -15,51 +15,17 @@ import { main as verifyMain } from '../scripts/verify-docker-context.ts'
 
 const LOCKFILE = readFileSync('pnpm-lock.yaml', 'utf8')
 const DOCKERFILE = readFileSync('scripts/broker/Dockerfile', 'utf8')
-const TARBALL = '.p0-package/deepseek-ai-dsh-tool-subagent-0.3.0-rc.4.tgz'
 
-/** The Dockerfile without the instruction that copies the tracked tarball: the regression #196/#197 shipped. */
-const WITHOUT_TARBALL = DOCKERFILE.split('\n').filter(line => line !== 'COPY .p0-package /opt/pnpm-warm/.p0-package/').join('\n')
 
-describe("the repository's lockfile is inside the Worker image's context", () => {
-  it('reads every file: dependency the lockfile names, declared and resolved', () => {
-    const dependencies = readFileDependencies(LOCKFILE)
-    // One `specifier:` line in the root importer and one `tarball:` line in the package's resolution.
-    expect(dependencies.map(dependency => dependency.kind)).toEqual(['specifier', 'tarball'])
-    for (const dependency of dependencies) expect(dependency.path).toBe(TARBALL)
-    // The lines move with the importer above them: this pull request adds three to the lockfile, none to either entry.
-    expect(dependencies[0]?.line).toBe(133)
-    expect(dependencies[1]?.line).toBe(881)
+describe("the repository's lockfile needs nothing outside the manifests", () => {
+  it('names no file: dependency, now that the vendored dsh-tool-subagent fork is gone (#384)', () => {
+    // The fork was the only `file:` dependency the lockfile had: `dsh-tool-subagent` moved to the registry at 0.4.0-rc.2 with
+    // DSH, and the COPY that brought its tarball into the image's build context went with it. The guard below still runs on
+    // every pull request — a `file:` dependency added later is caught before a release builds the image.
+    expect(readFileDependencies(LOCKFILE)).toEqual([])
+    expect(checkDockerContext(LOCKFILE, DOCKERFILE)).toEqual([])
   })
-
-  it('covers each of them with a COPY of the Dockerfile', () => {
-    const checks = checkDockerContext(LOCKFILE, DOCKERFILE)
-    expect(checks).toHaveLength(2)
-    for (const check of checks) {
-      expect(check.problem).toBeNull()
-      expect(check.coveredBy?.sources).toContain('.p0-package')
-    }
-  })
-
-  it('refuses the Dockerfile that omits the .p0-package COPY, naming the path and the lockfile line', () => {
-    // The regression itself: the package files are still copied, the tarball is not.
-    const dependencies = readFileDependencies(LOCKFILE)
-    const checks = checkDockerContext(LOCKFILE, WITHOUT_TARBALL)
-    expect(checks.map(check => check.problem === null)).toEqual([false, false])
-    for (const check of checks) {
-      expect(check.problem).toContain(TARBALL)
-      expect(check.problem).toContain(`pnpm-lock.yaml:${check.dependency.line}`)
-    }
-    expect(checks.map(check => check.dependency.line)).toEqual(dependencies.map(dependency => dependency.line))
-  })
-
-  it('refuses a path outside .p0-package even when the directory itself is copied', () => {
-    // The COPY set is the rule, not the directory: a dependency moved beside the package files is not copied by a COPY of
-    // .p0-package, and the guard names it rather than trusting that a checkout has the file somewhere.
-    const moved = LOCKFILE.split(TARBALL).join('.p0-packages/deepseek-ai-dsh-tool-subagent-0.3.0-rc.4.tgz')
-    const checks = checkDockerContext(moved, DOCKERFILE)
-    expect(checks).toHaveLength(2)
-    for (const check of checks) expect(check.problem).toContain('.p0-packages/')
-  })})
+})
 
 /** A lockfile naming one `file:` dependency, with the line the dependency sits on. */
 function lockfileWith(path: string): string {

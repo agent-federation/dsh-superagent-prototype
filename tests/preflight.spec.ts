@@ -18,7 +18,7 @@ vi.mock('node:module', async importOriginal => {
 })
 
 const NODE = '^24.22.3 || >=26.13.1'
-const DSH = '^0.3.0-rc.4'
+const DSH = '^0.4.0-rc.2'
 const engines = { dsh: DSH, node: NODE }
 const temporary: string[] = []
 const temp = (): string => { const dir = mkdtempSync(join(tmpdir(), 'preflight-')); temporary.push(dir); return dir }
@@ -30,18 +30,22 @@ afterEach(() => {
 it.each([
   ['24.22.2', NODE, false], ['24.22.3', NODE, true], ['24.99.0', NODE, true], ['25.0.0', NODE, false],
   ['26.13.0', NODE, false], ['26.13.1', NODE, true], ['27.0.0', NODE, true], ['22.22.3', NODE, false],
-  ['garbage', NODE, false], ['0.2.9', DSH, false], ['0.3.0-rc.3', DSH, false], ['0.3.0-rc.4', DSH, true],
-  ['0.3.0-rc.5', DSH, true], ['0.3.0', DSH, true], ['0.3.1', DSH, true], ['0.4.0-rc.1', DSH, false], ['0.4.0', DSH, false],
+  ['garbage', NODE, false], ['0.2.9', DSH, false], ['0.3.0-rc.5', DSH, false], ['0.3.1', DSH, false],
+  // `^0.4.0-rc.2` is every 0.4 release at or after the candidate, and the release itself is one of them.
+  ['0.4.0-rc.1', DSH, false], ['0.4.0-rc.2', DSH, true], ['0.4.0', DSH, true], ['0.4.1', DSH, true],
+  // The check reads prereleases as candidates (`includePrerelease`): a deployment that follows the 0.4 line accepts 0.4.1-alpha.1
+  // as readily as 0.4.0-rc.2, which is what "stay on latest 0.4" means here. Another minor does not.
+  ['0.4.1-alpha.1', DSH, true], ['0.5.0', DSH, false],
 ])('reads %s as within %s: %s', (version, range, expected) => { expect(satisfiesRange(version, range)).toBe(expected) })
 
 it('refuses an unsupported Node or DSH version with one message naming the required range and actual version', () => {
-  expect(() => assertEngines({ dsh: '0.3.0-rc.4', node: '26.15.1', engines })).not.toThrow()
-  expect(() => assertEngines({ dsh: '0.3.0-rc.4', node: '22.22.3', engines }))
+  expect(() => assertEngines({ dsh: '0.4.0-rc.2', node: '26.15.1', engines })).not.toThrow()
+  expect(() => assertEngines({ dsh: '0.4.0-rc.2', node: '22.22.3', engines }))
     .toThrow('dsh-superagent requires Node ^24.22.3 || >=26.13.1; this process runs Node 22.22.3')
   expect(() => assertEngines({ dsh: '0.2.1', node: '26.15.1', engines }))
-    .toThrow('dsh-superagent requires DSH ^0.3.0-rc.4; this process runs DSH 0.2.1')
+    .toThrow('dsh-superagent requires DSH ^0.4.0-rc.2; this process runs DSH 0.2.1')
   expect(() => assertEngines({ dsh: '0.2.1', node: '22.22.3', engines }))
-    .toThrow('dsh-superagent requires Node ^24.22.3 || >=26.13.1 and DSH ^0.3.0-rc.4; this process runs Node 22.22.3 and DSH 0.2.1')
+    .toThrow('dsh-superagent requires Node ^24.22.3 || >=26.13.1 and DSH ^0.4.0-rc.2; this process runs Node 22.22.3 and DSH 0.2.1')
   // An unknown DSH version skips only the DSH comparison.
   expect(() => assertEngines({ dsh: undefined, node: '26.15.1', engines })).not.toThrow()
   expect(() => assertEngines({ dsh: undefined, node: '22.22.3', engines }))

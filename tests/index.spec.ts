@@ -139,7 +139,7 @@ it('refuses to start when the running DSH is outside engines.dsh, naming the ran
     ctx.get.mockImplementation((name: string) => name === 'profileContext' ? { installAnchor: manifest } : name === 'settings' ? { describe: vi.fn() } : undefined)
     const before = start.machines.length
     await expect(apply(ctx as never, Config({ stateDir: '/srv/state' })))
-      .rejects.toThrow('dsh-superagent requires DSH ^0.3.0-rc.4; this process runs DSH 0.2.0')
+      .rejects.toThrow('dsh-superagent requires DSH ^0.4.0-rc.2; this process runs DSH 0.2.0')
     expect(start.machines).toHaveLength(before)
     expect(ctx.inject).not.toHaveBeenCalled()
   } finally {

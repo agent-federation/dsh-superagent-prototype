@@ -514,7 +514,9 @@ describe('the repository pins, the pin file and the CI lane', () => {
     // Path triggers: the package files and lockfile the warm stage installs, its file: tarball, every broker file the image
     // copies, and the workflow itself.
     expect(smoke).toMatch(/^  pull_request:$/m)
-    for (const trigger of ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.p0-package/**', 'scripts/broker/Dockerfile', 'scripts/broker/**', '.github/workflows/docker-smoke.yml']) {
+    // Nothing lives in `.p0-package` any more (#384 moved the vendored package to the registry), so the smoke build is
+    // triggered by the manifests, the Dockerfile and the workflow alone.
+    for (const trigger of ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'scripts/broker/Dockerfile', 'scripts/broker/**', '.github/workflows/docker-smoke.yml']) {
       expect(smoke.includes(`\n      - ${trigger}\n`), trigger).toBe(true)
     }
     expect(smoke).toMatch(/^  workflow_dispatch:$/m)
