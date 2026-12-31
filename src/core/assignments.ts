@@ -90,7 +90,7 @@ export class Assignments extends EnginePart {
     const at = this.now(), turn = assignment.turn
     // A message that reaches a running turn leaves the turn where it is, whatever the record around it: an earlier
     // `turnMessage` for an older span may still have recorded where such a turn began (`begunAt`), which was this turn's.
-    if (!begun) assignment.turn = { ...turn, turnMessageAt: at, ...turn?.begunAt !== undefined && turn.turnAt === undefined
+    if (!begun) assignment.turn = { ...turn, turnMessageAt: at, ...turn?.begunAt !== undefined && turn?.turnAt === undefined
       ? { turnAt: turn.begunAt } : {} }
     else if (turn?.turnEndedAt !== undefined) assignment.turn = { turnAt: at, turnMessageAt: at }
     else assignment.turn = { begunAt: at, turnMessageAt: at }

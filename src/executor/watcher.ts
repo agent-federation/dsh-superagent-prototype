@@ -69,8 +69,9 @@ export function turnActivity(assignment: Assignment): number | undefined {
  * the earliest, so a turn whose start the record only approximates is never given longer than it recorded.
  */
 export function turnBegan(assignment: Assignment): number | undefined {
-  return [time(assignment.turn?.turnAt), time(assignment.turn?.begunAt), time(assignment.startedAt), time(assignment.createdAt)]
-    .filter((at): at is number => at !== undefined).reduce<number | undefined>((early, at) => early === undefined || at < early ? at : early, undefined)
+  const moments = [time(assignment.turn?.turnAt), time(assignment.turn?.begunAt), time(assignment.startedAt), time(assignment.createdAt)]
+    .filter((at): at is number => at !== undefined)
+  return moments.length ? Math.min(...moments) : undefined
 }
 
 /**
@@ -127,20 +128,27 @@ export class TurnWatcher {
     const began = turnBegan(assignment)
     return began !== undefined && at - began >= minutes(turnTimeoutMinutes) ? 'timed_out' : undefined
   }
-  /** One sweep of every followed turn. */
+  /**
+   * One sweep of every followed turn. It runs on a timer, where a throw would end the process rather than one look: a ticket
+   * whose facts cannot be read ends its watch there, and the other turns are swept as usual, so one bad record never stops
+   * the bound on the rest.
+   */
   sweep(): void {
     const at = this.subject.now()
-    for (const ticketId of [...this.tickets]) {
-      const assignment = this.subject.running(ticketId)
-      // An Assignment that ended or was replaced ends the look: nothing is left here for the watcher to bound.
-      if (!assignment) { this.forget(ticketId); continue }
-      if (this.ending.has(ticketId)) continue
-      const bound = this.passed(ticketId, assignment, at)
-      if (!bound) continue
-      // The watch ends with the ending, whether or not it found the turn still running: nothing feeds back into it.
-      this.ending.add(ticketId)
-      try { this.subject.end(ticketId, assignment, bound) }
-      finally { this.forget(ticketId) }
-    }
+    for (const ticketId of [...this.tickets]) try { this.look(ticketId, at) }
+    catch { this.forget(ticketId) }
+  }
+  /** The look at one followed turn: what has to hold, and the ending when a bound has passed. */
+  private look(ticketId: string, at: number): void {
+    const assignment = this.subject.running(ticketId)
+    // An Assignment that ended or was replaced ends the look: nothing is left here for the watcher to bound.
+    if (!assignment) { this.forget(ticketId); return }
+    if (this.ending.has(ticketId)) return
+    const bound = this.passed(ticketId, assignment, at)
+    if (!bound) return
+    // The watch ends with the ending, whether or not it found the turn still running: nothing feeds back into it.
+    this.ending.add(ticketId)
+    try { this.subject.end(ticketId, assignment, bound) }
+    finally { this.forget(ticketId) }
   }
 }

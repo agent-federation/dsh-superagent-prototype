@@ -112,6 +112,23 @@ describe('the turn watcher', () => {
     expect(ends).toBe(0)
     expect(state.ended).toEqual([])
   })
+  it('sweeps the other turns when one cannot be read, which would otherwise end the timer\'s process', () => {
+    const state = subject()
+    const ended: TurnBound[] = []
+    let reads = 0
+    const watcher = new TurnWatcher({ ...state.reads, running: () => {
+      // The first look at this turn throws, as a record it cannot read does; every later look is the subject's own.
+      if (reads++ === 0) throw new Error('an unreadable record')
+      return state.running
+    }, end: (_t, _a, bound) => { ended.push(bound); return true } })
+    watcher.watch('broken')
+    state.advance(31 * MINUTE)
+    expect(() => watcher.sweep()).not.toThrow()
+    // Its watch ends with the failure; nothing is left for it to bound.
+    expect(watcher.watching('broken')).toBe(false)
+    expect(ended).toEqual([])
+    watcher.dispose()
+  })
   it('stops following a turn whose Assignment no longer runs', () => {
     const state = subject()
     state.setRunning(undefined)
