@@ -37,8 +37,12 @@ describe('the turn watcher', () => {
     const began = '2026-12-31T09:00:00.000Z', spoke = '2026-12-31T09:20:00.000Z'
     expect(turnBegan(assignment(began, spoke))).toBe(Date.parse(began))
     expect(turnActivity(assignment(began, spoke))).toBe(Date.parse(spoke))
-    // A launch's own message begins the turn without a `turnAt`: the Assignment's start is the turn's.
-    expect(turnBegan({ ...assignment(began), turn: { turnMessageAt: spoke } })).toBe(Date.parse(began))
+    // Each fact is read in its order of authority: the turn's own start, where a message began it, the Assignment's start,
+    // the Assignment's creation. It is not the earliest of them.
+    const early = '2026-12-31T08:00:00.000Z'
+    expect(turnBegan({ ...assignment(began, spoke), createdAt: early, turn: { turnMessageAt: spoke } })).toBe(Date.parse(began))
+    expect(turnBegan({ ...assignment(began, spoke), createdAt: early, turn: { begunAt: spoke, turnMessageAt: spoke } })).toBe(Date.parse(spoke))
+    expect(turnBegan({ ...assignment(began), createdAt: early, turn: { turnMessageAt: spoke } })).toBe(Date.parse(began))
     expect(turnActivity({ ...assignment(began), turn: { turnMessageAt: spoke } })).toBe(Date.parse(spoke))
   })
   it('bounds a turn that showed nothing for the silence bound as stalled', () => {

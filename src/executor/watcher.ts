@@ -66,14 +66,13 @@ export function turnActivity(assignment: Assignment): number | undefined {
   return spoke === undefined ? began : Math.max(began, spoke)
 }
 /**
- * The earliest moment the turn can have begun: a turn of its own (`turnAt`), one a message began before the runtime recorded
- * the previous turn ending (`begunAt`), or the Assignment's start, which the launch's own message began. The budget counts from
- * the earliest, so a turn whose start the record only approximates is never given longer than it recorded.
+ * When the turn began: the first of the turn's own start (`turnAt`), where a message began it before the runtime recorded the
+ * previous turn ending (`begunAt`), the Assignment's start, which the launch's own message began, and when the Assignment was
+ * created — in that order of authority. It is not the earliest of them: a fact an earlier record left behind is the less
+ * authoritative one, and the budget counts from what the record says the turn is.
  */
 export function turnBegan(assignment: Assignment): number | undefined {
-  const moments = [time(assignment.turn?.turnAt), time(assignment.turn?.begunAt), time(assignment.startedAt), time(assignment.createdAt)]
-    .filter((at): at is number => at !== undefined)
-  return moments.length ? Math.min(...moments) : undefined
+  return time(assignment.turn?.turnAt) ?? time(assignment.turn?.begunAt) ?? time(assignment.startedAt) ?? time(assignment.createdAt)
 }
 
 /**
