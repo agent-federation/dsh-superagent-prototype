@@ -73,9 +73,17 @@ const GITHUB = { id: 'github', kind: 'github', title: { zh: 'GitHub', en: 'GitHu
   ],
   policy: { fields: [], explicit: { zh: '名单里的账号在 Issue 或评论里 @ 智能体的账号。', en: 'An account on the list mentions the agent\'s account.' } } }
 
+/** The Executor block as the settings schema holds it: `executor` and `pause` come from one block, so an empty one renders nothing. */
+const EXECUTOR = { model: null, routing: { enabled: false, tasks: { coding: null, research: null, review: null, other: null } },
+  maxWorkers: 2, directory: '', prepare: '', baseClone: '', baseCloneTemplate: '', baseCloneRoots: [], baseBranch: 'main',
+  blockedCommands: [] }
 const SETTINGS = {
   sources: [GITHUB],
-  blocks: { policy: { value: { paused: false }, revision: 1 }, eval: { value: {}, revision: 0 }, executor: { value: {}, revision: 0 } },
+  // The execution root the deployment names, and the variables a prepare command reads.
+  environment: { root: '/srv/dsh-superagent/work', variables: [
+    { owner: 'executor', enabled: true, variables: [{ key: 'DSH_SUPERAGENT_DIR', description: { zh: '工单的执行目录', en: 'The ticket directory' } }] },
+    { owner: 'github', enabled: true, variables: [{ key: 'DSH_SUPERAGENT_GITHUB_REPOSITORY', description: { zh: '仓库', en: 'Repository' } }] }] },
+  blocks: { policy: { value: { paused: false }, revision: 1 }, eval: { value: {}, revision: 0 }, executor: { value: EXECUTOR, revision: 0 } },
 }
 const PROMPTS = { masterId: 'master', sections: [], skillName: 'dsh-superagent', builtin: ['feishu', 'github'], skillPrefix: 'skill',
   revision: 0, current: { revision: 0, previousRevision: null, savedAt: '', source: 'defaults', config: { sections: {}, skills: [] } },
@@ -87,7 +95,9 @@ const OVERVIEW = { tickets: { open: 0, person: 0, ended: 0 }, threads: 0, trigge
 const ROUTES: Record<string, unknown> = {
   'GET state': STATE, 'GET overview': OVERVIEW, 'GET sources': SOURCES, 'GET settings': SETTINGS, 'GET history': HISTORY,
   'GET prompts': PROMPTS, 'GET tickets': TICKETS, 'GET threads': THREADS, 'GET triggers': TRIGGERS,
-  'GET search': { items: [], threads: [] }, 'GET credentials': [], 'GET audit': { items: [], total: 0, next_offset: null }, 'GET person': [],
+  'GET search': { items: [], threads: [] }, 'GET person': [], 'GET credentials': [], 'GET audit': { items: [], total: 0, next_offset: null },
+  // The model catalog a settings form reads for its fields: a settings page of any group renders its fields only once it has one.
+  'GET models': { default: { provider: 'deepseek', model: 'deepseek-chat' }, groups: [], failures: [] },
 }
 
 const json = (value: unknown, status = 200): Response =>

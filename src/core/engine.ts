@@ -274,6 +274,16 @@ export class Engine {
   turnMessage(ticketId: string, begun: boolean): void {
     this.repo.atomic(() => { this.assignments.turnMessage(ticketId, begun) })
   }
+  /**
+   * The Executor's fact that a bound caught the turn of the Assignment that runs the ticket (#374): `stalled` for a turn that
+   * showed nothing past the silence bound with no shell job or subagent holding it, `timed_out` for one that ran past its
+   * budget. The Assignment ends with that word as its reason and records one report saying so, in one transaction; a turn that
+   * already ended is not ended again.
+   * @returns whether this call ended the turn.
+   */
+  turnStopped(ticketId: string, assignmentId: string, bound: 'stalled' | 'timed_out', summary: string): boolean {
+    return this.repo.atomic(() => this.assignments.turnStopped(ticketId, assignmentId, bound, summary))
+  }
   /** The Executor's fact that delivering Inputs to the Assignment that runs the ticket failed; the ticket shows it until a delivery succeeds. */
   deliveryFailed(ticketId: string, assignmentId: string, error: string): void {
     this.repo.atomic(() => { this.assignments.deliveryFailed(ticketId, assignmentId, error) })
@@ -367,5 +377,5 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
-export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'turnMessage' | 'deliveryFailed'
+export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'turnMessage' | 'turnStopped' | 'deliveryFailed'
   | 'assignmentInterrupted' | 'closedThreadReason' | 'assignmentReconciled' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>

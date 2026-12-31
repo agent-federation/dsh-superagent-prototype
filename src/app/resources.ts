@@ -23,12 +23,12 @@ import type { TextCache } from './cache.ts'
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
-  { name: 'tickets', holds: 'ticket cards, newest first; a card\'s state is person/review, person/blocked or person/failed after those reports, person/interrupted after a restart, person/answer with a question, person/delivery if an input did not reach the worker, working or working/queued while it works, idle when a turn ended without a report, else how it ended' },
+  { name: 'tickets', holds: 'ticket cards, newest first; a card\'s state is person/review, person/blocked or person/failed after those reports, person/interrupted after a restart, person/stalled or person/timed_out after a bound ended a turn, person/answer, person/delivery, working, working/queued, idle when a turn ended without a report, else how it ended' },
   { name: 'triggers', holds: 'trigger cards with where each went, newest first' },
   { name: 'threads', holds: 'subscribed threads, newest activity first, with their labels, tickets, current assessment and polling errors' },
-  { name: 'thread/<key>', holds: 'one thread: its label and link, its tickets and latest decisions, and its triggers, newest first', executor: true },
+  { name: 'thread/<key>', holds: 'one thread: its label and link, its tickets, latest decisions and triggers, newest first', executor: true },
   { name: 'decisions', holds: 'decisions, newest first' },
-  { name: 'decision/<id>', holds: 'one decision with its audit' },
+  { name: 'decision/<id>', holds: 'a decision and its audit' },
   { name: 'ticket/<id>', holds: 'a ticket\'s card, the trigger, decision and threads it is tied to, its latest assignments with the start of each '
     + 'report, and its inputs, newest first', executor: true },
   { name: 'ticket/<id>/assignment', holds: 'its assignment text', executor: true },

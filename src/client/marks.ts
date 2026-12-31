@@ -11,10 +11,12 @@ export function ticketMark(t: T, ticket: TicketStage & Pick<TicketSummary, 'ende
     case 'ended': return { label: valueLabel(t, 'outcome', ticket.ended?.outcome), tone: 'neutral', dot: 'idle', icon: 'stop' }
     case 'person': {
       const action = ticket.action
-      const icon: IconName = action === 'review' ? 'review' : action === 'failed' ? 'alert' : action === 'blocked' ? 'blocked'
-        : action === 'delivery' ? 'inbox' : 'ask'
-      return { label: t(`stage.${action}`), tone: action === 'failed' ? 'danger' : 'warning', dot: action === 'failed' ? 'error'
-        : 'warning', icon }
+      // A turn the runtime ended caught (`stalled`, `timed_out`) waits for a person like a blocked one does (#374).
+      const icon: IconName = action === 'review' ? 'review' : action === 'failed' ? 'alert' : action === 'blocked' || action === 'stalled'
+        || action === 'timed_out' ? 'blocked' : action === 'delivery' ? 'inbox' : 'ask'
+      const tone: TagTone = action === 'failed' ? 'danger' : 'warning'
+      const dot: DotState = action === 'failed' ? 'error' : 'warning'
+      return { label: t(`stage.${action}`), tone, dot, icon }
     }
     case 'working': return ticket.action === 'queued' ? { label: t('stage.queued'), tone: 'neutral', dot: 'idle', icon: 'queue' }
       : { label: t('stage.working'), tone: 'info', dot: 'ongoing', icon: 'running' }
@@ -22,7 +24,7 @@ export function ticketMark(t: T, ticket: TicketStage & Pick<TicketSummary, 'ende
   }
 }
 export const reportDot = (report: string | undefined): DotState => report === 'failed' ? 'error'
-  : report === 'blocked' || report === 'waiting' ? 'warning' : report === 'ready' ? 'done' : 'ongoing'
+  : report === 'blocked' || report === 'waiting' || report === 'stalled' || report === 'timed_out' ? 'warning' : report === 'ready' ? 'done' : 'ongoing'
 
 const THREAD_MARKS: Record<ThreadRow['stage'], Omit<Mark, 'label' | 'tone'> & { label: DshSuperagentKey }> = {
   error: { dot: 'error', icon: 'alert', label: 'threadPollFailed' },

@@ -80,13 +80,18 @@ export class Assignments extends EnginePart {
    * A message reached the worker, and whether it begins a turn of its own (`begun`): the turn then records when it began
    * (`turn.turnAt`) and when the message reached it (`turn.turnMessageAt`). A turn the Assignment's launch starts records
    * only its first message, and one this runtime begins waits (`begunAt`) until the runtime records its previous turn's end.
+   * A message that reaches a turn already open moves none of its facts: it is the turn's activity, not its beginning. The one
+   * brought forward is a `begunAt` still standing beside no `turnAt`, which recorded where the open turn began.
    */
   turnMessage(ticketId: string, begun: boolean): void {
     const ticket = this.require(ticketId)
     const assignment = liveTicket(ticket) ? runningAssignment(ticket) : undefined
     if (!assignment) return
     const at = this.now(), turn = assignment.turn
-    if (!begun) assignment.turn = { ...turn, turnMessageAt: at }
+    // A message that reaches a running turn leaves the turn where it is, whatever the record around it: an earlier
+    // `turnMessage` for an older span may still have recorded where such a turn began (`begunAt`), which was this turn's.
+    if (!begun) assignment.turn = { ...turn, turnMessageAt: at, ...turn?.begunAt !== undefined && turn.turnAt === undefined
+      ? { turnAt: turn.begunAt } : {} }
     else if (turn?.turnEndedAt !== undefined) assignment.turn = { turnAt: at, turnMessageAt: at }
     else assignment.turn = { begunAt: at, turnMessageAt: at }
     this.repo.tickets.save(ticket)
@@ -114,7 +119,7 @@ export class Assignments extends EnginePart {
     if (later) { this.tickets.interrupted(ticket.id, running.id, 'interrupted'); return }
     const report = running.report
     const busy = !!running.deliveredAt && !!report && running.deliveredAt >= report.at
-    const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
+    const settled = !!report && ['waiting', 'ready', 'blocked', 'failed', 'stalled', 'timed_out'].includes(report.state) && !busy
     if (!settled) this.tickets.restart(ticket, running, 'hostRestarted', RECOVERY_NOTE)
     else if (ticket.undelivered.length) this.options.executor.deliver(ticket, running)
   }
@@ -124,6 +129,24 @@ export class Assignments extends EnginePart {
    */
   reconciled(ticketId: string, assignmentId: string, reason: string): boolean {
     return this.tickets.reconciled(ticketId, assignmentId, reason)
+  }
+  /**
+   * Ends the turn the Assignment `assignmentId` runs with the bound that caught it (`stalled` or `timed_out`): the end of the
+   * Assignment is recorded with `bound` as its reason, and its report says the same as one transaction, so a completion racing
+   * it sees an ended Assignment and nothing there is resurrected (#374). The Ticket stays open and waits for a person, as it
+   * does after `blocked`; a person's message, or a retry, starts the work again.
+   * @returns false when that Assignment no longer runs the Ticket, or the Ticket ended: nothing is recorded then.
+   */
+  turnStopped(ticketId: string, assignmentId: string, bound: 'stalled' | 'timed_out', summary: string): boolean {
+    const ticket = this.running(ticketId, assignmentId)
+    if (!ticket) return false
+    const running = runningAssignment(ticket)!, at = this.now()
+    running.state = 'ended'; running.endedAt = at; running.endedReason = bound
+    running.report = { state: bound, summary, at }
+    ticket.updatedAt = at
+    this.repo.tickets.save(ticket)
+    this.emit('assignment.ended', { ticketId, assignmentId, reason: bound })
+    return true
   }
   /**
    * Records a worker status report on an open ticket's current assignment, updating `attention`, `answers`, held automated
@@ -158,7 +181,10 @@ export class Assignments extends EnginePart {
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)
-    if (report.state === 'blocked' || report.state === 'failed') ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
+    // A blocked, failed or bounded-out turn holds automated work back: a person decides whether it goes on.
+    if (report.state === 'blocked' || report.state === 'failed' || report.state === 'stalled' || report.state === 'timed_out') {
+      ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
+    }
     this.repo.tickets.save(ticket)
     // A ticket that follows Threads ends with them: a ready report ends it only once followsDone holds, with that outcome.
     const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome

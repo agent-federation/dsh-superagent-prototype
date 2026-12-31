@@ -89,10 +89,12 @@ export function ExecutionSettings() {
   // Keep raw user text (such as separators between blocked commands) in the draft and parse only on save.
   const executor = blocks.executor.value
   const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' '),
-    baseCloneRoots: executor.baseCloneRoots.join(' ') }
+    baseCloneRoots: executor.baseCloneRoots.join(' '), stallTimeoutMinutes: String(executor.stallTimeoutMinutes),
+    turnTimeoutMinutes: String(executor.turnTimeoutMinutes) }
   const draft = useBlockDraft('executor', saved, blocks.executor.revision,
     value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean),
-      baseCloneRoots: value.baseCloneRoots.split(/[\s,]+/).filter(Boolean) }))
+      baseCloneRoots: value.baseCloneRoots.split(/[\s,]+/).filter(Boolean), stallTimeoutMinutes: numberOf(value.stallTimeoutMinutes),
+      turnTimeoutMinutes: numberOf(value.turnTimeoutMinutes) }))
   const value = draft.value
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
   const prepare = useRef<HTMLTextAreaElement>(null)
@@ -112,6 +114,15 @@ export function ExecutionSettings() {
           <Field label={t('maxWorkers')} hint={t('maxWorkersHint')}>
             <Input type="number" min={LIMITS.maxWorkers.min} max={LIMITS.maxWorkers.max} required value={value.maxWorkers}
               onChange={event => edit({ maxWorkers: event.target.value })} />
+          </Field>
+          {/* The two bounds on a turn (#374): the silence that catches a hung wrapper, and the budget that cuts one which never converges. */}
+          <Field label={t('stallTimeoutMinutes')} hint={t('stallTimeoutMinutesHint')}>
+            <Input type="number" min={LIMITS.stallTimeoutMinutes.min} max={LIMITS.stallTimeoutMinutes.max} required
+              value={value.stallTimeoutMinutes} onChange={event => edit({ stallTimeoutMinutes: event.target.value })} />
+          </Field>
+          <Field label={t('turnTimeoutMinutes')} hint={t('turnTimeoutMinutesHint')}>
+            <Input type="number" min={LIMITS.turnTimeoutMinutes.min} max={LIMITS.turnTimeoutMinutes.max} required
+              value={value.turnTimeoutMinutes} onChange={event => edit({ turnTimeoutMinutes: event.target.value })} />
           </Field>
         </div>
         <div className="dt-form dt-block">

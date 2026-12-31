@@ -13,11 +13,12 @@ Each open Ticket has one stage, determined by what it is waiting for. Read the t
 | person / review | The latest Report is `ready` | Awaiting review |
 | person / blocked, failed | The latest Report is `blocked` or `failed`, and no person's message reached the Ticket since | Blocked · Failed |
 | person / interrupted | The latest Assignment ended as `interrupted` by a runtime start that found no verifiably alive turn (#380) | Interrupted by a restart |
+| person / stalled, timed_out | The latest Assignment ended as `stalled` or `timed_out` by a bound on its turn (#374), and no person's message reached the Ticket since | Stalled · Timed out |
 | working / queued | No Assignment, or a pending one | Queued |
 | idle | The latest Report is `waiting`, or the Assignment ended | Waiting for a Trigger |
 | working | Everything else | Working |
 
-A `person` stage means the Ticket cannot continue without human input. A new human message releases a `blocked` or `failed` Ticket to its Executor, so it moves to the next matching stage, usually `working`. An `interrupted` Ticket starts a new Assignment when a person's message or a Source Input reaches it, since nothing resumes it on its own.
+A `person` stage means the Ticket cannot continue without human input. A new human message releases a `blocked` or `failed` Ticket to its Executor, so it moves to the next matching stage, usually `working`. An `interrupted`, `stalled` or `timed_out` Ticket starts a new Assignment when a person's message reaches it or someone retries it, as a `blocked` one does; nothing resumes any of them on its own. Automated Inputs, such as CI results, are recorded and held until then.
 
 An `idle` Ticket has finished its turn without an outstanding question. A Trigger on a subscribed Thread can continue it.
 
@@ -60,6 +61,23 @@ A handoff to a person frees the slot immediately and leaves the Report in effect
 At handoff, subagents stop through the tree stop described below. Shell jobs, such as a server offered for review, may continue until the Assignment ends. They hold no slot and are exempt from the 30-minute limit, including after later turns. Their completion does not wake the Executor; it reads the results on its next turn.
 
 A person can also start a turn by writing directly in the Executor Session. Its background work follows the same rules.
+
+### The bound on a turn
+
+The installed DSH exposes no liveness for the runtime a Worker launches: `Agent.status` is the wrapper, and the job registry holds DSH's own jobs. A turn that stopped making progress is therefore recognised by its silence, and two bounds answer two different questions, asked in this order (#374):
+
+- **silence** (`executor.stallTimeoutMinutes`, 30 by default): the wrapper still runs, nothing appeared in the Session for the bound, and no shell job or subagent holds the turn. That is the shape of a hung wrapper — the incident this bound answers: a command that had exited, no processes running, and a turn that reported `running` for forty minutes — and the Assignment ends as `stalled`.
+- **budget** (`executor.turnTimeoutMinutes`, 180 by default): the turn has run for the bound since it began, whatever it did. A productive turn ends well inside it; one that never converges is cut, and the Assignment ends as `timed_out`.
+
+Activity restarts the silence bound and nothing of the budget. A quiet turn a long foreground command is running is not stalled: the turn's start is under the bound either way, and a full test run is quiet in the Session for ten minutes and more. Background work holds the turn: a shell job or subagent that still runs is never a stall, including through the momentary `idle` DSH reports between a job ending and the turn waking again, and including the turn a launch starts while only a job it started is at work. A person's turn is never bounded: a turn a person's message began after the Assignment did, and the wait for one, is not work the runtime may cut.
+
+The watcher that enforces both owns its timer. It starts once the turn's facts are recorded (a launch's first message, a wake after the previous turn ended, or a message that reached a turn already open), sweeps every fifteen seconds over the turns it follows, and never subscribes to its own worker's `agent/status`: a `loading` Session at startup and a momentary `idle` are no stall, and a wake is exactly what it must survive. A turn whose Assignment ended or was replaced ends the watch.
+
+Ending a turn is one transaction: the Assignment ends with `stalled` or `timed_out` as its reason and records one report in the same word. A completion that races the bound — a timeout, a heartbeat, a background job's end — therefore finds an ended Assignment and changes nothing: no turn is ended twice, the slot is released once, and no Assignment is resurrected. What the turn left stops as an Assignment's end stops it: its shell jobs are killed and its subagents released without closing the tree. The Ticket stays open and waits for a person, as it does after `blocked`, and one report is relayed to the main Session.
+
+The release is observable: the turn's report says which bound fired and after how many minutes, the Ticket shows `person / stalled` or `person / timed_out`, the aggregate it reports says the reason, and the slot the turn held leaves the load (`activeCount`, `GET capacity`, the overview) at once, so a quietly released turn cannot be mistaken for a quietly hung one.
+
+Both bounds are settings of the executor block, so a panel save of a longer bound is a widening change: it needs the approval reason every widening save needs. The values are minutes between 1 and 1,440 (silence) and 1 and 2,880 (budget).
 
 When an Assignment ends, its shell jobs are killed without waking the Session. Its subagents stop as a whole tree: each descendant is interrupted, and any live local child's parked inbox is cleared so DSH settles and releases its activation; any completion turns their ends wake are dropped. This stops nested descendants without closing the worker tree's admission, so the worker Session stays loaded and can start subagents again in a later turn or Assignment. (DSH's `drainDescendants` is not used because it closes admission for the root Agent until that Agent leaves the registry.) The replacement Assignment and its waiting Inputs start after that shutdown finishes.
 

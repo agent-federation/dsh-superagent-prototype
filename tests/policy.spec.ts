@@ -257,8 +257,10 @@ describe('settings migration', () => {
       policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } } },
       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
       // Task routing arrives at its defaults: off, with no route per class, so an unchanged deployment routes nothing.
+      // The bounds on a turn (#374) arrive at their defaults: 30 minutes of silence stalls a turn, 180 minutes end it.
       executor: { model: null, routing: { enabled: false, tasks: { coding: null, research: null, review: null, other: null } },
-        maxWorkers: 5, directory: '', prepare: '', baseClone: '', baseCloneTemplate: '', baseCloneRoots: [], baseBranch: 'main', blockedCommands: [] },
+        maxWorkers: 5, directory: '', prepare: '', baseClone: '', baseCloneTemplate: '', baseCloneRoots: [], baseBranch: 'main', blockedCommands: [],
+        stallTimeoutMinutes: 30, turnTimeoutMinutes: 180 },
     })
     expect(migrateSettings(migrated)).toEqual(migrated)
   })

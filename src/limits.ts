@@ -8,4 +8,7 @@ export const LIMITS = {
   promptMaxChars: { min: 1000, max: 1_000_000 },
   admissionContextMaxPages: { min: 1, max: 100 },
   admissionContextTimeoutMs: { min: 1, max: 90_000 },
+  /** The bound on a quiet turn, and on a turn's total time (#374); the defaults are the owner's decision of 2026-12-31. */
+  stallTimeoutMinutes: { min: 1, max: 1440, default: 30 },
+  turnTimeoutMinutes: { min: 1, max: 2880, default: 180 },
 } as const
