@@ -27,7 +27,6 @@
  * Worker's own pair), the `llm` resolver (which fails on demand, as an adapter does for an unknown route), and the
  * provider stub, which asks the Session factory to create a Session for every child it starts.
  */
-import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -46,10 +45,8 @@ import { testTicket } from './fixtures/ticket.ts'
 import { sessionsHost } from './helpers/session-persistence.ts'
 
 /** The exact P0 package: version, dev-dependency specifier and the SHA-256 of the vendored registry tarball. */
-const PINNED_VERSION = '0.3.0-rc.4'
-const SPECIFIER = 'file:.p0-package/deepseek-ai-dsh-tool-subagent-0.3.0-rc.4.tgz'
-const TARBALL = '.p0-package/deepseek-ai-dsh-tool-subagent-0.3.0-rc.4.tgz'
-const TARBALL_SHA256 = '43a1215b22dcb0462693ba83f1bc2471b72679e7954cb92b8ad917d44286db25'
+const PINNED_VERSION = '0.4.0-rc.2'
+const SPECIFIER = PINNED_VERSION
 
 /** The Worker's route at acceptance, and the delegation routes the Ticket lists. */
 const WORKER_ROUTE = { provider: 'prov-a', model: 'model-worker' } as const
@@ -344,7 +341,7 @@ describe('R2 P0: pinned dsh-tool-subagent guard boundary', () => {
     if (base) rmSync(base, { recursive: true, force: true })
   })
 
-  it('pins the real package: version, dev-dependency specifier and vendored tarball SHA-256', () => {
+  it('pins the real package: the registry release, its specifier, and no vendored tarball', () => {
     const manifest = JSON.parse(readFileSync(new URL('package.json', repoRoot), 'utf8')) as {
       dependencies: Record<string, string>; devDependencies: Record<string, string>
     }
@@ -353,7 +350,8 @@ describe('R2 P0: pinned dsh-tool-subagent guard boundary', () => {
     const installed = JSON.parse(readFileSync(require.resolve('@deepseek-ai/dsh-tool-subagent/package.json'), 'utf8')) as { name: string; version: string }
     expect(installed.name).toBe('@deepseek-ai/dsh-tool-subagent')
     expect(installed.version).toBe(PINNED_VERSION)
-    expect(createHash('sha256').update(readFileSync(new URL(TARBALL, repoRoot))).digest('hex')).toBe(TARBALL_SHA256)
+    // Nothing is vendored any more: the fork this file used to pin is upstream's own behaviour at 0.4.0-rc.2 (#384).
+    expect(manifest.devDependencies['@deepseek-ai/dsh-tool-subagent']?.startsWith('file:')).toBe(false)
     // The lockfile records the same specifier, so drift reaches CI as a lockfile change, not a silent swap.
     expect(readFileSync(new URL('pnpm-lock.yaml', repoRoot), 'utf8')).toContain(`specifier: ${SPECIFIER}`)
   })

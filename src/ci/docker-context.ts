@@ -1,7 +1,7 @@
 /**
  * The Worker image's build context (issue #200). The first fixture release reached the U15 Docker build and failed because
  * `scripts/broker/Dockerfile` copied `package.json` and the lockfile into `/opt/pnpm-warm` but not the tracked
- * `.p0-package/...tgz` the lockfile names as a `file:` dependency (#196/#197). The `check` jobs run from the checkout and
+ * `.p0-package/...tgz` the lockfile then named as a `file:` dependency (#196/#197; #384 moved that package to the registry). The `check` jobs run from the checkout and
  * never build the image, so the mistake was invisible until a release run spent its time on it.
  *
  * This module is the static half of the guard that now catches it at the pull request. It answers one question without
