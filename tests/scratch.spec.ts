@@ -129,6 +129,21 @@ describe('a Worker run', () => {
     executor.launchRun = run
   })
 
+  it('proves the scratch root at startup, so the entry does not wait for a launch a deployment may never make', async () => {
+    // No prepare command and no Worker: the start itself answers whether the root takes a run directory, which is what the
+    // `scratch` entry said it was waiting for (#371, and the panel showed `scratch:starting` forever).
+    h = await start()
+    expect(h.runtime.health.scratch).toMatchObject({ state: 'ready' })
+    expect(h.runtime.health.scratch?.detail).toContain(root)
+    // The proof is one run directory, made and removed: it leaves the root it proved and nothing else.
+    expect(existsSync(root)).toBe(true)
+    expect(readdirSync(join(root, 'runs')), 'the startup run is removed').toEqual([])
+  })
+  it('reports a root that cannot take a run before any Worker is launched', async () => {
+    writeFileSync(root, '')
+    h = await start()
+    expect(h.runtime.health.scratch).toMatchObject({ state: 'error', code: 'scratchUnwritable', values: { path: root } })
+  })
   it('reports a scratch root it cannot write as the scratch health entry, and /status shows it', async () => {
     // A root below a regular file: no run directory can be made under it, so the launch fails and says why.
     writeFileSync(root, '')

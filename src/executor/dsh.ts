@@ -399,7 +399,14 @@ export class DshExecutor implements Executor {
     } finally { removeScratch(directory) }
   }
   /** Removes what a previous run left under the scratch root that is older than {@link SCRATCH_STALE_MS}, keeping what runs now. */
-  sweepScratchAtStartup(): string[] { return sweepScratch(this.scratch().root) }
+  sweepScratchAtStartup(): string[] {
+    const removed = sweepScratch(this.scratch().root)
+    // A deployment that never launches a Worker's own scratch directory would leave the `scratch` health entry saying it is
+    // waiting for a check that never comes (#371). The start proves the root here instead: one run directory, made and removed,
+    // and the entry carries what that found — ready, full, or unwritable — from the first second.
+    try { removeScratch(this.scratchRun('startup')) } catch { /* the entry already says what the root could not do */ }
+    return removed
+  }
 
   /**
    * Prepares a new ticket's workspace the way this deployment executes Workers (#304).
