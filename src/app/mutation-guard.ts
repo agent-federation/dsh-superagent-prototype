@@ -196,6 +196,8 @@ function changeKind(path: string, before: unknown, after: unknown): SettingChang
   if (leaf === 'enabled') return after === true ? 'widened' : 'weakened'
   if (leaf === 'mode') return MODES[String(after)]! > MODES[String(before)]! ? 'widened' : 'weakened'
   if (leaf === 'maxWorkers') return bigger ? 'widened' : 'weakened'
+  // A longer bound on a turn lets more of the runtime's own authority run unattended; a shorter one takes less.
+  if (leaf === 'stallTimeoutMinutes' || leaf === 'turnTimeoutMinutes') return bigger ? 'widened' : 'weakened'
   if (leaf === 'timeoutSeconds' || leaf === 'paused') return bigger ? 'weakened' : 'changed'
   return 'changed'
 }

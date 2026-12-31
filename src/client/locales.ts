@@ -355,6 +355,8 @@ const TEXT = {
   'report.blocked': ['受阻', 'blocked'],
   'report.failed': ['失败', 'failed'],
   'report.dropped': ['无需处理', 'no action needed'],
+  'report.stalled': ['静默超时（stalled）', 'stalled'],
+  'report.timed_out': ['超出回合预算（timed out）', 'timed out'],
   'report.completed': ['已完成', 'completed'],
   'report.merged': ['已合并', 'merged'],
   'report.closed': ['PR 已关闭', 'PR closed'],
@@ -416,6 +418,10 @@ const TEXT = {
   directionEvidence: ['方向证据：{evidence}', 'Evidence: {evidence}'],
   maxWorkers: ['并行工单数', 'Concurrent Tickets'],
   maxWorkersHint: ['超过并发上限的工单排队等待。', 'Tickets beyond the limit wait in a queue.'],
+  stallTimeoutMinutes: ['回合静默上限（分钟）', 'A turn\'s silence bound (minutes)'],
+  stallTimeoutMinutesHint: ['运行中的回合在这段时间里会话没有任何消息、又没有后台任务占用时，运行器记为 stalled 并结束它。一次完整测试可能十分钟以上不产生消息，所以别设得太小；人的回合不受限制。', 'A running turn that shows nothing in its Session for this long, with no shell job or subagent holding it, is recorded stalled and ended by the runtime. A full test run is quiet for ten minutes and more, so keep it generous; a person\'s turn is never bounded.'],
+  turnTimeoutMinutes: ['回合总时长上限（分钟）', 'A turn\'s total budget (minutes)'],
+  turnTimeoutMinutesHint: ['一个回合从开始算起最多运行这么久，不会被活动刷新；超过时运行器记为 timed out 并结束它。工单保持打开，等人工重试。', 'One turn may run this long from its start and activity never refreshes it; past it the runtime records the turn timed out and ends it. The Ticket stays open for a person to retry.'],
   'basis.sender': ['发起人', 'Sender'],
   'basis.addressed': ['点名方式', 'Addressed by'],
   'addressed.mention': ['@ 智能体', 'Mention'],
@@ -448,6 +454,8 @@ const TEXT = {
   'stage.review': ['待验收', 'Awaiting review'],
   'stage.blocked': ['待处理受阻', 'Blocked'],
   'stage.interrupted': ['重启中断，待处理', 'Interrupted by a restart'],
+  'stage.stalled': ['静默超时，待处理', 'Stalled'],
+  'stage.timed_out': ['超出预算，待处理', 'Timed out'],
   'stage.failed': ['待处理失败', 'Failed'],
   'stage.delivery': ['输入未送达', 'Input undelivered'],
   'stage.queued': ['排队中', 'Queued'],
@@ -739,6 +747,8 @@ const TEXT = {
   'reason.channelIgnored': ['来源已不再监听这个对话', 'The Source no longer listens to this conversation'],
   'reason.hostRestarted': ['dsh-superagent 重启', 'dsh-superagent restarted'],
   'reason.interrupted': ['dsh-superagent 重启后没有可确认存活的 Worker 进程，本轮已中断；工单仍打开，等人工重试', 'dsh-superagent restarted and no worker process was verifiably alive, so this Assignment ended interrupted; the Ticket stays open for a deliberate retry'],
+  'reason.stalled': ['静默超时：本轮超过静默上限且没有后台任务；工单仍打开，等人工重试', 'Stalled: the turn showed nothing past the silence bound, with no background work holding it; the Ticket stays open for a retry'],
+  'reason.timed_out': ['超出预算：本轮用完了回合预算；工单仍打开，等人工重试', 'Timed out: the turn ran for its whole budget; the Ticket stays open for a retry'],
   'reason.retried': ['人工重试', 'Retried by a person'],
   'reason.threadMerged': ['关注的线程已合并', 'The followed Thread merged'],
   'reason.threadClosed': ['关注的线程已关闭', 'The followed Thread closed'],
@@ -920,8 +930,10 @@ export const GLOSSARY = {
 } as const
 export const GLOSSARY_VALUES = {
   decision: ['decision.accept', 'decision.reopen', 'decision.stop', 'decision.ignore', 'decision.unavailable', 'decision.answer', 'decision.operate'], strength: ['strength.explicit', 'strength.inferred'],
-  ticket: ['stage.answer', 'stage.review', 'stage.blocked', 'stage.failed', 'stage.interrupted', 'stage.delivery', 'stage.queued', 'stage.working', 'stage.idle', 'ticket.ended'],
-  assignment: ['assignment.pending', 'assignment.running', 'assignment.ended'], report: ['report.progress', 'report.waiting', 'report.ready', 'report.blocked', 'report.failed', 'report.dropped'],
+  ticket: ['stage.answer', 'stage.review', 'stage.blocked', 'stage.failed', 'stage.interrupted', 'stage.stalled', 'stage.timed_out', 'stage.delivery', 'stage.queued',
+    'stage.working', 'stage.idle', 'ticket.ended'],
+  assignment: ['assignment.pending', 'assignment.running', 'assignment.ended'],
+  report: ['report.progress', 'report.waiting', 'report.ready', 'report.blocked', 'report.failed', 'report.dropped', 'report.stalled', 'report.timed_out'],
 } as const
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {

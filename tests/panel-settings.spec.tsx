@@ -68,7 +68,9 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
     prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', baseClone: '', baseCloneTemplate: '/srv/src/{repo}', baseCloneRoots: ['/srv/src', '/srv/alt'], baseBranch: 'main',
     blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
       model: 'worker-model', reasoningEffort: 'high' },
-    routing: { enabled: false, tasks: { coding: null, research: null, review: null, other: null } } })
+    routing: { enabled: false, tasks: { coding: null, research: null, review: null, other: null } },
+    // The two bounds on a turn (#374) keep their defaults here.
+    stallTimeoutMinutes: 30, turnTimeoutMinutes: 180 })
   // The Executor's save is two requests: the one refused for want of its reason, and the same save citing it.
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
     'settings/executor', 'settings/executor'])

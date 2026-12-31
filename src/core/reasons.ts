@@ -18,6 +18,10 @@ export const REASONS = {
   retried: 'Retried by a person',
   hostRestarted: 'dsh-superagent restarted',
   interrupted: 'dsh-superagent restarted and no worker process was verifiably alive',
+  /** The runtime ended a turn that showed nothing for the silence bound, with no shell job or subagent holding it (#374). */
+  stalled: 'The runtime ended the turn as stalled',
+  /** The runtime ended a turn that ran for its whole budget (#374). */
+  timed_out: 'The runtime ended the turn as timed out',
   threadMerged: 'The followed Thread merged',
   threadClosed: 'The followed Thread closed',
   sessionMissing: 'The worker Session no longer exists',

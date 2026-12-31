@@ -146,6 +146,19 @@ export const ExecutorConfigSchema = z.object({
   // make the check backtrack.
   baseBranch: z.string().trim().max(255).refine(isValidBranchName, 'A branch name such as main').default('main'),
   blockedCommands: z.array(CommandNameSchema).default([]),
+  /**
+   * How long a running turn may show nothing at all, with no shell job or subagent holding it, before the runtime records it
+   * `stalled` and ends it (#374). A full test run is quiet in the Session for ten minutes and more, so the bound leaves room
+   * for legitimate work; a turn that does nothing for it is the hung wrapper the incident showed.
+   */
+  stallTimeoutMinutes: z.number().int().min(LIMITS.stallTimeoutMinutes.min).max(LIMITS.stallTimeoutMinutes.max)
+    .default(LIMITS.stallTimeoutMinutes.default),
+  /**
+   * How long one turn may run from its beginning before the runtime records it `timed_out` and ends it, whatever it does in
+   * between (#374): a turn that never converges is cut, a productive one ends well inside it.
+   */
+  turnTimeoutMinutes: z.number().int().min(LIMITS.turnTimeoutMinutes.min).max(LIMITS.turnTimeoutMinutes.max)
+    .default(LIMITS.turnTimeoutMinutes.default),
 }).strict()
 export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
 /**

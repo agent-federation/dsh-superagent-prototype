@@ -28,6 +28,7 @@ import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { health as healthOf, type Health } from '../sources/host.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
+import { TurnWatcher, type TurnBound } from './watcher.ts'
 
 /**
  * Whether the recorded facts say a worker's turn outlived the runtime that stored them: the runtime recorded its end after
@@ -58,6 +59,13 @@ const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
 const BACKGROUND_LIMIT_MS = 30 * 60_000
 /** How long a host stop waits for the workers' background work to stop. */
 const SHUTDOWN_STOP_MS = 10_000
+/**
+ * How often the turn watcher looks at the turns it bounds (#374). A bound fires within this of passing it; the watcher reads
+ * the stored facts each time, so a heartbeat is never missed by more than one look.
+ */
+const SWEEP_MS = 15_000
+/** The clock the turn watcher reads its bounds against: the wall clock, spelled so a test can hand it forward. */
+const WATCHER_CLOCK = (): number => Date.now()
 /** How long a worker that goes on after a passing failure waits for a worker slot, or for processing to resume, between looks. */
 const SLOT_WAIT_MS = 5000
 /** True when an input comes from a person (a non-context human trigger or a direct text input such as a status request). */
@@ -103,7 +111,7 @@ export interface ExecutorHost {
   readonly context: Context
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'turnMessage' | 'deliveryFailed' | 'report'
-    | 'assignmentInterrupted' | 'closedThreadReason' | 'assignmentReconciled'>
+    | 'assignmentInterrupted' | 'closedThreadReason' | 'assignmentReconciled' | 'turnStopped'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
@@ -314,6 +322,28 @@ export class DshExecutor implements Executor {
   private disposed = false
   /** The timers of workers that go on after a passing failure, which dispose clears. */
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
+  /**
+   * The bound on every running turn (#374): its silence past the stall bound, and its total time past the turn budget. It owns
+   * its timer and reads the stored turn facts, so no `agent/status` of its own worker aborts it.
+   */
+  private readonly watcher = new TurnWatcher({
+    running: ticketId => {
+      const ticket = this.host.store.tickets.get(ticketId)
+      return ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
+    },
+    holds: ticketId => this.heldByWork(ticketId),
+    personAt: ticketId => this.personal.get(ticketId),
+    end: (ticketId, assignment, bound) => this.stopTurn(ticketId, assignment, bound),
+    intervalMs: SWEEP_MS,
+    now: WATCHER_CLOCK,
+    bounds: () => {
+      const { stallTimeoutMinutes, turnTimeoutMinutes } = this.host.store.settings().executor
+      return { stallTimeoutMinutes, turnTimeoutMinutes }
+    },
+    // A sweep that could not read one Ticket's bound says so where a person looks, and keeps watching that turn.
+    failed: (ticketId, error) => this.host.health.set({ state: 'error', at: now(),
+      detail: `The turn watcher could not bound Ticket ${ticketId}: ${error instanceof Error ? error.message : String(error)}` }),
+  })
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
   constructor(private readonly host: ExecutorHost) {
     this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
@@ -676,6 +706,7 @@ export class DshExecutor implements Executor {
     const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
     const sessionId = workerSessionId(ticket.id)
     this.host.store.afterCommit(() => {
+      this.watcher.forget(ticket.id)
       this.settling.get(ticket.id)?.abort()
       if (!ownTurn) this.host.context.agents.get(sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox: false })
       // Its shell jobs and subagents stop with it, also those of a worker that ends its own turn.
@@ -689,6 +720,69 @@ export class DshExecutor implements Executor {
       }
       this.left.get(ticket.id)?.collect.abort(); this.left.delete(ticket.id); this.personal.delete(ticket.id)
     })
+  }
+  /**
+   * Ends the running turn of `ticketId` with `bound`, as the turn watcher does when the bound passes (#374); a turn that already
+   * ended is left as it is. The turn watcher's own ending path, reachable for an operator's diagnosis and for a test that must
+   * race a completion against it.
+   * @returns whether this call ended the turn.
+   */
+  endTurn(ticketId: string, assignmentId: string, bound: TurnBound): boolean {
+    const ticket = this.host.store.tickets.get(ticketId)
+    const assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
+    return !!assignment && assignment.id === assignmentId && this.stopTurn(ticketId, assignment, bound)
+  }
+  /**
+   * Follows a ticket's running turn with the turn watcher (#374), from the fact that the turn began: a launch's first message,
+   * a wake after the previous turn ended, or a message that reached a turn already open. It does nothing for a ticket with no
+   * running turn, so a person's turn in an idle Session, which no Assignment runs, is never bounded.
+   */
+  private watch(ticketId: string): void {
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (ticket && liveTicket(ticket) && runningAssignment(ticket)) this.watcher.watch(ticketId)
+  }
+  /**
+   * Whether shell jobs or subagents of the ticket's worker hold its turn: background work is never a stall (#374), and a job
+   * that runs on after a momentary idle of the worker keeps the turn alive until the turn wakes again.
+   */
+  private heldByWork(ticketId: string): boolean {
+    const sessionId = workerSessionId(ticketId)
+    if (runningJobs(this.host.context, sessionId, this.left.get(ticketId)?.jobs).length) return true
+    const agent = this.host.context.agents.get(sessionId as SessionId)
+    const subagents = agent && this.host.context.get('subagents') as { capacityOf(agent: Agent): { running: number } } | undefined
+    return !!agent && !!subagents && subagents.capacityOf(agent).running > 0
+  }
+  /**
+   * Ends a turn its bound caught (#374): `stalled` when it showed nothing past the silence bound with nothing holding it, or
+   * `timed_out` when it ran past its budget. The end and the report are one transaction, and it is recorded only for the
+   * Assignment still running, so a turn that ended as its bound fired is not ended twice and nothing is resurrected.
+   *
+   * What the turn left stops as an Assignment ending stops it; the Ticket stays open waiting for a person, and one report is
+   * relayed to the main Session, as a worker's own report is.
+   * @returns whether this ending ended the turn.
+   */
+  private stopTurn(ticketId: string, assignment: Assignment, bound: TurnBound): boolean {
+    const { stallTimeoutMinutes, turnTimeoutMinutes } = this.host.store.settings().executor
+    const minutes = bound === 'stalled' ? stallTimeoutMinutes : turnTimeoutMinutes
+    const summary = `${bound === 'stalled'
+      ? `The runtime ended this turn as stalled: it ran ${minutes} minutes with nothing shown in its Session and no shell job or subagent holding it, `
+        + 'which is the shape of a hung wrapper rather than work in progress.'
+      : `The runtime ended this turn as timed out: it ran for the whole budget of ${minutes} minutes from its start.`}`
+      + ' Its shell jobs and subagents were stopped; the Ticket stays open and waits for a person to retry or answer.'
+    let relayed: { id: string; text: string } | undefined
+    try {
+      const ended = this.host.engine.turnStopped(ticketId, assignment.id, bound, summary)
+      if (!ended) return false
+      const ticket = this.host.store.tickets.get(ticketId)
+      if (ticket) relayed = resultRelay(ticket, bound, summary)
+      if (relayed) this.relay(relayed)
+    } catch (error) {
+      this.host.health.set({ state: 'error', detail: `The ${bound} bound of Ticket ${ticketId} could not end its turn: ${errorDetail(error)}`, at: now() })
+      return false
+    }
+    this.host.context.logger.info('dsh-superagent ended the turn of Ticket %s as %s: ended Assignment %s (%s, after at most %d minutes)', ticketId, bound,
+      assignment.id, reasonText({ code: bound }), minutes)
+    return true
   }
   /** Stop what a ticket's worker runs in the background (see `stopBackground`). */
   private stopWork(ticketId: string, reason: string, keepInbox = false): void {
@@ -817,6 +911,8 @@ export class DshExecutor implements Executor {
       () => { if (!current()) throw new Error('Launch authorization changed before worker delivery') },
       () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
+    // The turn the launch's own message begins is bounded from here, once its start is a stored fact the watcher can read.
+    this.watcher.watch(ticket.id)
   }
   /** Returns the stored ticket for `agent` when it is a worker session, or undefined otherwise. */
   private ticketOf(agent: Agent): Ticket | undefined {
@@ -848,6 +944,13 @@ export class DshExecutor implements Executor {
       // A turn whose end the runtime recorded has begun again with this message; one that has begun keeps its start.
       const turn = running.turn, begun = turn?.turnMessageAt !== undefined || turn?.turnEndedAt !== undefined
       this.host.engine.turnMessage(ticketId, begun)
+      this.watch(ticketId)
+    }))
+    // A turn that says something is a turn at work: its budget keeps running from its beginning, and only its silence restarts.
+    this.disposers.push(ctx.on('session/event', (session, event) => {
+      const ticketId = ticketOfSession(session.id)
+      if (ticketId === undefined || event.type !== 'assistant/message' || this.host.closing()) return
+      this.watch(ticketId)
     }))
     // The Inputs a message of dsh-superagent's carries, which its worker reads once the Session took the message into its
     // history: a step that claimed it may be cancelled or fail before, which drops it.
@@ -872,6 +975,7 @@ export class DshExecutor implements Executor {
   /** Unsubscribes from host agent events and clears any pending transient-retry timers. */
   dispose(): void {
     this.disposed = true
+    this.watcher.dispose()
     for (const dispose of this.disposers.splice(0)) dispose()
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear()
