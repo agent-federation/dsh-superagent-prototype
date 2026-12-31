@@ -47,6 +47,8 @@ export interface TurnSubject {
   readonly intervalMs: number
   /** The clock the bounds are read against. */
   readonly now: () => number
+  /** The watcher's own failure: a bound it could not read or end, recorded where a person can see it. */
+  readonly failed?: (ticketId: string, error: unknown) => void
   /** The deployment's bounds, read on each sweep so a saved setting applies to the turns that run now. */
   readonly bounds: () => TurnBounds
 }
@@ -127,20 +129,28 @@ export class TurnWatcher {
     const began = turnBegan(assignment)
     return began !== undefined && at - began >= minutes(turnTimeoutMinutes) ? 'timed_out' : undefined
   }
-  /** One sweep of every followed turn. */
+  /**
+   * One sweep of every followed turn. A sweep runs from a timer, so a failure here is caught per Ticket rather than left to
+   * escape the callback: one Ticket a bound cannot be read for must not take the runtime down with it, nor stop the bounds of
+   * the others. The watch is dropped for that Ticket, which the next sweep takes up again.
+   */
   sweep(): void {
     const at = this.subject.now()
     for (const ticketId of [...this.tickets]) {
-      const assignment = this.subject.running(ticketId)
-      // An Assignment that ended or was replaced ends the look: nothing is left here for the watcher to bound.
-      if (!assignment) { this.forget(ticketId); continue }
-      if (this.ending.has(ticketId)) continue
-      const bound = this.passed(ticketId, assignment, at)
-      if (!bound) continue
-      // The watch ends with the ending, whether or not it found the turn still running: nothing feeds back into it.
-      this.ending.add(ticketId)
-      try { this.subject.end(ticketId, assignment, bound) }
-      finally { this.forget(ticketId) }
+      try { this.one(ticketId, at) } catch (error) { this.forget(ticketId); this.subject.failed?.(ticketId, error) }
     }
+  }
+  /** What one sweep does for one Ticket: read its turn, and end it when a bound has passed. */
+  private one(ticketId: string, at: number): void {
+    const assignment = this.subject.running(ticketId)
+    // An Assignment that ended or was replaced ends the look: nothing is left here for the watcher to bound.
+    if (!assignment) { this.forget(ticketId); return }
+    if (this.ending.has(ticketId)) return
+    const bound = this.passed(ticketId, assignment, at)
+    if (!bound) return
+    // The watch ends with the ending, whether or not it found the turn still running: nothing feeds back into it.
+    this.ending.add(ticketId)
+    try { this.subject.end(ticketId, assignment, bound) }
+    finally { this.forget(ticketId) }
   }
 }
