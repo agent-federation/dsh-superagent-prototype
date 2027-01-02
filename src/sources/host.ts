@@ -24,6 +24,13 @@ export const HEALTH_TEXT = {
   budgetGuard: 'GitHub rate-limit headroom is low ({remaining} remaining); polling every {interval}s',
   scratchFull: 'The scratch root {path} is full ({error}), so Worker files cannot be written there',
   scratchUnwritable: 'The scratch root {path} cannot be written ({error}), so Worker files cannot be written there',
+  operatorCredentialActive: 'The operator credential {operator} is usable until {expiresAt}',
+  operatorCredentialExpired: 'The operator credential {operator} expired at {expiresAt}; the instance cannot be administered until '
+    + 'a valid bootstrap credential is provisioned at {file} and adopted',
+  operatorCredentialMissing: 'The operator credential {operator} expired at {expiresAt}, and the bootstrap credential {file} cannot '
+    + 'be re-adopted: {error}',
+  operatorCredentialAbsent: 'No operator credential: the deployment provisions no bootstrap.credentialFile, so only the instance '
+    + 'token reads',
 } as const
 export type HealthCode = keyof typeof HEALTH_TEXT
 /**

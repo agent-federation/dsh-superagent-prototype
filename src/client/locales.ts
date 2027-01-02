@@ -915,6 +915,13 @@ const TEXT = {
   'healthCode.budgetGuard': ['GitHub 频率限制余量较低（剩余 {remaining} 次），每 {interval} 秒轮询一次', HEALTH_TEXT.budgetGuard],
   'healthCode.scratchFull': ['临时目录根 {path} 已满（{error}），Worker 的文件无法写入', HEALTH_TEXT.scratchFull],
   'healthCode.scratchUnwritable': ['临时目录根 {path} 无法写入（{error}），Worker 的文件无法写入', HEALTH_TEXT.scratchUnwritable],
+  'healthCode.operatorCredentialActive': ['操作者凭据 {operator} 可用至 {expiresAt}', HEALTH_TEXT.operatorCredentialActive],
+  'healthCode.operatorCredentialExpired': ['操作者凭据 {operator} 已于 {expiresAt} 过期；在部署于 {file} 准备好有效的引导凭据并被采用之前，'
+    + '实例无法被管理', HEALTH_TEXT.operatorCredentialExpired],
+  'healthCode.operatorCredentialMissing': ['操作者凭据 {operator} 已于 {expiresAt} 过期，且引导凭据 {file} 无法重新采用：{error}',
+    HEALTH_TEXT.operatorCredentialMissing],
+  'healthCode.operatorCredentialAbsent': ['没有操作者凭据：部署没有设置 bootstrap.credentialFile，只有实例令牌可读',
+    HEALTH_TEXT.operatorCredentialAbsent],
 } as const satisfies Record<string, readonly [string, string]>
 export type DshSuperagentKey = keyof typeof TEXT
 const language = (index: 0 | 1) => Object.fromEntries(Object.entries(TEXT).map(([key, pair]) => [key, pair[index]])) as Record<DshSuperagentKey, string>
