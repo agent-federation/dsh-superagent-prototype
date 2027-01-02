@@ -245,8 +245,8 @@ the identity: the panel's health entries (`Listening as @<bot username>`, writte
 `src/sources/telegram-loops.ts:219`) are served by the management API, which refused every
 credential tried (see §7.1), so today it is only observable through the panel UI. The stored
 Thread rows cannot help either: the Telegram DM chat id and the sender id are both the allowed
-user's numeric id (`trigger.meta` values `chatId = actor id = 7018897067`, `direct: true` in the
-`trigger` table), so the conversation ids that appear in storage are the *user's*, not the bot's.
+user's numeric id (in the `trigger` table, `meta.chatId` equals `actor.id` on every DM row), so the
+conversation ids that appear in storage are the *user's*, not the bot's.
 
 ## 4. The GitHub webhook connector: what secret, from where
 
@@ -417,7 +417,7 @@ policy:
   sources:
     telegram:
       admission:
-        "7018897067": { ticketAuthority: "read" }   # proposed: "read" | "implement" | "merge"
+        "<allowed user id>": { ticketAuthority: "read" }   # proposed: "read" | "implement" | "merge"
 ```
 
 with `github-webhook` needing nothing — it originates no work.
@@ -509,15 +509,16 @@ Found: `$DSH_HOME/.credentials.yaml` → `refs.TELEGRAM_BOT_TOKEN` (§3.3).
 
 `settings-version:32` (the newest) is the only Source block with `organization: agent-federation`
 and the webhook block enabled. **No snapshot in the store contains a `sources.telegram` block**;
-the only Telegram configuration in the store is `policy.sources.telegram.allowed`
-(`[{"id":"7018897067","name":"zaebee"}]`). Because `SourceRegistry.resolve` enables an instance
+the only Telegram configuration in the store is `policy.sources.telegram.allowed`, one entry
+naming `zaebee` (its numeric id is also the DM chat id, which is the `chatId` in §3.4's trigger
+metadata — the same user's id, which is why no stored row carries the bot's identity, §7.1). Because `SourceRegistry.resolve` enables an instance
 that is not stored (`src/sources/registry.ts:147`), the Telegram Source is on with its
 defaults whenever its plugin row is active — which §4.1's profile shows it is.
 
 ### 7.4 `runtime.env` as published infrastructure
 
-`docs/runbooks/park.md:82-88` and `:287-303` document `runtime.env` and `GH_TOKEN` as the parking
-lot's fetch credential. One consequence belongs in the record: the same `GH_TOKEN` is visible in
+`docs/runbooks/park.md:82-88` and the clone-refresh section around `:287-303` document `runtime.env`
+and `GH_TOKEN` as the parking lot's fetch credential. One consequence belongs in the record: the same `GH_TOKEN` is visible in
 `/proc/<pid>/environ` of the runtime process (§2.1), so any process that can read that file as
 `agent` reads the GitHub authority too. On this host that includes every Worker shell.
 
