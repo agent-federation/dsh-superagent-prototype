@@ -1,0 +1,61 @@
+#!/bin/sh
+# Fast-forwards the base clones under /home/agent/src to origin/main and fetches the ones it cannot.
+# The stale-base guard refuses a Ticket whose base clone is behind (workspace_base_stale, #311/#317). The refusal is right, and the fix
+# is routinely one `--ff-only` — so the routine part is automated, and the guard stays for what automation cannot fix: a clone that is
+# dirty, on another branch, or has diverged. Only fast-forwards: nothing is merged, rebased or discarded, and nothing outside a clone's
+# .git is written.
+#
+# Deployed as /home/agent/.dsh-superagent/bin/refresh-base-clones.sh and run by dsh-base-clones-refresh.timer (docs/runbooks/park.md);
+# this copy is the source of that file, so change it here and install it there, never the other way round.
+#
+#   sh scripts/ops/refresh-base-clones.sh [<root>] [<state file>] [<name>]
+#
+# <root> defaults to /home/agent/src, <state file> to $XDG_STATE_HOME/dsh-superagent/refresh-base-clones.state (else under
+# ~/.local/state), and a <name> restricts the run to the one clone of that name. The test passes a temporary root and state file.
+set -u
+ROOT=${1:-/home/agent/src}
+STATE=${2:-${XDG_STATE_HOME:-$HOME/.local/state}/dsh-superagent/refresh-base-clones.state}
+ONLY=${3:-}
+# The runtime's own checkout is deliberately not refreshed here: it moves only when a deploy moves it, so that what
+# runs is what was reviewed and deployed, never whatever upstream main happens to be.
+SKIP="dsh-superagent"
+# The state file remembers the clones left behind by consecutive runs — one `<name> <count> <reason>` line each — so that a skip
+# which lasts is reported as lasting rather than repeated once an hour into a journal nobody reads (#399). It is written whole at
+# the end of the run, through a temporary file, so a run that dies part-way leaves the previous one intact rather than half a line.
+mkdir -p "$(dirname "$STATE")" 2>/dev/null
+entries=
+[ -f "$STATE" ] && entries=$(cat "$STATE" 2>/dev/null)
+# Count a run in which the clone was left behind and record it, then say so on that clone's own line: the journal is grepped for
+# `<name>: `, so the count belongs there rather than in a line an operator has to correlate by eye. <reason> is one word, so that a
+# different reason starts the count over: a clone skipped for tracked changes and later for a non-fast-forward is two skips, not
+# one that lasted.
+left() { # left <name> <reason> <line>
+  previous=$(printf '%s\n' "$entries" | awk -v name="$1" '$1 == name { print $2, $3; found = 1 } END { if (!found) print 0 }')
+  count=$(echo "$previous" | awk -v reason="$2" '{ print ($1 > 0 && $2 == reason) ? $1 + 1 : 1 }')
+  entries=$(printf '%s\n' "$entries" | awk -v name="$1" '!($1 == name && NF)')
+  printf '%s %s %s\n' "$1" "$count" "$2" >> "${STATE}.new"
+  if [ "$count" -gt 1 ]; then echo "$3 (skipped on $count consecutive runs)"; else echo "$3"; fi
+}
+: > "${STATE}.new" 2>/dev/null
+for dir in "$ROOT"/*; do
+  [ -d "$dir/.git" ] || continue
+  name=$(basename "$dir")
+  [ -z "$ONLY" ] || [ "$ONLY" = "$name" ] || continue
+  case " $SKIP " in *" $name "*) echo "$name: deploy-managed, skipped"; continue ;; esac
+  # Fetch whatever the clone is on: the guard compares HEAD with this clone's refs/remotes/origin/<branch>, so a ref that
+  # nothing refreshes makes a current clone look behind — and a stale ref is not something the guard can tell apart.
+  git -C "$dir" fetch -q origin 2>/dev/null || echo "$name: fetch failed"
+  branch=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null) || continue
+  [ "$branch" = "main" ] || { echo "$name: on $branch, fetched only (not on main)"; continue; }
+  # Only *tracked* changes make a clone too dirty to fast-forward. An untracked file or directory — a .worktrees/ left behind by a
+  # removed worktree (#399), a scratch file — cannot be lost by a fast-forward, so it must not freeze the clone for every Ticket.
+  changes=$(git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null)
+  [ -z "$changes" ] || { left "$name" tracked "$name: tracked changes, skipped"; continue; }
+  before=$(git -C "$dir" rev-parse --short HEAD 2>/dev/null)
+  git -C "$dir" fetch -q origin main 2>/dev/null || { echo "$name: fetch failed"; continue; }
+  git -C "$dir" merge -q --ff-only origin/main 2>/dev/null \
+    || { left "$name" diverged "$name: not a fast-forward, left as $before"; continue; }
+  after=$(git -C "$dir" rev-parse --short HEAD)
+  [ "$before" = "$after" ] && echo "$name: current ($after)" || echo "$name: $before -> $after"
+done
+mv "${STATE}.new" "$STATE" 2>/dev/null
