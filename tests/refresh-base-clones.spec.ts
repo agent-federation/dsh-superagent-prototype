@@ -32,12 +32,12 @@ const refresh = (only?: string): string[] =>
 const remembered = (): string[] => readFileSync(state, 'utf8').trim().split('\n').filter(line => line)
 
 /**
- * A base clone of `widgets` that is one commit behind `origin/main`, so a refresh has something to fast-forward — the state the
- * stale-base guard refuses with `workspace_base_stale`.
+ * A base clone named `name` (default `widgets`) that is one commit behind `origin/main`, so a refresh has something to
+ * fast-forward — the state the stale-base guard refuses with `workspace_base_stale`.
  */
-function behind(): { clone: string; remote: string } {
-  const remote = join(root, 'remote', 'widgets.git')
-  const clone = join(root, 'src', 'widgets')
+function behind(name = 'widgets'): { clone: string; remote: string } {
+  const remote = join(root, 'remote', `${name}.git`)
+  const clone = join(root, 'src', name)
   git(root, 'init', '-q', '--bare', remote)
   git(root, 'init', '-q', clone)
   git(clone, 'remote', 'add', 'origin', remote)
@@ -45,10 +45,11 @@ function behind(): { clone: string; remote: string } {
   commit(clone, 'base.txt', 'base')
   git(clone, 'push', '-q', 'origin', 'main')
   // A second commit on the remote only: the clone cannot know it until it fetches.
-  git(root, 'clone', '-q', remote, join(root, 'peer'))
-  git(join(root, 'peer'), 'checkout', '-q', '-B', 'main', 'origin/main')
-  commit(join(root, 'peer'), 'later.txt', 'later')
-  git(join(root, 'peer'), 'push', '-q', 'origin', 'main')
+  const peer = join(root, `peer-${name}`)
+  git(root, 'clone', '-q', remote, peer)
+  git(peer, 'checkout', '-q', '-B', 'main', 'origin/main')
+  commit(peer, 'later.txt', 'later')
+  git(peer, 'push', '-q', 'origin', 'main')
   return { clone, remote }
 }
 function commit(clone: string, file: string, text: string): void {
@@ -104,13 +105,25 @@ describe('the cleanliness decision', () => {
     expect(remembered()).toEqual(['widgets 1 tracked'])
     expect(refresh("nothing-here").join("")).toBe("")
   })
-  it('leaves the deploy-managed checkout and a clone on another branch alone', () => {
-    const { clone } = behind()
-    git(clone, 'checkout', '-q', '-b', 'side')
-    const before = head(clone)
-    expect(refresh()).toEqual(['widgets: on side, fetched only (not on main)'])
-    expect(head(clone)).toBe(before)
-  })
+    it('leaves a clone on another branch where it is, having fetched it', () => {
+      const { clone } = behind()
+      git(clone, 'checkout', '-q', '-b', 'side')
+      const before = head(clone)
+      expect(refresh()).toEqual(['widgets: on side, fetched only (not on main)'])
+      expect(head(clone)).toBe(before)
+    })
+    it('leaves the deploy-managed checkout where it is, though it could fast-forward it', () => {
+      // The runtime's own checkout moves only when a deploy moves it, so what runs is what was reviewed. A clone that is merely
+      // *behind* is what makes this observable: an up-to-date one would look the same with the rule and without it.
+      const { clone, remote } = behind('dsh-superagent')
+      const before = head(clone)
+      // Behind the remote, not behind the clone's own `origin/main`: that ref is what a fetch would move, so it still names `before`.
+      expect(before).not.toBe(git(remote, 'rev-parse', '--short', 'main'))
+      expect(refresh()).toEqual(['dsh-superagent: deploy-managed, skipped'])
+      expect(head(clone)).toBe(before)
+      // A deploy-managed checkout is deliberately left alone, not stuck, so it is not counted as a skip that lasts.
+      expect(remembered()).toEqual([])
+    })
 })
 
 describe('a skip that lasts', () => {
