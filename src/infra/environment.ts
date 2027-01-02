@@ -3,13 +3,14 @@
  * Variables read by workers avoid `KEY|PASSWORD|SECRET|TOKEN` in their names because DSH strips credential-shaped variables from child environments.
  * Provides default-path guardrails rather than an OS-level security boundary, as workers run under the operator's OS user.
  */
-import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { lstatSync, realpathSync } from 'node:fs'
-import { delimiter, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import type { SubprocessOutputReader, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type { Deployment } from '../deployment.ts'
 import { SetupError } from '../setup.ts'
 import { CliError } from './commands.ts'
+import { ghRoutingScript } from './routing-script.ts'
 
 const MARKER = '# Written by dsh-superagent on every start; edits are lost.'
 /** Markers of files written under the project's earlier names (`dsh-tag`, `dsh-go`, `dsh-freelancer`), which `dsh-superagent` owns and replaces too. */
@@ -18,6 +19,22 @@ const LEGACY_MARKERS = ['dsh-tag', 'dsh-go', 'dsh-freelancer'].map(name => `# Wr
 export const WORKER_COMMANDS: readonly string[] = ['gh', 'git', 'lark-cli']
 export const workerBin = (stateDir: string): string => join(stateDir, 'worker-bin')
 export const workerGitConfig = (stateDir: string): string => join(stateDir, 'worker-gitconfig')
+/**
+ * The directory of the `gh` shim a Worker runs first: it resolves the Ticket from the directory the call runs in, then hands the call to
+ * that Ticket's own shim (`workerSetBin`) or, for a Ticket without a capability statement, to the deployment's (`workerBin`). See
+ * `docs/design/per-ticket-capabilities.md` §3.1.
+ */
+export const workerRouteBin = (stateDir: string): string => join(stateDir, 'worker-route-bin')
+/** The directory of one capability set's shims: `gh` answers for exactly the set's repositories. */
+export const workerSetBin = (stateDir: string, set: string): string => join(stateDir, 'worker-bin', `set-${set}`)
+/** The git configuration of one capability set: the credential helper refuses another repository than the set names. */
+export const workerSetGitConfig = (stateDir: string, set: string): string => join(stateDir, 'worker-gitconfigs', `set-${set}`)
+/**
+ * How a routed shim names one capability set: the sorted, lower-cased repositories joined by `-`, with `/` written `_`. A set is
+ * a fixed list of identifiers, so the name round-trips well enough for an operator to read it; the shim itself never parses it.
+ */
+export const capabilitySetName = (repositories: readonly string[]): string =>
+  repositories.map(repository => repository.toLowerCase()).sort().join('-').replaceAll('/', '_') || 'none'
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
 const gitQuote = (value: string): string => `"${value.replace(/[\\"]/g, char => `\\${char}`)}"`
 export const credentialHelper = (cli: string): string => `!${shellQuote(cli)} auth git-credential`
@@ -72,24 +89,101 @@ async function own(file: string, text: string, mode = 0o644): Promise<void> {
   await rename(temporary, file)
 }
 
+
+/**
+ * The body of the routed `gh` shim: it resolves the Ticket whose directory this call runs in, by asking the Ticket store, and hands the
+ * call to that Ticket's own shim, or to the deployment's when the Ticket carries no capability statement (the transition state). A call
+ * from outside every Ticket directory is refused: the shim cannot tell which authority to act with, so it acts with none.
+ * The store is read on every call and never cached, so a Ticket that ended between two calls reaches nothing.
+ * @param command - the deployment's own `gh` shim, absolute.
+ * @param root - the directory the Ticket directories are made in.
+ * @param store - the SQLite database `node:sqlite` reads for the answer.
+ */
+export function ghRouterBody(command: string, root: string, store: string, withoutShims: string): string {
+  // Reads a Ticket by the canonical path of its directory and reports whether it is live and what set it carries; printed on stdout,
+  // one word. Node is the executable that runs this plugin, so the shim needs nothing else to read the store.
+  const read = [
+    `import { DatabaseSync } from "node:sqlite"`,
+    `import { realpathSync } from "node:fs"`,
+    `const [root, here] = process.argv.slice(1)`,
+    `if (!here.startsWith(root + "/")) { process.stdout.write("missing"); process.exit(0) }`,
+    `const within = (path) => path === here || here.startsWith(path + "/")`,
+    `let database`,
+    `try { database = new DatabaseSync(process.env.DSH_SUPERAGENT_STORE, { readOnly: true }) } catch { process.stdout.write("absent"); process.exit(0) }`,
+    `const rows = database.prepare("SELECT id, value FROM ticket WHERE open = 1").all()`,
+    `for (const row of rows) {`,
+    `  const ticket = JSON.parse(row.value)`,
+    `  const directory = ticket.execution?.directory`,
+    `  if (!directory) continue`,
+    `  let canonical`,
+    `  try { canonical = realpathSync(directory) } catch { continue }`,
+    `  if (!within(canonical)) continue`,
+    `  const reached = Object.values(ticket.capabilities?.connectors ?? {}).flatMap(scope => scope.grants.map(grant => grant.repository))`,
+    `  if (!ticket.capabilities) { process.stdout.write("absent"); process.exit(0) }`,
+    `  process.stdout.write("set:" + (reached.map(r => r.toLowerCase()).sort().join("-").replaceAll("/", "_") || "none"))`,
+    `  process.exit(0)`,
+    `}`,
+    `process.stdout.write("missing")`,
+  ].join('\n')
+  return [
+    `command=${shellQuote(command)}`,
+    `root=${shellQuote(root)}`,
+    `store=${shellQuote(store)}`,
+    'here=$(pwd -P) || exit 1',
+    'directory=',
+    'walk=$here',
+    'while :; do',
+    '  case $walk in',
+    '    "$root") break ;;',
+    '    "$root"/*) break ;;',
+    '  esac',
+    '  parent=${walk%/*}',
+    '  case $parent in',
+    '    ""|"$walk") break ;;',
+    '  esac',
+    '  walk=$parent',
+    'done',
+    'case $walk in',
+    '  "$root") ;;',
+    // dash does not strip a prefix written as `"${var}"/`; the slash is part of the variable it strips.
+    '  "$root"/*) strip=$walk/',
+    '             rest=${here#"$strip"}',
+    '             case $rest in */*) rest=${rest%%/*} ;; esac',
+    '             directory=$walk/$rest ;;',
+    'esac',
+    'if [ -z "$directory" ]; then echo "gh: $here is not in a Ticket directory, so this call acts for no Ticket" >&2; exit 1; fi',
+    ...withoutShims.split('\n'),
+    // `node -e` evaluates as CommonJS, so the reader imports what it needs.
+    // The reader travels as a shell-quoted argument; it holds no single quotes of its own (the template below is written with double quotes).
+    `row=$(DSH_SUPERAGENT_STORE=$store node --input-type=module -e '${read}' "$root" "$directory" 2>/dev/null) || row=`,
+    'case $row in',
+    '  missing) echo "gh: $directory is not a live Ticket of this installation, so this call acts for none" >&2; exit 1 ;;',
+    '  absent) exec "$command" "$@" ;;',
+    '  set:*) exec "$(dirname "$command")/set-${row#set:}/gh" "$@" ;;',
+    '  *) echo "gh: the Ticket of $directory could not be read, so this call acts for none" >&2; exit 1 ;;',
+    'esac',
+  ].join('\n')
+}
+
 /**
  * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
  * Each shim strips the shim directory from PATH before exec so wrapper scripts resolving `gh` or `lark-cli` by name reach the real binary.
  */
-export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu'>, blockedCommands: readonly string[]): Promise<void> {
+export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu'>, blockedCommands: readonly string[],
+  sets: readonly (readonly string[])[] = []): Promise<void> {
   const { stateDir, repository, github, feishu } = deployment
   const dir = workerBin(stateDir)
   await mkdir(dir, { recursive: true })
-  const before = await readdir(dir)
+  const before = (await readdir(dir)).filter(name => !name.startsWith('set-'))
   for (const name of before) { const file = join(dir, name); if (!await written(file)) throw new SetupError('foreignFile', { file }) }
   // Workers may be running concurrently: write each shim to a temp file and atomically rename it so no command ever resolves past the shim directory.
-  const kept = new Set<string>()
-  const shim = async (name: string, body: string): Promise<void> => {
-    const temporary = join(dir, `.${name}.${process.pid}.tmp`)
+  const write = async (file: string, body: string): Promise<void> => {
+    const temporary = `${file}.${process.pid}.tmp`
     await writeFile(temporary, `#!/bin/sh\n${MARKER}\n${body}\n`, { mode: 0o755 })
-    await rename(temporary, join(dir, name))
-    kept.add(name)
+    await rename(temporary, file)
   }
+  const kept = new Set<string>()
+  const shim = async (name: string, body: string): Promise<void> => { await write(join(dir, name), body); kept.add(name) }
   const withoutShims = [
     `self=${shellQuote(dir)}`, 'rest=', 'IFS=:', 'set -f',
     'for entry in $PATH; do [ "$entry" = "$self" ] || rest="${rest:+$rest:}$entry"; done',
@@ -103,19 +197,57 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
   }
   for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
-  await own(workerGitConfig(stateDir), [
+  await own(workerGitConfig(stateDir), gitConfiguration(github.cli))
+  await writeSets(stateDir, dir, sets, { github, withoutShims, write })
+}
+
+/** The isolated git configuration every Worker's git reads: no operator settings, one credential helper, LFS filters. */
+function gitConfiguration(cli: string): string { return gitConfigurationWith(credentialHelper(cli)) }
+/** The same configuration with a helper given as a shell command, which is what a set's own `gh` is. */
+function writeSetGitConfig(path: string, helper: string): Promise<void> {
+  return mkdir(dirname(path), { recursive: true }).then(async () => {
+    await writeFile(`${path}.${process.pid}.tmp`, gitConfigurationWith(helper), { mode: 0o644 })
+    await rename(`${path}.${process.pid}.tmp`, path)
+  })
+}
+function gitConfigurationWith(helper: string): string {
+  return [
     MARKER,
     // Make git refuse to commit without an explicit identity set by the worker instead of guessing from the operator's OS user.
     '[user]', '\tuseConfigOnly = true',
     '[credential]', '\thelper =',
-    '[credential "https://github.com"]', `\thelper = ${gitQuote(credentialHelper(github.cli))}`,
-    '[url "https://github.com/"]', '\tinsteadOf = git@github.com:', '\tinsteadOf = ssh://git@github.com/',
+    '[credential "https://github.com"]', `\thelper = ${gitQuote(helper)}`,
+    '[url "https://github.com/"]', '\tinsteadOf = git@github.com:', '\tinsteadOf = ssh://git@github.com:',
     // Include Git LFS filters because the operator's global gitconfig (which usually holds them) is ignored.
     '[filter "lfs"]', '\tclean = git-lfs clean -- %f', '\tsmudge = git-lfs smudge -- %f', '\tprocess = git-lfs filter-process', '\trequired = true',
-  ].join('\n') + '\n')
+  ].join('\n') + '\n'
 }
 
-/** Applies environment overrides and prepends worker shims to `process.env.PATH`, returning a restore callback. */
+/**
+ * Writes the per-set shims and git configurations, and the routed `gh` that picks one of them for the Ticket a call runs in. A set that
+ * is no longer named is removed; the routed shim refuses a directory that maps to no live Ticket, so a set left behind is never reached.
+ */
+async function writeSets(stateDir: string, deploymentsBin: string, sets: readonly (readonly string[])[],
+  context: { github: Deployment['github']; withoutShims: string; write(file: string, body: string): Promise<void> }): Promise<void> {
+  const { github, withoutShims, write } = context
+  const named = new Map<string, readonly string[]>()
+  for (const set of sets) named.set(capabilitySetName(set), set)
+  for (const [name, set] of named) {
+    const bin = workerSetBin(stateDir, name)
+    await mkdir(bin, { recursive: true })
+    await write(join(bin, 'gh'), ghRoutingScript(github.cli, set, withoutShims))
+    // The set's own `gh` is its credential helper: git meets the same decision `gh` makes, and a repository outside the set is answered
+    // with nothing, so git fails the operation rather than falling back to another helper.
+    const helper = `!${shellQuote(join(bin, 'gh'))} auth git-credential`
+    await writeSetGitConfig(workerSetGitConfig(stateDir, name), helper)
+  }
+  for (const name of await readdir(join(stateDir, 'worker-bin')).catch(() => [] as string[])) {
+    if (name.startsWith('set-') && !named.has(name.slice('set-'.length))) await rm(join(stateDir, 'worker-bin', name), { recursive: true, force: true })
+  }
+  await mkdir(workerRouteBin(stateDir), { recursive: true })
+  await write(join(workerRouteBin(stateDir), 'gh'), ghRouterBody(join(deploymentsBin, 'gh'), join(stateDir, 'work'), join(stateDir, 'orchestrator.sqlite'), withoutShims))
+}
+
 export function applyEnvironment(variables: Record<string, string | undefined>, stateDir: string, path: string): () => void {
   const values = { ...variables, PATH: [workerBin(stateDir), path].join(delimiter) }
   const previous = Object.fromEntries(Object.keys(values).map(name => [name, process.env[name]]))
