@@ -12,19 +12,10 @@ import { MUTATION_SCOPES, ManagementPrincipals, READ_SCOPES, type ManagementScop
 import { ManagementAudit } from '../src/app/audit.ts'
 import { OperatorCredential, type OperatorCredentialSources } from '../src/app/operator-credential.ts'
 import { startRuntime } from './fixtures/host.ts'
+import { cleanupCredentialFiles, credentialFile } from './fixtures/credential-file.ts'
 
 const directories: string[] = []
-afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
-
-/** A deployment-owned credential file holding `secret`, readable only by this user, as a start requires. */
-function credentialFile(secret: string, mode = 0o600): string {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-operator-credential-'))
-  directories.push(directory)
-  const path = join(directory, 'bootstrap')
-  writeFileSync(path, `${secret}\n`, { mode })
-  chmodSync(path, mode)
-  return path
-}
+afterEach(() => { cleanupCredentialFiles(); for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
 /** A canonical 32-byte secret in base64url; `b` gives a different one. */
 const secret = (b = 'C'): string => Buffer.from(b.repeat(32)).toString('base64url')
 const SCOPES: ManagementScope[] = [...READ_SCOPES, ...MUTATION_SCOPES]
