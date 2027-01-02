@@ -40,6 +40,11 @@ export const WORKSPACE_BASE_STALE = 'workspace_base_stale'
 export const BASE_NOT_REFERENCE = 'base_not_reference'
 /** The named reason a configured base clone cannot be read at all: a configuration error, not a stale base. */
 export const BASE_CLONE_UNUSABLE = 'base_clone_unusable'
+/**
+ * The named reason a base clone's own Git configuration cannot be read or repaired before a workspace is prepared from it
+ * (#390): the clone carries credentials a turn left, and git could not be told to remove them.
+ */
+export const BASE_UNREPAIRABLE = 'base_unrepairable'
 
 /** The commit the base clone is compared against when no base branch is configured: the remote's default branch. */
 const DEFAULT_BASE_BRANCH = 'HEAD'
@@ -323,7 +328,7 @@ export async function checkBaseClone(subprocess: Runner, base: BaseClone, signal
  * misconfigured.
  */
 export class StaleBaseError extends Error {
-  constructor(readonly reason: typeof WORKSPACE_BASE_STALE | typeof BASE_NOT_REFERENCE | typeof BASE_CLONE_UNUSABLE, message: string) {
+  constructor(readonly reason: typeof WORKSPACE_BASE_STALE | typeof BASE_NOT_REFERENCE | typeof BASE_CLONE_UNUSABLE | typeof BASE_UNREPAIRABLE, message: string) {
     super(message)
     this.name = 'StaleBaseError'
   }
@@ -340,6 +345,18 @@ export function unusableBaseMessage(directory: string, branch: string, reason: s
   return `The base clone configured by ${setting} cannot be used: ${reason}. No workspace is prepared from it until the setting `
     + `names a Git repository whose branch executor.baseBranch (${branch}) is tracked (${BASE_CLONE_UNUSABLE}). Set ${setting} to the `
     + 'host path of the clone the prepare command adds worktrees to, or clear it to prepare without the stale-base guard.'
+}
+
+/**
+ * The refusal of a base clone whose own Git configuration could not be read or repaired before a workspace was prepared from
+ * it (#390): the file is named, and so is the command that removes the keys a base clone never carries.
+ */
+export function unrepairableBaseMessage(directory: string, error: unknown): string {
+  const reason = error instanceof Error ? error.message : String(error)
+  return `The base clone at ${directory} could not be prepared: ${reason}. No workspace is prepared from a clone whose own Git `
+    + `configuration cannot be checked and repaired (${BASE_UNREPAIRABLE}). Remove the credential.* and http.*extraheader keys from `
+    + `${join(directory, '.git', 'config')} by hand, for example with git -C ${directory} config --local --unset-all <key>, and retry `
+    + 'the Ticket.'
 }
 
 /**
