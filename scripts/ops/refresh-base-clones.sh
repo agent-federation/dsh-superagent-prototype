@@ -15,7 +15,7 @@
 # The test passes a temporary root and state file.
 set -u
 ROOT=${1:-/home/agent/src}
-STATE=${2:-${XDG_STATE_HOME:-$HOME/.local/state}/dsh-superagent/refresh-base-clones.state}
+STATE=${2:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/dsh-superagent/refresh-base-clones.state}
 ONLY=${3:-}
 # The runtime's own checkout is deliberately not refreshed here: it moves only when a deploy moves it, so that what
 # runs is what was reviewed and deployed, never whatever upstream main happens to be.
@@ -56,7 +56,12 @@ for dir in "$ROOT"/*; do
   changes=$(git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null)
   [ -z "$changes" ] || { left "$name" tracked "$name: tracked changes, skipped"; continue; }
   before=$(git -C "$dir" rev-parse --short HEAD 2>/dev/null)
-  git -C "$dir" fetch -q origin main 2>/dev/null || { echo "$name: fetch failed"; continue; }
+  # No unconditional second fetch: the one above fetched every branch, so `origin/main` already names what this merge would take.
+  # Fetching it again spends a round-trip on each clean clone, every hour, for a ref that was just fetched. A clone made
+  # `--single-branch` has no `origin/main` to merge, so that one case still asks the remote for it — a local check, so a round-trip only
+  # where there is something to gain.
+  git -C "$dir" rev-parse --verify -q origin/main >/dev/null 2>&1 \
+    || { git -C "$dir" fetch -q origin main 2>/dev/null || { echo "$name: fetch failed"; continue; }; }
   git -C "$dir" merge -q --ff-only origin/main 2>/dev/null \
     || { left "$name" diverged "$name: not a fast-forward, left as $before"; continue; }
   after=$(git -C "$dir" rev-parse --short HEAD)
