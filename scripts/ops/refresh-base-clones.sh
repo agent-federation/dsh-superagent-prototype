@@ -13,6 +13,11 @@
 # <root> defaults to /home/agent/src, <state file> to $XDG_STATE_HOME/dsh-superagent/refresh-base-clones.state (else under
 # ~/.local/state), and a <name> restricts the run to the one clone of that name, leaving the other clones' records as they are.
 # The test passes a temporary root and state file.
+#
+# A clone left behind is named along with the tracked paths that hold it back (#406), so an operator reads which file to clean in the
+# journal itself: `widgets: tracked changes, skipped (src/a.ts, src/b.ts, … and 2 more)`. The summary is one Node one-liner rather than
+# an awk so that it is the Executor's own wording (`src/executor/base.ts`, `changedPaths`) from the same `git status`; Node is already
+# required of whatever host runs this instance, and a host without it still gets the bare skip line it always got.
 set -u
 ROOT=${1:-/home/agent/src}
 STATE=${2:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/dsh-superagent/refresh-base-clones.state}
@@ -23,6 +28,33 @@ SKIP="dsh-superagent"
 # The state file remembers the clones left behind by consecutive runs — one `<name> <count> <reason>` line each — so that a skip
 # which lasts is reported as lasting rather than repeated once an hour into a journal nobody reads (#399). It is written whole at
 # the end of the run, through a temporary file, so a run that dies part-way leaves the previous one intact rather than half a line.
+# Which tracked paths `git status` names, as the journal and the Executor's refusal spell them; when Node is missing and this cannot run,
+# the line falls back to the clone's name alone, which is still the skip it always was.
+CHANGED_PATHS=$(cat <<'NODE'
+const SHOWN = 3
+const read = (text) => {
+  const paths = []
+  let untracked = false
+  for (const line of String(text).split('\n').filter(Boolean)) {
+    // `XY path`: `-z` keeps every path as Git wrote it, unquoted, and `--no-renames` leaves no two-path entry behind.
+    const status = line.slice(0, 2)
+    const rest = line.slice(2)
+    const path = rest.startsWith(' ') ? rest.slice(1) : rest
+    if (status === '??') { untracked = true; continue }
+    if (status === '!!') continue
+    const target = path.includes(' -> ') ? path.slice(path.lastIndexOf(' -> ') + 4) : path
+    paths.push(!target.startsWith('"') && /["\\]/.test(target) ? `"${target}"` : target)
+  }
+  if (!paths.length) return untracked ? '(untracked files only)' : '(no tracked changes)'
+  const rest = paths.length - SHOWN
+  return `(${paths.slice(0, SHOWN).join(', ')}${rest > 0 ? `, \u2026 and ${rest} more` : ''})`
+}
+let raw = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => { raw += chunk })
+process.stdin.on('end', () => process.stdout.write(read(raw)))
+NODE
+)
 mkdir -p "$(dirname "$STATE")" 2>/dev/null
 entries=
 [ -f "$STATE" ] && entries=$(cat "$STATE" 2>/dev/null)
@@ -53,8 +85,16 @@ for dir in "$ROOT"/*; do
   [ "$branch" = "main" ] || { echo "$name: on $branch, fetched only (not on main)"; continue; }
   # Only *tracked* changes make a clone too dirty to fast-forward. An untracked file or directory — a .worktrees/ left behind by a
   # removed worktree (#399), a scratch file — cannot be lost by a fast-forward, so it must not freeze the clone for every Ticket.
-  changes=$(git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null)
-  [ -z "$changes" ] || { left "$name" tracked "$name: tracked changes, skipped"; continue; }
+  changes=$(git -C "$dir" status --porcelain --untracked-files=no -z --no-renames 2>/dev/null | tr '\000' '\n')
+  # The paths are the point of the line (#406): a skip that names no file sends the operator to `git status` in that clone, and the
+  # clone stays behind until someone goes.
+  [ -z "$changes" ] || {
+    # The leading newline asks for the clone's own order (Git sorts status by path) rather than the working-tree one.
+    named=$(printf '\n%s' "$changes" | node -e "$CHANGED_PATHS" 2>/dev/null)
+    # No space before the parenthesis when Node could not say: a line ending in "skipped" is what the older journal greps for.
+    left "$name" tracked "$name: tracked changes, skipped${named:+ $named}"
+    continue
+  }
   before=$(git -C "$dir" rev-parse --short HEAD 2>/dev/null)
   # No unconditional second fetch: the one above fetched every branch, so `origin/main` already names what this merge would take.
   # Fetching it again spends a round-trip on each clean clone, every hour, for a ref that was just fetched. A clone made

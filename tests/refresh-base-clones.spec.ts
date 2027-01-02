@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { gitEnv } from './fixtures/git.ts'
@@ -79,32 +79,65 @@ describe('the cleanliness decision', () => {
     expect(readFileSync(join(clone, '.worktrees', 'some-ticket', 'notes.md'), 'utf8')).toBe('left behind\n')
     expect(remembered()).toEqual([])
   })
-  it('skips a clone with a modified tracked file, and leaves the modification in place', () => {
+  it('skips a clone with a modified tracked file, names that file, and leaves the modification in place', () => {
     const { clone } = behind()
     const before = head(clone)
     writeFileSync(join(clone, 'base.txt'), 'edited by hand\n')
-    expect(refresh()).toEqual(['widgets: tracked changes, skipped'])
+    // #406: the file is named, so an operator reads which one to clean in the journal rather than going to the clone to ask.
+    expect(refresh()).toEqual(['widgets: tracked changes, skipped (base.txt)'])
     expect(head(clone)).toBe(before)
     expect(readFileSync(join(clone, 'base.txt'), 'utf8')).toBe('edited by hand\n')
   })
-  it('skips a clone with a staged change and an untracked file beside it: a tracked change is what counts', () => {
+  it('skips a clone with a staged change and an untracked file beside it: a tracked change is what counts, and it is named', () => {
     const { clone } = behind()
     const before = head(clone)
     writeFileSync(join(clone, 'staged.txt'), 'staged\n')
     git(clone, 'add', 'staged.txt')
     writeFileSync(join(clone, 'scratch.txt'), 'untracked\n')
-    expect(refresh()).toEqual(['widgets: tracked changes, skipped'])
+    expect(refresh()).toEqual(['widgets: tracked changes, skipped (staged.txt)'])
     expect(head(clone)).toBe(before)
+  })
+  it('names the first few changed paths and counts the rest, as the host clone of 2027-01-02 held four', () => {
+    // Three paths are tracked first, so that they can be edited rather than created: a new file is untracked, and holds nothing
+    // back. Then the base file the fixture tracks is edited too, and the clone stays one commit behind `origin/main` as it was.
+    const { clone } = behind()
+    mkdirSync(join(clone, 'src'), { recursive: true })
+    for (const path of ['src/runtime.ts', 'src/dsh.ts', 'src/environment.ts']) writeFileSync(join(clone, path), 'base\n')
+    git(clone, 'add', '.')
+    git(clone, 'commit', '-q', '-m', 'base')
+    for (const path of ['src/runtime.ts', 'src/dsh.ts', 'src/environment.ts', 'base.txt']) writeFileSync(join(clone, path), 'draft\n')
+    // Git's own order, which is the path's: `base.txt` before `src/dsh.ts` and `src/environment.ts`.
+    expect(refresh()).toEqual(['widgets: tracked changes, skipped (base.txt, src/dsh.ts, src/environment.ts, \u2026 and 1 more)'])
+    // One file fewer and the three are named one by one: what the fourth one added was the count of the rest.
+    writeFileSync(join(clone, 'base.txt'), 'base\n')
+    expect(refresh()).toEqual(['widgets: tracked changes, skipped (src/dsh.ts, src/environment.ts, src/runtime.ts) (skipped on 2 consecutive runs)'])
+    rmSync(join(clone, 'src', 'environment.ts'))
+    expect(refresh()).toEqual(['widgets: tracked changes, skipped (src/dsh.ts, src/environment.ts, src/runtime.ts) (skipped on 3 consecutive runs)'])
+    // The local commit only made the three tracked: nothing fast-forwarded the clone.
+    expect(git(clone, 'rev-parse', '--short', 'HEAD')).not.toBe(tip(clone))
+  })
+  it('names the destination of a rename, and a deleted tracked file', () => {
+    const { clone } = behind()
+    writeFileSync(join(clone, 'old.txt'), 'moved\n')
+    git(clone, 'add', 'old.txt')
+    git(clone, 'commit', '-q', '-m', 'old')
+    git(clone, 'mv', 'old.txt', 'new.txt')
+    // A rename is a tracked change to both of its paths, and the script reads Git's `-z` entries, where it is those two rather
+    // than one `old -> new` line: both are named, so nothing is left for a reader to infer.
+    expect(refresh()).toEqual(['widgets: tracked changes, skipped (new.txt, old.txt)'])
+    git(clone, 'reset', '-q', '--hard', 'HEAD')
+    rmSync(join(clone, 'base.txt'))
+    expect(refresh()).toEqual(['widgets: tracked changes, skipped (base.txt) (skipped on 2 consecutive runs)'])
   })
   it('restricts a run to the one clone named, so one clone can be exercised without fetching the rest', () => {
     const { clone } = behind()
     // Two clones: only the named one is looked at, and the other keeps no note in the state file either.
     git(root, 'clone', '-q', join(root, 'remote', 'widgets.git'), join(root, 'src', 'gadgets'))
     writeFileSync(join(clone, 'base.txt'), 'edited by hand\n')
-    expect(refresh('widgets')).toEqual(['widgets: tracked changes, skipped'])
+    expect(refresh('widgets')).toEqual(['widgets: tracked changes, skipped (base.txt)'])
     expect(remembered()).toEqual(['widgets 1 tracked'])
-    // A clone the restricted run does not look at keeps its record: the restriction narrows the run, not the memory.
-    expect(refresh('widgets')).toEqual(['widgets: tracked changes, skipped (skipped on 2 consecutive runs)'])
+    // A clone the restricted run does not look at keeps its record: the restriction narrows the run, not its memory.
+    expect(refresh('widgets')).toEqual(['widgets: tracked changes, skipped (base.txt) (skipped on 2 consecutive runs)'])
     expect(remembered()).toEqual(['widgets 2 tracked'])
     expect(refresh('nothing-here').join('')).toBe('')
     expect(remembered()).toEqual(['widgets 2 tracked'])
@@ -135,9 +168,9 @@ describe('a skip that lasts', () => {
     const { clone } = behind()
     const before = head(clone)
     writeFileSync(join(clone, 'base.txt'), 'edited by hand\n')
-    expect(refresh()).toEqual(['widgets: tracked changes, skipped'])
-    expect(refresh()).toEqual(['widgets: tracked changes, skipped (skipped on 2 consecutive runs)'])
-    expect(refresh()).toEqual(['widgets: tracked changes, skipped (skipped on 3 consecutive runs)'])
+    expect(refresh()).toEqual(['widgets: tracked changes, skipped (base.txt)'])
+    expect(refresh()).toEqual(['widgets: tracked changes, skipped (base.txt) (skipped on 2 consecutive runs)'])
+    expect(refresh()).toEqual(['widgets: tracked changes, skipped (base.txt) (skipped on 3 consecutive runs)'])
     expect(remembered()).toEqual(['widgets 3 tracked'])
     // The file is restored: the clone refreshes and its line leaves the state file.
     writeFileSync(join(clone, 'base.txt'), 'base\n')
@@ -148,7 +181,7 @@ describe('a skip that lasts', () => {
     const { clone } = behind()
     writeFileSync(join(clone, 'base.txt'), 'edited by hand\n')
     expect(refresh()).toHaveLength(1)
-    expect(refresh()).toEqual(['widgets: tracked changes, skipped (skipped on 2 consecutive runs)'])
+    expect(refresh()).toEqual(['widgets: tracked changes, skipped (base.txt) (skipped on 2 consecutive runs)'])
     // A commit of its own on main, and the tracked edit undone: now it is not a fast-forward, which is a different skip.
     git(clone, 'checkout', '-q', '--', 'base.txt')
     commit(clone, 'local.txt', 'local work')
@@ -164,8 +197,8 @@ describe('a skip that lasts', () => {
     const other = join(root, 'src', 'gadgets')
     git(root, 'clone', '-q', join(root, 'remote', 'widgets.git'), other)
     git(other, 'checkout', '-q', '-B', 'main', 'origin/main')
-    expect(refresh()).toEqual(['gadgets: current (' + head(other) + ')', 'widgets: tracked changes, skipped'])
-    expect(refresh()).toEqual(['gadgets: current (' + head(other) + ')', 'widgets: tracked changes, skipped (skipped on 2 consecutive runs)'])
+    expect(refresh()).toEqual(['gadgets: current (' + head(other) + ')', 'widgets: tracked changes, skipped (base.txt)'])
+    expect(refresh()).toEqual(['gadgets: current (' + head(other) + ')', 'widgets: tracked changes, skipped (base.txt) (skipped on 2 consecutive runs)'])
     expect(remembered()).toEqual(['widgets 2 tracked'])
   })
 })

@@ -21,7 +21,7 @@ import { SettingsSchema } from '../src/policy.ts'
 import { DshExecutor } from '../src/executor/dsh.ts'
 import { testTicket } from './fixtures/ticket.ts'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { BASE_CLONE_UNUSABLE, BASE_NOT_REFERENCE, BASE_UNREPAIRABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, baseCloneFor, baseCloneOf, baseIsBehind, checkBaseClone,
+import { BASE_CLONE_UNUSABLE, BASE_NOT_REFERENCE, BASE_UNREPAIRABLE, CHANGED_PATHS_SHOWN, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, baseCloneFor, baseCloneOf, baseIsBehind, changedPaths, checkBaseClone,
   notReferenceBaseMessage, repositoryDirectoryName, repositoryOf, staleBaseGuardNotice, staleBaseMessage, unrepairableBaseMessage, unresolvableBaseMessage, unusableBaseMessage } from '../src/executor/base.ts'
 import { gitEnv } from './fixtures/git.ts'
 
@@ -287,6 +287,41 @@ describe('stale base guard over Git', () => {
   })
 })
 
+/**
+ * The summary of a dirty clone's paths (#406), which the launch refusal and `scripts/ops/refresh-base-clones.sh` both print: one
+ * phrasing for the journal and the Ticket failure, drawn from what `git status --porcelain=v1 --untracked-files=no` returns.
+ */
+describe('changedPaths', () => {
+  it('names up to three paths in the order Git prints them, and counts the rest', () => {
+    expect(CHANGED_PATHS_SHOWN).toBe(3)
+    // The host clone of 2027-01-02: four tracked files modified, three of them in a directory.
+    expect(changedPaths([' M base.txt', ' M src/dsh.ts', ' M src/environment.ts', ' M src/runtime.ts']))
+      .toBe('(base.txt, src/dsh.ts, src/environment.ts, \u2026 and 1 more)')
+    expect(changedPaths([' M src/dsh.ts', ' M src/runtime.ts'])).toBe('(src/dsh.ts, src/runtime.ts)')
+    expect(changedPaths(['A  one.txt', 'M  two.txt', ' D three.txt'])).toBe('(one.txt, two.txt, three.txt)')
+    // Six changes: three named, three counted.
+    expect(changedPaths([' M a', ' M b', ' M c', ' M d', ' M e', ' M f'])).toBe('(a, b, c, \u2026 and 3 more)')
+  })
+  it('says which of the two clean-looking trees it is, because "no tracked changes" alone would be untrue', () => {
+    expect(changedPaths([])).toBe('(no tracked changes)')
+    // A clone held back for nothing is not possible, but a reader still learns that only untracked paths are there (#399).
+    expect(changedPaths(['?? .worktrees/some-ticket/notes.md'])).toBe('(untracked files only)')
+  })
+  it('names the file of a staged delete, the destination of a rename, and quotes a path Git would have quoted', () => {
+    expect(changedPaths(['D  gone.txt', '?? scratch.txt'])).toBe('(gone.txt)')
+    // The guard reads `git status -z --no-renames`, which reports a rename as its two paths; a list that still carries the
+    // arrow of a non-`-z` entry names the destination, which is the path to look at.
+    expect(changedPaths(['R  old.txt -> new.txt'])).toBe('(new.txt)')
+    // `-z` leaves a path unquoted however it is spelt, and a line is quoted here exactly once, so a shell or a reader cannot be
+    // led anywhere else by a quote or a backslash in a name.
+    expect(changedPaths([' M src/we"ird.ts', ' M src/back\\slash.ts'])).toBe('("src/we"ird.ts", "src/back\\slash.ts")')
+    // A path Git itself left in quotes is shown as Git wrote it, not quoted twice.
+    expect(changedPaths([' M "src/we\\"ird.ts"'])).toBe('("src/we\\"ird.ts")')
+    // An entry this cannot read is still named: an empty list would read as a clean tree.
+    expect(changedPaths(['garbage'])).toBe('(garbage)')
+  })
+})
+
 /** The executor settings a per-repository guard is resolved from; a settings test reads them through the schema, a unit test directly. */
 const templateSettings = (baseCloneTemplate: string, baseCloneRoots: string[] = [], baseBranch = 'main') =>
   ({ baseClone: '', baseCloneTemplate, baseCloneRoots, baseBranch })
@@ -484,6 +519,56 @@ describe('the guard a Ticket launches under names that Ticket\'s repository', ()
     expect(behind).not.toBe(tip)
     // The refusal kept nothing: the Ticket directory is not left behind for a retry to treat as prepared.
     expect(existsSync(ticket.execution.directory)).toBe(false)
+  })
+  it("names the tracked files a Worker left in a stale clone, in the launch refusal and in the guard's own reading (#406)", async () => {
+    const a = await cloneAt('widgets')
+    // The host clone of 2027-01-02, in miniature: behind its remote because the refresh skipped it, and dirty because a Worker
+    // wrote three files into it. The files are tracked in the clone's own history first, and pushed, so they are tracked edits
+    // and the clone is behind rather than ahead of its remote.
+    for (const path of ['base.txt', 'runtime.ts', 'dsh.ts']) writeFileSync(join(a.clone, path), 'base\n')
+    await git(a.clone, ['add', '.'])
+    await git(a.clone, ['-c', 'user.name=Seed', '-c', 'user.email=seed@example.com', 'commit', '-qm', 'tracked'])
+    await git(a.clone, ['push', '-q', 'origin', 'main'])
+    await advanceRemote(a.remote)
+    await git(a.clone, ['fetch', '-q', 'origin'])
+    // The Worker's writes are the hypothesis this test is about: a guard that read a clean tree would pass without them.
+    for (const path of ['base.txt', 'runtime.ts', 'dsh.ts']) writeFileSync(join(a.clone, path), 'draft\n')
+    expect((await git(a.clone, ['status', '--porcelain=v1', '--untracked-files=no'])).stdout.trim().split('\n')).toHaveLength(3)
+    const behind = await head(a.clone)
+    const check = await checkBaseClone(runner, { directory: a.clone, branch: 'main' }, signal)
+    expect(check).toMatchObject({ state: 'stale', changed: [' M base.txt', ' M dsh.ts', ' M runtime.ts'] })
+    const ticket = { ...testTicket('t-dirty', join(root, 'state', 'work', 't-dirty')),
+      execution: { name: 't-dirty', directory: join(root, 'state', 'work', 't-dirty'), assignment: 'x' } }
+    environment.current = { DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets' }
+    const error = await rejection(prepareDirectory(executorWith([], '', 'main', template()), ticket, environment.current))
+    expect(error.name).toBe('StaleBaseError')
+    // The failure tells its reader what to clean, in the words the journal line of refresh-base-clones.sh uses.
+    expect(error.message).toContain(WORKSPACE_BASE_STALE)
+    expect(error.message).toContain('Its working tree carries tracked changes (base.txt, dsh.ts, runtime.ts)')
+    expect(error.message).toContain(`git -C ${a.clone} status`)
+    expect(error.message).toContain(`git -C ${a.clone} checkout -- <path>`)
+    expect(error.message).toContain(`git -C ${a.clone} merge --ff-only origin/main`)
+    // Nothing was prepared from it, and the edits are still where the Worker left them: the guard reads, never cleans.
+    expect(existsSync(ticket.execution.directory)).toBe(false)
+    expect(readFileSync(join(a.clone, 'dsh.ts'), 'utf8')).toBe('draft\n')
+    expect(await head(a.clone)).toBe(behind)
+  })
+  it('says a clean stale clone carries no tracked changes, rather than leaving the question open', async () => {
+    const a = await cloneAt('widgets')
+    await advanceRemote(a.remote)
+    await git(a.clone, ['fetch', '-q', 'origin'])
+    // An untracked path is not a tracked change (#399), and the guard reads none: the refusal then says so rather than
+    // leaving the operator to wonder whether anything was read at all.
+    mkdirSync(join(a.clone, '.worktrees', 'some-ticket'), { recursive: true })
+    writeFileSync(join(a.clone, '.worktrees', 'some-ticket', 'notes.md'), 'left behind\n')
+    const check = await checkBaseClone(runner, { directory: a.clone, branch: 'main' }, signal)
+    expect(check).toMatchObject({ state: 'stale', changed: [] })
+    const ticket = { ...testTicket('t-clean', join(root, 'state', 'work', 't-clean')),
+      execution: { name: 't-clean', directory: join(root, 'state', 'work', 't-clean'), assignment: 'x' } }
+    environment.current = { DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets' }
+    const error = await rejection(prepareDirectory(executorWith([], '', 'main', template()), ticket, environment.current))
+    expect(error.message).toContain('Its working tree carries no tracked changes (no tracked changes).')
+    expect(error.message).toContain(WORKSPACE_BASE_STALE)
   })
   it('refuses a Ticket for a clone that is ahead of its remote, names the branch and the commit, and never prepares from it (#339)', async () => {
     const a = await cloneAt('widgets')
