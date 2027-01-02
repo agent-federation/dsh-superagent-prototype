@@ -190,13 +190,16 @@ it('answers no token, host path, prompt or host metric, even when the process en
 function stateHost(options: Options = {}) {
   return { ...host(options), settings: { view: () => ({}), recordsItself: () => true, save: async () => undefined, pause: async () => undefined,
     sync: async () => ({}), refreshLabels: async () => ({}) }, sources: { instances: () => [], environments: () => [], declarations: () => [] },
-    sessions: { status: () => ({}), delivery: async () => 'injected', notify: () => {} }, versions: {} } as Partial<Record<keyof HttpHost, unknown>>
+    sessions: { status: () => ({}), delivery: async () => 'injected', notify: () => {} }, versions: {},
+    // The accept mode the state reports (#398), as the Runtime reads it from the saved settings.
+    mode: { mode: 'auto', revision: 1 } } as Partial<Record<keyof HttpHost, unknown>>
 }
 
 it('leaves /state unchanged: the capacity route adds no field to it', async () => {
   const call = mount(stateHost())
   const state = await call('GET', 'state')
   expect(state.status).toBe(200)
-  expect(Object.keys(body(state.text)).sort()).toEqual(['capabilityDenied', 'health', 'load', 'masterId', 'paused', 'principal', 'setup', 'versions'])
+  expect(Object.keys(body(state.text)).sort()).toEqual(['capabilityDenied', 'health', 'load', 'masterId', 'mode', 'paused', 'principal', 'setup', 'versions'])
   expect(body(state.text).load).toEqual({ running: 0, queued: 0, maxWorkers: 3 })
+  expect(body(state.text).mode).toEqual({ mode: 'auto', revision: 1 })
 })

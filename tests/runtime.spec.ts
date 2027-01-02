@@ -2247,3 +2247,75 @@ it('ends a dispatched Ticket merged from its own branch, with no report and no h
   expect(agents.get(sessionId)!.cancel).toHaveBeenCalledOnce()
   expect(ended.ended!.by).toBe('executor')
 })
+
+describe('the accept mode, said in health and in the state (#398)', () => {
+  /**
+   * Start the fixture's instance on a store no `eval` block was ever saved in — revision 0, so the schema default is what the
+   * runtime reads, as a fresh deployment's is.
+   */
+  const freshBlock = async () => {
+    await runtime.stop()
+    const store = new Store(join(directory, 'orchestrator.sqlite'))
+    for (const name of store.keys('settings-')) store.delete(name)
+    store.delete(KV.settings.block('eval'))
+    // Seed the deployment again, as `beforeEach` does: the start finds it through the environment it writes.
+    seed(store)
+    store.close()
+    const ctx = new Context()
+    for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
+    runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts)
+    MUTATION_OPERATOR.operator = runtime.principals.issueOperator({ operatorId: 'zaebee', scopes: MUTATION_SCOPES })
+    await runtime.ready
+    runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
+    expect(runtime.store.blockRevision('eval')).toBe(0)
+    return runtime
+  }
+  // As the Settings page saves it, which is the path an operator's save takes.
+  const saveEval = (mode: 'observe' | 'auto') => runtime.settings.save('eval', { ...runtime.store.settings().eval, mode },
+    runtime.store.blockRevision('eval'), 'panel')
+
+  it('a fresh store runs on the schema default and reports observing rather than ready, naming the mode and that nobody saved it', async () => {
+    await freshBlock()
+    expect(runtime.store.settings().eval.mode).toBe('observe')
+    await vi.waitFor(() => expect(runtime.health.eval).toMatchObject({ state: 'paused' }))
+    const entry = runtime.health.eval!
+    expect(entry.state).not.toBe('ready')
+    expect(entry).toMatchObject({ state: 'paused', code: 'evalModeObservingUnsaved', values: { mode: 'observe', revision: '0' } })
+    expect(entry.detail).toContain('The eval mode is observe, the schema default')
+    // The same instance reports it in `/api/state`, so the panel needs no Settings save to show it.
+    expect(((await api('GET', 'state')).body as { mode: unknown }).mode).toEqual({ mode: 'observe', revision: 0, blocked: 'unsaved' })
+    expect(((await api('GET', 'state')).body as { health: Record<string, unknown> }).health.eval).toMatchObject({ state: 'paused',
+      values: { mode: 'observe' } })
+  })
+
+  it('reports ready once the same instance saves the block with mode auto, in health and in the state', async () => {
+    await freshBlock()
+    await vi.waitFor(() => expect(runtime.health.eval).toMatchObject({ state: 'paused' }))
+    saveEval('auto')
+    await vi.waitFor(() => expect(runtime.health.eval).toMatchObject({ state: 'ready' }))
+    expect(runtime.store.blockRevision('eval')).toBe(1)
+    expect(runtime.health.eval).toMatchObject({ state: 'ready', code: 'evalModeAuto', values: { mode: 'auto', revision: '1' } })
+    expect(((await api('GET', 'state')).body as { mode: unknown }).mode).toEqual({ mode: 'auto', revision: 1 })
+  })
+
+  it('reports a deliberate observe saved at a revision as observing, neither ready nor an error', async () => {
+    await freshBlock()
+    // A save of the value already stored changes nothing, so the block is first saved as another mode and then as `observe`.
+    await saveEval('auto')
+    await vi.waitFor(() => expect(runtime.health.eval).toMatchObject({ state: 'ready' }))
+    await saveEval('observe')
+    await vi.waitFor(() => expect(runtime.health.eval).toMatchObject({ state: 'paused', code: 'evalModeObserving' }))
+    expect(runtime.store.blockRevision('eval')).toBe(2)
+    expect(runtime.health.eval).toMatchObject({ state: 'paused', code: 'evalModeObserving', values: { mode: 'observe', revision: '2' } })
+    expect(runtime.health.eval!.detail).toContain('so this instance observes rather than acts')
+    expect(((await api('GET', 'state')).body as { mode: unknown }).mode).toEqual({ mode: 'observe', revision: 2, blocked: 'observe' })
+    // A deliberate dry run stays possible: the mode is not an error, and an explicit request still becomes a Ticket in it.
+    await runtime.settings.save('policy', { ...runtime.store.settings().policy,
+      sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT } } }, runtime.store.blockRevision('policy'), 'panel')
+    await runtime.settings.save('source:feishu', { enabled: true, config: { cli: BOT(), chats: [{ chatId: CHAT, listen: 'all' }],
+      directMessages: true } }, runtime.store.blockRevision('source:feishu'), 'panel')
+    const { ticket } = await acceptedTicket(feishu('9', '@bot 修一下回归'))
+    expect(runtime.store.tickets.get(ticket.id)).toBeDefined()
+    expect(runtime.health.eval).toMatchObject({ state: 'paused', code: 'evalModeObserving' })
+  })
+})

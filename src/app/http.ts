@@ -40,7 +40,7 @@ import type { LinkTarget, ViewHost } from './views/records.ts'
 import type { Variable } from './execution-environment.ts'
 import { policyHistory } from './settings-history.ts'
 import { readCapabilityDeniedState } from './capability-denials.ts'
-import { overview } from './views/overview.ts'
+import { modeState, overview, type ModeState } from './views/overview.ts'
 import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionExport, decisionList, search, threadDetail, threadList } from './views/threads.ts'
@@ -84,6 +84,11 @@ export interface HttpHost {
   /** Read-only version facts shown on the Deployment page. */
   readonly versions: RuntimeVersions
   readonly masterId: string
+  /**
+   * The accept mode the instance runs on, with its block revision and whether it holds the instance back (#398): `/api/state`
+   * reports it so the panel shows the mode without anyone opening Settings.
+   */
+  readonly mode?: ModeState
   /** Resolves once startup finishes or setup determines what is still missing. */
   readonly ready: Promise<void>
   /** Resolved deployment; throws if read while waiting for setup (`!configured()`). */
@@ -220,7 +225,10 @@ export function stateView(runtime: HttpHost, principal: Principal = { kind: 'ser
   const settings = runtime.store.settings()
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
-    masterId: runtime.masterId, paused: settings.paused, health: runtime.health, versions: runtime.versions,
+    masterId: runtime.masterId, paused: settings.paused,
+    // The accept mode, so an instance that observes rather than acts says so without anyone opening Settings (#398).
+    mode: runtime.mode ?? modeState(settings, runtime.store.blockRevision('eval')),
+    health: runtime.health, versions: runtime.versions,
     // The principal this request was admitted as: the panel reads with the instance's service credential, so it learns
     // before rendering that a mutation needs an operator credential it does not hold, and an operator's own name and scopes
     // are what it shows and gates on once its credential is pasted (docs/010).

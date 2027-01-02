@@ -927,6 +927,12 @@ const TEXT = {
     HEALTH_TEXT.operatorCredentialMissing],
   'healthCode.operatorCredentialAbsent': ['没有操作者凭据：部署没有设置 bootstrap.credentialFile，只有实例令牌可读',
     HEALTH_TEXT.operatorCredentialAbsent],
+  'healthCode.evalModeAuto': ['Eval 模式是 {mode}：推断出的候选匹配到规则就会被接受', HEALTH_TEXT.evalModeAuto],
+  'healthCode.evalModeOff': ['Eval 模式是 {mode}：推断出的候选一律不接受，只有明确请求会变成工单', HEALTH_TEXT.evalModeOff],
+  'healthCode.evalModeObserving': ['Eval 模式是 {mode}：推断出的候选会被评估并记录为“本会接受”，但不会据此创建工单，'
+    + '所以这个实例只是在观察，并不执行', HEALTH_TEXT.evalModeObserving],
+  'healthCode.evalModeObservingUnsaved': ['Eval 模式是 {mode}，即 schema 默认值：这里从未保存过 eval 块（revision {revision}），'
+    + '推断出的候选会被评估并记录为“本会接受”，不会创建工单', HEALTH_TEXT.evalModeObservingUnsaved],
 } as const satisfies Record<string, readonly [string, string]>
 export type DshSuperagentKey = keyof typeof TEXT
 const language = (index: 0 | 1) => Object.fromEntries(Object.entries(TEXT).map(([key, pair]) => [key, pair[index]])) as Record<DshSuperagentKey, string>
