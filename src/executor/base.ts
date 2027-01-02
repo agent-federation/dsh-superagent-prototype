@@ -452,7 +452,8 @@ export function staleBaseMessage(stale: Extract<BaseCheck, { state: 'stale' }>, 
     : stale.changed.length > 0
       ? ` Its working tree carries tracked changes ${changedPaths(stale.changed)}, which "git -C ${directory} status" lists; commit, stash or `
         + `restore them first ("git -C ${directory} checkout -- <path>" discards a change), because a fast-forward cannot carry them.`
-      : ` Its working tree carries no tracked changes ${changedPaths(stale.changed)}.`
+        // `changedPaths` says `(no tracked changes)` for this list, and the sentence already says it: the parenthetical would repeat it.
+        : ' Its working tree carries no tracked changes.'
   return `The base clone ${directory} (executor.baseClone, branch ${stale.branch}) is ${distance} its remote: its HEAD ${stale.head} is an `
     + `ancestor of refs/remotes/origin/${stale.branch} ${stale.remote}.${changed} No workspace is prepared from a base that predates the `
     + `change its Ticket was dispatched for (${WORKSPACE_BASE_STALE}). Refresh the clone, for example with "git -C ${directory} fetch --prune `

@@ -567,7 +567,7 @@ describe('the guard a Ticket launches under names that Ticket\'s repository', ()
       execution: { name: 't-clean', directory: join(root, 'state', 'work', 't-clean'), assignment: 'x' } }
     environment.current = { DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets' }
     const error = await rejection(prepareDirectory(executorWith([], '', 'main', template()), ticket, environment.current))
-    expect(error.message).toContain('Its working tree carries no tracked changes (no tracked changes).')
+    expect(error.message).toContain('Its working tree carries no tracked changes.')
     expect(error.message).toContain(WORKSPACE_BASE_STALE)
   })
   it('refuses a Ticket for a clone that is ahead of its remote, names the branch and the commit, and never prepares from it (#339)', async () => {

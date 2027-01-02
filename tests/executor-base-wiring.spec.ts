@@ -141,7 +141,7 @@ describe('the stale-base guard wiring, driven through checkBaseClone (#320)', ()
     expect(message).toContain(`(${WORKSPACE_BASE_STALE})`)
     expect(message).toContain(`git -C ${clone} fetch --prune origin main`)
     expect(message).toContain(`git -C ${clone} merge --ff-only origin/main`)
-    expect(message).toContain('Its working tree carries no tracked changes (no tracked changes).')
+    expect(message).toContain('Its working tree carries no tracked changes.')
     // Following the message's refresh makes the same clone current: the sentence is actionable, not merely accurate.
     await git(clone, ['merge', '-q', '--ff-only', 'origin/main'])
     expect(await head(clone)).toBe(tip)
