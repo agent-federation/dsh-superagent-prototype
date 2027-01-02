@@ -4,7 +4,7 @@
  * Provides default-path guardrails rather than an OS-level security boundary, as workers run under the operator's OS user.
  */
 import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
-import { lstatSync, realpathSync } from 'node:fs'
+import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { delimiter, join, resolve } from 'node:path'
 import type { SubprocessOutputReader, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type { Deployment } from '../deployment.ts'
@@ -142,9 +142,35 @@ export async function verifyEnvironment(deployment: Pick<Deployment, 'github' | 
   if (helpers.join('\0') !== [`file:${workerGitConfig(stateDir)}`, credentialHelper(github.cli), ''].join('\0')) throw new SetupError('gitTooOld')
 }
 
+/** One offending key of a directory's git configuration: its scope, the file that sets it, and the key. */
+export interface GitConfigOrigin {
+  scope: string
+  origin: string
+  key: string
+}
+
+/** The origin `git config --show-origin` reports, as the place an operator edits: a file, or a `command line:` and the like. */
+const originOf = (origin: string): string => origin.startsWith('file:') ? origin.slice('file:'.length) : origin
+
+/** Where a worktree key is read from: the base clone's `config.worktree`, beside its common config, which is what to edit. */
+const worktreeConfigFile = (directory: string): string | undefined => {
+  try { return join(resolve(directory, join(directory, '.git'), readFileSync(join(directory, '.git', 'commondir'), 'utf8').trim()), 'config.worktree') }
+  catch { return undefined }
+}
+
+/** One offending key as the refusal names it: the file that sets it and the key, never the value, which can carry a secret. */
+const offending = (directory: string, { scope, origin, key }: GitConfigOrigin): string => {
+  const file = originOf(origin)
+  // `git config --show-origin` names a repository's local file relative to the directory it ran in: name the file itself.
+  const path = scope === 'worktree' && origin === 'file:.git/config' ? worktreeConfigFile(directory) ?? resolve(directory, '.git', 'config')
+    : file === '.git/config' ? resolve(directory, file) : file
+  return `${path}: ${key}`
+}
+
 /**
  * Verifies that a ticket directory's local or worktree git config defines no custom `credential.*` or `http.*extraheader`
- * keys, which the agent's git would read from the repository's own config and act on.
+ * keys, which the agent's git would read from the repository's own config and act on. A refusal names each key with the
+ * file that sets it, never its value: a helper's command line can carry a secret.
  */
 export async function verifyDirectory(directory: string, subprocess: SubprocessRuntime, signal: AbortSignal): Promise<void> {
   // The directory is Worker-writable: never let a repository's .git/config redirect this host check to another
@@ -152,7 +178,7 @@ export async function verifyDirectory(directory: string, subprocess: SubprocessR
   const gitPath = join(directory, '.git')
   try { if (lstatSync(gitPath).isSymbolicLink()) throw new Error(`The repository in ${directory} has a symbolic link at .git; the Worker sandbox does not allow it.`) }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-  const keys = ['git', '--no-pager', 'config', '--no-includes', '-z', '--show-scope', '--get-regexp', '^(credential\\..*|http\\..*extraheader)$']
+  const keys = ['git', '--no-pager', 'config', '--no-includes', '-z', '--show-scope', '--show-origin', '--get-regexp', '^(credential\\..*|http\\..*extraheader)$']
   const safeEnv: Record<string, string | undefined> = {
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: undefined, GIT_CONFIG_PARAMETERS: undefined,
     GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined, GIT_COMMON_DIR: undefined, GIT_NAMESPACE: undefined,
@@ -162,7 +188,12 @@ export async function verifyDirectory(directory: string, subprocess: SubprocessR
   // `git config --get-regexp` exits with code 1 when no keys match.
   const output = await runAsWorker(subprocess, keys, directory, AbortSignal.any([signal, AbortSignal.timeout(60_000)]), safeEnv)
     .catch((error: unknown) => { if (error instanceof CliError && error.exitCode === 1) return ''; throw error })
-  const scoped = output.split('\0')
-  const local = scoped.flatMap((scope, index) => index % 2 === 0 && (scope === 'local' || scope === 'worktree') ? [scoped[index + 1]!.split('\n')[0]!] : [])
-  if (local.length) throw new Error(`The git configuration of the repository in ${directory} sets ${local.join(', ')}, which the agent's git would also read; remove them.`)
+  // With both options each record is the scope, the origin, and `key newline value`, each field NUL-terminated.
+  const records = output.split('\0')
+  const local: GitConfigOrigin[] = []
+  for (let index = 0; index + 2 < records.length; index += 3) {
+    const [scope, origin, setting] = [records[index]!, records[index + 1]!, records[index + 2]!]
+    if (scope === 'local' || scope === 'worktree') local.push({ scope, origin, key: setting.split('\n')[0]! })
+  }
+  if (local.length) throw new Error(`The git configuration of the repository in ${directory} sets ${local.map(setting => offending(directory, setting)).join(', ')}, which the agent's git would also read; remove them.`)
 }
