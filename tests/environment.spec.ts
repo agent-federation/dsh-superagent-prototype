@@ -148,7 +148,39 @@ describe('ticket directory check', () => {
   it('names the credential settings of the repository\'s own configuration', async () => {
     await git('init', '-q', 'repo')
     await git('-C', 'repo', 'config', 'http.https://github.com/.extraheader', 'AUTHORIZATION: basic x')
-    await expect(check('repo')).rejects.toThrow('sets http.https://github.com/.extraheader')
+    await expect(check('repo')).rejects.toThrow(`sets ${join(dir, 'repo', '.git', 'config')}: http.https://github.com/.extraheader,`)
+  })
+  it('names the base clone\'s config file, and the key, when a worktree inherits the setting from it (#390)', async () => {
+    const base = join(dir, 'base'), worktree = join(dir, 'worktree')
+    await git('init', '-q', 'base')
+    writeFileSync(join(base, 'README.md'), 'one\n')
+    await git('-C', 'base', 'add', '.')
+    await git('-C', 'base', '-c', 'user.name=Seed', '-c', 'user.email=seed@example.com', 'commit', '-qm', 'one')
+    // `git config --local` in a linked worktree writes the common config: the base clone's, not the worktree's.
+    await git('-C', 'base', 'worktree', 'add', '-q', join(dir, 'worktree'), '-b', 'agent')
+    await git('-C', 'worktree', 'config', '--local', 'credential.helper', '!echo nope')
+    expect(readFileSync(join(worktree, '.git'), 'utf8')).toMatch(/^gitdir: /)
+    expect(readFileSync(join(base, '.git', 'config'), 'utf8')).toContain('helper = !echo nope')
+    // The refusal names the file to edit, and the key, one line per key; the worktree is still named as the directory checked.
+    await expect(check('worktree')).rejects.toThrow(`The git configuration of the repository in ${worktree} sets ${join(base, '.git', 'config')}: credential.helper, which`)
+    await expect(check('worktree')).rejects.not.toThrow(`${join(worktree, '.git', 'config')}: `)
+    // The base clone itself names its own config, the file that holds the key.
+    await expect(check('base')).rejects.toThrow(`${join(base, '.git', 'config')}: credential.helper`)
+    // The fix is the one the message names, and then the directory reads cleanly.
+    await git('-C', 'base', 'config', '--local', '--unset', 'credential.helper')
+    await expect(check('worktree')).resolves.toBeUndefined()
+  })
+  it('never prints the value of an offending key, which a helper\'s command line can carry a secret in (#390)', async () => {
+    const base = join(dir, 'base'), worktree = join(dir, 'worktree')
+    await git('init', '-q', 'base')
+    await git('-C', 'base', 'config', '--local', 'credential.helper', '!f() { echo password=ghp_2aBcDeFgHiJkLmNoPqRsTuVwXyZ012345; }; f')
+    await git('-C', 'base', '-c', 'user.name=Seed', '-c', 'user.email=seed@example.com', 'commit', '-q', '--allow-empty', '-m', 'one')
+    await git('-C', 'base', 'worktree', 'add', '-q', join(dir, 'worktree'))
+    const message = await check('worktree').catch((error: Error) => error.message)
+    expect(message).toContain(`${join(base, '.git', 'config')}: credential.helper`)
+    expect(message).not.toContain('ghp_2aBcDeFgHiJkLmNoPqRsTuVwXyZ012345')
+    expect(message).not.toContain('password=')
+    expect(message).not.toContain('echo')
   })
   it('fails when git cannot read the repository\'s configuration, instead of passing it', async () => {
     await git('init', '-q', 'repo')
