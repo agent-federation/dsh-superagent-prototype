@@ -174,12 +174,12 @@ export interface CapabilityStatement {
   connectors: Record<string, { grants: RepositoryGrant[] }>
 }
 /** A repository identifier as the model, the settings and GitHub name it: `owner/name`, never a path fragment. */
-const REPOSITORY_ID = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+const REPOSITORY_ID = /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+$/
 /**
  * The repositories a Ticket carries, as its capability statement names them, canonical `owner/name`, deduplicated and sorted;
  * `undefined` when the Ticket has no statement, and `[]` for a statement that grants no repository. The identifier grammar is
  * the one every repository identifier in this codebase follows, and it is applied here because the set decides a shim's
- * allow-list: anything else is dropped rather than handed to a shell.
+ * allow-list: anything else is dropped rather than handed to a shell. An owner may not begin with `.`, so `../x` is not a repository.
  */
 export function carriedRepositories(ticket: Pick<Ticket, 'capabilities'>): string[] | undefined {
   const statement = ticket.capabilities

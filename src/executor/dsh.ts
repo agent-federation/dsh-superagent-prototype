@@ -887,8 +887,9 @@ export class DshExecutor implements Executor {
     // A Ticket accepted before the capability statement existed runs on the deployment's authority: say so once per launch, so that a
     // silent fallback cannot hide (`docs/design/per-ticket-capabilities.md` §3.1, the transition state).
     if (!ticket.capabilities) {
-      this.host.context.logger.info('dsh-superagent runs Ticket %s on the deployment\'s GitHub authority: it carries no capability statement, '
-        + 'so its Worker\'s gh reaches every repository %s can', ticket.id, this.host.store.settings().sources.github?.config?.cli ?? 'the agent account')
+      this.host.context.logger.info('dsh-superagent runs Ticket %s on the GitHub authority of the deployment: it carries no capability '
+        + 'statement, so its gh reaches every repository the agent account reaches (%s)', ticket.id,
+        this.host.store.settings().sources.github?.config?.cli ?? 'the agent account')
     }
     if (!current()) return
     // Fail loudly here, before any work, rather than leaving a Worker a Session whose first command cannot run (#303).

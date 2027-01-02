@@ -61,10 +61,8 @@ export function ghRoutingScript(cli: string, repositories: readonly string[], wi
     '                *) endpoint=$word; form=api-done ;;',
     '              esac ;;',
     '         esac ;;',
-    '    api-value) case $word in',
-    '                 -*) ;;',
-    '                 *) endpoint=$word; form=api-done ;;',
-    '               esac ;;',
+    // The word after a value flag is that flag\'s value, whatever it looks like: it is never the endpoint.
+    '    api-value) form=api ;;',
     '    api-done) ;;',
     '    auth) case $word in',
     '            setup-git|git-credential) subword=$word; form=auth-done ;;',
@@ -79,15 +77,15 @@ export function ghRoutingScript(cli: string, repositories: readonly string[], wi
     '           *)', ...match('target', '              ').map(line => `              ${line}`),
     `              [ "$allowed" = 1 ] || { ${refuse('${target} is outside this Ticket').join('; ')}; } ;;`,
     '         esac ;;',
-    // The `case` that reads `$endpoint` runs before its body assigns it, so the endpoint is copied first.
+    // `$endpoint` is copied first: the `case` that reads it runs before its body assigns anything. A leading slash names the same
+    // endpoint, and an endpoint that is not a `repos/<owner>/<name>/…` path names no repository of any Ticket: `users/<login>`,
+    // `notifications` and `graphql` are the same case as a call that names nothing.
     '  api-done) target=$endpoint',
-    "            case $target in '') " + refuse('this call names no repository, so no Ticket covers it').join('; ') + ' ;; esac',
     '            case $target in /*) target=${target#/} ;; esac',
     '            target=${target%%\\?*}',
+    '            ' + 'case $target in repos/?*/?*) ;; *) ' + refuse('this call names no repository, so no Ticket covers it').join('; ') + ' ;; esac',
     '            case $target in repos/*) target=${target#repos/} ;; esac',
-    // `owner/name` is the repository: the first two path segments of the endpoint, wherever the endpoint begins.
-    // The owner and the name are the first two segments left: strip everything after the name, then everything after the owner.
-    // `owner/name` is the first two segments left of the endpoint, or the endpoint itself when it names no more.
+    // `owner/name` is the repository named: everything after the name goes, and the name is what is left after the owner.
     '            case $target in */*/*) target=$(printf %s "$target" | cut -d/ -f1-2) ;; esac',
     '            target=${target%.git}',
     '            case $target in',
