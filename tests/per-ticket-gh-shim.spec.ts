@@ -4,12 +4,12 @@
  * the transition state (no statement, which keeps the deployment's authority and says so), and a call that resolves to no Ticket.
  */
 import { execFile, spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { workerBin, workerGitConfig, workerRouteBin, workerSetBin, workerSetGitConfig, writeEnvironment } from '../src/infra/environment.ts'
+import { capabilitySetName, setBinName, workerBin, workerGitConfig, workerRouteBin, workerSetBin, workerSetGitConfig, writeEnvironment,
+  writeEnvironmentFor } from '../src/infra/environment.ts'
 import { ghRoutingScript } from '../src/infra/routing-script.ts'
 import type { Ticket } from '../src/core/model.ts'
 import { carriedRepositories } from '../src/core/model.ts'
@@ -19,14 +19,21 @@ let cli: string
 /** The routed `gh` a Worker runs first, and the CLI it ultimately reaches, which prints its words so a test can see they arrived. */
 const route = (): string => join(workerRouteBin(dir), 'gh')
 const deployment = () => ({ stateDir: dir, repository: '', github: { cli, login: 'agent-bot', noreply: '1+agent-bot@users.noreply.github.com' }, feishu: undefined }) as never
-/** Writes a Ticket into the store and its directory, so the routed shim can find it. */
+/**
+ * Writes a Ticket into the store, so the routed shim can find it. The store is the real one, because the runtime's own
+ * `store.tickets.open()` is what names the capability sets (#403).
+ */
+const storeOf = async () => new (await import('../src/app/store.ts')).Store(join(dir, 'orchestrator.sqlite'))
+async function open(directory: string, capabilities?: Ticket['capabilities']): Promise<void> {
+  const store = await storeOf()
+  const id = directory.split('/').at(-1)!
+  store.tickets.save({ id, execution: { directory }, createdAt: '', updatedAt: '', ...capabilities ? { capabilities } : {} } as never)
+  store.close()
+}
+/** A Ticket directory the store does not know yet, as a dispatch creates one before its Ticket's statement is installed. */
 function ticket(id: string, capabilities?: Ticket['capabilities']): string {
   const directory = join(dir, 'work', id)
   mkdirSync(directory, { recursive: true })
-  const store = new DatabaseSync(join(dir, 'orchestrator.sqlite'))
-  store.exec(`CREATE TABLE IF NOT EXISTS ticket (id TEXT PRIMARY KEY, value TEXT NOT NULL, open INTEGER AS (CASE WHEN value -> '$.ended' IS NULL THEN 1 END))`)
-  store.prepare('INSERT OR REPLACE INTO ticket VALUES (?,?)').run(id, JSON.stringify({ id, execution: { directory }, ...capabilities ? { capabilities } : {} }))
-  store.close()
   return directory
 }
 const statement = (...repositories: string[]): Ticket['capabilities'] => ({
@@ -53,7 +60,9 @@ function credentialRequest(cwd: string, path: string, shim = route()): Promise<{
 }
 
 beforeEach(async () => {
-  dir = mkdtempSync(join(tmpdir(), 'per-ticket-gh-'))
+  // The state directory as the host has it: through any symlink of the temporary directory, the router's `pwd -P` would name a Ticket
+  // directory that does not begin with the root it was given, and no Ticket would resolve.
+  dir = realpathSync(mkdtempSync(join(tmpdir(), 'per-ticket-gh-')))
   cli = join(dir, 'gh-cli')
   writeFileSync(cli, '#!/bin/sh\necho "CLI $*"\n', { mode: 0o755 })
 })
@@ -62,6 +71,7 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 describe('a Ticket\'s gh acts only in the repositories it carries', () => {
   it('answers for its own repository, its .git spelling included, and refuses another', async () => {
     const cwd = ticket('alpha', statement('owner/a'))
+    await open(cwd, statement('owner/a'))
     await writeEnvironment(deployment(), [], [['owner/a']])
     expect(await gh(cwd, ['pr', 'view', '1', '--repo', 'owner/a'])).toEqual({ ok: true, text: 'CLI pr view 1 --repo owner/a' })
     expect(await gh(cwd, ['pr', 'view', '1', '--repo=owner/a.git'])).toEqual({ ok: true, text: 'CLI pr view 1 --repo=owner/a.git' })
@@ -71,6 +81,7 @@ describe('a Ticket\'s gh acts only in the repositories it carries', () => {
 
   it('decides an api call by its endpoint, and refuses one that names no repository', async () => {
     const cwd = ticket('alpha', statement('owner/a'))
+    await open(cwd, statement('owner/a'))
     await writeEnvironment(deployment(), [], [['owner/a']])
     expect(await gh(cwd, ['api', 'repos/owner/a/pulls/1'])).toEqual({ ok: true, text: 'CLI api repos/owner/a/pulls/1' })
     expect(await gh(cwd, ['api', '--method', 'POST', 'repos/owner/a/issues/1/comments'])).toEqual({ ok: true, text: 'CLI api --method POST repos/owner/a/issues/1/comments' })
@@ -82,6 +93,7 @@ describe('a Ticket\'s gh acts only in the repositories it carries', () => {
 
   it('refuses the git credential request for another repository, printing nothing, and answers its own', async () => {
     const cwd = ticket('alpha', statement('owner/a'))
+    await open(cwd, statement('owner/a'))
     await writeEnvironment(deployment(), [], [['owner/a']])
     // The request reaches the CLI on stdin, which is the whole point of buffering it: the CLI answers with a credential.
     expect((await credentialRequest(cwd, 'owner/a')).text).toContain('CLI auth git-credential')
@@ -94,16 +106,17 @@ describe('a Ticket\'s gh acts only in the repositories it carries', () => {
     expect((await credentialRequest(cwd, '')).text).toContain('named no repository')
     expect((await credentialRequest(cwd, '/etc')).text).toContain('/etc is outside this Ticket')
     // The set's own shim reaches the same refusal, which is the code git's helper runs (the routed shim above only chooses it).
-    const setShim = join(workerSetBin(dir, 'owner_a'), 'gh')
+    const setShim = join(workerSetBin(dir, capabilitySetName(['owner/a'])), 'gh')
     expect((await credentialRequest(cwd, 'owner/b', setShim)).text).toContain('owner/b is outside this Ticket')
     expect((await credentialRequest(cwd, 'owner/a', setShim)).text).toContain('CLI auth git-credential')
   }, 60_000)
 
   it('is the set, not the repository: one Ticket carrying two repositories reaches both through one PATH entry and one GIT config', async () => {
     const cwd = ticket('beta', statement('owner/a', 'owner/b'))
+    await open(cwd, statement('owner/a', 'owner/b'))
     await writeEnvironment(deployment(), [], [['owner/a', 'owner/b']])
     // One directory and one configuration serve both repositories, which is what a single PATH entry and GIT_CONFIG_GLOBAL can offer.
-    const setBin = workerSetBin(dir, 'owner_a-owner_b')
+    const setBin = workerSetBin(dir, capabilitySetName(['owner/a', 'owner/b']))
     expect(readFileSync(join(setBin, 'gh'), 'utf8')).toContain('owner/a')
     expect(readFileSync(join(setBin, 'gh'), 'utf8')).toContain('owner/b')
     const config = readFileSync(workerSetGitConfig(dir, 'owner_a-owner_b'), 'utf8')
@@ -115,6 +128,7 @@ describe('a Ticket\'s gh acts only in the repositories it carries', () => {
 
   it('refuses everything for a Ticket whose statement carries no repository', async () => {
     const cwd = ticket('gamma', statement())
+    await open(cwd, statement())
     await writeEnvironment(deployment(), [], [[]])
     for (const args of [['pr', 'view', '1'], ['pr', 'view', '1', '--repo', 'owner/a'], ['api', 'repos/owner/a/pulls/1'], ['auth', 'setup-git']]) {
       expect(await gh(cwd, args)).toEqual({ ok: false, text: expect.stringContaining('this Ticket carries no repository') })
@@ -140,19 +154,19 @@ describe('a Ticket\'s gh acts only in the repositories it carries', () => {
     expect(await gh(dir, ['pr', 'view', '1', '--repo', 'owner/a'])).toEqual({ ok: true, text: 'CLI pr view 1 --repo owner/a' })
     // A Ticket whose directory exists but which has ended is not live: the shim resolves the directory against the store, not the disk.
     const cwd = ticket('closed', statement('owner/a'))
-    const store = new DatabaseSync(join(dir, 'orchestrator.sqlite'))
-    store.prepare('UPDATE ticket SET value = ? WHERE id = ?').run(JSON.stringify({ id: 'closed', capabilities: statement('owner/a'), execution: { directory: cwd },
-      ended: { at: '2027-01-01T00:00:00.000Z', by: 'executor', outcome: 'merged' } }), 'closed')
+    const store = await storeOf()
+    store.tickets.save({ id: 'closed', capabilities: statement('owner/a'), execution: { directory: cwd }, createdAt: '', updatedAt: '',
+      ended: { at: '2027-01-01T00:00:00.000Z', by: 'executor', outcome: 'merged' } } as never)
     store.close()
     expect(await gh(cwd, ['pr', 'view', '1', '--repo', 'owner/a'])).toEqual({ ok: false, text: expect.stringContaining('not a live Ticket') })
   }, 60_000)
 
   it('a set that is no longer named is removed, and its Ticket reaches nothing', async () => {
-    ticket('alpha', statement('owner/a'))
+    await open(ticket('alpha', statement('owner/a')), statement('owner/a'))
     await writeEnvironment(deployment(), [], [['owner/a'], ['owner/b']])
-    expect(() => readFileSync(join(workerSetBin(dir, 'owner_b'), 'gh'))).not.toThrow()
+    expect(() => readFileSync(join(workerSetBin(dir, capabilitySetName(['owner/b'])), 'gh'))).not.toThrow()
     await writeEnvironment(deployment(), [], [['owner/a']])
-    expect(() => readFileSync(join(workerSetBin(dir, 'owner_b'), 'gh'))).toThrow()
+    expect(() => readFileSync(join(workerSetBin(dir, capabilitySetName(['owner/b'])), 'gh'))).toThrow()
   }, 60_000)
 })
 
@@ -186,6 +200,7 @@ describe('the slice is reachable, and a hand-off cannot loop', () => {
     const agentGh = join(dir, 'agent-gh')
     writeFileSync(agentGh, '#!/bin/sh\nexec gh "$@"\n', { mode: 0o755 })
     const cwd = ticket('t-loop', statement('owner/a'))
+    await open(cwd, statement('owner/a'))
     const withAgentGh = { stateDir: dir, repository: '', github: { cli: agentGh, login: 'agent-bot', noreply: '1+agent-bot@users.noreply.github.com' }, feishu: undefined }
     await writeEnvironment(withAgentGh as never, [], [['owner/a']])
     const out = await new Promise<{ ok: boolean; text: string }>(resolve => {
@@ -199,6 +214,7 @@ describe('the slice is reachable, and a hand-off cannot loop', () => {
     // The transition state — a Ticket with no statement — hands off to the deployment's shim instead of a set's, so it exercises the
     // router's own strip and nothing else. Without it, `gh-agent`'s bare `gh` re-enters the router and the call hangs.
     const plain = ticket('t-loop-plain')
+    await open(plain)
     const viaDeployment = await new Promise<{ ok: boolean; text: string }>(resolve => {
       execFile('sh', [route(), 'api', 'repos/owner/a'], {
         cwd: plain, timeout: 5_000,
@@ -223,6 +239,7 @@ describe('what the review caught, kept caught', () => {
 
   it('a word it cannot attribute to the set is refused, never allowed', async () => {
     const cwd = ticket('t-flag', statement('owner/a'))
+    await open(cwd, statement('owner/a'))
     await writeEnvironment(deployment(), [], [['owner/a']])
     // `gh pr list --head other/repo` names a branch, not a repository to act in, but the shim cannot tell the two apart: the design's
     // rule is that a word it cannot attribute is refused rather than allowed, so this is the promised behaviour and it over-refuses
@@ -249,4 +266,88 @@ describe('the routing script', () => {
     expect(body).toContain('auth git-credential')
     expect(ghRoutingScript(cli, [], '')).toContain('this Ticket carries no repository')
   })
+})
+
+/**
+ * #403: the Worker environment is written as a Ticket is created, in the place its capability statement is installed.
+ *
+ * On the live instance a Ticket created after the restart carried `agent-federation/dsh-superagent-prototype` in its statement and no
+ * `/worker-bin/set-agent-federation_dsh-superagent-prototype/gh`, because the sets are read from the open Tickets when the environment
+ * is written and a Ticket created afterwards is never looked at again until the next restart. The router then handed every call to a
+ * directory that did not exist, and every `gh` died at `exec: not found` — not narrowed, absent. Every test above creates its set
+ * *before* `writeEnvironment` runs, which is why none of them saw it; these create the Ticket afterwards, as every dispatch does.
+ */
+describe('a Ticket created after the environment is written (#403)', () => {
+  /**
+   * A start, a dispatch, and the accept that stores it — in that order, with no environment write after the accept: a start that
+   * finds no Ticket, a Ticket created afterwards whose statement is installed, and the accept that stores the Ticket it prepared.
+   * The set is there before anything else runs, because creating the Ticket wrote it; a restart's write is what the deployed start
+   * did *not* do for the Ticket that reached production with a set name and no set shim.
+   */
+  async function afterTheStart() {
+    const { Store } = await import('../src/app/store.ts')
+    const { DshExecutor } = await import('../src/executor/dsh.ts')
+    const { carriedRepositories } = await import('../src/core/model.ts')
+    const { writeEnvironmentFor } = await import('../src/infra/environment.ts')
+    let store = new Store(join(dir, 'orchestrator.sqlite'))
+    // The setup path's write, run as the deployment's start runs it, with no open Ticket: `runtime.ts` passes the open Tickets' sets,
+    // and the store has none.
+    await writeEnvironment(deployment(), [], store.tickets.open().flatMap(ticket => {
+      const set = carriedRepositories(ticket)
+      return set === undefined ? [] : [set]
+    }))
+    // A dispatch: a person's message in a repository thread is accepted, and the host prepares the Ticket as the accept does, before
+    // anything but that accept stores it.
+    const cwd = ticket('t-after')
+    store.triggers.save({ id: 'trigger-1', source: 'github', threads: [{ source: 'github', id: 'owner/a#7' }],
+      actor: { id: 'alice', name: 'alice' }, human: true, at: '2027-01-02T13:20:00.000Z', text: 'please look', meta: {} } as never)
+    const enved = new DshExecutor({ context: { on: () => () => {}, logger: { info: () => {}, warn: () => {} } }, get engine() { return {} },
+      store, effects: { handle: () => {} }, health: { set: () => {} }, machine: { stateDir: dir }, lifetime: new AbortController().signal,
+      sessions: {}, closing: () => false, paused: () => false, environment: () => [], sourceLink: async () => ({}), repliedTo: () => undefined,
+      // The host's write, as `src/app/runtime.ts` wires it: the Ticket's own statement, from the store the accept has yet to store it in.
+      ticketEnvironment: (live: Ticket) => writeEnvironmentFor(deployment(), carriedRepositories(live) ?? []) } as never)
+    const prepared = enved.prepare({ id: 't-after', decisionId: 'decision-1', mandate: { policyVersion: 'p1', basis: { rules: [] }, strength: 'explicit' },
+      channels: [], assignments: [], inputs: [], undelivered: [], createdAt: '2027-01-02T13:20:00.000Z', updatedAt: '2027-01-02T13:20:00.000Z',
+      origin: { triggerId: 'trigger-1', triggerIds: ['trigger-1'] } } as never,
+    { kind: 'accept', title: 'a Ticket created after the start', name: 'after-the-start' } as never)
+    // The write creating the Ticket queued, awaited as the launch awaits it; nothing else runs before the read below.
+    await (enved as unknown as { environments: Promise<void> }).environments
+    expect(carriedRepositories(prepared)).toEqual(['owner/a'])
+    // The accept opens the store for itself and saves what `prepare` returned; the launch only follows it.
+    const storePath = String(store.db.location())
+    store.close()
+    const accepted = new Store(storePath)
+    accepted.tickets.save({ ...prepared, id: 't-after', execution: { ...prepared.execution, directory: cwd } } as never)
+    expect(accepted.tickets.open().map(ticket => ticket.id)).toEqual(['t-after'])
+    accepted.close()
+    // Nothing else runs before this read: no start, no launch. The set is here because creating the Ticket wrote it.
+    store = new Store(storePath)
+    const sample = carriedRepositories(store.tickets.open()[0]!)!
+    store.close()
+    return { cwd, sample }
+  }
+
+  it('has its set shim written as its statement is installed, and its routed gh reaches the CLI', async () => {
+    const { cwd, sample } = await afterTheStart()
+    // The shim the router hands this Ticket's calls to exists, which on the live instance it did not.
+    const setShim = join(workerSetBin(dir, capabilitySetName(sample)), 'gh')
+    expect(readFileSync(setShim, 'utf8')).toContain('owner/a')
+    // And a call from the Ticket's own directory reaches the CLI, rather than `exec: not found`.
+    expect(await gh(cwd, ['api', 'repos/owner/a'])).toEqual({ ok: true, text: 'CLI api repos/owner/a' })
+  }, 60_000)
+
+  it('writes the set a Ticket names even when it is missing, and keeps the set an operator already wrote', async () => {
+    const cwd = ticket('t-missing', statement('owner/a'))
+    await open(cwd, statement('owner/a'))
+    // A start whose sets an operator named but which did not include this Ticket's: the Ticket's own set is missing.
+    await writeEnvironment(deployment(), [], [['owner/b']])
+    expect(() => readFileSync(join(workerSetBin(dir, capabilitySetName(['owner/a'])), 'gh'))).toThrow()
+    await writeEnvironmentFor(deployment(), ['owner/a'])
+    expect(await gh(cwd, ['api', 'repos/owner/a'])).toEqual({ ok: true, text: 'CLI api repos/owner/a' })
+    expect(await gh(cwd, ['api', 'repos/owner/b'])).toEqual({ ok: false, text: expect.stringContaining('owner/b is outside this Ticket') })
+    // A set that is there is left as it is: the write is only the one {@link writeEnvironment} would have made.
+    const before = readFileSync(join(workerSetBin(dir, capabilitySetName(['owner/a'])), 'gh'), 'utf8')
+    await writeEnvironmentFor(deployment(), ['owner/a'])
+    expect(readFileSync(join(workerSetBin(dir, capabilitySetName(['owner/a'])), 'gh'), 'utf8')).toBe(before)
+  }, 60_000)
 })

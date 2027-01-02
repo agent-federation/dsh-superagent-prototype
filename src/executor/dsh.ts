@@ -135,6 +135,11 @@ export interface ExecutorHost {
   /** Execution environment variables for `ticket`, passed to its workspace prepare command. */
   environment(ticket: Ticket): Variable[]
   /**
+   * Writes what this Ticket's own execution needs of the Worker environment and setup does not, or no host (a test, or a runtime
+   * without a deployment): its capability set's `gh` shim, without which its every routed call dies at `exec: not found` (#403).
+   */
+  ticketEnvironment?(ticket: Ticket): Promise<void>
+  /**
    * Records the branch `ticket`'s own work is on, which the Source that watches its repository then holds the pull request of:
    * a pull request opened from that branch is the one the Ticket is done through, reported or not (#362).
    */
@@ -373,12 +378,44 @@ export class DshExecutor implements Executor {
    * capability statement its Worker is bounded by (`docs/design/per-ticket-capabilities.md` §1.3): the repository its origin
    * names, from the Trigger the host stored, or none — an empty statement — when the origin names none, as a Ticket that started on
    * another Source does. Tickets created before the statement existed keep the deployment's authority; this one is never widened.
+   *
+   * Once the statement is installed the host writes the environment it names (#403): the setup path writes the capability sets of
+   * the Tickets open when it runs, and a Ticket created after it would otherwise have a set name and no set shim until the next
+   * restart. The write is queued behind the launch, never awaited, so the accept it belongs to is not held up; a write that fails is
+   * reported here rather than silently leaving the Worker without its `gh`.
    */
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
     const execution = ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir)
     const repository = originRepository(ticket, trigger => this.host.store.triggers.get(trigger))
     const stated = { decisionId: ticket.decisionId, policyVersion: ticket.mandate.policyVersion, basis: 'origin' as const }
-    return { ...ticket, execution, capabilities: { stated, connectors: { [GITHUB_SOURCE]: { grants: repository ? [{ repository, operations: ['read', 'write'] }] : [] } } } }
+    const prepared = { ...ticket, execution, capabilities: { stated, connectors: { [GITHUB_SOURCE]: { grants: repository ? [{ repository, operations: ['read' as const, 'write' as const] }] : [] } } } }
+    this.declareEnvironment(prepared)
+    return prepared
+  }
+  /** Queues the host's write of the environment a Ticket's statement names, and remembers it so its launch can wait for it. */
+  private declareEnvironment(ticket: Ticket): void {
+    this.stated.set(ticket.id, ticket)
+    this.environments = this.environments.then(() => this.stateEnvironment(ticket))
+  }
+  /** The host's write of one Ticket's environment; a failure is reported here and retried by {@link ensureEnvironment}. */
+  private async stateEnvironment(ticket: Ticket): Promise<void> {
+    try { await this.host.ticketEnvironment?.(ticket) }
+    catch (error) {
+      this.host.context.logger.warn('dsh-superagent could not write the Worker environment of Ticket %s, so its capability set may be '
+        + 'missing until the next launch: %s', ticket.id, error instanceof Error ? error.message : String(error))
+    }
+  }
+  /** The statement {@link prepare} installed for a Ticket this process accepted, before its own process may have stored it. */
+  private readonly stated = new Map<string, Ticket>()
+  /** Every capability-set write {@link prepare} queued, so a launch can wait for its Ticket's before it uses it. */
+  private environments: Promise<void> = Promise.resolve()
+  /**
+   * Waits for the write {@link prepare} queued, so the set exists before the Worker that needs it runs, and writes it again when it
+   * is still missing: per launch, which is also what repairs a set a restart lost.
+   */
+  private async ensureEnvironment(ticket: Ticket): Promise<void> {
+    await this.environments
+    await this.stateEnvironment(this.stated.get(ticket.id) ?? ticket)
   }
   /**
    * The deployment's scratch root (#371), the directory every disposable file of a Worker lands in rather than the host's
@@ -914,6 +951,10 @@ export class DshExecutor implements Executor {
     // Fail loudly here, before any work, rather than leaving a Worker a Session whose first command cannot run (#303).
     const launchable = this.launchable(ticket)
     if (launchable && !launchable.ok) throw new LaunchRefused(`The launch cannot start: ${launchable.reason}`)
+    // The set a routed `gh` hands this Ticket's calls to is the one its statement names, and it must exist before the Worker that
+    // runs `gh` (#403).
+    await this.ensureEnvironment(ticket)
+    if (!current()) return
     // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
     if (!await stat(workspace).then(() => true, () => false)) {
       await this.prepareDirectory(ticket)

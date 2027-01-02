@@ -26,12 +26,19 @@ export const workerGitConfig = (stateDir: string): string => join(stateDir, 'wor
  */
 export const workerRouteBin = (stateDir: string): string => join(stateDir, 'worker-route-bin')
 /** The directory of one capability set's shims: `gh` answers for exactly the set's repositories. */
-export const workerSetBin = (stateDir: string, set: string): string => join(stateDir, 'worker-bin', `set-${set}`)
+export const workerSetBin = (stateDir: string, set: string): string => join(stateDir, 'worker-bin', setBinName(set))
 /** The git configuration of one capability set: the credential helper refuses another repository than the set names. */
-export const workerSetGitConfig = (stateDir: string, set: string): string => join(stateDir, 'worker-gitconfigs', `set-${set}`)
+export const workerSetGitConfig = (stateDir: string, set: string): string => join(stateDir, 'worker-gitconfigs', setBinName(set))
 /**
- * How a routed shim names one capability set: the sorted, lower-cased repositories joined by `-`, with `/` written `_`. A set is
- * a fixed list of identifiers, so the name round-trips well enough for an operator to read it; the shim itself never parses it.
+ * The directory name of one capability set: `set-<name>-<length>`. The length is what makes the name one-to-one — the set's own
+ * name writes `/` as `_` and `-` is a repository character, so without it `owner/a` and `owner_a` would name one directory, and so
+ * would `owner/a+b` and `owner/a-b` (#403).
+ */
+export const setBinName = (set: string): string => `set-${set}-${set.length}`
+/**
+ * How a Ticket's repositories name their capability set: the sorted, lower-cased repositories joined by `-`, with `/` written `_`.
+ * A set is a fixed list of identifiers, so the name round-trips well enough for an operator to read it; the shim itself never parses
+ * it, and {@link setBinName} adds the length that makes its directory name one-to-one.
  */
 export const capabilitySetName = (repositories: readonly string[]): string =>
   repositories.map(repository => repository.toLowerCase())
@@ -138,8 +145,9 @@ export function ghRouterBody(command: string, root: string, store: string, witho
     `  if (!within(canonical)) continue`,
     `  const reached = Object.values(ticket.capabilities?.connectors ?? {}).flatMap(scope => (scope?.grants ?? []).map(grant => grant.repository))`,
     `  if (!ticket.capabilities) { process.stdout.write("absent"); process.exit(0) }`,
-    `  // By codepoint, exactly as capabilitySetName does: this string must name the same directory that function names.`,
-`  process.stdout.write("set:" + (reached.map(r => r.toLowerCase()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).join("-").replaceAll("/", "_") || "none"))`,
+    `  // By codepoint, exactly as capabilitySetName does: this string must name the same directory that function and setBinName name.`,
+`  const set = reached.map(r => r.toLowerCase()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).join("-").replaceAll("/", "_") || "none"`,
+`  process.stdout.write("set:" + set + "-" + set.length)`,
     `  process.exit(0)`,
     `}`,
     `process.stdout.write("missing")`,
@@ -187,11 +195,14 @@ export function ghRouterBody(command: string, root: string, store: string, witho
   ].join('\n')
 }
 
+/** What writing the Worker environment needs of the deployment, for {@link writeEnvironment} and {@link writeEnvironmentFor}. */
+export type EnvironmentDeployment = Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu'>
+
 /**
  * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
  * Each shim strips the shim directory from PATH before exec so wrapper scripts resolving `gh` or `lark-cli` by name reach the real binary.
  */
-export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu'>, blockedCommands: readonly string[],
+export async function writeEnvironment(deployment: EnvironmentDeployment, blockedCommands: readonly string[],
   sets: readonly (readonly string[])[] = []): Promise<void> {
   const { stateDir, repository, github, feishu } = deployment
   const dir = workerBin(stateDir)
@@ -247,23 +258,59 @@ function gitConfigurationWith(helper: string): string {
  */
 async function writeSets(stateDir: string, deploymentsBin: string, sets: readonly (readonly string[])[],
   context: { github: Deployment['github']; withoutShims: string; write(file: string, body: string): Promise<void> }): Promise<void> {
-  const { github, withoutShims, write } = context
+  const { withoutShims, write } = context
   const named = new Map<string, readonly string[]>()
   for (const set of sets) named.set(capabilitySetName(set), set)
-  for (const [name, set] of named) {
-    const bin = workerSetBin(stateDir, name)
-    await mkdir(bin, { recursive: true })
-    await write(join(bin, 'gh'), ghRoutingScript(github.cli, set, stripShimPaths([bin, workerBin(stateDir), workerRouteBin(stateDir)])))
-    // The set's own `gh` is its credential helper: git meets the same decision `gh` makes, and a repository outside the set is answered
-    // with nothing, so git fails the operation rather than falling back to another helper.
-    const helper = `!${shellQuote(join(bin, 'gh'))} auth git-credential`
-    await writeSetGitConfig(workerSetGitConfig(stateDir, name), helper)
+  for (const [name, set] of named) await writeSet(stateDir, name, set, context)
+  const kept = new Set([...named].map(([name]) => setBinName(name)))
+  // A set that is no longer named, and an entry left by the naming before the length was part of it (#403), are both removed.
+  for (const name of await readdir(workerBin(stateDir)).catch(() => [] as string[])) {
+    if (namesSet(name) && !kept.has(name)) await rm(workerBinPath(stateDir, name), { recursive: true, force: true })
   }
-  for (const name of await readdir(join(stateDir, 'worker-bin')).catch(() => [] as string[])) {
-    if (name.startsWith('set-') && !named.has(name.slice('set-'.length))) await rm(join(stateDir, 'worker-bin', name), { recursive: true, force: true })
+  for (const name of await readdir(join(stateDir, 'worker-gitconfigs')).catch(() => [] as string[])) {
+    if (namesSet(name) && !kept.has(name)) await rm(join(stateDir, 'worker-gitconfigs', name), { force: true })
   }
   await mkdir(workerRouteBin(stateDir), { recursive: true })
   await write(join(workerRouteBin(stateDir), 'gh'), ghRouterBody(join(deploymentsBin, 'gh'), join(stateDir, 'work'), join(stateDir, 'orchestrator.sqlite'), withoutShims))
+}
+
+/** Whether a `worker-bin` or `worker-gitconfigs` entry is a capability set's, by the prefix {@link setBinName} writes. */
+const namesSet = (directoryName: string): boolean => directoryName.startsWith('set-')
+/** The path of one of those entries, by the directory name {@link setBinName} made. */
+const workerBinPath = (stateDir: string, directoryName: string): string => join(stateDir, 'worker-bin', directoryName)
+/** Writes one set's `gh` and the git configuration that hands the credential request to it. */
+async function writeSet(stateDir: string, name: string, set: readonly string[],
+  context: { github: Deployment['github']; write(file: string, body: string): Promise<void> }): Promise<void> {
+  const { github, write } = context
+  const bin = workerSetBin(stateDir, name)
+  await mkdir(bin, { recursive: true })
+  await write(join(bin, 'gh'), ghRoutingScript(github.cli, set, stripShimPaths([bin, workerBin(stateDir), workerRouteBin(stateDir)])))
+  // The set's own `gh` is its credential helper: git meets the same decision `gh` makes, and a repository outside the set is answered
+  // with nothing, so git fails the operation rather than falling back to another helper.
+  const helper = `!${shellQuote(join(bin, 'gh'))} auth git-credential`
+  await writeSetGitConfig(workerSetGitConfig(stateDir, name), helper)
+}
+
+/**
+ * Writes the capability set of a live Ticket (#403). {@link writeEnvironment} writes the sets of the open Tickets, and it runs on the
+ * setup path and on a settings change — never after a Ticket is born, which in a serving runtime is after the last of those. The
+ * router then hands the Ticket's `gh` to a set directory only that restart would have made, and every call died at `exec: not found`.
+ *
+ * The set alone is written, and only when it is missing: the rest of the environment belongs to setup and has not changed since.
+ * The Executor calls this as the statement is installed and again as the Ticket launches, so a set a restart lost is repaired by
+ * that Ticket's own launch.
+ * @param repositories - the repositories the Ticket carries, as `carriedRepositories` reads its statement.
+ */
+export async function writeEnvironmentFor(deployment: EnvironmentDeployment, repositories: readonly string[]): Promise<void> {
+  const { stateDir, github } = deployment
+  const name = capabilitySetName(repositories)
+  if (await lstat(join(workerSetBin(stateDir, name), 'gh')).then(() => true, () => false)) return
+  const write = async (file: string, body: string): Promise<void> => {
+    const temporary = `${file}.${process.pid}.tmp`
+    await writeFile(temporary, `#!/bin/sh\n${MARKER}\n${body}\n`, { mode: 0o755 })
+    await rename(temporary, file)
+  }
+  await writeSet(stateDir, name, repositories, { github, write })
 }
 
 export function applyEnvironment(variables: Record<string, string | undefined>, stateDir: string, path: string): () => void {
