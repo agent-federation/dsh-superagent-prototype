@@ -3,26 +3,16 @@
  * obtain its first credential from that setting, uses it to issue its own short-lived credentials, and never lets the service
  * credential mutate; an instance without the setting has no operator at all (`docs/010-management-api.md`).
  */
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { bootstrapGrant } from '../src/deployment.ts'
 import { ManagementPrincipals, MUTATION_SCOPES, READ_SCOPES, type ManagementScope } from '../src/app/token.ts'
 import { startRuntime } from './fixtures/host.ts'
+import { cleanupCredentialFiles, credentialFile } from './fixtures/credential-file.ts'
 
 const OPERATOR_CLAIM = { 'x-orchestrator-principal': 'operator' }
-const directories: string[] = []
-afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
-/** A deployment-owned credential file holding `secret`, readable only by this user. */
-function credentialFile(secret: string, mode = 0o600): string {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-bootstrap-'))
-  directories.push(directory)
-  const path = join(directory, 'bootstrap')
-  writeFileSync(path, `${secret}\n`, { mode })
-  chmodSync(path, mode)
-  return path
-}
+afterEach(cleanupCredentialFiles)
 /** A canonical 32-byte secret in base64url: the form a deployment writes into the bootstrap credential file. */
 const SECRET = 'CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk'
 

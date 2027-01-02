@@ -22,7 +22,7 @@ import { WEBHOOK_HEALTH } from '../sources/github-webhook.ts'
 import { githubKind } from '../sources/github.ts'
 import { webhookSaveRule } from '../sources/github-webhook-ingress.ts'
 import { Commands } from '../infra/commands.ts'
-import { reviewCheckoutOf, type Deployment, type Machine } from '../deployment.ts'
+import { managedSecret, reviewCheckoutOf, type Deployment, type Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
@@ -30,6 +30,7 @@ import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { acceptedLanguage, acceptedText, chatThread, sendAnswer, windowed } from './answer.ts'
 import { CHAT_SCOPES, OperatorPath, type Operator } from './operator-path.ts'
+import { adoptBootstrap, OperatorCredential, OPERATOR_CREDENTIAL_CHECK_MS } from './operator-credential.ts'
 import { ConsumptionLedger } from './consumption.ts'
 import { RequestLedger } from './requests.ts'
 import { KV } from '../kv.ts'
@@ -130,6 +131,12 @@ export class Runtime extends Service implements SourceHost {
    */
   readonly operatorPath!: OperatorPath
   /**
+   * The operator credential's state and expiry, reported in `health`, and the bounded re-adoption of the deployment's bootstrap
+   * credential once it has expired (#387): an instance that runs longer than the credential's one-hour lifetime can be
+   * administered again without a restart.
+   */
+  readonly operatorCredential!: OperatorCredential
+  /**
    * The engine configuration to use instead of the composed default, which a test sets to drive the review path. Unset, a
    * deployment with `prAgent.command` reviews with PR-Agent and one without it reviews with Guardian.
    */
@@ -144,6 +151,13 @@ export class Runtime extends Service implements SourceHost {
   reviewCheckout: CheckoutSource | undefined
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
+  /**
+   * The operator credential's health, in the shape `scratch` uses, written when the start finishes serving and by every check
+   * after it: an instance whose admin door has closed reads `error` with the moment it expired, in the overview and `/status`.
+   */
+  private readonly operatorHealth = this.board.claim('operator', { state: 'starting', detail: 'Waiting for the deployment check' })
+  /** The bounded re-adoption of an expired bootstrap credential; cleared when the runtime stops with the rest of its loop. */
+  private operatorTimer?: ReturnType<typeof setInterval>
   readonly masterId!: string
   private readonly sourceLinks = new TextCache(200_000)
   private readonly stopped = new AbortController()
@@ -190,14 +204,17 @@ export class Runtime extends Service implements SourceHost {
     // closed. The secret never leaves the process: the record names the operator and its scopes, never the credential.
     if (machine.bootstrap.credential !== '') {
       const { operator, scopes, credential } = machine.bootstrap
-      this.principals.adopt({ operatorId: operator, scopes: scopes as ManagementScope[], credential })
       // The record names the credential by its digest like every other lifecycle record, so an adoption is distinguishable
-      // from an applied record that names nothing; the secret itself never enters the trail.
-      this.audit.durable({ operatorId: operator, credentialId: `bootstrap-${operator}`, scopes: scopes as ManagementScope[] },
-        { action: 'credential.issue', actor: 'deployment', scope: 'credentials:write', target: { kind: 'credential', id: `bootstrap-${operator}` },
-          newDigest: this.principals.digests.digest(credential), result: 'applied',
-          error: 'adopted the deployment-provisioned bootstrap credential' })
+      // from an applied record that names nothing; the secret itself never enters the trail. A re-adoption after an expiry
+      // writes the same record through the same function (#387).
+      adoptBootstrap({ principals: this.principals, audit: this.audit }, operator, scopes as ManagementScope[], credential)
     }
+    // That credential is adopted with the default one-hour lifetime and nothing said when it ran out (#387): this reports its
+    // state and expiry in `health`, and adopts the deployment's file again once it has expired, reading the setting each time so
+    // a rewritten file is what the next attempt reads.
+    this.operatorCredential = new OperatorCredential({ operator: () => machine.bootstrap.operator,
+      scopes: () => machine.bootstrap.scopes as ManagementScope[], file: () => machine.bootstrap.credentialFile,
+      read: managedSecret }, { principals: this.principals, audit: this.audit })
     // Before the database is opened, so two starts together cannot both migrate or write it: the mutual exclusion is this
     // lock's whole purpose. A refused lock is recorded rather than thrown, because the start reports it (#332), and nothing
     // after the lock runs without it — not even opening the store, which would migrate a database this start may not own.
@@ -682,7 +699,22 @@ export class Runtime extends Service implements SourceHost {
     if (this.closing()) return
     this.passes.start()
     this.effects.start()
+    // The operator credential is reported from the first moment the instance is served, and looked at again once a minute: a
+    // credential that ran out is adopted again from the deployment's file, so a long-running instance stays administrable.
+    this.checkOperatorCredential()
+    this.operatorTimer = setInterval(() => { this.checkOperatorCredential() }, OPERATOR_CREDENTIAL_CHECK_MS)
+    this.operatorTimer.unref?.()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
+  }
+  /**
+   * One bounded look at the operator credential: adopt the deployment's bootstrap credential again if the held one has
+   * expired — never while it is valid — and report whatever state that leaves, so a refused file is the entry's reason.
+   */
+  checkOperatorCredential(): Health {
+    if (!this.closing()) this.operatorCredential.renew()
+    const reported = this.operatorCredential.health()
+    this.operatorHealth.set(reported)
+    return reported
   }
   /** The setup facts the settings view and the sources view report, read when a route or an audit projection needs them. */
   private setupState() {
@@ -710,6 +742,7 @@ export class Runtime extends Service implements SourceHost {
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
     this.closingFlag = true; this.stopped.abort()
+    clearInterval(this.operatorTimer)
     // A start the state lock refused built nothing past the lock: there is no loop, session, database or route to stop, and
     // calling into the fields it left unset would fail with the wrong reason. The lock it never took is released by nothing.
     if (this.startFailure) return

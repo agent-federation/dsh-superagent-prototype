@@ -139,6 +139,20 @@ export function bootstrapGrant(setting: { operator: string; scopes: readonly str
   if (operator === '') throw new Error('dsh-superagent bootstrap is incomplete: bootstrap.operator is required with bootstrap.credentialFile')
   if (credentialFile === '') throw new Error('dsh-superagent bootstrap is incomplete: bootstrap.credentialFile is required with bootstrap.operator')
   if (scopes.length === 0) throw new Error('dsh-superagent bootstrap needs at least one scope in bootstrap.scopes')
+  return { operator, scopes: [...scopes], credential: managedSecret(credentialFile), credentialFile }
+}
+
+/**
+ * Read the secret the deployment provisioned in `credentialFile`, under the private-file discipline the service token has:
+ * a regular file of this user, `0600`, never a symlink and never logged, holding exactly the canonical secret.
+ *
+ * A start reads it through `bootstrapGrant`, which fails startup with the reason; a running instance reads the same file
+ * again when its adopted credential has expired (#387), so the two reads are one predicate and a file a start accepts is a
+ * file a re-adoption accepts. Re-reading it is not a privilege escalation: it is the deployment's own file, owned by the
+ * process user, and a restart already reads it.
+ * @throws Error naming the file, never its contents, when it is unreadable, insecure, foreign-owned or malformed.
+ */
+export function managedSecret(credentialFile: string): string {
   let stats
   try { stats = lstatSync(credentialFile) }
   catch (error) { throw new Error(`dsh-superagent cannot read the bootstrap credential at ${credentialFile}: ${reason(error)}`) }
@@ -148,7 +162,7 @@ export function bootstrapGrant(setting: { operator: string; scopes: readonly str
   const secret = readFileSync(credentialFile, 'utf8').trim()
   // The canonical form the authenticating classifier requires, so a file this accepts is one that can actually present.
   if (!validSecret(secret)) throw new Error(`The bootstrap credential at ${credentialFile} is malformed: expected 43 canonical base64url characters`)
-  return { operator, scopes: [...scopes], credential: `${BOOTSTRAP_CREDENTIAL_PREFIX}${secret}`, credentialFile }
+  return `${BOOTSTRAP_CREDENTIAL_PREFIX}${secret}`
 }
 
 const MOVED: Record<string, string> = {
