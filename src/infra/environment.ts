@@ -26,19 +26,12 @@ export const workerGitConfig = (stateDir: string): string => join(stateDir, 'wor
  */
 export const workerRouteBin = (stateDir: string): string => join(stateDir, 'worker-route-bin')
 /** The directory of one capability set's shims: `gh` answers for exactly the set's repositories. */
-export const workerSetBin = (stateDir: string, set: string): string => join(stateDir, 'worker-bin', setBinName(set))
+export const workerSetBin = (stateDir: string, set: string): string => join(stateDir, 'worker-bin', `set-${set}`)
 /** The git configuration of one capability set: the credential helper refuses another repository than the set names. */
-export const workerSetGitConfig = (stateDir: string, set: string): string => join(stateDir, 'worker-gitconfigs', setBinName(set))
+export const workerSetGitConfig = (stateDir: string, set: string): string => join(stateDir, 'worker-gitconfigs', `set-${set}`)
 /**
- * The directory name of one capability set: `set-<name>-<length>`. The length is what makes the name one-to-one — the set's own
- * name writes `/` as `_` and `-` is a repository character, so without it `owner/a` and `owner_a` would name one directory, and so
- * would `owner/a+b` and `owner/a-b` (#403).
- */
-export const setBinName = (set: string): string => `set-${set}-${set.length}`
-/**
- * How a Ticket's repositories name their capability set: the sorted, lower-cased repositories joined by `-`, with `/` written `_`.
- * A set is a fixed list of identifiers, so the name round-trips well enough for an operator to read it; the shim itself never parses
- * it, and {@link setBinName} adds the length that makes its directory name one-to-one.
+ * How a routed shim names one capability set: the sorted, lower-cased repositories joined by `-`, with `/` written `_`. A set is
+ * a fixed list of identifiers, so the name round-trips well enough for an operator to read it; the shim itself never parses it.
  */
 export const capabilitySetName = (repositories: readonly string[]): string =>
   repositories.map(repository => repository.toLowerCase())
@@ -145,9 +138,8 @@ export function ghRouterBody(command: string, root: string, store: string, witho
     `  if (!within(canonical)) continue`,
     `  const reached = Object.values(ticket.capabilities?.connectors ?? {}).flatMap(scope => (scope?.grants ?? []).map(grant => grant.repository))`,
     `  if (!ticket.capabilities) { process.stdout.write("absent"); process.exit(0) }`,
-    `  // By codepoint, exactly as capabilitySetName does: this string must name the same directory that function and setBinName name.`,
-`  const set = reached.map(r => r.toLowerCase()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).join("-").replaceAll("/", "_") || "none"`,
-`  process.stdout.write("set:" + set + "-" + set.length)`,
+    `  // By codepoint, exactly as capabilitySetName does: this string must name the same directory that function names.`,
+`  process.stdout.write("set:" + (reached.map(r => r.toLowerCase()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).join("-").replaceAll("/", "_") || "none"))`,
     `  process.exit(0)`,
     `}`,
     `process.stdout.write("missing")`,
@@ -262,22 +254,22 @@ async function writeSets(stateDir: string, deploymentsBin: string, sets: readonl
   const named = new Map<string, readonly string[]>()
   for (const set of sets) named.set(capabilitySetName(set), set)
   for (const [name, set] of named) await writeSet(stateDir, name, set, context)
-  const kept = new Set([...named].map(([name]) => setBinName(name)))
-  // A set that is no longer named, and an entry left by the naming before the length was part of it (#403), are both removed.
   for (const name of await readdir(workerBin(stateDir)).catch(() => [] as string[])) {
-    if (namesSet(name) && !kept.has(name)) await rm(workerBinPath(stateDir, name), { recursive: true, force: true })
+    if (namesSet(name) && !named.has(setNameOf(name))) await rm(workerBinPath(stateDir, name), { recursive: true, force: true })
   }
   for (const name of await readdir(join(stateDir, 'worker-gitconfigs')).catch(() => [] as string[])) {
-    if (namesSet(name) && !kept.has(name)) await rm(join(stateDir, 'worker-gitconfigs', name), { force: true })
+    if (namesSet(name) && !named.has(setNameOf(name))) await rm(join(stateDir, 'worker-gitconfigs', name), { force: true })
   }
   await mkdir(workerRouteBin(stateDir), { recursive: true })
   await write(join(workerRouteBin(stateDir), 'gh'), ghRouterBody(join(deploymentsBin, 'gh'), join(stateDir, 'work'), join(stateDir, 'orchestrator.sqlite'), withoutShims))
 }
 
-/** Whether a `worker-bin` or `worker-gitconfigs` entry is a capability set's, by the prefix {@link setBinName} writes. */
+/** Whether a `worker-bin` or `worker-gitconfigs` entry is a capability set's, by the prefix its writer makes. */
 const namesSet = (directoryName: string): boolean => directoryName.startsWith('set-')
-/** The path of one of those entries, by the directory name {@link setBinName} made. */
+/** The path of one of those entries, by the directory name `workerSetBin` made. */
 const workerBinPath = (stateDir: string, directoryName: string): string => join(stateDir, 'worker-bin', directoryName)
+/** The set name a `worker-bin` or `worker-gitconfigs` entry carries, which is the rest of its name. */
+const setNameOf = (directoryName: string): string => directoryName.slice('set-'.length)
 /** Writes one set's `gh` and the git configuration that hands the credential request to it. */
 async function writeSet(stateDir: string, name: string, set: readonly string[],
   context: { github: Deployment['github']; write(file: string, body: string): Promise<void> }): Promise<void> {

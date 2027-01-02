@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { capabilitySetName, setBinName, workerBin, workerGitConfig, workerRouteBin, workerSetBin, workerSetGitConfig, writeEnvironment,
+import { capabilitySetName, workerBin, workerGitConfig, workerRouteBin, workerSetBin, workerSetGitConfig, writeEnvironment,
   writeEnvironmentFor } from '../src/infra/environment.ts'
 import { ghRoutingScript } from '../src/infra/routing-script.ts'
 import type { Ticket } from '../src/core/model.ts'
@@ -106,7 +106,7 @@ describe('a Ticket\'s gh acts only in the repositories it carries', () => {
     expect((await credentialRequest(cwd, '')).text).toContain('named no repository')
     expect((await credentialRequest(cwd, '/etc')).text).toContain('/etc is outside this Ticket')
     // The set's own shim reaches the same refusal, which is the code git's helper runs (the routed shim above only chooses it).
-    const setShim = join(workerSetBin(dir, capabilitySetName(['owner/a'])), 'gh')
+    const setShim = join(workerSetBin(dir, 'owner_a'), 'gh')
     expect((await credentialRequest(cwd, 'owner/b', setShim)).text).toContain('owner/b is outside this Ticket')
     expect((await credentialRequest(cwd, 'owner/a', setShim)).text).toContain('CLI auth git-credential')
   }, 60_000)
@@ -116,7 +116,7 @@ describe('a Ticket\'s gh acts only in the repositories it carries', () => {
     await open(cwd, statement('owner/a', 'owner/b'))
     await writeEnvironment(deployment(), [], [['owner/a', 'owner/b']])
     // One directory and one configuration serve both repositories, which is what a single PATH entry and GIT_CONFIG_GLOBAL can offer.
-    const setBin = workerSetBin(dir, capabilitySetName(['owner/a', 'owner/b']))
+    const setBin = workerSetBin(dir, 'owner_a-owner_b')
     expect(readFileSync(join(setBin, 'gh'), 'utf8')).toContain('owner/a')
     expect(readFileSync(join(setBin, 'gh'), 'utf8')).toContain('owner/b')
     const config = readFileSync(workerSetGitConfig(dir, 'owner_a-owner_b'), 'utf8')
@@ -164,9 +164,9 @@ describe('a Ticket\'s gh acts only in the repositories it carries', () => {
   it('a set that is no longer named is removed, and its Ticket reaches nothing', async () => {
     await open(ticket('alpha', statement('owner/a')), statement('owner/a'))
     await writeEnvironment(deployment(), [], [['owner/a'], ['owner/b']])
-    expect(() => readFileSync(join(workerSetBin(dir, capabilitySetName(['owner/b'])), 'gh'))).not.toThrow()
+    expect(() => readFileSync(join(workerSetBin(dir, 'owner_b'), 'gh'))).not.toThrow()
     await writeEnvironment(deployment(), [], [['owner/a']])
-    expect(() => readFileSync(join(workerSetBin(dir, capabilitySetName(['owner/b'])), 'gh'))).toThrow()
+    expect(() => readFileSync(join(workerSetBin(dir, 'owner_b'), 'gh'))).toThrow()
   }, 60_000)
 })
 
@@ -336,18 +336,57 @@ describe('a Ticket created after the environment is written (#403)', () => {
     expect(await gh(cwd, ['api', 'repos/owner/a'])).toEqual({ ok: true, text: 'CLI api repos/owner/a' })
   }, 60_000)
 
+  it('writes the set again at the launch, so a set a restart lost is there before the Worker runs', async () => {
+    const { Store } = await import('../src/app/store.ts')
+    const { DshExecutor } = await import('../src/executor/dsh.ts')
+    const { carriedRepositories } = await import('../src/core/model.ts')
+    const { writeEnvironmentFor } = await import('../src/infra/environment.ts')
+    // The start's own write, as the deployed start ran it with no set for a Ticket created later.
+    await writeEnvironment(deployment(), [], [])
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const cwd = ticket('t-launch', statement('owner/a'))
+    store.triggers.save({ id: 'trigger-2', source: 'github', threads: [{ source: 'github', id: 'owner/a#8' }],
+      actor: { id: 'alice', name: 'alice' }, human: true, at: '2027-01-02T13:20:00.000Z', text: 'please look', meta: {} } as never)
+    // The Ticket as a restart reads it: stored, live, with one pending Assignment and no set on disk.
+    const assignment = { id: 'assignment-1', state: 'pending', createdAt: '2027-01-02T13:20:00.000Z' }
+    const accepted = { id: 't-launch', title: 'a Ticket whose set a restart lost', decisionId: 'decision-2', mandate: { policyVersion: 'p1', basis: { rules: [] }, strength: 'explicit' },
+      channels: [], assignments: [assignment], inputs: [], undelivered: [], createdAt: '2027-01-02T13:20:00.000Z', updatedAt: '2027-01-02T13:20:00.000Z',
+      origin: { triggerId: 'trigger-2', triggerIds: ['trigger-2'] }, execution: { directory: cwd, name: 'launch-repair', assignment: '' },
+      capabilities: statement('owner/a') }
+    store.tickets.save(accepted as never)
+    // Nothing in this runtime created it, so only the launch can see that its set is missing.
+    expect(() => readFileSync(join(workerSetBin(dir, 'owner_a'), 'gh'))).toThrow()
+    let launchable = false
+    const executor = new DshExecutor({ context: { on: () => () => {}, logger: { info: () => {}, warn: () => {} } }, get engine() { return {} },
+      store, effects: { handle: () => {} }, health: { set: () => {} }, machine: { stateDir: dir }, lifetime: new AbortController().signal,
+      // The Worker Session is what a launch starts next; reaching it says the launch got past the set it needs.
+      sessions: { ensure: async (): Promise<never> => { launchable = true; throw new Error('the launch reached its Worker Session') }, holds: async () => false,
+        prompt: async () => undefined, promptedId: () => '', relay: () => {}, exists: () => true },
+      closing: () => false, paused: () => false, environment: () => [], sourceLink: async () => ({}), repliedTo: () => undefined,
+      ticketEnvironment: (live: Ticket) => writeEnvironmentFor(deployment(), carriedRepositories(live) ?? []) } as never)
+    // The Session is reached and the launch stops there: this reads the first thing a launch does, not a whole Worker.
+    await expect((executor as unknown as { launch(ticket: unknown, assignment: unknown): Promise<void> }).launch(accepted, assignment))
+      .rejects.toThrow('the launch reached its Worker Session')
+    // The set exists now — written by the launch itself, before anything the Worker needs — and the launch went on to start its Session.
+    expect(readFileSync(join(workerSetBin(dir, 'owner_a'), 'gh'), 'utf8')).toContain('owner/a')
+    expect(launchable).toBe(true)
+    // A Worker runs the routed shim from the Ticket's directory and reaches the CLI, not `exec: not found`.
+    expect(await gh(cwd, ['api', 'repos/owner/a'])).toEqual({ ok: true, text: 'CLI api repos/owner/a' })
+    store.close()
+  }, 60_000)
+
   it('writes the set a Ticket names even when it is missing, and keeps the set an operator already wrote', async () => {
     const cwd = ticket('t-missing', statement('owner/a'))
     await open(cwd, statement('owner/a'))
     // A start whose sets an operator named but which did not include this Ticket's: the Ticket's own set is missing.
     await writeEnvironment(deployment(), [], [['owner/b']])
-    expect(() => readFileSync(join(workerSetBin(dir, capabilitySetName(['owner/a'])), 'gh'))).toThrow()
+    expect(() => readFileSync(join(workerSetBin(dir, 'owner_a'), 'gh'))).toThrow()
     await writeEnvironmentFor(deployment(), ['owner/a'])
     expect(await gh(cwd, ['api', 'repos/owner/a'])).toEqual({ ok: true, text: 'CLI api repos/owner/a' })
     expect(await gh(cwd, ['api', 'repos/owner/b'])).toEqual({ ok: false, text: expect.stringContaining('owner/b is outside this Ticket') })
     // A set that is there is left as it is: the write is only the one {@link writeEnvironment} would have made.
-    const before = readFileSync(join(workerSetBin(dir, capabilitySetName(['owner/a'])), 'gh'), 'utf8')
+    const before = readFileSync(join(workerSetBin(dir, 'owner_a'), 'gh'), 'utf8')
     await writeEnvironmentFor(deployment(), ['owner/a'])
-    expect(readFileSync(join(workerSetBin(dir, capabilitySetName(['owner/a'])), 'gh'), 'utf8')).toBe(before)
+    expect(readFileSync(join(workerSetBin(dir, 'owner_a'), 'gh'), 'utf8')).toBe(before)
   }, 60_000)
 })
