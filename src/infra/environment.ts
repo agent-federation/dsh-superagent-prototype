@@ -38,6 +38,21 @@ export const capabilitySetName = (repositories: readonly string[]): string =>
     // By codepoint, never by locale: this string names a directory, and a name that moved with the host's locale would not round-trip.
     .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
     .join('-').replaceAll('/', '_') || 'none'
+/**
+ * Shell code that removes our own shim directories from `PATH` before handing a call to the real CLI. Every directory of ours a `gh`
+ * could re-enter belongs in the list: the deployment's, the router's, and each set's. A hand-off that left one on `PATH` would send
+ * the real CLI's own `gh` back through a shim — `gh-agent` is `exec gh "$@"`, so the loop is one resolution away, and it hangs rather
+ * than fails.
+ */
+const stripShimPaths = (roots: readonly string[]): string => [
+  'rest=', 'IFS=:', 'set -f',
+  'for entry in $PATH; do',
+  '  keep=1',
+  `  for self in ${roots.map(shellQuote).join(' ')}; do case $entry in "$self"|"$self"/*) keep=0 ;; esac; done`,
+  '  [ "$keep" = 1 ] && rest="${rest:+$rest:}$entry"',
+  'done',
+  'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
+].join('\n')
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
 const gitQuote = (value: string): string => `"${value.replace(/[\\"]/g, char => `\\${char}`)}"`
 export const credentialHelper = (cli: string): string => `!${shellQuote(cli)} auth git-credential`
@@ -188,11 +203,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   }
   const kept = new Set<string>()
   const shim = async (name: string, body: string): Promise<void> => { await write(join(dir, name), body); kept.add(name) }
-  const withoutShims = [
-    `self=${shellQuote(dir)}`, 'rest=', 'IFS=:', 'set -f',
-    'for entry in $PATH; do [ "$entry" = "$self" ] || rest="${rest:+$rest:}$entry"; done',
-    'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
-  ].join('\n')
+  const withoutShims = stripShimPaths([dir, workerRouteBin(stateDir)])
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
   await shim('gh', run(github.cli))
@@ -239,7 +250,7 @@ async function writeSets(stateDir: string, deploymentsBin: string, sets: readonl
   for (const [name, set] of named) {
     const bin = workerSetBin(stateDir, name)
     await mkdir(bin, { recursive: true })
-    await write(join(bin, 'gh'), ghRoutingScript(github.cli, set, withoutShims))
+    await write(join(bin, 'gh'), ghRoutingScript(github.cli, set, stripShimPaths([bin, workerBin(stateDir), workerRouteBin(stateDir)])))
     // The set's own `gh` is its credential helper: git meets the same decision `gh` makes, and a repository outside the set is answered
     // with nothing, so git fails the operation rather than falling back to another helper.
     const helper = `!${shellQuote(join(bin, 'gh'))} auth git-credential`
@@ -253,7 +264,9 @@ async function writeSets(stateDir: string, deploymentsBin: string, sets: readonl
 }
 
 export function applyEnvironment(variables: Record<string, string | undefined>, stateDir: string, path: string): () => void {
-  const values = { ...variables, PATH: [workerBin(stateDir), path].join(delimiter) }
+  // The router first, then the deployment's own bin: without this the capability slice is inert — the shims are written and
+  // never reached, which is the worst of both worlds (a guardrail nobody consults).
+  const values = { ...variables, PATH: [workerRouteBin(stateDir), workerBin(stateDir), path].join(delimiter) }
   const previous = Object.fromEntries(Object.keys(values).map(name => [name, process.env[name]]))
   const apply = (env: Record<string, string | undefined>): void => { for (const [name, value] of Object.entries(env)) { if (value === undefined) delete process.env[name]; else process.env[name] = value } }
   apply(values)

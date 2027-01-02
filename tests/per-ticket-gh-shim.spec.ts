@@ -164,6 +164,50 @@ describe('the statement itself', () => {
   })
 })
 
+describe('the slice is reachable, and a hand-off cannot loop', () => {
+  it('puts the router first on the Worker\'s PATH, or the slice is inert', async () => {
+    const { applyEnvironment } = await import('../src/infra/environment.ts')
+    const restore = applyEnvironment({}, dir, '/usr/bin:/bin')
+    try {
+      const first = (process.env.PATH ?? '').split(':')[0]
+      expect(first).toBe(workerRouteBin(dir))
+    } finally { restore() }
+  }, 20_000)
+
+  it('a CLI that resolves `gh` by name reaches the real one instead of re-entering the router', async () => {
+    // `gh-agent` — this deployment's CLI — is `exec gh "$@"`. With a shim directory left on PATH that call resolves straight back into a
+    // shim, and because every shim ends in `exec` the loop hangs instead of failing: a Worker's `gh` never answers and the turn dies as
+    // stalled. The deployed slice had exactly this, and only a CLI of this shape shows it.
+    const realbin = join(dir, 'realbin')
+    mkdirSync(realbin, { recursive: true })
+    writeFileSync(join(realbin, 'gh'), '#!/bin/sh\necho real-cli "$@"\n', { mode: 0o755 })
+    const agentGh = join(dir, 'agent-gh')
+    writeFileSync(agentGh, '#!/bin/sh\nexec gh "$@"\n', { mode: 0o755 })
+    const cwd = ticket('t-loop', statement('owner/a'))
+    const withAgentGh = { stateDir: dir, repository: '', github: { cli: agentGh, login: 'agent-bot', noreply: '1+agent-bot@users.noreply.github.com' }, feishu: undefined }
+    await writeEnvironment(withAgentGh as never, [], [['owner/a']])
+    const out = await new Promise<{ ok: boolean; text: string }>(resolve => {
+      execFile('sh', [route(), 'api', 'repos/owner/a'], {
+        cwd, timeout: 5_000,
+        env: { ...process.env, PATH: [workerRouteBin(dir), realbin, process.env.PATH ?? ''].join(':') },
+      }, (error, stdout, stderr) => resolve({ ok: !error, text: (!error ? stdout : `${stderr} ${error.message}`).trim() }))
+    })
+    expect(out.ok, out.text).toBe(true)
+    expect(out.text).toContain('real-cli api repos/owner/a')
+    // The transition state — a Ticket with no statement — hands off to the deployment's shim instead of a set's, so it exercises the
+    // router's own strip and nothing else. Without it, `gh-agent`'s bare `gh` re-enters the router and the call hangs.
+    const plain = ticket('t-loop-plain')
+    const viaDeployment = await new Promise<{ ok: boolean; text: string }>(resolve => {
+      execFile('sh', [route(), 'api', 'repos/owner/a'], {
+        cwd: plain, timeout: 5_000,
+        env: { ...process.env, PATH: [workerRouteBin(dir), realbin, process.env.PATH ?? ''].join(':') },
+      }, (error, stdout, stderr) => resolve({ ok: !error, text: (!error ? stdout : `${stderr} ${error.message}`).trim() }))
+    })
+    expect(viaDeployment.ok, viaDeployment.text).toBe(true)
+    expect(viaDeployment.text).toContain('real-cli api repos/owner/a')
+  }, 30_000)
+})
+
 describe('what the review caught, kept caught', () => {
   it('reads a malformed statement as no repository instead of throwing inside a Worker call', () => {
     // A stored statement can be corrupt — written by an older version, hand-edited, half migrated. This function decides a shim's

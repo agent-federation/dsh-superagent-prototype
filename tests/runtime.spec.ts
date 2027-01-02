@@ -33,7 +33,7 @@ import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
 import { IM_WORDS } from '../src/infra/text.ts'
 import { BRANCH_LISTING_MS, observePull, pullOf } from '../src/sources/github-pull.ts'
 import { pollTicketBranches } from '../src/sources/github.ts'
-import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
+import { credentialHelper, workerGitConfig, workerRouteBin } from '../src/infra/environment.ts'
 import { policyHistory } from '../src/app/settings-history.ts'
 import { overview } from '../src/app/views/overview.ts'
 import { preview, readable } from '../src/app/views/text.ts'
@@ -1142,7 +1142,9 @@ it('writes worker shims and the agent environment from the configuration only, a
   expect(readFileSync(workerGitConfig(directory), 'utf8')).toContain(`[credential "https://github.com"]\n\thelper = "${credentialHelper(AGENT())}"`)
   expect(process.env).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(directory), GIT_CONFIG_NOSYSTEM: '1' })
   expect(process.env.GIT_AUTHOR_NAME).toBeUndefined()
-  expect(process.env.PATH?.split(':')[0]).toBe(bin)
+  // The routed shim is first, the deployment's own bin second: a Worker's `gh` must pass the capability check before the
+  // deployment's shim reaches the CLI, and everything else (`lark-cli`, a blocked command) still resolves in `bin`.
+  expect(process.env.PATH?.split(':').slice(0, 2)).toEqual([workerRouteBin(directory), bin])
   await next.stop()
   expect(process.env.GIT_CONFIG_GLOBAL).toBe(ambientGitConfig)
   expect(process.env.PATH?.split(':')).not.toContain(bin)
