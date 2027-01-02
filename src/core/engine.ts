@@ -238,6 +238,13 @@ export class Engine {
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
   retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
+  /**
+   * A person continues a ticket whose worker paused mid-work — `waiting`, `blocked`, `stalled` or `timed_out` — so it resumes
+   * where it stopped: a new Assignment in the ticket's own worktree, which the worker's last report leads (`#394`). A `failed`
+   * ticket is retried and an ended one takes neither.
+   * @throws UserError when the ticket is unknown, is not continuable, or its bound of continues is spent.
+   */
+  continueTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.continue(ticketId)) }
 
   // The Executor
 
@@ -373,7 +380,7 @@ export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadCl
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'
   | 'answer' | 'settleAnswer' | 'operate' | 'replyStatus' | 'replyDropped'>
 /** What people ask of the Engine, through the panel, the main Session or a chat's operator command. */
-export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss' | 'operate'>
+export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'continueTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss' | 'operate'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */

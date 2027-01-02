@@ -8,7 +8,7 @@ import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect,
 import type { AssessmentOutcome } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
-import { canRetry } from './stage.ts'
+import { canRetry, continuable, continuesSpent, CONTINUE_BOUND } from './stage.ts'
 
 const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a) === JSON.stringify(b)
 /** Whether a report says a Ticket's work is done: `ready`, whose result a person reviews, or `dropped`, which found nothing to do. */
@@ -265,6 +265,37 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
     this.options.executor.stop(ticket, latest, 'retried')
     this.options.executor.start(ticket, assignment)
+    return ticket
+  }
+  /**
+   * Resume a Ticket whose worker paused mid-work (`#394`): its last report is `waiting`, `blocked`, `stalled` or `timed_out`, so
+   * the Assignment that made it ends `continued` and a new one starts under the same Mandate. The new Assignment reuses the
+   * Ticket's worktree, which belongs to its Session and directory, and receives the worker's own last report as its first
+   * Input, so its next turn begins from what was done rather than from the issue. A `failed` report is `retry`'s, an ended
+   * Ticket takes none, and the number of continues a Ticket may spend without a report that changes its state is bounded
+   * (`options.continueBound`, `CONTINUE_BOUND` by default) so a worker that keeps pausing cannot loop.
+   * @throws UserError when the ticket is unknown, or is not continuable, or its bound of continues is spent.
+   */
+  continue(ticketId: string): Ticket {
+    const ticket = this.require(ticketId)
+    const latest = latestAssignment(ticket)
+    const report = continuable(ticket)
+    if (!latest || !report) throw new UserError('notContinuable')
+    const bound = this.options.continueBound ?? CONTINUE_BOUND
+    const spent = continuesSpent(ticket)
+    if (spent >= bound) throw new UserError('continueBoundReached', { spent: String(spent), bound: String(bound) })
+    this.endAssignment(ticket, latest, 'continued')
+    this.requeueUntaken(ticket, latest)
+    const assignment = this.newAssignment(ticket)
+    const at = this.now()
+    const text = `A person continued this Ticket from where its worker stopped (continue ${spent + 1} of ${bound}). The worker last reported `
+      + `“${report.state}”:\n\n${report.summary}\n\nResume from that point in the same worktree: do not start over, and report again when it stops.`
+    const input: TicketInput = { id: key('input', ticket.id, 'continue', assignment.id), kind: 'text', text, at }
+    ticket.inputs.push(input); ticket.undelivered.push(input.id); ticket.updatedAt = at
+    this.repo.tickets.save(ticket)
+    this.options.executor.stop(ticket, latest, 'continued')
+    this.options.executor.start(ticket, assignment)
+    this.emit('ticket.continued', { ticketId, assignmentId: assignment.id, state: report.state, spent: spent + 1, bound })
     return ticket
   }
   /**

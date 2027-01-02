@@ -294,6 +294,13 @@ export interface Assignment {
   endedAt?: string
   endedReason?: string
   report?: { state: ReportState; summary: string; at: string }
+  /**
+   * A report that was none of the states a `continue` resumes from — `progress`, `ready`, `failed` — reached this Assignment at
+   * some point, whether or not a later report replaced it (`#394`): work that moved on since the last pause, after which the
+   * Ticket's bound of continues starts over. A `ready` or `failed` report ends the Assignment, so in practice this marks a
+   * worker that reported progress here.
+   */
+  movedOn?: boolean
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**

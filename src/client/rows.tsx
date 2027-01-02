@@ -33,10 +33,13 @@ export function TicketLine({ ticket, question, onChanged, context }: {
       <div className="dt-ticket-actions">{onChanged && <>
         {answer && <ActionLink href={answer.url} icon="message">{t('answerIn', { source: valueLabel(t, 'source',
           answer.source) })}</ActionLink>}
+        {ticket.actions.continue && <ConfirmButton variant="outline" icon="play" label={t('continueTicket')} title={t('continueTitle')}
+          message={t('continueConfirm', { title: ticket.title })}
+          onConfirm={() => after(call('POST tickets/:id/continue', { id: ticket.id }))} />}
         {ticket.actions.retry && <ConfirmButton variant="outline" icon="refresh" label={t('retry')} title={t('retryTitle')}
           message={t('retryConfirm', { title: ticket.title })}
           onConfirm={() => after(call('POST tickets/:id/retry', { id: ticket.id }))} />}
-        {ticket.actions.retry && ticket.sessionId && <SessionButton variant="outline" sessionId={ticket.sessionId} />}
+        {(ticket.actions.retry || ticket.actions.continue) && ticket.sessionId && <SessionButton variant="outline" sessionId={ticket.sessionId} />}
         {ticket.actions.stop && <ConfirmButton variant="outline" icon="stop" label={t('stop')} title={t('stopConfirmTitle')}
           message={t('stopConfirm', { title: ticket.title })}
           onConfirm={() => after(call('POST tickets/:id/stop', { id: ticket.id }))} />}

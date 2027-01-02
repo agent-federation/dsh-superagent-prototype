@@ -4,9 +4,9 @@
  * A verb has no authority of its own: it may do exactly what its route may do, as `OPERATOR` does it. An instance token reads
  * but never mutates, so a command needs an operator credential, and the owner's is the one a deployment provisioned as its
  * bootstrap credential, which the runtime adopted at startup. This module presents that credential to the route's own service
- * — the pause save, the stop and the retry — and records the mutation here, before the command's reply goes out, with the
- * principal, scope, target and before/after digests the route's guard records for a request, and the reason the command gives
- * as a route gives an approval's. The credential stays in process: nothing here lists it, logs it or puts it in a Decision.
+ * — the pause save, the stop, the continue and the retry — and records the mutation here, before the command's reply goes out,
+ * with the principal, scope, target and before/after digests the route's guard records for a request, and the reason the command
+ * gives as a route gives an approval's. The credential stays in process: nothing here lists it, logs it or puts it in a Decision.
  */
 import { attributed, mutationSnapshot, type AttributionHost, type MutationTarget } from './attribution.ts'
 import type { AuditActor, ManagementAudit } from './audit.ts'
@@ -15,14 +15,16 @@ import { approvalDigest } from './mutation-guard.ts'
 import { CHAT_ORIGIN, type SettingsDigests } from './settings.ts'
 
 /** The management routes a command reaches, each exactly as its own route records and acts. */
-export type OperatorRoute = 'POST executor/pause' | 'POST tickets/:id/stop' | 'POST tickets/:id/retry'
+export type OperatorRoute = 'POST executor/pause' | 'POST tickets/:id/stop' | 'POST tickets/:id/retry' | 'POST tickets/:id/continue'
 /** The scope each route's record names, which the operator must hold, as the route table declares it. */
 const SCOPES: Readonly<Record<OperatorRoute, ManagementScope>> = {
   'POST executor/pause': 'settings:write', 'POST tickets/:id/stop': 'tickets:write', 'POST tickets/:id/retry': 'tickets:write',
+  'POST tickets/:id/continue': 'tickets:write',
 }
 /** What each route acted on, in words a person reads when the operator cannot reach it. */
 const WHAT: Readonly<Record<OperatorRoute, string>> = {
   'POST executor/pause': 'paused or resumed the runtime', 'POST tickets/:id/stop': 'stopped a Ticket', 'POST tickets/:id/retry': 'retried a Ticket',
+  'POST tickets/:id/continue': 'continued a Ticket',
 }
 /** The scopes a chat command's route needs, which the operator the command acts as must hold. */
 export const CHAT_SCOPES: readonly ManagementScope[] = ['settings:write', 'tickets:write']
@@ -31,6 +33,7 @@ const REASON: Readonly<Record<OperatorRoute, string>> = {
   'POST executor/pause': 'Resumed from a direct message in a chat',
   'POST tickets/:id/stop': 'Stopped from a direct message in a chat',
   'POST tickets/:id/retry': 'Retried from a direct message in a chat',
+  'POST tickets/:id/continue': 'Continued from a direct message in a chat',
 }
 /** The credential a command acts as: the deployment's operator, and the scopes that credential holds. */
 export interface Operator {
@@ -43,12 +46,13 @@ export interface OperatorHost {
   readonly attribution: AttributionHost
   readonly audit?: Pick<ManagementAudit, 'durable'>
   readonly settings: { pause(paused: boolean, origin: string, record?: undefined, onRecord?: (digests: SettingsDigests) => void): Promise<{ paused: boolean }> }
-  readonly engine: { stopTicket(ticketId: string, reason?: string): unknown; retryTicket(ticketId: string): unknown }
+  readonly engine: { stopTicket(ticketId: string, reason?: string): unknown; retryTicket(ticketId: string): unknown
+    continueTicket(ticketId: string): unknown }
 }
 /**
  * The operator a chat command acts as: the deployment-provisioned bootstrap credential, presented to the services the
- * management routes call. `pause`, `stop` and `retry` write the trail entry a route's guard writes for the same mutation, so a
- * command leaves the same kind of record — who, under which scope, on what target, with the digests around it — once.
+ * management routes call. `pause`, `stop`, `continue` and `retry` write the trail entry a route's guard writes for the same
+ * mutation, so a command leaves the same kind of record — who, under which scope, on what target, with the digests around it — once.
  */
 export class OperatorPath {
   constructor(private readonly operator: () => Operator | undefined, private readonly host: OperatorHost) {}
@@ -72,12 +76,15 @@ export class OperatorPath {
   stop(ticketId: string): void { this.change('POST tickets/:id/stop', ticketId) }
   /** Retry a Ticket, as `POST tickets/:id/retry` does, and record it as that route would. */
   retry(ticketId: string): void { this.change('POST tickets/:id/retry', ticketId) }
+  /** Continue a Ticket a worker paused on, as `POST tickets/:id/continue` does, and record it as that route would. */
+  continue(ticketId: string): void { this.change('POST tickets/:id/continue', ticketId) }
   /** One Ticket's change: the route's own service, then the route's own before/after record, before the reply goes out. */
   private change(route: OperatorRoute, ticketId: string): void {
     const actor = this.actor(route)
     const params = { id: ticketId }
     const before = mutationSnapshot(this.host.attribution, route, params)
     if (route === 'POST tickets/:id/stop') this.host.engine.stopTicket(ticketId, REASON[route])
+    else if (route === 'POST tickets/:id/continue') this.host.engine.continueTicket(ticketId)
     else this.host.engine.retryTicket(ticketId)
     this.write(actor, route, ticketId, attributed(before, mutationSnapshot(this.host.attribution, route, params)))
   }

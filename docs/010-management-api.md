@@ -62,7 +62,7 @@ declaration disagree:
 | `threads:write` | mutation, operator only | `POST threads/:key/unsubscribe` |
 | `triggers:write` | mutation, operator only | `POST triggers/:id/requeue` |
 | `decisions:write` | mutation, operator only | `POST decisions/:id/dismiss` |
-| `tickets:write` | mutation, operator only | `POST tickets/:id/retry`, `POST tickets/:id/stop` |
+| `tickets:write` | mutation, operator only | `POST tickets/:id/retry`, `POST tickets/:id/continue`, `POST tickets/:id/stop` |
 | `executor:write` | mutation, operator only | `POST executor/pause` |
 | `settings:write` | mutation, operator only | `PUT settings/:block` |
 | `policy:write` | mutation, operator only | `POST policy-sync/:id` |

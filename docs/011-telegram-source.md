@@ -372,7 +372,8 @@ new privilege (`src/app/commands-chat.ts`, `src/app/operator-path.ts`):
 | `/resume` | resumes | `POST executor/pause {paused: false}` |
 | `/stop <ticket-or-name-prefix>` | stops one running Ticket | `POST tickets/:id/stop` |
 | `/stop all` | stops every running Ticket — explicit, never a bare `/stop` | the same route per Ticket |
-| `/retry <ticket-or-name-prefix>` | retries one ended Ticket | `POST tickets/:id/retry` |
+| `/continue <ticket-or-name-prefix>` | continues one Ticket whose worker paused mid-work | `POST tickets/:id/continue` |
+| `/retry <ticket-or-name-prefix>` | retries one Ticket whose worker reported failed | `POST tickets/:id/retry` |
 
 - **Syntax.** A command is the first word of the message, or the word right after the
   bot's mention in a group (`@dsh_bot /pause`), and is matched case-insensitively. A verb

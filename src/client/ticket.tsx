@@ -128,6 +128,9 @@ export function TicketPage({ id }: { id: string }) {
   return <>
     <PageHead title={data.title}>
       {opening?.url && <ActionLink href={opening.url}>{t('openThread', { source: valueLabel(t, 'source', opening.source) })}</ActionLink>}
+      {data.actions.continue && <ConfirmButton variant="outline" icon="play" label={t('continueTicket')} title={t('continueTitle')}
+        message={t('continueConfirm', { title: data.title })}
+        onConfirm={() => after(call('POST tickets/:id/continue', { id }))} />}
       {data.actions.retry && <ConfirmButton variant="outline" icon="refresh" label={t('retry')} title={t('retryTitle')}
         message={t('retryConfirm', { title: data.title })}
         onConfirm={() => after(call('POST tickets/:id/retry', { id }))} />}

@@ -313,10 +313,40 @@ it('retries one Ticket whose worker reported failed, and answers with the new st
   expect(reply()).toContain('not retryable')
   expect(h.runtime.store.tickets.get(ticket.id)!.assignments).toHaveLength(2)
 })
+it('continues one Ticket whose worker paused mid-work, from its own last report, and refuses one that failed', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(message('please fix the flaky test, that is the work'))
+  h.runtime.engine.report(ticket.id, { state: 'waiting', summary: 'types done, tsc clean, the shim unfinished' })
+  await h.runtime.idle()
+  sent.length = 0
+  const cont = await decided(message(`/continue ${ticket.id.slice(0, 10)}`))
+  expect((cont.audit as { operate: { outcome: string } }).operate.outcome).toBe('applied')
+  expect(reply()).toContain(`Continued ${ticket.id}`)
+  // The effect: the paused Assignment ended as continued, a new one took its place in the same Ticket, and it leads with the
+  // worker's own last report, in the Session the Ticket already runs in.
+  const assignments = h.runtime.store.tickets.get(ticket.id)!.assignments
+  expect(assignments).toHaveLength(2)
+  expect(assignments[0]!.endedReason).toBe('continued')
+  expect(assignments.at(-1)!.endedReason).toBeUndefined()
+  expect(h.runtime.store.tickets.get(ticket.id)!.inputs.at(-1)).toMatchObject({ kind: 'text', text: expect.stringContaining('types done') })
+  expect(sessionId).toContain(ticket.id)
+  // The operator's trail records it as `POST tickets/:id/continue` records its own mutation.
+  expect(trail({ kind: 'ticket', id: ticket.id })[0]).toMatchObject({ actor: 'zaebee', scope: 'tickets:write', result: 'applied' })
+
+  // A failed Ticket is retry's, not continue's: the verb says so and changes nothing.
+  h.runtime.engine.report(ticket.id, { state: 'failed', summary: 'Could not reproduce the failure' })
+  await h.runtime.idle()
+  sent.length = 0
+  const refused = await decided(message(`/continue ${ticket.id}`))
+  expect((refused.audit as { operate: { outcome: string } }).operate.outcome).toBe('already')
+  expect(reply()).toContain('not continuable')
+  expect(reply()).toContain('reporting “failed”')
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments).toHaveLength(2)
+})
 it('recognises only its own verbs, and leaves every other message the path it had', { timeout: LONG }, async () => {
   expect(chatCommand('/pause')).toEqual({ kind: 'pause', target: '' })
   expect(chatCommand(' /STOP  abc ')).toEqual({ kind: 'stop', target: 'abc' })
   expect(chatCommand('/stop all')).toEqual({ kind: 'stop', target: 'all' })
+  expect(chatCommand(' /CONTINUE  abc ')).toEqual({ kind: 'continue', target: 'abc' })
   for (const text of ['/id', '/start', '/pause@dsh_bot', '/', 'please /pause', 'status?']) expect([text, chatCommand(text)]).toEqual([text, undefined])
   // A name resolves to running Tickets first, then a prefix of an id, then a word of a title.
   const ticket = (id: string, title: string, ended = false) => ({ id, title, ...ended ? { ended: { at: '2026-01-01T00:00:00Z', by: 'human', outcome: 'stopped' } } : {} }) as never

@@ -27,6 +27,11 @@ export interface EngineOptions {
   accepted?: { part: Accepted; chats: AcceptedChats; started?: (answer: AcceptedAnswer) => void }
   now?: () => string
   emit?: (event: DomainEvent) => void
+  /**
+   * How many times one Ticket may be continued without a report that changes its state (`#394`), which a deployment sets in its
+   * executor settings and the core bounds at `CONTINUE_BOUND`.
+   */
+  continueBound?: number
 }
 
 /**
