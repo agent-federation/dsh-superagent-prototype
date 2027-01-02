@@ -157,6 +157,39 @@ export interface Mandate {
   scope: string
 }
 
+/** What a Ticket may do in one repository, from the closed list the host grants (`docs/design/per-ticket-capabilities.md` §1.3). */
+export type OperationClass = 'read' | 'write' | 'merge' | 'admin'
+/** One repository a Ticket carries, and the operations it may perform there: per repository, never one list for all of them. */
+export interface RepositoryGrant { repository: string; operations: OperationClass[] }
+/**
+ * What a Worker's connector surface is bounded by: the repositories the Ticket carries, per connector. A connector whose
+ * set is empty carries none, which refuses everything that connector reaches; a Ticket without a `CapabilityStatement` at
+ * all predates this statement and keeps the deployment's authority (the transition state, `docs/design/per-ticket-capabilities.md`
+ * §3.1). Installed once, when the Ticket is created, and never widened afterwards.
+ */
+export interface CapabilityStatement {
+  /** The Decision that stated it and the Policy version it was stated under; audit only. */
+  stated: { decisionId: string; policyVersion: string; basis: 'origin' | 'operator' }
+  /** What this Ticket may reach through each connector, such as `github`. A connector named with no grants reaches nothing. */
+  connectors: Record<string, { grants: RepositoryGrant[] }>
+}
+/** A repository identifier as the model, the settings and GitHub name it: `owner/name`, never a path fragment. */
+const REPOSITORY_ID = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+/**
+ * The repositories a Ticket carries, as its capability statement names them, canonical `owner/name`, deduplicated and sorted;
+ * `undefined` when the Ticket has no statement, and `[]` for a statement that grants no repository. The identifier grammar is
+ * the one every repository identifier in this codebase follows, and it is applied here because the set decides a shim's
+ * allow-list: anything else is dropped rather than handed to a shell.
+ */
+export function carriedRepositories(ticket: Pick<Ticket, 'capabilities'>): string[] | undefined {
+  const statement = ticket.capabilities
+  if (!statement) return undefined
+  const reached = Object.values(statement.connectors).flatMap(scope => scope.grants.map(grant => grant.repository))
+    .filter(repository => REPOSITORY_ID.test(repository))
+    .map(repository => repository.toLowerCase())
+  return [...new Set(reached)].sort()
+}
+
 /** Active trigger evaluation on a thread; at most one exists per thread. */
 export interface Evaluation {
   id: string
@@ -360,6 +393,11 @@ export interface Ticket {
   origin: { triggerId: string; triggerIds: string[] }
   /** What its Executor chose: its short name, directory and assignment text. */
   execution?: Execution
+  /**
+   * What a Worker of this Ticket may reach, when the host stated it at creation (`docs/design/per-ticket-capabilities.md`).
+   * Absent for every Ticket created before the statement existed, which keeps the deployment's authority; never widened.
+   */
+  capabilities?: CapabilityStatement
   /** The latest failed delivery of an Input to its worker, until a delivery succeeds. */
   delivery?: { error: string; at: string }
 }
