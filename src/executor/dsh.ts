@@ -8,7 +8,7 @@ import { key, latestAssignment, latestReport, liveTicket, reasonText, runningAss
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Launchability, Mandate, PolicyEffect, Ticket,
   TicketInput, Trigger } from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
-import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
+import { repairDirectory, runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
@@ -20,8 +20,8 @@ import type { SandboxGeneration } from '../app/sandbox.ts'
 import { sandboxGeneration, type LaunchCheck } from '../sandbox/worker.ts'
 import { SCRATCH_STALE_MS, createScratchRun, isNoSpace, removeScratch, scratchOf, sweepScratch } from '../infra/scratch.ts'
 import { WorkspaceError, prepareSandboxWorkspace, sandboxWorkspaceProbeScript, type SandboxWorkspacePlan, type WorkspaceMode } from '../sandbox/workspace.ts'
-import { BASE_CLONE_UNUSABLE, BASE_NOT_REFERENCE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, StaleBaseError, baseCloneFor, checkBaseClone,
-  notReferenceBaseMessage, repositoryOf, staleBaseGuardNotice, staleBaseMessage, unresolvableBaseMessage, unusableBaseMessage, type BaseCheck } from './base.ts'
+import { BASE_CLONE_UNUSABLE, BASE_NOT_REFERENCE, BASE_UNREPAIRABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, StaleBaseError, baseCloneFor, checkBaseClone,
+  notReferenceBaseMessage, repositoryOf, staleBaseGuardNotice, staleBaseMessage, unrepairableBaseMessage, unresolvableBaseMessage, unusableBaseMessage, type BaseCheck } from './base.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import type { Commands } from '../infra/commands.ts'
 import { resultRelay } from '../app/notices.ts'
@@ -502,11 +502,30 @@ export class DshExecutor implements Executor {
     const check: BaseCheck = await checkBaseClone(this.host.context.subprocess, base,
       AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)]))
     if (check.state === 'unusable') throw new StaleBaseError(BASE_CLONE_UNUSABLE, unusableBaseMessage(base.directory, base.branch, check.reason, setting))
+    // The clone is a cache, not a repository of anyone's: a `credential.*` or `http.*extraheader` key a turn left in its own
+    // config would reach every later Worker and refuse every later prepare, so it is removed before the base is used (#390).
+    // It comes after the check above, so a clone that is not a repository at all is still refused as `base_clone_unusable`.
+    await this.repairBase(base.directory)
     if (check.state !== 'stale' && check.state !== 'notReference') return
     const reused = await stat(directory).then(() => true, () => false) ? `Its workspace ${directory} was already prepared and is reused` : ''
     throw check.state === 'stale'
       ? new StaleBaseError(WORKSPACE_BASE_STALE, staleBaseMessage(check, base.directory, reused))
       : new StaleBaseError(BASE_NOT_REFERENCE, notReferenceBaseMessage(check, base.directory, reused))
+  }
+
+  /**
+   * Removes from a base clone the `credential.*` and `http.*extraheader` keys its own configuration carries, before anything is
+   * prepared from it (#390): the clone is the deployment's cache, and the runtime gives every Worker its own git configuration,
+   * so such a key came from a turn and would otherwise reach every later Worker. What was removed is logged, one line per key,
+   * so the trail says the clone was repaired and a clean clone logs nothing. A clone that cannot be read or written fails the
+   * Launch with the config file named, as a stale one does, rather than preparing from a base nobody could check.
+   * @throws StaleBaseError with `base_unrepairable` when the clone's config cannot be read or a key cannot be removed.
+   */
+  private async repairBase(directory: string): Promise<void> {
+    const repaired = await repairDirectory(directory, this.host.context.subprocess,
+      AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)]))
+      .catch((error: unknown) => { throw new StaleBaseError(BASE_UNREPAIRABLE, unrepairableBaseMessage(directory, error)) })
+    for (const line of repaired ?? []) this.host.context.logger.warn('%s', line)
   }
 
   /**

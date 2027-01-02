@@ -10,7 +10,7 @@
  * ancestor rule and the Git reading are covered.
  */
 import { execFile, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -21,8 +21,8 @@ import { SettingsSchema } from '../src/policy.ts'
 import { DshExecutor } from '../src/executor/dsh.ts'
 import { testTicket } from './fixtures/ticket.ts'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { BASE_CLONE_UNUSABLE, BASE_NOT_REFERENCE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, baseCloneFor, baseCloneOf, baseIsBehind, checkBaseClone,
-  notReferenceBaseMessage, repositoryDirectoryName, repositoryOf, staleBaseGuardNotice, staleBaseMessage, unresolvableBaseMessage, unusableBaseMessage } from '../src/executor/base.ts'
+import { BASE_CLONE_UNUSABLE, BASE_NOT_REFERENCE, BASE_UNREPAIRABLE, STALE_BASE_GUARD_INACTIVE, WORKSPACE_BASE_STALE, baseCloneFor, baseCloneOf, baseIsBehind, checkBaseClone,
+  notReferenceBaseMessage, repositoryDirectoryName, repositoryOf, staleBaseGuardNotice, staleBaseMessage, unrepairableBaseMessage, unresolvableBaseMessage, unusableBaseMessage } from '../src/executor/base.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -464,7 +464,6 @@ describe('the guard a Ticket launches under names that Ticket\'s repository', ()
   }
   /** The executor settings of this deployment: a template over `root/src`, no prepare command, so the guard is all that runs. */
   const template = () => ({ executor: { baseClone: '', baseCloneTemplate: `${join(root, 'src')}/{repo}`, baseCloneRoots: [join(root, 'src')] }, prepare: '' })
-
   it('refuses a Ticket in repository A for A\'s stale clone, and names that path, that branch and the commits behind', async () => {
     const a = await cloneAt('widgets')
     const tip = await advanceRemote(a.remote)
@@ -561,6 +560,7 @@ describe('the guard a Ticket launches under names that Ticket\'s repository', ()
     expect(error.message).not.toContain(String(outside.remote))
   })
   it('reports a clone the template names that is not a repository, naming the template as the setting to fix', async () => {
+    console.log('PROBE-ABSENT', JSON.stringify(process.env.PATH), existsSync(join(root, 'src')), (() => { try { return require('node:child_process').execFileSync('which', ['git'], { env: gitEnv(), encoding: 'utf8' }) } catch (e) { return String(e) } })())
     const exec = executorWith([], '', 'main', template())
     const ticket = { ...testTicket('t-f', join(root, 'state', 'work', 't-f')), execution: { name: 't-f', directory: join(root, 'state', 'work', 't-f'), assignment: 'x' } }
     environment.current = { DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/absent' }
@@ -597,5 +597,116 @@ describe('the guard a Ticket launches under names that Ticket\'s repository', ()
     await executorWith(single, '', 'main', { ...template(), sources: githubSource({ repository: 'acme/widgets' }) }).resume()
     expect(single.filter(line => line.includes('stale-base guard'))).toHaveLength(1)
     expect(single[0]).toContain('acme/widgets')
+  })
+})
+
+/**
+ * A base clone whose own Git configuration the Executor can or cannot read before it prepares (#390): the refusal when the
+ * file cannot be read at all. The reading replaces the executor's subprocess, so it is kept apart from the guard's own tests.
+ */
+describe('the base clone\'s own Git configuration, repaired before preparing (#390)', () => {
+  /** A base clone at `root/src/<name>` with one commit on `main`, and the remote it was cloned from. */
+  const cloneAt = async (name: string): Promise<{ clone: string; remote: string }> => {
+    const remote = join(root, `remote-${name}.git`), seed = join(root, `seed-${name}`), clone = join(root, 'src', name)
+    mkdirSync(seed)
+    await git(root, ['init', '-q', '--bare', '-b', 'main', remote])
+    await git(seed, ['init', '-q', '-b', 'main'])
+    writeFileSync(join(seed, 'README.md'), `${name}\n`)
+    await git(seed, ['add', '.'])
+    await git(seed, ['-c', 'user.name=Seed', '-c', 'user.email=seed@example.com', 'commit', '-qm', 'one'])
+    await git(seed, ['remote', 'add', 'origin', remote])
+    await git(seed, ['push', '-q', 'origin', 'main'])
+    mkdirSync(join(root, 'src'), { recursive: true })
+    await git(root, ['clone', '-q', remote, clone])
+    return { clone, remote }
+  }
+  /** The rejection a preparation produced, or a failure when it produced none. */
+  const rejection = async (run: Promise<void>): Promise<{ name?: string; message: string }> => {
+    try { await run } catch (error) { return error as { name?: string; message: string } }
+    throw new Error('the preparation was not refused')
+  }
+  /**
+   * A base clone in a repository named `bases/<name>` and the executor's prepare environment for its Ticket, as the launcher
+   * hands one to `prepareDirectory`: the workspace directory the Ticket names, and its name for the branch. The clone is named
+   * by a template over `root/bases`, and the workspace root is this fixture's, so the prepare command adds the worktree under
+   * `state/work` rather than inside the clone.
+   */
+  const baseAbove = async (name: string, ticket: ReturnType<typeof testTicket>): Promise<{ clone: string; settings: Record<string, unknown>; env: Record<string, string> }> => {
+    const { clone } = await cloneAt(name)
+    return { clone, settings: { prepare: `git -C ${clone} worktree add "$DSH_SUPERAGENT_DIR"`, executor: {
+      // The base clone and the workspace are both under `baseCloneRoots`, so the guard covers them and the prepare command adds
+      // the worktree under `state/work`, beside the clone rather than inside it.
+      baseCloneTemplate: `${join(root, 'src')}/{repo}`, baseCloneRoots: [join(root, 'src'), join(root, 'state')], directory: join(root, 'state', 'work') } },
+      env: { DSH_SUPERAGENT_GITHUB_REPOSITORY: `acme/${name}`, DSH_SUPERAGENT_DIR: ticket.execution!.directory,
+        DSH_SUPERAGENT_NAME: ticket.execution!.name! } }
+  }
+
+  it('removes the credential and extraheader keys a turn left in the base clone, names them, and prepares from it (#390)', async () => {
+    const first = { ...testTicket('t-repair', join(root, 'state', 'work', 't-repair')),
+      execution: { name: 't-repair', directory: join(root, 'state', 'work', 't-repair'), assignment: 'x' } }
+    const { clone, settings, env } = await baseAbove('widgets', first)
+    // What a turn in a linked worktree did on 2027-01-02: `git config --local` writes the base clone's shared config.
+    await git(clone, ['config', '--local', 'credential.helper', '!echo nope'])
+    await git(clone, ['config', '--local', 'http.https://github.com/.extraheader', 'AUTHORIZATION: basic x'])
+    const lines: string[] = []
+    environment.current = { ...env }
+    const exec = () => executorWith(lines, clone, 'main', settings)
+    await prepareDirectory(exec(), first, environment.current)
+    // The clone is repaired: neither key is left in its own config, and every setting that was not one of them stays.
+    const localConfig = readFileSync(join(clone, '.git', 'config'), 'utf8')
+    expect(localConfig).not.toContain('credential')
+    expect(localConfig).not.toContain('extraheader')
+    expect(localConfig).toMatch(/\[remote "origin"\]\n\turl = /)
+    // The workspace in the clone was added, and inherits the repaired config rather than the poisoned one.
+    expect((await git(clone, ['worktree', 'list'])).stdout).toContain(first.execution.directory)
+    expect(existsSync(join(first.execution.directory, '.git'))).toBe(true)
+    // The workspace's git resolves the deployment's own helper in place of the removed one, never the turn's.
+    expect((await git(first.execution.directory, ['config', '--get-all', 'credential.helper'])).stdout).not.toContain('!echo nope')
+    // One line per key removed, naming the clone's config file and the key, never the value.
+    expect(lines.filter(line => line.includes('Removed credential.helper from'))).toHaveLength(1)
+    expect(lines.find(line => line.includes('Removed credential.helper from'))).toContain(join(clone, '.git', 'config'))
+    expect(lines.filter(line => line.includes('Removed http.https://github.com/.extraheader from'))).toHaveLength(1)
+    expect(lines.join('\n')).not.toContain('!echo nope')
+    expect(lines.join('\n')).not.toContain('AUTHORIZATION')
+    // The same clone prepares again: the repair is idempotent, and a clean clone says nothing about it.
+    lines.length = 0
+    const again = { ...testTicket('t-clean', join(root, 'state', 'work', 't-clean')),
+      execution: { name: 't-clean', directory: join(root, 'state', 'work', 't-clean'), assignment: 'x' } }
+    environment.current = { ...env, DSH_SUPERAGENT_DIR: again.execution.directory, DSH_SUPERAGENT_NAME: again.execution.name }
+    await prepareDirectory(exec(), again, environment.current)
+    expect((await git(clone, ['worktree', 'list'])).stdout).toContain(again.execution.directory)
+    expect(existsSync(join(again.execution.directory, '.git'))).toBe(true)
+    expect(lines.filter(line => line.includes('Removed '))).toHaveLength(0)
+  })
+  it('refuses a base clone whose own config cannot be read, with the file named, rather than preparing from it', async () => {
+    const ticket = { ...testTicket('t-sealed', join(root, 'state', 'work', 't-sealed')),
+      execution: { name: 't-sealed', directory: join(root, 'state', 'work', 't-sealed'), assignment: 'x' } }
+    const { clone, settings, env } = await baseAbove('widgets', ticket)
+    await git(clone, ['config', '--local', 'credential.helper', '!echo nope'])
+    environment.current = env
+    // Every command runs as usual, except the one that lists the config: it reports a record without the key it sets, so the
+    // clone is a usable base whose own configuration cannot be read as scopes and keys.
+    const reading = { spawn: (request: Parameters<SubprocessRuntime['spawn']>[0]) => request.argv.slice(0, 3).join(' ') !== 'git --no-pager config' ? runner.spawn(request)
+      : { done: Promise.resolve({ exitCode: 0, signal: null }),
+        // The command's own order, not a guessed position: it runs as `git --no-pager config ...`.
+        collected: { stdout: { readFrom: () => ({ text: `local\0file:${clone}/.git/config\0`, nextOffset: 0, lossy: false }) },
+          stderr: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) } } } } as unknown as SubprocessRuntime
+    const lines: string[] = []
+    const executor = executorWith(lines, clone, 'main', settings)
+    // Swapped for this reading only, and put back at once: a subprocess left behind would outlive the test that stubbed it.
+    const host = executor as unknown as { host: { context: { subprocess: SubprocessRuntime } } }
+    host.host.context.subprocess = reading
+    const error = await rejection(prepareDirectory(executor, ticket, environment.current))
+    host.host.context.subprocess = runner
+    expect(error.name).toBe('StaleBaseError')
+    expect(error.message).toContain(BASE_UNREPAIRABLE)
+    expect(error.message).toContain(join(clone, '.git', 'config'))
+    expect(error.message).not.toContain('!echo nope')
+    // Nothing was prepared from a clone whose config could not be repaired.
+    expect(existsSync(ticket.execution.directory)).toBe(false)
+    // With a git that reads again, the same Ticket prepares: the clone is only refused while it cannot be repaired.
+    await prepareDirectory(executorWith(lines, clone, 'main', settings), ticket, environment.current)
+    expect((await git(clone, ['worktree', 'list'])).stdout).toContain(ticket.execution.directory)
+    expect(existsSync(join(ticket.execution.directory, '.git'))).toBe(true)
   })
 })
