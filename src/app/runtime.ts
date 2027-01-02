@@ -52,6 +52,7 @@ import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { scratchOf } from '../infra/scratch.ts'
+import { writeEnvironmentFor } from '../infra/environment.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
@@ -336,6 +337,10 @@ export class Runtime extends Service implements SourceHost {
         // `ENOSPC` with nothing saying why; `/status` lists the failing parts and the overview names this one.
         scratchHealth: this.board.claim('scratch', { state: 'starting', detail: 'Waiting for the deployment check' }),
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link, commands,
+        // A Ticket created after setup wrote the Worker environment has a statement and no set shim until the next restart, and
+        // its routed `gh` then dies at `exec: not found`; the set is written as the statement is installed (#403).
+        ticketEnvironment: ticket => setup.configured()
+          ? writeEnvironmentFor(setup.deployment, carriedRepositories(ticket) ?? []) : Promise.resolve(),
         // The branch a Ticket's work is on, recorded as its Worker starts, so the pull request opened from it is the one its
         // merge ends the Ticket through (#362).
         recordBranch: (ticket, branch) => { runtime.engine.branch(ticket.id, branch) },
