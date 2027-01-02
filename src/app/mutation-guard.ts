@@ -68,6 +68,8 @@ export const MUTATION_INVENTORY: readonly MutationPath[] = [
   { path: 'POST triggers/:id/requeue', resource: 'runtime', scopes: ['triggers:write'], label: 'Queue a trigger for a fresh assessment', why: 'A requeued trigger is assessed again, as its Source now reads it' },
   { path: 'POST decisions/:id/dismiss', resource: 'runtime', scopes: ['decisions:write'], label: 'Dismiss a problem', why: 'A dismissed problem leaves the panel; the decision itself stays' },
   { path: 'POST tickets/:id/retry', resource: 'runtime', scopes: ['tickets:write'], label: 'Retry a ticket', why: 'A retry starts a new assignment and spends the deployment\'s authority on it' },
+  { path: 'POST tickets/:id/continue', resource: 'runtime', scopes: ['tickets:write'], label: 'Continue a paused ticket',
+    why: 'A continue resumes a paused worker in its worktree, which spends more of the deployment\'s authority on the work' },
   { path: 'POST tickets/:id/stop', resource: 'runtime', scopes: ['tickets:write'], label: 'Stop a ticket', why: 'A stop ends a running assignment and the work it was doing' },
   { path: 'POST executor/pause', resource: 'runtime', scopes: ['executor:write'], label: 'Pause or resume processing',
     why: 'Pausing holds dispatch and replies; resuming lets both run' },

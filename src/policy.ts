@@ -159,6 +159,12 @@ export const ExecutorConfigSchema = z.object({
    */
   turnTimeoutMinutes: z.number().int().min(LIMITS.turnTimeoutMinutes.min).max(LIMITS.turnTimeoutMinutes.max)
     .default(LIMITS.turnTimeoutMinutes.default),
+  /**
+   * How many times one Ticket may be continued (`POST tickets/:id/continue`) without a report that changes its state from
+   * `waiting`, `blocked`, `stalled` or `timed_out` (`#394`): a worker that keeps pausing for the same reason spends the bound
+   * and stops, instead of looping.
+   */
+  continueBound: z.number().int().min(LIMITS.continueBound.min).max(LIMITS.continueBound.max).default(LIMITS.continueBound.default),
 }).strict()
 export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
 /**

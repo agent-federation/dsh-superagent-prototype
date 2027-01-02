@@ -1,5 +1,6 @@
 /**
- * Steering the runtime from a chat (`#350`): `/pause`, `/resume`, `/stop <target>`, `/stop all` and `/retry <target>`.
+ * Steering the runtime from a chat (`#350`): `/pause`, `/resume`, `/stop <target>`, `/stop all`, `/continue <target>` and
+ * `/retry <target>`.
  *
  * An operator's management routes already pause the runtime, stop a Ticket and retry one, each with its own authority and its
  * own audit record. This module is the mapping, not a second mechanism: the command is recognised here, in code and without a
@@ -10,12 +11,13 @@
  * `operate` Decision that names who asked, what was commanded, what was done and to what, and the operator's own audit trail
  * keeps the mutation the route's service made.
  */
-import { answerTo, canRetry, liveTicket, type AnswerPlace, type OperateOutcome, type Ticket, type Trigger } from '../core/index.ts'
+import { answerTo, canRetry, continuable, latestAssignment, liveTicket, type AnswerPlace, type OperateOutcome, type Ticket,
+  type Trigger } from '../core/index.ts'
 import type { ManagementPrincipals } from './token.ts'
 import { preview } from './views/text.ts'
 
-/** The kind of a chat command: one of the four verbs this module knows. */
-export type ChatCommandKind = 'pause' | 'resume' | 'stop' | 'retry'
+/** The kind of a chat command: one of the verbs this module knows. */
+export type ChatCommandKind = 'pause' | 'resume' | 'stop' | 'continue' | 'retry'
 /** A command a chat may carry out, with the target it names: `all` for every running Ticket, else empty when it names none. */
 export interface ChatCommand { kind: ChatCommandKind; target: string }
 /** Every command's word, its one used form and what it does: one table, so the parser, a usage line and the reason agree. */
@@ -24,11 +26,14 @@ const USAGE: Readonly<Record<ChatCommandKind, { word: string; use: string; line:
   resume: { word: '/resume', use: '/resume', line: 'Resumes the runtime it paused.' },
   stop: { word: '/stop', use: '/stop <ticket-or-name-prefix> | /stop all',
     line: 'Stops one running Ticket, named by its id or by a word of its title, or every running Ticket with /stop all.' },
+  continue: { word: '/continue', use: '/continue <ticket-or-name-prefix>',
+    line: 'Continues one Ticket, named by its id or by a word of its title, whose worker paused mid-work or was blocked.' },
   retry: { word: '/retry', use: '/retry <ticket-or-name-prefix>',
-    line: 'Retries one Ticket, named by its id or by a word of its title, whose worker reported failed or blocked.' },
+    line: 'Retries one Ticket, named by its id or by a word of its title, whose worker reported failed.' },
 }
 /** Each verb's word, so a message's first word decides the command; every other word is not a command. */
-const VERBS: Readonly<Record<string, ChatCommandKind>> = { pause: 'pause', resume: 'resume', stop: 'stop', retry: 'retry' }
+const VERBS: Readonly<Record<string, ChatCommandKind>> = { pause: 'pause', resume: 'resume', stop: 'stop', continue: 'continue',
+  retry: 'retry' }
 /**
  * Whether `text` opens with a slash command word this module does not know (`#354`): a person asking the bot to do something
  * with the syntax of a command, as `/help` or `/costs` does. A word addressed to another bot (`/pause@other_bot`) or a Source's
@@ -42,7 +47,8 @@ export const unknownCommand = (text: string): boolean => {
   return word !== undefined && VERBS[word] === undefined
 }
 /** Each verb as a message writes it in its first word, compiled once: the verbs are static, and a chat is a hot path. */
-const OPENING: Record<ChatCommandKind, RegExp> = { pause: /^\/pause\b/iu, resume: /^\/resume\b/iu, stop: /^\/stop\b/iu, retry: /^\/retry\b/iu }
+const OPENING: Record<ChatCommandKind, RegExp> = { pause: /^\/pause\b/iu, resume: /^\/resume\b/iu, stop: /^\/stop\b/iu,
+  continue: /^\/continue\b/iu, retry: /^\/retry\b/iu }
 /** The target of `/stop` that names every running Ticket; a stop with no target at all names none and must never read as this. */
 export const ALL = 'all'
 
@@ -90,6 +96,8 @@ export interface ChatCommandHost {
   pause(paused: boolean): Promise<void>
   /** Stop a Ticket as the operator, as `POST tickets/:id/stop` does, with the same checks and the same record. */
   stop(ticketId: string): void
+  /** Continue a Ticket as the operator, as `POST tickets/:id/continue` does, with the same checks and the same record. */
+  continue(ticketId: string): void
   /** Retry a Ticket as the operator, as `POST tickets/:id/retry` does, with the same checks and the same record. */
   retry(ticketId: string): void
   now(): string
@@ -101,14 +109,18 @@ export interface Carried { text: string; outcome: 'applied' | 'already' | 'refus
 export type Who = (trigger: Trigger) => string
 
 /** The reply every command gets when the deployment holds no operator credential: the verbs are unavailable, said plainly. */
-export const UNAVAILABLE = 'Chat commands are unavailable: this deployment holds no operator credential, so nothing in a chat can pause, stop or retry anything.'
+export const UNAVAILABLE = 'Chat commands are unavailable: this deployment holds no operator credential, so nothing in a chat can pause, stop, continue or retry anything.'
 /** The refusal a group gets, since a command in a group is not the operator's alone. */
 export const GROUP_REFUSAL = 'Chat commands work only in a direct message to me: in a group, any member could type them.'
 
 /** A Ticket as a reply names it: its title, cut as a panel row cuts it, in quotes. */
 const named = (ticket: Ticket): string => `“${preview(ticket.title, 80)}”`
-/** How a Ticket stands now: running, or ended and how. */
-const stateOf = (ticket: Ticket): string => liveTicket(ticket) ? 'running' : `ended (${ticket.ended?.outcome ?? 'ended'})`
+/** How a Ticket stands for a verb that won't act on it: what its worker last reported while it is open, or that it ended and how. */
+const stateOf = (ticket: Ticket): string => {
+  if (!liveTicket(ticket)) return `ended (${ticket.ended?.outcome ?? 'ended'})`
+  const report = latestAssignment(ticket)?.report
+  return report ? `reporting “${report.state}”` : 'running without a report'
+}
 /** The sender a reply names, and the instant the command was carried out, in UTC as the reason template keeps it. */
 const by = (who: string, at: string): string => `${who} at ${at.slice(11, 16)} UTC`
 /** `list` as a reply lists candidates: their ids and titles, cut to the reply's room. */
@@ -198,6 +210,15 @@ export async function carryOut(command: ChatCommand, trigger: Trigger, who: stri
     host.stop(ticket.id)
     return { outcome: 'applied', did: `stopped ${ticket.id} ${named(ticket)}`, audit: { effect: 'stopped', ticket: ticket.id },
       text: `Stopped ${ticket.id} ${named(ticket)} by ${sender}.` }
+  }
+  if (command.kind === 'continue') {
+    if (!continuable(ticket)) {
+      return { outcome: 'already', did: `${ticket.id} was not continuable`, audit: { effect: 'none', ticket: ticket.id },
+        text: `${ticket.id} ${named(ticket)} is ${stateOf(ticket)}, so it is not continuable: only a running Ticket whose worker paused mid-work, or was blocked or bounded out of its turn, can be continued (/continue by ${sender}).` }
+    }
+    host.continue(ticket.id)
+    return { outcome: 'applied', did: `continued ${ticket.id} ${named(ticket)}`, audit: { effect: 'continued', ticket: ticket.id },
+      text: `Continued ${ticket.id} ${named(ticket)} by ${sender}: it resumes in its worktree from its worker's last report.` }
   }
   if (!canRetry(ticket)) {
     return { outcome: 'already', did: `${ticket.id} was not retryable`, audit: { effect: 'none', ticket: ticket.id },

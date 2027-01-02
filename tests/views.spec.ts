@@ -126,12 +126,13 @@ it('follows the Ticket\'s stage: a blocked Ticket a person answered since is wor
     inputs: [] as { id: string; kind: 'trigger'; triggerId: string; at: string; human?: true }[] }
   store.tickets.save(ticket)
   const row = ticketSummary(store.tickets.get('t1')!)
-  expect(row).toMatchObject({ stage: 'person', action: 'blocked', actions: { retry: true }, note: { text: 'Needs the design file',
+  // A blocked Ticket may be retried or continued while no person's message has reached it since (`#394`).
+  expect(row).toMatchObject({ stage: 'person', action: 'blocked', actions: { retry: true, continue: true }, note: { text: 'Needs the design file',
     error: false } })
   expect(ticketDetail(host, 't1')!.assignments[0]).toMatchObject({ turnEndedAt: blocked.at })
   store.tickets.save({ ...ticket, inputs: [{ id: 'i1', kind: 'trigger', triggerId: 'e2', at: '2026-09-22T00:02:00Z', human: true }] })
   const answered = ticketSummary(store.tickets.get('t1')!)
-  expect(answered).toMatchObject({ stage: 'working', actions: { retry: false } })
+  expect(answered).toMatchObject({ stage: 'working', actions: { retry: false, continue: false } })
   expect(answered).not.toHaveProperty('note')
   expect(ticketDetail(host, 't1')!.assignments[0]).not.toHaveProperty('turnEndedAt')
 })

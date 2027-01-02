@@ -168,6 +168,7 @@ it('answers each kind of failure with its own status', async () => {
   // The four saves that reached the settings service: the stale, invalid and broken executor saves and the approved Source one.
   expect(saves).toHaveLength(4)
   expect(await mutate('POST', 'tickets/t9/retry')).toEqual({ status: 404, body: { error: 'Ticket not found' } })
+  expect(await mutate('POST', 'tickets/t9/continue')).toEqual({ status: 404, body: { error: 'Ticket not found' } })
   // An unknown route is refused like any failed credential, before the route table would answer it.
   expect(await call('GET', 'nothing/here')).toEqual({ status: 401, body: { error: 'Unauthorized' } })
   expect(await mutate('POST', 'executor/pause', 'not json')).toEqual({ status: 400, body: { error: 'The request body is not JSON' } })
@@ -590,6 +591,25 @@ it('refuses alternate methods and unknown routes with the authentication answer,
   }
   // Route handlers never run for a refused request.
   expect((await send('POST', 'threads/github%3A1/unsubscribe', undefined, asOperator)).status).toBe(200)
+})
+
+it('continues a paused ticket through its own route, and answers with the state it resumed and the bound it spent', async () => {
+  const waiting = { id: 't1', title: 'Fix', ended: undefined, inputs: [],
+    assignments: [{ id: 'a1', state: 'running', createdAt: '2026-09-23T00:00:00Z', report: { state: 'waiting', summary: 'paused', at: '2026-09-23T00:01:00Z' } }] }
+  const continueTicket = vi.fn()
+  const { runtime, operator, readOnly } = host({ engine: { continueTicket },
+    store: readable({ settings: () => SettingsSchema.parse({}), tickets: { get: (id: string) => id === 't1' ? waiting : undefined,
+      open: () => [waiting], list: () => [waiting], count: () => 1 } }) })
+  const call = serve(runtime)
+  const asOperator = { authorization: `Bearer ${operator}`, ...OPERATOR }
+  // A Ticket whose latest report is `waiting` is admitted: the route answers what it resumed and how many continues are left.
+  expect(await call('POST', 'tickets/t1/continue', undefined, asOperator)).toEqual({ status: 200,
+    body: { continued: true, state: 'waiting', spent: 1, bound: 2 } })
+  expect(continueTicket).toHaveBeenCalledWith('t1')
+  // The service principal may not continue anything, and neither may an operator without `tickets:write`.
+  expect(await call('POST', 'tickets/t1/continue')).toMatchObject({ status: 403, body: OPERATOR_REQUIRED })
+  expect(await call('POST', 'tickets/t1/continue', undefined, { authorization: `Bearer ${readOnly}`, ...OPERATOR })).toMatchObject({ status: 403 })
+  expect(continueTicket).toHaveBeenCalledTimes(1)
 })
 
 it('reads with a service credential but refuses every service mutation, whatever the request claims', async () => {

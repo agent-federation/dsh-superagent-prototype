@@ -47,7 +47,7 @@ function setup(strength: 'explicit' | 'inferred' = 'inferred', bodies = Array.fr
     stopping: () => false, settle: () => {}, health: () => ({}), scope: () => false, requestPass: () => {},
     // This fixture composes no chat commands: no operator credential, no Tickets and a pause that changes nothing.
     chat: { state: () => ({ paused: false, tickets: [] }), principals: { size: 0, list: () => [] }, operator: () => undefined,
-      pause: async () => {}, stop: () => {}, retry: () => {}, now: () => new Date().toISOString() },
+      pause: async () => {}, stop: () => {}, continue: () => {}, retry: () => {}, now: () => new Date().toISOString() },
   }
   const assessor = new MasterAssessor(host)
   const policy: Policy = { version: 'v1', paused: false, evalTimeoutMs: 600_000, gate: () => ({ admissible: true, strength, basis: { via: 'followup' } }),

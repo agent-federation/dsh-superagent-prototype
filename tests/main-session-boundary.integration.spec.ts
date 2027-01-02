@@ -243,7 +243,7 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
       store: { triggers: { get: () => undefined, disposition: () => undefined } },
     } as unknown as MainToolsHost
     orchestratorNames = mainTools(toolsHost, { id: MASTER_ID } as unknown as Agent).map(tool => tool.name)
-    expect(orchestratorNames).toHaveLength(15)
+    expect(orchestratorNames).toHaveLength(16)
 
     const host = sessionsHost(root, stateDir, MASTER_ID)
     const store = host.store
@@ -308,9 +308,9 @@ describe('Main Session tool-surface confinement (B1 partial remediation)', () =>
     guardCalls.filter(call => call.scope === agent).map(call => call.check)
   const catalogOf = (): string[] => root.tools.getAll(main).map(tool => tool.name).sort()
 
-  it('keeps only the 15 orchestrator tools plus the runtime skill loader in the Main Session catalog', () => {
+  it('keeps only the 16 orchestrator tools plus the runtime skill loader in the Main Session catalog', () => {
     const catalog = catalogOf()
-    expect(orchestratorNames).toHaveLength(15)
+    expect(orchestratorNames).toHaveLength(16)
     expect(catalog).toEqual([...orchestratorNames, 'skill'].sort())
     for (const name of REMOVED_TOOLS) expect(catalog, name).not.toContain(name)
     for (const name of ['web_fetch', 'web_search', 'subagent', 'send_message', 'list_agents', 'interrupt_agent', 'todo_write']) {

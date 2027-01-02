@@ -69,8 +69,8 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
     blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
       model: 'worker-model', reasoningEffort: 'high' },
     routing: { enabled: false, tasks: { coding: null, research: null, review: null, other: null } },
-    // The two bounds on a turn (#374) keep their defaults here.
-    stallTimeoutMinutes: 30, turnTimeoutMinutes: 180 })
+    // The two bounds on a turn (#374) and the bound on continues (#394) keep their defaults here.
+    stallTimeoutMinutes: 30, turnTimeoutMinutes: 180, continueBound: 2 })
   // The Executor's save is two requests: the one refused for want of its reason, and the same save citing it.
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
     'settings/executor', 'settings/executor'])

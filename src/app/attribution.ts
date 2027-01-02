@@ -43,7 +43,8 @@ export function stateDigest(value: unknown): string {
 /** Every route `mutationSnapshot` projects; a route table check holds this list to the operator-only routes. */
 export const ATTRIBUTED: readonly string[] = [
   'POST sources/:id/labels', 'POST threads/:key/unsubscribe', 'POST triggers/:id/requeue', 'POST decisions/:id/dismiss',
-  'POST tickets/:id/retry', 'POST tickets/:id/stop', 'POST executor/pause', 'PUT settings/:block', 'POST policy-sync/:id',
+  'POST tickets/:id/retry', 'POST tickets/:id/continue', 'POST tickets/:id/stop', 'POST executor/pause', 'PUT settings/:block',
+  'POST policy-sync/:id',
   'POST setup/check', 'PUT prompts', 'POST operator/credentials', 'POST operator/credentials/:id/rotate',
   'POST operator/credentials/:id/revoke',
 ]
@@ -73,6 +74,7 @@ export function mutationSnapshot(host: AttributionHost, route: string, params: R
     case 'POST decisions/:id/dismiss':
       return { target: { kind: 'decision', id: params.id! }, state: decisionState(host.store.decisions.get(params.id!)) }
     case 'POST tickets/:id/retry':
+    case 'POST tickets/:id/continue':
     case 'POST tickets/:id/stop':
       return { target: { kind: 'ticket', id: params.id! }, state: ticketState(host.store.tickets.get(params.id!)) }
     case 'POST executor/pause':

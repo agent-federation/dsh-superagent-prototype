@@ -217,6 +217,8 @@ export interface DomainEvents {
   /** A person's message would resume an ended Ticket, but its Executor cannot provision what its next Assignment runs in, so it stays ended and the message goes back to Eval. */
   'ticket.resumeRefused': { ticketId: string; triggerId: string; code: 'sandbox_not_provisioned'; reason: string }
   'ticket.ended': { ticketId: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string }
+  /** A person continued a Ticket whose worker paused mid-work: a new Assignment resumes it from its last report. */
+  'ticket.continued': { ticketId: string; assignmentId: string; state: string; spent: number; bound: number }
   'assignment.started': { ticketId: string; assignmentId: string }
   'assignment.ended': { ticketId: string; assignmentId: string; reason: string }
   'thread.subscribed': { threadKey: string; ticketId: string }

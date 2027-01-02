@@ -26,7 +26,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind, newRound, pollRound, watch } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
+import { UserError, key, resumptionNote, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
@@ -1696,7 +1696,11 @@ it('keeps the report of a blocked, failed or ready worker whose turn ends, and r
     agent.status = 'idle'
     ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
     await runtime.idle()
-    expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state, summary: `${state} report` })
+    // A report that stops the work carries the line saying what may resume the Ticket (`#394`); a ready one carries none.
+    const report = runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!
+    expect(report).toMatchObject({ state })
+    const note = resumptionNote(state)
+    expect(report.summary).toBe(note ? `${state} report\n\n${note}` : `${state} report`)
     expect(relays(runtime.masterId)).toHaveLength(relayed)
   }
 })
