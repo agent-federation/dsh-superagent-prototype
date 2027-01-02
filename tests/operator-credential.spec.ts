@@ -99,7 +99,7 @@ it('adopts the deployment file again once the held credential has expired, and t
   const records = audit.list().filter(record => record.action === 'credential.issue')
   expect(records).toHaveLength(1)
   expect(records[0]).toMatchObject({ actor: 'deployment', scope: 'credentials:write', result: 'applied',
-    target: { kind: 'credential', id: 'bootstrap-zaebee' }, error: expect.stringContaining('again') })
+    target: { kind: 'credential', id: 'bootstrap-zaebee' }, error: 'adopted the deployment-provisioned bootstrap credential' })
   expect(JSON.stringify(records[0])).not.toContain(rewritten)
   // A valid credential is never replaced again: the next tick attempts nothing.
   clock = start + 3_600_000 + 60_000

@@ -35,6 +35,21 @@ export interface OperatorCredentialSources {
   read(path: string): string
 }
 
+/**
+ * Adopt the deployment's bootstrap credential for `operator` and write the `credential.issue` record a startup writes: the actor
+ * is the deployment, the target is the id the credential is held under, and the trail names it by its digest, never its secret.
+ * A start and a re-adoption call this one function, so the two cannot drift in what they record or in what they adopt.
+ * @throws whatever `adopt` throws for a grant it would not hold, and `UndurableAuditError` when the trail cannot be written.
+ */
+export function adoptBootstrap(host: OperatorCredentialHost, operator: string, scopes: readonly ManagementScope[], credential: string,
+  now?: number): void {
+  host.principals.adopt({ operatorId: operator, scopes, credential }, now)
+  host.audit.durable({ operatorId: operator, credentialId: BOOTSTRAP_CREDENTIAL_ID(operator), scopes },
+    { action: 'credential.issue', actor: 'deployment', scope: 'credentials:write',
+      target: { kind: 'credential', id: BOOTSTRAP_CREDENTIAL_ID(operator) }, newDigest: host.principals.digests.digest(credential),
+      result: 'applied', error: 'adopted the deployment-provisioned bootstrap credential' })
+}
+
 export interface OperatorCredentialHost {
   readonly principals: Pick<ManagementPrincipals, 'adopt' | 'status' | 'digests'>
   readonly audit: Pick<ManagementAudit, 'durable'>
@@ -102,14 +117,9 @@ export class OperatorCredential {
       // and the health entry names it. Any scope the setting lists is checked by `adopt` itself, which throws otherwise.
       const credential = this.sources.read(file)
       const scopes = [...this.sources.scopes()]
-      // Under this holder's clock, as the start's adoption is under the start's: the re-adopted credential's lifetime runs
-      // from the instant the instance saw the old one past, which is the same instant `health()` reports it expired at.
-      this.host.principals.adopt({ operatorId: operator, scopes, credential }, this.now())
-      // The same record a startup writes, with the same actor and target, and the error's text saying why it was written again.
-      this.host.audit.durable({ operatorId: operator, credentialId: BOOTSTRAP_CREDENTIAL_ID(operator), scopes },
-        { action: 'credential.issue', actor: 'deployment', scope: 'credentials:write',
-          target: { kind: 'credential', id: BOOTSTRAP_CREDENTIAL_ID(operator) }, newDigest: this.host.principals.digests.digest(credential),
-          result: 'applied', error: 'adopted the deployment-provisioned bootstrap credential again, after it expired' })
+      // The same adoption a startup records, written again, under this holder's clock: the re-adopted credential's lifetime
+      // runs from the instant the instance saw the old one past, which is the instant `health()` reports it expired at.
+      adoptBootstrap(this.host, operator, scopes, credential, this.now())
       this.renewal = undefined
       return true
     } catch (error) {

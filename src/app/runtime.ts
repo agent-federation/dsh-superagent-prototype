@@ -30,7 +30,7 @@ import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { acceptedLanguage, acceptedText, chatThread, sendAnswer, windowed } from './answer.ts'
 import { CHAT_SCOPES, OperatorPath, type Operator } from './operator-path.ts'
-import { BOOTSTRAP_CREDENTIAL_ID, OperatorCredential, OPERATOR_CREDENTIAL_CHECK_MS } from './operator-credential.ts'
+import { adoptBootstrap, OperatorCredential, OPERATOR_CREDENTIAL_CHECK_MS } from './operator-credential.ts'
 import { ConsumptionLedger } from './consumption.ts'
 import { RequestLedger } from './requests.ts'
 import { KV } from '../kv.ts'
@@ -204,14 +204,10 @@ export class Runtime extends Service implements SourceHost {
     // closed. The secret never leaves the process: the record names the operator and its scopes, never the credential.
     if (machine.bootstrap.credential !== '') {
       const { operator, scopes, credential } = machine.bootstrap
-      this.principals.adopt({ operatorId: operator, scopes: scopes as ManagementScope[], credential })
       // The record names the credential by its digest like every other lifecycle record, so an adoption is distinguishable
-      // from an applied record that names nothing; the secret itself never enters the trail.
-      this.audit.durable({ operatorId: operator, credentialId: BOOTSTRAP_CREDENTIAL_ID(operator), scopes: scopes as ManagementScope[] },
-        { action: 'credential.issue', actor: 'deployment', scope: 'credentials:write',
-          target: { kind: 'credential', id: BOOTSTRAP_CREDENTIAL_ID(operator) },
-          newDigest: this.principals.digests.digest(credential), result: 'applied',
-          error: 'adopted the deployment-provisioned bootstrap credential' })
+      // from an applied record that names nothing; the secret itself never enters the trail. A re-adoption after an expiry
+      // writes the same record through the same function (#387).
+      adoptBootstrap({ principals: this.principals, audit: this.audit }, operator, scopes as ManagementScope[], credential)
     }
     // That credential is adopted with the default one-hour lifetime and nothing said when it ran out (#387): this reports its
     // state and expiry in `health`, and adopts the deployment's file again once it has expired, reading the setting each time so
