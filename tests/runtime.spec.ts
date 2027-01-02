@@ -2318,4 +2318,12 @@ describe('the accept mode, said in health and in the state (#398)', () => {
     expect(runtime.store.tickets.get(ticket.id)).toBeDefined()
     expect(runtime.health.eval).toMatchObject({ state: 'paused', code: 'evalModeObserving' })
   })
+  it('a save writes the entry itself, so the panel does not wait for the next pass to learn the mode', async () => {
+    await freshBlock()
+    await vi.waitFor(() => expect(runtime.health.eval).toMatchObject({ state: 'paused' }))
+    await saveEval('auto')
+    // No `waitFor` after the save: a pass comes on its own schedule, and the entry must already say what the operator just saved.
+    expect(runtime.health.eval).toMatchObject({ state: 'ready', code: 'evalModeAuto', values: { mode: 'auto', revision: '1' } })
+  })
+
 })
