@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SENSITIVE_ENV_PATTERN, type SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { GIT_LOCATION, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
+import { GIT_LOCATION, agentVariables, credentialHelper, repairDirectory, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
   from '../src/infra/environment.ts'
 import { CliError } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
@@ -181,6 +181,31 @@ describe('ticket directory check', () => {
     expect(message).not.toContain('ghp_2aBcDeFgHiJkLmNoPqRsTuVwXyZ012345')
     expect(message).not.toContain('password=')
     expect(message).not.toContain('echo')
+  })
+  it('removes only the credential and extraheader keys from a repository\'s own config, reports each with its file, and leaves every other setting (#390)', async () => {
+    await git('init', '-q', 'repo')
+    await git('-C', 'repo', 'config', '--local', 'credential.helper', '!echo nope')
+    await git('-C', 'repo', 'config', '--local', 'credential.https://example.com.helper', 'store')
+    await git('-C', 'repo', 'config', '--local', 'http.https://example.com/.extraheader', 'AUTHORIZATION: basic x')
+    await git('-C', 'repo', 'config', '--local', 'alias.history', 'log --all')
+    const repaired = await repairDirectory(join(dir, 'repo'), subprocess(join(dir, 'global')), signal)
+    // One line per key, naming the file it was removed from, and never the value.
+    expect(repaired).toEqual([
+      `Removed credential.helper from ${join(dir, 'repo', '.git', 'config')}, which no base clone or workspace should carry.`,
+      `Removed credential.https://example.com.helper from ${join(dir, 'repo', '.git', 'config')}, which no base clone or workspace should carry.`,
+      `Removed http.https://example.com/.extraheader from ${join(dir, 'repo', '.git', 'config')}, which no base clone or workspace should carry.`,
+    ])
+    expect(repaired!.join('\n')).not.toContain('!echo nope')
+    expect(repaired!.join('\n')).not.toContain('AUTHORIZATION')
+    // Everything that is not one of those keys stays, including a setting the guard does not judge.
+    const local = readFileSync(join(dir, 'repo', '.git', 'config'), 'utf8')
+    expect(local).not.toContain('credential')
+    expect(local).not.toContain('extraheader')
+    expect(local).toContain('[alias]')
+    expect(local).toContain('history = log --all')
+    await expect(check('repo')).resolves.toBeUndefined()
+    // A second repair finds nothing: it is idempotent, and a clean repository produces no line at all.
+    await expect(repairDirectory(join(dir, 'repo'), subprocess(join(dir, 'global')), signal)).resolves.toBeNull()
   })
   it('fails when git cannot read the repository\'s configuration, instead of passing it', async () => {
     await git('init', '-q', 'repo')

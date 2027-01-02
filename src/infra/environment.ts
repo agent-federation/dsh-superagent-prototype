@@ -304,11 +304,33 @@ export interface GitConfigOrigin {
 /** The origin `git config --show-origin` reports, as the place an operator edits: a file, or a `command line:` and the like. */
 const originOf = (origin: string): string => origin.startsWith('file:') ? origin.slice('file:'.length) : origin
 
-/** One offending key as the refusal names it: the file that sets it and the key, never the value, which can carry a secret. */
-const offending = (directory: string, { origin, key }: GitConfigOrigin): string => {
-  const file = originOf(origin)
-  // `git config --show-origin` names a repository's local file relative to the directory it ran in: name the file itself.
-  return `${file === '.git/config' ? resolve(directory, file) : file}: ${key}`
+/** The scopes a directory's own configuration is read from, and the only scopes a refusal or a repair acts on. */
+const OWN_SCOPES: readonly string[] = ['local', 'worktree']
+
+/**
+ * Reads the `credential.*` and `http.*extraheader` keys a directory's repository sets in its own configuration, with the scope
+ * and the file that sets each one. Never its value: a helper's command line can carry a secret.
+ *
+ * The directory is Worker-writable: `--no-includes` and the environment below keep a repository's config from redirecting or
+ * widening this host read. Nothing here is a barrier against the Worker itself, which runs as the operator's user, only a
+ * reliable check of what the Worker's git will read.
+ * @throws whatever git reports when the configuration cannot be read, which a caller must not treat as a clean one.
+ */
+async function localSettings(directory: string, subprocess: SubprocessRuntime, signal: AbortSignal): Promise<GitConfigOrigin[]> {
+  const keys = ['git', '--no-pager', 'config', '--no-includes', '-z', '--show-scope', '--show-origin', '--get-regexp', '^(credential\\..*|http\\..*extraheader)$']
+  // `git config --get-regexp` exits with code 1 when no keys match.
+  const output = await runAsWorker(subprocess, keys, directory, AbortSignal.any([signal, AbortSignal.timeout(60_000)]), SAFE_GIT_ENV)
+    .catch((error: unknown) => { if (error instanceof CliError && error.exitCode === 1) return ''; throw error })
+  // With both options each record is the scope, the origin, and `key newline value`, each field NUL-terminated.
+  const records = output.split('\0')
+  const local: GitConfigOrigin[] = []
+  // An output whose records do not divide evenly cannot be read as scopes and keys, and a partial read would miss one of them.
+  if (output && records.length % 3 !== 1) throw new Error(`git reported ${JSON.stringify(records.length - 1)} config fields, which is not a scope, an origin and a setting`)
+  for (let index = 0; index + 2 < records.length; index += 3) {
+    const [scope, origin, setting] = [records[index]!, records[index + 1]!, records[index + 2]!]
+    if (OWN_SCOPES.includes(scope!)) local.push({ scope: scope!, origin: origin!, key: setting!.split('\n')[0]! })
+  }
+  return local
 }
 
 /**
@@ -322,22 +344,55 @@ export async function verifyDirectory(directory: string, subprocess: SubprocessR
   const gitPath = join(directory, '.git')
   try { if (lstatSync(gitPath).isSymbolicLink()) throw new Error(`The repository in ${directory} has a symbolic link at .git; the Worker sandbox does not allow it.`) }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-  const keys = ['git', '--no-pager', 'config', '--no-includes', '-z', '--show-scope', '--show-origin', '--get-regexp', '^(credential\\..*|http\\..*extraheader)$']
-  const safeEnv: Record<string, string | undefined> = {
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: undefined, GIT_CONFIG_PARAMETERS: undefined,
-    GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined, GIT_COMMON_DIR: undefined, GIT_NAMESPACE: undefined,
-    GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined, GIT_CEILING_DIRECTORIES: undefined,
-    GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '/bin/false', GIT_DISCOVERY_ACROSS_FILESYSTEM: '0',
-  }
-  // `git config --get-regexp` exits with code 1 when no keys match.
-  const output = await runAsWorker(subprocess, keys, directory, AbortSignal.any([signal, AbortSignal.timeout(60_000)]), safeEnv)
-    .catch((error: unknown) => { if (error instanceof CliError && error.exitCode === 1) return ''; throw error })
-  // With both options each record is the scope, the origin, and `key newline value`, each field NUL-terminated.
-  const records = output.split('\0')
-  const local: GitConfigOrigin[] = []
-  for (let index = 0; index + 2 < records.length; index += 3) {
-    const [scope, origin, setting] = [records[index]!, records[index + 1]!, records[index + 2]!]
-    if (scope === 'local' || scope === 'worktree') local.push({ scope, origin, key: setting.split('\n')[0]! })
-  }
+  const local = await localSettings(directory, subprocess, signal)
   if (local.length) throw new Error(`The git configuration of the repository in ${directory} sets ${local.map(setting => offending(directory, setting)).join(', ')}, which the agent's git would also read; remove them.`)
 }
+
+/**
+ * Removes from a repository's own configuration, before anything is prepared from it, the `credential.*` and
+ * `http.*extraheader` keys {@link verifyDirectory} refuses (#390, option 3). A base clone is a cache the deployment keeps, not
+ * anyone's repository: the runtime hands each Worker its own git configuration, so a key of this kind in a clone came from a
+ * turn, and it would reach every later Worker and refuse every later prepare. The repair names each key it removed and the
+ * file it removed it from, and returns that as one line per key, or null when there was nothing to remove.
+ *
+ * Only those keys are removed, and only from the repository's own scopes: every other setting stays, so this repairs a known
+ * bad set rather than making a directory pass. A configuration git cannot read, or a key that cannot be written away, throws
+ * with the file named — never a pass it cannot justify.
+ * @throws Error naming the repository's config file when git cannot read it or cannot remove a key.
+ */
+export async function repairDirectory(directory: string, subprocess: SubprocessRuntime, signal: AbortSignal): Promise<string[] | null> {
+  const bounded = (): AbortSignal => AbortSignal.any([signal, AbortSignal.timeout(60_000)])
+  const local = await localSettings(directory, subprocess, bounded()).catch((error: unknown) => {
+    throw new Error(`The git configuration of the repository in ${directory} cannot be read, so the keys it sets were not checked: ${errorDetail(error)}`)
+  })
+  const lines: string[] = []
+  // One pass per key and file: two spellings of a key can sit in the same scope, and the scope decides which file is written.
+  for (const { scope, origin, key } of new Map(local.map(setting => [`${setting.scope}\0${setting.origin}\0${setting.key}`, setting])).values()) {
+    const file = resolve(directory, originOf(origin))
+    const args = ['git', '--no-pager', 'config', '--no-includes', ...scope === 'worktree' ? ['--worktree'] : ['--local'], '--unset-all', key]
+    await runAsWorker(subprocess, args, directory, bounded(), SAFE_GIT_ENV).catch((error: unknown) => {
+      throw new Error(`The git configuration of the repository in ${directory} cannot be repaired: ${file} sets ${key}, which could not be removed: ${errorDetail(error)}`)
+    })
+    lines.push(`Removed ${key} from ${file}, which no base clone or workspace should carry.`)
+  }
+  return lines.length ? lines : null
+}
+
+/** One offending key as a refusal or a repair names it: the file that sets it and the key, never the value, which can carry a secret. */
+const offending = (directory: string, { origin, key }: GitConfigOrigin): string => {
+  const file = originOf(origin)
+  // `git config --show-origin` names a repository's local file relative to the directory it ran in: name the file itself.
+  return `${file === '.git/config' ? resolve(directory, file) : file}: ${key}`
+}
+
+
+/** The environment of every host git read and repair: no system or operator configuration, no repository or prompt from the host. */
+const SAFE_GIT_ENV: Record<string, string | undefined> = {
+  GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: undefined, GIT_CONFIG_PARAMETERS: undefined,
+  GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined, GIT_COMMON_DIR: undefined, GIT_NAMESPACE: undefined,
+  GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined, GIT_CEILING_DIRECTORIES: undefined,
+  GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '/bin/false', GIT_DISCOVERY_ACROSS_FILESYSTEM: '0',
+}
+
+/** A failed git command's own explanation, for a refusal a person reads. */
+const errorDetail = (error: unknown): string => error instanceof Error ? error.message : String(error)
