@@ -13,7 +13,7 @@ per-connector gate would key on. It answers the work order on
 **How to read the evidence.** Every claim cites `path:line` at commit `24474df` (the `main`
 this document was written against) or quotes a command's output. Commands were run on the
 federation host as the OS user `agent`; secrets are never printed: where a value had to be
-identified it is compared, counted or hashed with the value itself kept out of the output.
+identified it was compared with the value itself kept out of the output.
 
 ## 1. Summary
 
