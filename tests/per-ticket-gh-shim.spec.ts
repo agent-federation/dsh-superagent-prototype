@@ -164,6 +164,37 @@ describe('the statement itself', () => {
   })
 })
 
+describe('what the review caught, kept caught', () => {
+  it('reads a malformed statement as no repository instead of throwing inside a Worker call', () => {
+    // A stored statement can be corrupt — written by an older version, hand-edited, half migrated. This function decides a shim's
+    // allow-list and runs inside a Worker's `gh`, so it answers rather than raising.
+    expect(carriedRepositories({ capabilities: { stated: statement().stated, connectors: {} } } as Ticket)).toEqual([])
+    const noRepository = { stated: statement().stated, connectors: { github: { grants: [{ operations: ['read'] }] } } }
+    expect(carriedRepositories({ capabilities: noRepository as unknown as Ticket['capabilities'] })).toEqual([])
+    expect(carriedRepositories({ capabilities: statement() } as Ticket)).toEqual([])
+  })
+
+  it('a word it cannot attribute to the set is refused, never allowed', async () => {
+    const cwd = ticket('t-flag', statement('owner/a'))
+    await writeEnvironment(deployment(), [], [['owner/a']])
+    // `gh pr list --head other/repo` names a branch, not a repository to act in, but the shim cannot tell the two apart: the design's
+    // rule is that a word it cannot attribute is refused rather than allowed, so this is the promised behaviour and it over-refuses
+    // safely. The same word from the set is answered, which is what keeps a working call working.
+    const outside = await gh(cwd, ['pr', 'list', '--head', 'other/repo'])
+    expect(outside.ok).toBe(false)
+    expect(outside.text).toContain('outside this Ticket')
+    const inside = await gh(cwd, ['pr', 'list', '--head', 'owner/a'])
+    expect(inside.ok).toBe(true)
+  })
+
+  it('refuses on a platform that cannot run the script, instead of answering nothing and exiting 0', () => {
+    const body = ghRoutingScript(cli, ['owner/a'], '', 'win32')
+    expect(body).toContain('cannot run on Windows')
+    expect(body).toContain('exit 1')
+    expect(body).not.toContain('exec ')
+  })
+})
+
 describe('the routing script', () => {
   it('renders a POSIX script for each set, and refuses to guess when it cannot decide', () => {
     const body = ghRoutingScript(cli, ['owner/a'], "self='/nowhere'")

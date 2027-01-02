@@ -34,7 +34,10 @@ export const workerSetGitConfig = (stateDir: string, set: string): string => joi
  * a fixed list of identifiers, so the name round-trips well enough for an operator to read it; the shim itself never parses it.
  */
 export const capabilitySetName = (repositories: readonly string[]): string =>
-  repositories.map(repository => repository.toLowerCase()).sort().join('-').replaceAll('/', '_') || 'none'
+  repositories.map(repository => repository.toLowerCase())
+    // By codepoint, never by locale: this string names a directory, and a name that moved with the host's locale would not round-trip.
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+    .join('-').replaceAll('/', '_') || 'none'
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
 const gitQuote = (value: string): string => `"${value.replace(/[\\"]/g, char => `\\${char}`)}"`
 export const credentialHelper = (cli: string): string => `!${shellQuote(cli)} auth git-credential`

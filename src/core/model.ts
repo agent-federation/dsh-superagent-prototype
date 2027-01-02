@@ -184,10 +184,14 @@ const REPOSITORY_ID = /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+$/
 export function carriedRepositories(ticket: Pick<Ticket, 'capabilities'>): string[] | undefined {
   const statement = ticket.capabilities
   if (!statement) return undefined
-  const reached = Object.values(statement.connectors).flatMap(scope => scope.grants.map(grant => grant.repository))
-    .filter(repository => REPOSITORY_ID.test(repository))
+  // A stored statement can be malformed — a row written by an older version, a hand-edited database — and this function decides a
+  // shim's allow-list, so it reads defensively rather than throwing inside a Worker's `gh` call. Sorted by codepoint, not by locale:
+  // the order names a directory, and a name that changed with the host's locale would not round-trip.
+  const reached = Object.values(statement.connectors ?? {})
+    .flatMap(scope => (scope?.grants ?? []).map(grant => grant.repository))
+    .filter(repository => typeof repository === 'string' && REPOSITORY_ID.test(repository))
     .map(repository => repository.toLowerCase())
-  return [...new Set(reached)].sort()
+  return [...new Set(reached)].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
 }
 
 /** Active trigger evaluation on a thread; at most one exists per thread. */

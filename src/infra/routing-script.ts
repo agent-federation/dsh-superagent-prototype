@@ -15,7 +15,9 @@
  * @param withoutShims - shell code that removes the shim directories from `PATH`, so the real CLI is reached without a loop.
  */
 export function ghRoutingScript(cli: string, repositories: readonly string[], withoutShims: string, platform: NodeJS.Platform = process.platform): string {
-  if (platform === 'win32') return `cli=${quote(cli)}`
+  // The script is POSIX `sh`. A platform that cannot run it must say so: answering nothing and exiting 0 would tell a Worker its
+  // `gh` call succeeded when nothing ran at all.
+  if (platform === 'win32') return ['echo "gh: this capability shim is POSIX sh and cannot run on Windows; use the deployment\'s gh" >&2', 'exit 1'].join('\n')
   const set = repositories.map(repository => repository.toLowerCase())
   const only = set.length ? set.join(' ') : '(no repository)'
   // A refusal is the shell's own Message: `$named`, `$endpoint` and `$target` are filled in by the script that prints it.
@@ -27,7 +29,7 @@ export function ghRoutingScript(cli: string, repositories: readonly string[], wi
   // A Ticket that carries no repository reaches nothing, so its shim refuses before it reads anything.
   if (!set.length) return [...head, ...refuse('this Ticket carries no repository')].join('\n')
   // Every flag that can take a value: a value is never read as a repository.
-  const valued = '--method|-X|--raw-field|-f|--field|-F|--input|--header|-H|--hostname|-q|--jq|-t|--template|--limit|-L|--state|-s|--label|-l|--assignee|-a|--author|--search|--branch|-b|--base|--title|-T|--body|-b|--body-file|--notes|--notes-file|--target'
+  const valued = '--method|-X|--raw-field|-f|--field|-F|--input|--header|-H|--hostname|-q|--jq|-t|--template|--limit|-L|--state|-s|--label|-l|--assignee|-a|--author|--search|--branch|-b|--base|--title|-T|--body|-b|--body-file|--notes|--notes-file|--target|--head|-B|--reviewer|--cache|--preview|--draft'
   const scan = [
     'form=start named= subword= endpoint=',
     'for word in "$@"; do',
