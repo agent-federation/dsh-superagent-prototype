@@ -133,9 +133,11 @@ describe('a Ticket\'s gh acts only in the repositories it carries', () => {
     expect(readFileSync('src/executor/dsh.ts', 'utf8')).toContain('on the GitHub authority of the deployment')
   }, 60_000)
 
-  it('refuses a call from outside every Ticket directory, and from a Ticket that is no longer live', async () => {
+  it('defers to the deployment outside every Ticket directory, and refuses a Ticket that is no longer live', async () => {
     await writeEnvironment(deployment(), [], [['owner/a']])
-    expect(await gh(dir, ['pr', 'view', '1', '--repo', 'owner/a'])).toEqual({ ok: false, text: expect.stringContaining('not in a Ticket directory') })
+    // Outside `work/` this shim is not a capability boundary: the runtime's own `gh` calls come from its checkout, and refusing them
+    // here took the poller down for ten minutes on 2027-01-02. It runs the deployment's `gh` exactly as before the slice.
+    expect(await gh(dir, ['pr', 'view', '1', '--repo', 'owner/a'])).toEqual({ ok: true, text: 'CLI pr view 1 --repo owner/a' })
     // A Ticket whose directory exists but which has ended is not live: the shim resolves the directory against the store, not the disk.
     const cwd = ticket('closed', statement('owner/a'))
     const store = new DatabaseSync(join(dir, 'orchestrator.sqlite'))
