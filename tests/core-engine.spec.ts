@@ -1480,14 +1480,16 @@ describe('continuing a paused worker (#394)', () => {
     expect(String(refused)).toContain('its bound of 1')
     expect(continued()).toHaveLength(1)
     // A progress report on the way is a change of state, so the pause that follows it is the first of a new stay, and the
-    // bound admits it again.
+    // bound admits it again, even though the pause replaced the progress report beside it on the Assignment.
     h.engine.report(ticketId, { state: 'progress', summary: 'working again' }); h.settle()
     h.engine.report(ticketId, { state: 'waiting', summary: 'paused once more' }); h.settle()
     const chain = h.repo.tickets.get(ticketId)!
-    expect([continuesSpent(chain), continuable(chain)?.state]).toEqual([1, 'waiting'])
-    // A third report of the same state is another turn of this stay, not another stay: the count stays where the pause left it.
-    h.engine.report(ticketId, { state: 'waiting', summary: 'still paused' })
-    expect(continuesSpent(h.repo.tickets.get(ticketId)!)).toBe(1)
+    expect([continuesSpent(chain), continuable(chain)?.state]).toEqual([0, 'waiting'])
+    // The new stay admits one continue, as the deployment's bound says: with a report of progress behind it, it is the one
+    // the stay may spend.
+    h.engine.continueTicket(ticketId); h.settle()
+    expect(continued()).toHaveLength(2)
+    expect(h.events.filter(event => event.type === 'ticket.continued').at(-1)).toMatchObject({ data: { spent: 1, bound: 1 } })
   })
 })
 describe('failed deliveries', () => {

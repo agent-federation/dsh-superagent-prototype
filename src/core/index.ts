@@ -10,6 +10,6 @@ export { answerCodes, answerReceipt, answerReason, answerTo, isAnswerFlavour, WI
 export { Accepted, acceptedId, type AcceptedChats, type AcceptedLine, type AcceptedTicket, type AcceptedVoice } from './accepted.ts'
 export { REASONS, reasonText, said, type Reason, type ReasonCode } from './reasons.ts'
 export { MemoryRepositories } from './memory.ts'
-export { canRetry, continuable, continuesSpent, CONTINUE_BOUND, CONTINUABLE, ticketStage, type TicketStage } from './stage.ts'
-export { resumptionNote } from './assignments.ts'
+export { canRetry, continuable, continuesSpent, CONTINUE_BOUND, ticketStage, type TicketStage } from './stage.ts'
+export { CONTINUABLE, resumptionNote } from './assignments.ts'
 export { key } from './ids.ts'

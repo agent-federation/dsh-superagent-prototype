@@ -19,6 +19,12 @@ export interface WorkerReport {
   answers?: string
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
+/**
+ * The states a `continue` may resume from (`#394`): a worker paused mid-work (`waiting`), or was blocked or bounded out of its
+ * turn (`blocked`, `stalled`, `timed_out`). `failed` stays `retry`'s, and a turn that did not survive a restart keeps its
+ * `interrupted` Assignment untouched.
+ */
+export const CONTINUABLE: readonly string[] = ['waiting', 'blocked', 'stalled', 'timed_out']
 /** The state each halted report names, as the sentence a person reads says it. */
 const HALTED: Readonly<Partial<Record<ReportState, string>>> = { waiting: 'paused mid-work', blocked: 'blocked', stalled: 'stalled',
   timed_out: 'timed out' }
@@ -197,6 +203,9 @@ export class Assignments extends EnginePart {
     const note = resumptionNote(report.state)
     const summary = !note || report.summary.includes(note) ? report.summary : `${report.summary}\n\n${note}`
     assignment.report = { state: report.state, summary, at }
+    // A later report replaces this one on the Assignment, so a state a `continue` cannot resume from is recorded beside it:
+    // a worker that made progress and paused again keeps that fact, and its bound of continues starts over (`#394`).
+    if (!CONTINUABLE.includes(report.state)) assignment.movedOn = true
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)
