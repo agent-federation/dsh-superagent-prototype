@@ -230,7 +230,7 @@ Two independent traces say the token resolves and the bot polls.
    `telegramCredentialUnset` (`src/sources/telegram-loops.ts:201-203`) and never write an offset.
 
 2. **Deliveries.** Telegram replies recorded in the Outbox reach `status: "sent"`
-   (`src/app/outbox.ts:57-76`; the same `resolveCredentialRef` seam sends them):
+   (`src/app/outbox.ts:57-73`; the same `resolveCredentialRef` seam sends them):
 
    ```console
    $ sqlite3 … "select json_extract(value,'\$.status'), json_extract(value,'\$.kind') from outbox where value like '%\"telegram\"%' order by rowid desc limit 3"
