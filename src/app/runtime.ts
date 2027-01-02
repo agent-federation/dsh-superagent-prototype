@@ -458,6 +458,8 @@ export class Runtime extends Service implements SourceHost {
       throw error
     }
   }
+  /** What `/api/state` reports about the mode without anyone opening Settings (#398): the mode, its block revision, and whether it holds the instance back. */
+  get mode(): ModeState { return modeState(this.store.settings(), this.store.blockRevision('eval')) }
   /**
    * Record why this start cannot mount, for `ready` to report. The refusal stays out of the constructor body so that the
    * fields a refused start leaves unset — the store and everything built on it — stay definite on the served path. Apart
@@ -741,8 +743,6 @@ export class Runtime extends Service implements SourceHost {
     this.evalHealth.set(reported)
     return reported
   }
-  /** What `/api/state` reports about the mode without anyone opening Settings (#398): the mode, its block revision, and whether it holds the instance back. */
-  get mode(): ModeState { return modeState(this.store.settings(), this.store.blockRevision('eval')) }
   /**
    * One bounded look at the operator credential: adopt the deployment's bootstrap credential again if the held one has
    * expired — never while it is valid — and report whatever state that leaves, so a refused file is the entry's reason.
@@ -770,9 +770,12 @@ export class Runtime extends Service implements SourceHost {
       // The per-instance capacity route reports who this runtime is, the port it answers on and its own health, each read
       // per request; an instance whose deployment names no id reports `null` rather than a name invented from its state path.
       capacity: { port: this.ctx.webServer.port ?? 0, id: processInstanceId(), runtime: this.runtimeHealth },
-      get deployment() { return setup.deployment },
-      get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
-      configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
+        get deployment() { return setup.deployment },
+        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
+        // Exposed so `/api/state` reads the mode this runtime already knows; without it `runtime.mode` was always undefined and
+        // the route recomputed `modeState` on every request, which is what the review caught (#398).
+        get mode() { return runtime.mode },
+        configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
       checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: (): ReturnType<ModelController['catalog']> => this.ctx.modelController.catalog() }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
