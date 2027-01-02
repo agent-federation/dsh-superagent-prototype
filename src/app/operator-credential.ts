@@ -40,9 +40,15 @@ export interface OperatorCredentialHost {
   readonly audit: Pick<ManagementAudit, 'durable'>
 }
 
-/** Why the last re-adoption was refused, so the health entry keeps saying it instead of crying `expired` over and over. */
+/** Why the last re-adoption was refused, so the health entry says that reason until a re-adoption succeeds. */
 type Renewal = { readonly at: number; readonly error: string }
 
+/**
+ * The operator credential's report and its recovery. `health()` is a read and never changes what is held; `renew()` is the one
+ * write, and it acts only on a credential that has already expired, reading the deployment's setting at that moment so a
+ * rewritten file is what the attempt reads. A refusal is kept (and reported) instead of being retried into the audit trail on
+ * every tick, and is cleared by the adoption that succeeds.
+ */
 export class OperatorCredential {
   private renewal: Renewal | undefined
   /** Set while an attempt runs, so two ticks cannot both read and adopt: one adoption is enough. */
