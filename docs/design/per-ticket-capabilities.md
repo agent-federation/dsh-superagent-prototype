@@ -88,11 +88,17 @@ repository that the operator's settings already admit; and nothing after creatio
 export type ConnectorId = string                     // a SourceKind's `kind`, e.g. 'github', 'telegram', 'feishu'
 /** What a Ticket may do in a repository. `merge` is a policy over `write`, not a token scope (see §5). */
 export type OperationClass = 'read' | 'write' | 'merge' | 'admin'
-export interface CapabilityScope {
-  /** The repositories this Ticket may reach, canonical `owner/name`. Empty means the Ticket carries no GitHub reach. */
-  repositories: string[]
-  /** The operations each of those repositories admits, from the closed list the host grants. */
+export interface RepositoryGrant {
+  /** Canonical `owner/name`. */
+  repository: string
+  /** What this Ticket may do *in this repository*, from the closed list the host grants. Per repository, never one
+   *  list for all of them: a Ticket may read one repository and write another, and a single list would have to widen
+   *  both to the larger of the two. */
   operations: OperationClass[]
+}
+export interface CapabilityScope {
+  /** What the Ticket may reach through this connector. Empty: nothing. Ordered and deduplicated by repository. */
+  grants: RepositoryGrant[]
 }
 export interface Capabilities {
   /** Which of the deployment's connectors this Ticket may act through, and how. Installed once, at creation. */
@@ -127,10 +133,13 @@ Trigger (`src/core/tickets.ts:45`) and already lets the host adjust the Ticket o
 
 ### 1.4 The rules the statement obeys
 
-1. **Intersection, never union.** A Ticket created from a batch of Triggers (`src/core/model.ts:360`)
-   takes the *intersection* of what each Trigger's origin names, and no Trigger can add to what the
-   settings allow. A Telegram Trigger names no repository, so a Telegram+GitHub batch is a
-   no-repository Ticket, which is exactly what `connector-credentials.md` §5.2 shows is not true today.
+1. **Intersection, never union — per repository.** A Ticket created from a batch of Triggers
+   (`src/core/model.ts:360`) takes, for each repository, the *intersection* of the operation classes
+   every Trigger of the batch would grant there, and no Trigger can add to what the settings allow.
+   Intersecting repository by repository is what keeps the rule monotone: a Telegram Trigger, whose
+   origin names no repository and so grants nothing, takes every entry of a Telegram+GitHub batch away,
+   which is exactly what `connector-credentials.md` §5.2 shows is not true today. Two Triggers naming
+   different repositories of the same owner intersect to nothing rather than to both.
 2. **Stated once.** The field is written at creation and never after: attachment
    (`src/core/tickets.ts:181`), wake-up (`src/core/tickets.ts:352`)
    and retry must not extend it. A person who wants more access opens a Ticket whose origin states it,
@@ -263,16 +272,19 @@ enforcement point; §3.5 says how the two must agree.
 
 Concretely, in `writeEnvironment` (`src/infra/environment.ts:79`) and the per-Ticket launch that calls it:
 
-1. **`writeEnvironment` takes a capability set** instead of writing one `gh` and one gitconfig for the
-   deployment: for each `owner/name`, a `<stateDir>/worker-bin-<slug>/gh` whose shim refuses any
-   invocation that names, or reaches, another repository, and a
+1. **`writeEnvironment` takes capability sets** instead of writing one `gh` and one gitconfig for the
+   deployment: for each distinct set of carried repositories, one `<stateDir>/worker-bin-<slug>/gh`
+   whose shim refuses any invocation that names, or reaches, a repository outside that set, and one
    `<stateDir>/worker-gitconfig-<slug>` whose helper refuses a credential request for another
-   `host`/`path`.
+   `host`/`path`. The unit is the **set**, not the repository and not the Ticket: a Ticket that carries
+   several repositories needs one `PATH` directory and one `GIT_CONFIG_GLOBAL` naming all of them, so
+   the set is what the shim and the helper are keyed on, and a Ticket that carries one repository is
+   the set's only member.
 2. **The launch selects the set.** `agentVariables`/`applyEnvironment` (`src/infra/environment.ts:45`)
    already build `GIT_CONFIG_GLOBAL` from the state directory; the per-Ticket path point is the
    Ticket's own environment (`ticketEnvironment`, `src/app/execution-environment.ts:39`).
-   A Ticket that carries no repository gets a shim that refuses every `gh` call and a git config
-   with no helper; nothing else changes for it except that `DSH_SUPERAGENT_GITHUB_REPOSITORY` is
+   A Ticket that carries no repository gets the empty set: a shim that refuses every `gh` call and a git
+   config with no helper; nothing else changes for it except that `DSH_SUPERAGENT_GITHUB_REPOSITORY` is
    empty only in organization mode (`src/sources/github.ts:235`,
    `src/sources/github.ts:243`), so the two would disagree in
    repository mode and the capability must win.
@@ -298,8 +310,10 @@ What "reach a repository" means for the shim, precisely, and what it costs:
 - **One module, one signature.** `writeEnvironment` and `agentVariables` gain a parameter; the launch
   gains one lookup. Nothing in `src/core/` changes except the optional field of §1.3, if that is
   included.
-- **Two files per distinct capability set per start**, not per Ticket: a deployment that watches one
-  repository and whose Tickets carry that one repository needs exactly the files it has today.
+- **Two files per distinct capability set per start**, not per Ticket and not per repository: a
+  deployment that watches one repository and whose Tickets carry that one repository needs exactly the
+  files it has today, and a deployment whose Tickets all read one repository and write another needs
+  two sets.
 - **A new refusal path in a shell script.** The shim is `/bin/sh` (`src/infra/environment.ts:89`),
   so the parser must be small and fail closed: an argv it cannot attribute to the Ticket's
   repository is refused, never allowed.
@@ -344,12 +358,17 @@ same rule, and the acceptance test of §3.6 must run in both modes or state whic
 
 **Acceptance criteria.**
 
-- [ ] A Ticket that carries `owner/name` gets a `gh` that answers for `owner/name` and refuses a call
+- [ ] A Ticket whose set is `{owner/name}` gets a `gh` that answers for `owner/name` and refuses a call
       naming any other repository with a message that names the Ticket and its repository.
-- [ ] The same Ticket's git credential helper refuses a credential request whose `path=` is another
-      repository, and answers for its own.
-- [ ] A Ticket that carries no repository has a `gh` that refuses every call, and a git config with no
-      helper; nothing in its environment names a repository.
+- [ ] A Ticket whose set is `{owner/a, owner/b}` gets one `gh` that answers for both, so a multi-repository
+      Ticket does not lose access to either (§3.1, step 1), and one git credential helper that answers for
+      both and refuses a third.
+- [ ] The same Ticket's git credential helper refuses a credential request whose `path=` is a repository
+      outside the set, and answers for every repository in it.
+- [ ] A Ticket whose set is empty has a `gh` that refuses every call, and a git config with no helper.
+- [ ] Operations are matched per repository: a Ticket that may write `owner/a` and only read `owner/b`
+      is refused a write to `owner/b` while its read of `owner/b` and its write of `owner/a` pass (the
+      slice enforces repository sets and, where it can, the classes of `RepositoryGrant`).
 - [ ] The shim's rule is the host's, not the prompt's: the environment keeps telling the model the
       repository it works on, but the rule the shim applies is read from the Ticket the Worker cannot
       write.
@@ -360,25 +379,29 @@ same rule, and the acceptance test of §3.6 must run in both modes or state whic
 
 **The named test.** `tests/per-ticket-gh-shim.spec.ts`, in the style of the existing `describe('worker
 shims')` in `tests/environment.spec.ts:25`, which already runs a written shim against a fake CLI. Its first
-case is the one the slice has to keep green; its second is the one that must be red before the slice:
+two cases are the ones the slice has to keep green; the third is the one that must be red before the slice:
 
 ```ts
-it('answers for the Ticket\'s repository and refuses another', async () => {
-  // writes the shims for ['owner/name'] with a fake CLI that prints its argv
-  const { stdout } = await exec(join(bin, 'gh'), ['api', 'repos/owner/name/pulls/1'], { env: { PATH: [bin, real].join(':') } })
-  expect(JSON.parse(stdout).argv).toEqual(['api', 'repos/owner/name/pulls/1'])
-  // the same shim, another repository: refused before the CLI runs, naming both
-  await expect(exec(join(bin, 'gh'), ['api', 'repos/other/repo/pulls/1'], { env: { PATH: [bin, real].join(':') } }))
+it('answers for the set\'s repositories, and refuses one outside it', async () => {
+  // writes the shims for the set ['owner/a', 'owner/b'] with a fake CLI that prints its argv
+  const env = { PATH: [bin, real].join(':') }
+  // both members of the set are reachable through the one shim the set installs
+  for (const repo of ['owner/a', 'owner/b']) {
+    const { stdout } = await exec(join(bin, 'gh'), ['api', `repos/${repo}/pulls/1`], { env })
+    expect(JSON.parse(stdout).argv).toEqual(['api', `repos/${repo}/pulls/1`])
+  }
+  // outside the set: refused before the CLI runs, naming the Ticket and the repository
+  await expect(exec(join(bin, 'gh'), ['api', 'repos/other/repo/pulls/1'], { env }))
     .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('other/repo') })
 })
 ```
 
 **Would it go red without the slice?** Yes, and that is checkable rather than argued. The shim
 `writeEnvironment` writes today is `exec '<cli>' "$@"` with no decision in it (`src/infra/environment.ts:98`,
-`src/infra/environment.ts:100`), so run against those shims the "another repository" case executes the CLI and
-exits 0. The same test also cannot find a shim for one Ticket's set, because there is no such set to name. The
-test file, run against `92d84e5`, therefore fails — that is the "red" this slice is held to before it has a
-Worker Session to test.
+`src/infra/environment.ts:100`), so run against those shims the "outside the set" case executes the CLI and
+exits 0. The test also cannot find a shim for a set, because there is no set to name. The test file, run
+against `92d84e5`, therefore fails — that is the "red" this slice is held to before it has a Worker Session
+to test.
 
 ---
 
