@@ -11,7 +11,8 @@
 #   sh scripts/ops/refresh-base-clones.sh [<root>] [<state file>] [<name>]
 #
 # <root> defaults to /home/agent/src, <state file> to $XDG_STATE_HOME/dsh-superagent/refresh-base-clones.state (else under
-# ~/.local/state), and a <name> restricts the run to the one clone of that name. The test passes a temporary root and state file.
+# ~/.local/state), and a <name> restricts the run to the one clone of that name, leaving the other clones' records as they are.
+# The test passes a temporary root and state file.
 set -u
 ROOT=${1:-/home/agent/src}
 STATE=${2:-${XDG_STATE_HOME:-$HOME/.local/state}/dsh-superagent/refresh-base-clones.state}
@@ -31,8 +32,8 @@ entries=
 # one that lasted.
 left() { # left <name> <reason> <line>
   previous=$(printf '%s\n' "$entries" | awk -v name="$1" '$1 == name { print $2, $3; found = 1 } END { if (!found) print 0 }')
-  count=$(echo "$previous" | awk -v reason="$2" '{ print ($1 > 0 && $2 == reason) ? $1 + 1 : 1 }')
-  entries=$(printf '%s\n' "$entries" | awk -v name="$1" '!($1 == name && NF)')
+  count=$(printf '%s\n' "$previous" | awk -v reason="$2" '{ print ($1 > 0 && $2 == reason) ? $1 + 1 : 1 }')
+  entries=$(printf '%s\n' "$entries" | awk -v name="$1" '$1 != name && NF')
   printf '%s %s %s\n' "$1" "$count" "$2" >> "${STATE}.new"
   if [ "$count" -gt 1 ]; then echo "$3 (skipped on $count consecutive runs)"; else echo "$3"; fi
 }
@@ -40,7 +41,10 @@ left() { # left <name> <reason> <line>
 for dir in "$ROOT"/*; do
   [ -d "$dir/.git" ] || continue
   name=$(basename "$dir")
-  [ -z "$ONLY" ] || [ "$ONLY" = "$name" ] || continue
+  if [ -n "$ONLY" ] && [ "$ONLY" != "$name" ]; then
+    printf '%s\n' "$entries" | awk -v name="$name" '$1 == name && NF' >> "${STATE}.new"
+    continue
+  fi
   case " $SKIP " in *" $name "*) echo "$name: deploy-managed, skipped"; continue ;; esac
   # Fetch whatever the clone is on: the guard compares HEAD with this clone's refs/remotes/origin/<branch>, so a ref that
   # nothing refreshes makes a current clone look behind — and a stale ref is not something the guard can tell apart.
@@ -56,6 +60,8 @@ for dir in "$ROOT"/*; do
   git -C "$dir" merge -q --ff-only origin/main 2>/dev/null \
     || { left "$name" diverged "$name: not a fast-forward, left as $before"; continue; }
   after=$(git -C "$dir" rev-parse --short HEAD)
+  # Refreshed, so whatever left it behind last time no longer describes it.
+  entries=$(printf '%s\n' "$entries" | awk -v name="$name" '$1 != name && NF')
   [ "$before" = "$after" ] && echo "$name: current ($after)" || echo "$name: $before -> $after"
 done
 mv "${STATE}.new" "$STATE" 2>/dev/null

@@ -98,32 +98,36 @@ describe('the cleanliness decision', () => {
   })
   it('restricts a run to the one clone named, so one clone can be exercised without fetching the rest', () => {
     const { clone } = behind()
-    // Two clones: only the named one is touched, and the other keeps no note in the state file either.
+    // Two clones: only the named one is looked at, and the other keeps no note in the state file either.
     git(root, 'clone', '-q', join(root, 'remote', 'widgets.git'), join(root, 'src', 'gadgets'))
     writeFileSync(join(clone, 'base.txt'), 'edited by hand\n')
     expect(refresh('widgets')).toEqual(['widgets: tracked changes, skipped'])
     expect(remembered()).toEqual(['widgets 1 tracked'])
-    expect(refresh("nothing-here").join("")).toBe("")
+    // A clone the restricted run does not look at keeps its record: the restriction narrows the run, not the memory.
+    expect(refresh('widgets')).toEqual(['widgets: tracked changes, skipped (skipped on 2 consecutive runs)'])
+    expect(remembered()).toEqual(['widgets 2 tracked'])
+    expect(refresh('nothing-here').join('')).toBe('')
+    expect(remembered()).toEqual(['widgets 2 tracked'])
   })
-    it('leaves a clone on another branch where it is, having fetched it', () => {
-      const { clone } = behind()
-      git(clone, 'checkout', '-q', '-b', 'side')
-      const before = head(clone)
-      expect(refresh()).toEqual(['widgets: on side, fetched only (not on main)'])
-      expect(head(clone)).toBe(before)
-    })
-    it('leaves the deploy-managed checkout where it is, though it could fast-forward it', () => {
-      // The runtime's own checkout moves only when a deploy moves it, so what runs is what was reviewed. A clone that is merely
-      // *behind* is what makes this observable: an up-to-date one would look the same with the rule and without it.
-      const { clone, remote } = behind('dsh-superagent')
-      const before = head(clone)
-      // Behind the remote, not behind the clone's own `origin/main`: that ref is what a fetch would move, so it still names `before`.
-      expect(before).not.toBe(git(remote, 'rev-parse', '--short', 'main'))
-      expect(refresh()).toEqual(['dsh-superagent: deploy-managed, skipped'])
-      expect(head(clone)).toBe(before)
-      // A deploy-managed checkout is deliberately left alone, not stuck, so it is not counted as a skip that lasts.
-      expect(remembered()).toEqual([])
-    })
+  it('leaves a clone on another branch where it is, having fetched it', () => {
+    const { clone } = behind()
+    git(clone, 'checkout', '-q', '-b', 'side')
+    const before = head(clone)
+    expect(refresh()).toEqual(['widgets: on side, fetched only (not on main)'])
+    expect(head(clone)).toBe(before)
+  })
+  it('leaves the deploy-managed checkout where it is, though it could fast-forward it', () => {
+    // The runtime's own checkout moves only when a deploy moves it, so what runs is what was reviewed. A clone that is merely
+    // *behind* is what makes this observable: an up-to-date one would look the same with the rule and without it.
+    const { clone, remote } = behind('dsh-superagent')
+    const before = head(clone)
+    // Behind the remote, not behind the clone's own `origin/main`: that ref is what a fetch would move, so it still names `before`.
+    expect(before).not.toBe(git(remote, 'rev-parse', '--short', 'main'))
+    expect(refresh()).toEqual(['dsh-superagent: deploy-managed, skipped'])
+    expect(head(clone)).toBe(before)
+    // A deploy-managed checkout is deliberately left alone, not stuck, so it is not counted as a skip that lasts.
+    expect(remembered()).toEqual([])
+  })
 })
 
 describe('a skip that lasts', () => {
