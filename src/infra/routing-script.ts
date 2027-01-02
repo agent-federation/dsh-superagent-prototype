@@ -117,7 +117,12 @@ export function ghRoutingScript(cli: string, repositories: readonly string[], wi
 }
 /** The `case` arms that admit a repository of the set and its `.git` spelling. */
 function arms(repositories: readonly string[], indent: string): string[] {
-  return [...repositories].sort().flatMap(repository => [repository, `${repository}.git`]).map(repository => `${indent}${repository}) allowed=1 ;;`)
+  return [...repositories].sort(byCodepoint).flatMap(repository => [repository, `${repository}.git`]).map(repository => `${indent}${repository}) allowed=1 ;;`)
 }
+/**
+ * Sorted by codepoint, never by locale: the order reaches a shell `case` arm list and a set's directory name, and neither may move
+ * with the host's locale. (`Array.prototype.sort` without a comparator is not a stable string order, which is why Sonar flags it.)
+ */
+const byCodepoint = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0)
 /** A value as one shell word, safe in single quotes. */
 const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
