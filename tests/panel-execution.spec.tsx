@@ -274,7 +274,7 @@ it('shows the ending reason of a single Assignment that startup reconciliation e
   expect(text()).toContain(en['reason.threadMerged'])
 })
 it('words an ended Ticket by its outcome, on its row and its page, with a person\'s reason after it', async () => {
-  const fields = { id: 't3', title: '已合并的工单', state: 'ended' as const, actions: { retry: false, stop: false },
+  const fields = { id: 't3', title: '已合并的工单', state: 'ended' as const, actions: { retry: false, continue: false, stop: false },
     ended: { at: '2026-09-21T00:00:00Z', by: 'executor' as const, outcome: 'merged' as const } }
   server.tickets.ended = [ticketSummary(fields, { stage: 'ended' }), ...server.tickets.ended]
   server.ticketDetails.t3 = { ...server.ticketDetails.t1!, ...fields, stage: 'ended' }

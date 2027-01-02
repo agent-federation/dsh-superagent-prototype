@@ -46,7 +46,7 @@ operator-only. `tests/configuration-guard.spec.ts` holds the inventory, the rout
 | `POST setup/check` | setup re-check and restart | operator, `setup:write` | none |
 | `POST sources/:id/labels` | connector labels read from the Source | operator, `sources:write` | none |
 | `POST operator/credentials`, `…/:id/rotate`, `…/:id/revoke` | operator credentials | operator, `credentials:write`, delegation bound to the issuer | none: the lifecycle records intent and outcome |
-| `POST threads/:key/unsubscribe`, `POST triggers/:id/requeue`, `POST decisions/:id/dismiss`, `POST tickets/:id/retry`, `POST tickets/:id/stop` | runtime controls | operator, the route's `*:write` scope | none |
+| `POST threads/:key/unsubscribe`, `POST triggers/:id/requeue`, `POST decisions/:id/dismiss`, `POST tickets/:id/retry`, `POST tickets/:id/continue`, `POST tickets/:id/stop` | runtime controls | operator, the route's `*:write` scope | none |
 
 The deployment configuration — `stateDir`, the sandbox settings, the bootstrap credential and the
 other plugin settings — is **not** a mutation path of the running instance: it is read at startup

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { Accepted, Engine, MemoryRepositories, UserError, answerReceipt, canRetry, followupOwners, key, runningAssignment, ticketOutcome,
+import { Accepted, Engine, MemoryRepositories, UserError, answerReceipt, canRetry, continuable, continuesSpent, followupOwners, key, runningAssignment, ticketOutcome,
   ticketStage, waitsForPerson } from '../src/core/index.ts'
 import type { Assessor, Assignment, Candidate, EngineOptions, Executor, Launchability, OutboundMessage, Outcome, Policy, Ticket,
   Trigger } from '../src/core/index.ts'
@@ -14,8 +14,10 @@ interface Hooks {
   prepareTicket?: EngineOptions['prepareTicket']
   /** What the Executor knows before a launch starts, such as a Worker sandbox it cannot provision (#303). */
   launchable?: Executor['launchable']
+  /** The deployment's bound on continues (#394); the core's own default when the deployment sets none. */
+  continueBound?: number
 }
-function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, launchable }: Hooks = {}) {
+function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, launchable, continueBound }: Hooks = {}) {
   const repo = new MemoryRepositories()
   const outbox: OutboundMessage[] = []
   const withdrawn: string[] = []
@@ -50,6 +52,7 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, l
   }
   const engine = new Engine({ repo, scope, policy: () => policy, assessor, executor, outbox: queued,
     emit: event => { events.push(event); emit?.(event) }, ...prepareTicket ? { prepareTicket } : {},
+    ...continueBound === undefined ? {} : { continueBound },
     now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
   /** Simulate the executor starting queued assignments (unless `launch` is false) and delivering pending ticket inputs. */
   function settle({ launch = true } = {}) {
@@ -987,6 +990,30 @@ describe('worker reports', () => {
     h.engine.stopTicket(ticketId)
     expect(() => h.engine.report(ticketId, { state: 'progress', summary: 'x' })).toThrow(new UserError('ticketEnded'))
   })
+  it('gives a summary that stops the work the line a person needs: what may resume it, and no such line on a failed or working one', () => {
+    const h = harness()
+    // Every state a person reads as a halt says how to resume the Ticket, wherever its author wrote it.
+    for (const [id, thread, state] of [['1', 't1', 'waiting'], ['2', 't2', 'blocked'], ['3', 't3', 'stalled'], ['4', 't4', 'timed_out']] as const) {
+      const ticketId = accepted(h, id, thread).ticketId!
+      const summary = h.engine.report(ticketId, { state, summary: 'half the types are done' }).assignments.at(-1)!.report!.summary
+      expect(summary, state).toMatch(/^half the types are done\n\n/)
+      expect(summary, state).toContain('continue this Ticket where it stopped')
+    }
+    // A pause names a work order on its thread and the operator's verb; a halt also names the retry a person has.
+    const [first, second, third, fourth] = h.repo.tickets.list().map(item => item.id)
+    const line = h.engine.report(first!, { state: 'waiting', summary: 'paused' }).assignments.at(-1)!.report!.summary.split('\n\n').at(-1)!
+    expect(line).toBe('This Ticket is paused mid-work: a person can continue this Ticket where it stopped: by a work order on its thread, or an operator\'s `/continue`.')
+    const blocked = h.engine.report(second!, { state: 'blocked', summary: 'needs access' })
+    expect(blocked.assignments.at(-1)!.report!.summary).toContain('`/continue`, or `/retry`')
+    // A failed ticket is retry's, and a working one may not be continued at all: neither gets the line.
+    const failed = h.engine.report(third!, { state: 'failed', summary: 'LlmError: offline' })
+    expect(failed.assignments.at(-1)!.report!.summary).toBe('LlmError: offline')
+    const working = h.engine.report(fourth!, { state: 'progress', summary: 'still going' })
+    expect(working.assignments.at(-1)!.report!.summary).toBe('still going')
+    // A summary that already carries the line keeps one sentence, not two.
+    const said = h.engine.report(first!, { state: 'waiting', summary: `paused again\n\n${line}` })
+    expect(said.assignments.at(-1)!.report!.summary).toBe(`paused again\n\n${line}`)
+  })
 })
 describe('outcomes', () => {
   it('records how a ticket ended', () => {
@@ -1321,6 +1348,131 @@ describe('ticket commands', () => {
     expect(retried.assignments).toEqual([expect.objectContaining({ state: 'ended', endedReason: 'retried' }), expect.objectContaining({ state: 'pending' })])
     expect(h.executor.stop).toHaveBeenCalledOnce()
     expect(h.executor.start).toHaveBeenLastCalledWith(expect.objectContaining({ id: ticketId }), retried.assignments[1])
+  })
+})
+describe('continuing a paused worker (#394)', () => {
+  it('continues a ticket that reported waiting: the new Assignment keeps its worktree and leads with the worker\'s own report', () => {
+    const h = harness({}, { prepareTicket: (ticket: Ticket) => ({ ...ticket, execution: { name: 'fix-widget', directory: '/work/fix-widget',
+      assignment: 'fix the widget' } }) })
+    const ticketId = accepted(h, '1').ticketId!
+    const first = h.repo.tickets.get(ticketId)!.assignments[0]!
+    // The Ticket's worktree belongs to its one Session and directory, which both Assignments share.
+    const before = h.repo.tickets.get(ticketId)!
+    h.engine.report(ticketId, { state: 'waiting', summary: 'types done, tsc clean, the shim unfinished' })
+    const report = h.repo.tickets.get(ticketId)!.assignments[0]!.report!
+    expect(report.summary).toContain('types done, tsc clean, the shim unfinished')
+    vi.mocked(h.executor.start).mockClear()
+    const continued = h.engine.continueTicket(ticketId)
+    // The Assignment that paused ends as continued, and a new one takes its place with the same Ticket, Session and directory.
+    expect(continued.assignments).toEqual([expect.objectContaining({ id: first.id, state: 'ended', endedReason: 'continued' }),
+      expect.objectContaining({ state: 'pending' })])
+    expect(continued.execution).toEqual(before.execution)
+    expect(continued.execution).toMatchObject({ directory: '/work/fix-widget', name: 'fix-widget' })
+    expect(h.executor.stop).toHaveBeenCalledWith(expect.objectContaining({ id: ticketId }), expect.objectContaining({ id: first.id }), 'continued')
+    expect(h.executor.start).toHaveBeenLastCalledWith(expect.objectContaining({ id: ticketId, execution: before.execution }), continued.assignments[1])
+    // Its first Input is the worker's own last report, so the next turn starts from what was done rather than from the issue.
+    expect(continued.inputs).toEqual([expect.objectContaining({ kind: 'text' })])
+    const input = continued.inputs[0] as { id: string; text: string }
+    expect(input.text).toContain('waiting')
+    expect(input.text).toContain(report.summary)
+    expect(continued.undelivered).toEqual([input.id])
+    expect(h.events.at(-1)).toMatchObject({ type: 'ticket.continued', data: { ticketId, state: 'waiting', spent: 1, bound: 2 } })
+  })
+  it('refuses a failed, ended or still-working ticket, where retry takes a failed one and takes neither an ended nor a waiting one', () => {
+    const h = harness()
+    const failed = accepted(h, '1').ticketId!, ended = accepted(h, '2', 't2').ticketId!, waiting = accepted(h, '3', 't3').ticketId!
+    h.engine.report(failed, { state: 'failed', summary: 'LlmError: offline' })
+    h.engine.report(waiting, { state: 'waiting', summary: 'paused' })
+    expect(() => h.engine.continueTicket(failed)).toThrow(new UserError('notContinuable'))
+    // A failed ticket is still retry's, and a waiting one is not.
+    expect(h.engine.retryTicket(failed).assignments.at(-1)).toMatchObject({ state: 'pending' })
+    expect(() => h.engine.retryTicket(waiting)).toThrow(new UserError('notRetryable'))
+    // A ticket still working on its first turn has not paused, so neither verb resumes it.
+    const working = accepted(h, '4', 't4').ticketId!
+    expect(() => h.engine.continueTicket(working)).toThrow(new UserError('notContinuable'))
+    // An ended ticket takes neither, whatever its last report says.
+    h.engine.report(ended, { state: 'dropped', summary: 'nothing to do' })
+    expect(() => h.engine.continueTicket(ended)).toThrow(new UserError('notContinuable'))
+    expect(() => h.engine.retryTicket(ended)).toThrow(new UserError('notRetryable'))
+    // A paused Ticket a person stops is ended too, so the pause it recorded makes no difference.
+    h.engine.stopTicket(waiting)
+    expect(() => h.engine.continueTicket(waiting)).toThrow(new UserError('notContinuable'))
+  })
+  it('does not resurrect a turn that did not survive a restart: an interrupted Assignment stays as it is', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    const assignment = runningAssignment(h.repo.tickets.get(ticketId)!)!
+    h.engine.assignmentInterrupted(ticketId, assignment.id, false)
+    const before = h.repo.tickets.get(ticketId)!
+    expect(before.assignments[0]).toMatchObject({ state: 'ended', endedReason: 'interrupted' })
+    // The Assignment that ended that way owns the Ticket until something starts a new one: no continue turns it into a resume.
+    expect(() => h.engine.continueTicket(ticketId)).toThrow(new UserError('notContinuable'))
+    expect(h.repo.tickets.get(ticketId)).toEqual(before)
+    // The same holds when the interrupted turn had reported a pause before the runtime ended it.
+    const paused = accepted(h, '2', 't2').ticketId!
+    h.engine.report(paused, { state: 'waiting', summary: 'paused' })
+    h.engine.assignmentInterrupted(paused, runningAssignment(h.repo.tickets.get(paused)!)!.id, false)
+    const after = h.repo.tickets.get(paused)!
+    expect(after.assignments[0]).toMatchObject({ state: 'ended', endedReason: 'interrupted' })
+    expect(() => h.engine.continueTicket(paused)).toThrow(new UserError('notContinuable'))
+    expect(h.repo.tickets.get(paused)).toEqual(after)
+  })
+  it('does not continue a ticket a person\'s message already resumed', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    // Its worker paused, and a person's later message on the Ticket's Thread began a turn of its own.
+    h.engine.report(ticketId, { state: 'waiting', summary: 'paused' })
+    h.tick(30)
+    h.engine.receive(trigger('2', { threads: [{ source: 'chat', id: 't1' }] })); h.pump()
+    expect(h.repo.tickets.get(ticketId)!.inputs.some(input => input.kind === 'trigger' && input.human)).toBe(true)
+    expect(() => h.engine.continueTicket(ticketId)).toThrow(new UserError('notContinuable'))
+  })
+  it('stops the third continue of a ticket that keeps pausing, and the refusal names the bound', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    const pause = (summary: string) => {
+      h.engine.report(ticketId, { state: 'waiting', summary })
+      h.settle()
+    }
+    pause('first pause')
+    expect(h.engine.continueTicket(ticketId).assignments.at(-1)).toMatchObject({ state: 'pending' })
+    h.settle()
+    pause('paused again')
+    h.engine.continueTicket(ticketId)
+    h.settle()
+    pause('paused a third time')
+    // Two continues are the default bound; the third is refused, and the refusal says how many were spent and what the bound is.
+    expect(() => h.engine.continueTicket(ticketId)).toThrow('This ticket was already continued 2 times, its bound of 2')
+    expect(() => h.engine.continueTicket(ticketId)).toThrow(new UserError('continueBoundReached', { spent: '2', bound: '2' }))
+    // Nothing changed by the refusal: the third pause still owns the ticket.
+    expect(h.repo.tickets.get(ticketId)!.assignments.at(-1)).toMatchObject({ state: 'running' })
+    expect(h.repo.tickets.get(ticketId)!.assignments.filter(item => item.endedReason === 'continued')).toHaveLength(2)
+  })
+  it('starts the count over once a report changes the ticket\'s state, and reads the bound from the deployment', () => {
+    const h = harness({}, { continueBound: 1 })
+    const ticketId = accepted(h).ticketId!
+    const continued = () => h.repo.tickets.get(ticketId)!.assignments.filter(item => item.endedReason === 'continued')
+    // Each report is made on the Assignment that runs the Ticket, after the one before it settled.
+    h.engine.report(ticketId, { state: 'waiting', summary: 'paused' }); h.settle()
+    // The deployment's bound of 1 admits one continue.
+    h.engine.continueTicket(ticketId); h.settle()
+    expect(continued()).toHaveLength(1)
+    expect(h.events.filter(event => event.type === 'ticket.continued').at(-1)).toMatchObject({ data: { spent: 1, bound: 1 } })
+    // The same pause again, with no report in between, spends the bound and is refused.
+    h.engine.report(ticketId, { state: 'waiting', summary: 'paused for the same reason' }); h.settle()
+    let refused: unknown
+    try { h.engine.continueTicket(ticketId) } catch (error) { refused = error }
+    expect(String(refused)).toContain('its bound of 1')
+    expect(continued()).toHaveLength(1)
+    // A progress report on the way is a change of state, so the pause that follows it is the first of a new stay, and the
+    // bound admits it again.
+    h.engine.report(ticketId, { state: 'progress', summary: 'working again' }); h.settle()
+    h.engine.report(ticketId, { state: 'waiting', summary: 'paused once more' }); h.settle()
+    const chain = h.repo.tickets.get(ticketId)!
+    expect([continuesSpent(chain), continuable(chain)?.state]).toEqual([1, 'waiting'])
+    // A third report of the same state is another turn of this stay, not another stay: the count stays where the pause left it.
+    h.engine.report(ticketId, { state: 'waiting', summary: 'still paused' })
+    expect(continuesSpent(h.repo.tickets.get(ticketId)!)).toBe(1)
   })
 })
 describe('failed deliveries', () => {

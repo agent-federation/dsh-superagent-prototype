@@ -19,6 +19,21 @@ export interface WorkerReport {
   answers?: string
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
+/** The state each halted report names, as the sentence a person reads says it. */
+const HALTED: Readonly<Partial<Record<ReportState, string>>> = { waiting: 'paused mid-work', blocked: 'blocked', stalled: 'stalled',
+  timed_out: 'timed out' }
+/**
+ * What a report that stops the work says a person can do about it (`#394`): the verbs that resume the Ticket from where the
+ * worker stopped, and, for a pause, the third way a person has — a new work order on its thread. Every other report says
+ * nothing, so a summary that reads fine to its author still tells the person what to type.
+ */
+export function resumptionNote(state: ReportState): string | undefined {
+  const named = HALTED[state]
+  if (!named) return undefined
+  const verbs = state === 'waiting' ? 'a person can continue this Ticket where it stopped: by a work order on its thread, or an operator\'s `/continue`'
+    : 'a person can continue this Ticket where it stopped: by a work order on its thread, an operator\'s `/continue`, or `/retry`'
+  return `This Ticket is ${named}: ${verbs}.`
+}
 
 /**
  * Assignments records what the Executor and its workers report about the Assignments that run tickets: one started, Inputs
@@ -177,7 +192,11 @@ export class Assignments extends EnginePart {
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
     if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
-    assignment.report = { state: report.state, summary: report.summary, at }
+    // The summary a person reads carries what may resume the Ticket, whatever its author wrote (`#394`); a summary that says it
+    // already keeps one sentence.
+    const note = resumptionNote(report.state)
+    const summary = !note || report.summary.includes(note) ? report.summary : `${report.summary}\n\n${note}`
+    assignment.report = { state: report.state, summary, at }
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)

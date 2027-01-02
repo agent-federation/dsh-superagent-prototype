@@ -61,7 +61,8 @@ describe('domain-separated identities', () => {
     const worker = validWorkerPack(), orchestrator = validOrchestratorPack()
     expect(contentDigest(worker.manifest, worker.payload)).toBe('22c6a4f3d4d0dde0690e59aafa969b40b4005bc1a81b9d8d8344dc1fe6af547a')
     expect(configDigest(worker.payload)).toBe('37a5231215d1fe1d9a034c9b3ad500cdf2c10904100f7e585d91ee2469c031b8')
-    expect(contentDigest(orchestrator.manifest, orchestrator.payload)).toBe('3471e3f6d2e7746b600a8dcb7146b4f6dd918f54123f5b3905a0a4381bc0b867')
+    // The orchestrator pack's baseline pins the built-in dispatch part, which the continue verb reworded (#394).
+    expect(contentDigest(orchestrator.manifest, orchestrator.payload)).toBe('780078d1b2fb55ee2227667035adb624e6a8db63fdf79baaf40606e6d1cc6c9f')
   })
   it('excludes content_digest and signature from the bytes it covers', () => {
     const worker = validWorkerPack()

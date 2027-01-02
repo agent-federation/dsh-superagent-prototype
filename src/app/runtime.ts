@@ -360,6 +360,7 @@ export class Runtime extends Service implements SourceHost {
           operator: () => this.operatorPath.who(),
           pause: paused => this.operatorPause(paused),
           stop: ticketId => this.operatorPath.stop(ticketId),
+          continue: ticketId => this.operatorPath.continue(ticketId),
           retry: ticketId => this.operatorPath.retry(ticketId),
           now: () => new Date().toISOString() },
         decisions: thread => store.decisions.byThread(thread),
@@ -382,7 +383,7 @@ export class Runtime extends Service implements SourceHost {
       const accepted = new Accepted({ repo: store, scope: sources, policy, assessor, executor, outbox },
         (text, ticket, title) => ({ text: acceptedText(text, ticket, title),
           report: { ticketId: ticket, title, language: acceptedLanguage(text), workStarted: true }, language: acceptedLanguage(text) }))
-      const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
+      const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor, continueBound: store.settings().executor.continueBound,
         accepted: { part: accepted, chats: { windowed, chatThread: trigger => chatThread(trigger).ref },
           started: answer => {
             const line = store.decisions.get(answer.decisionId)

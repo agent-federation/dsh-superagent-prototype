@@ -16,6 +16,8 @@ export const USER_ERRORS = {
   ticketStopped: ['refused', 'A person stopped this ticket; new work needs an accept through orchestrator_route'],
   mandateRevoked: ['refused', 'The current policy no longer holds this ticket\'s mandate; new work needs an accept through orchestrator_route'],
   notRetryable: ['refused', 'Only an open ticket can be retried, and only when its worker last reported failed or blocked and no person has sent a message since, or when delivering an Input to its worker failed'],
+  notContinuable: ['refused', 'Only an open ticket can be continued, and only when its worker last reported waiting, blocked, stalled or timed out and no person has sent a message since. A failed ticket is retried; an ended one takes no new assignment'],
+  continueBoundReached: ['refused', 'This ticket was already continued {spent} times, its bound of {bound}, so it is not continued again: a new work order on its thread, or a retry, starts it anew'],
   sourceThread: ['refused', 'This is the thread the ticket started on; it stays subscribed'],
   followedThread: ['refused', 'This thread is the ticket\'s own, such as its pull request\'s; it stays subscribed'],
   notFollowing: ['refused', 'This ticket does not follow that thread'],

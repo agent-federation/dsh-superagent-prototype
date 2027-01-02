@@ -26,7 +26,7 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion, type SettingsOrigin, type SettingsSave } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
-import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
+import { continuable, continuesSpent, UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import type { RuntimeVersions } from '../preflight.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
@@ -320,7 +320,8 @@ function accessTable(): Record<string, Access> {
     'GET audit': READ, 'GET operator/credentials': READ,
     'POST sources/:id/labels': WRITE('POST sources/:id/labels'), 'POST threads/:key/unsubscribe': WRITE('POST threads/:key/unsubscribe'),
     'POST triggers/:id/requeue': WRITE('POST triggers/:id/requeue'), 'POST decisions/:id/dismiss': WRITE('POST decisions/:id/dismiss'),
-    'POST tickets/:id/retry': WRITE('POST tickets/:id/retry'), 'POST tickets/:id/stop': WRITE('POST tickets/:id/stop'),
+    'POST tickets/:id/retry': WRITE('POST tickets/:id/retry'), 'POST tickets/:id/continue': WRITE('POST tickets/:id/continue'),
+    'POST tickets/:id/stop': WRITE('POST tickets/:id/stop'),
     'POST executor/pause': WRITE('POST executor/pause'), 'PUT settings/:block': WRITE('PUT settings/:block'),
     'POST policy-sync/:id': WRITE('POST policy-sync/:id'), 'POST setup/check': WRITE('POST setup/check'), 'PUT prompts': WRITE('PUT prompts'),
     // The lifecycle: an operator may read the credential list and needs `credentials:write` to issue, rotate or revoke.
@@ -555,6 +556,15 @@ function routes(runtime: HttpHost, panelOrigin: () => string): Routes {
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
+    // A continue answers with the state it resumed and the bound it spent, so a caller sees what was resumed and how many are left.
+    'POST tickets/:id/continue': ({ params }) => {
+      const id = ticket(params.id)
+      const before = store.tickets.get(id)
+      const report = before ? continuable(before) : undefined
+      const spent = before ? continuesSpent(before) + 1 : 0
+      runtime.engine.continueTicket(id)
+      return { continued: true, state: report?.state ?? '', spent, bound: store.settings().executor.continueBound }
+    },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST executor/pause': async ({ body, record }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel',
       record && ((savedBlock, savedOrigin, digests) => { record.handoff = { block: savedBlock, origin: savedOrigin, digests } })),

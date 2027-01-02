@@ -530,8 +530,11 @@ describe('a worker whose work runs in the background', () => {
       expect(latestAssignment(ticket())?.report).toBeUndefined()
       await minutes(1)
     } finally { vi.useRealTimers() }
+    // The worker's own words and the kill come first, and the line that says how to resume the Ticket follows them (#394).
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report).toMatchObject({ state: 'waiting', summary: 'The tests run in the background.\n\n'
-      + `Background jobs ran 30 minutes after the worker's turn ended and were killed: ${job} (pnpm test).` }))
+      + `Background jobs ran 30 minutes after the worker's turn ended and were killed: ${job} (pnpm test).\n\n`
+      + 'This Ticket is paused mid-work: a person can continue this Ticket where it stopped: by a work order on its thread, '
+      + 'or an operator\'s `/continue`.' }))
     expect(h.jobs.service.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String))
     // The kill was collected, so the worker reads of it at its next turn.
     expect(h.agents.get(one.sessionId)!.inject).toHaveBeenCalledWith(expect.objectContaining({ content: [expect.objectContaining({
@@ -546,7 +549,8 @@ describe('a worker whose work runs in the background', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try { idle(one.sessionId); await minutes(30) } finally { vi.useRealTimers() }
     await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report).toMatchObject({ state: 'waiting',
-      summary: 'Subagents still ran 30 minutes after the worker\'s turn ended.' }))
+      summary: 'Subagents still ran 30 minutes after the worker\'s turn ended.\n\nThis Ticket is paused mid-work: a person can continue '
+        + 'this Ticket where it stopped: by a work order on its thread, or an operator\'s `/continue`.' }))
   })
   it('holds a delivery that reached a worker while a hand-off stopped its subagents until the stop ended', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))

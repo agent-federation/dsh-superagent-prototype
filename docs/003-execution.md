@@ -79,6 +79,18 @@ The release is observable: the turn's report says which bound fired and after ho
 
 Both bounds are settings of the executor block, so a panel save of a longer bound is a widening change: it needs the approval reason every widening save needs. The values are minutes between 1 and 1,440 (silence) and 1 and 2,880 (budget).
 
+### Continuing a worker that paused
+
+A worker may also stop of its own accord mid-work and report `waiting`, or be blocked, or be cut by one of the bounds above (`blocked`, `stalled`, `timed_out`). The Ticket stays open, and a person resumes it from where it stopped rather than from the issue: `POST tickets/:id/continue`, the `/continue <ticket>` chat command, the panel's **Continue**, or a main-Session call of `orchestrator_ticket_continue` (`#394`).
+
+What the verb does: the Assignment that paused ends `continued`, and a new one starts under the same Mandate in the Ticket's own worktree, because the Session, directory and branch belong to the Ticket and every Assignment of it shares them. Its first Input is the worker's own last report, so its next turn begins from what was done. The route answers with the state it resumed and the count it spent.
+
+What it admits and what it does not: `waiting`, `blocked`, `stalled` and `timed_out`, with no person's message on the Ticket's Threads since the report (that message began a turn of its own, so the worker is not paused where it stopped). `failed` stays `retry`'s, an ended Ticket takes neither, and an Assignment a restart recorded `interrupted` is left exactly as it is: a turn that did not survive a restart is not resurrected by this verb.
+
+The bound: a Ticket may be continued `executor.continueBound` times (2 by default) without a report that changes its state in between. A report of another state, such as `progress`, starts the count over, so a worker that makes progress and pauses again is not punished for it; a worker that keeps pausing for the same reason spends the bound and stops, and the refusal names the bound. That is deliberate: continuing is for a pause where the work stands, not for a loop.
+
+Every report that stops the work also says what a person can do about it, in its summary: a `waiting`, `blocked`, `stalled` or `timed_out` report carries one line naming the ways to resume it (a work order on its Thread, `/continue`, and `/retry` where it applies), so a person who reads a correct, calm "paused mid-work" still knows the verb. A `failed` or working report carries none.
+
 When an Assignment ends, its shell jobs are killed without waking the Session. Its subagents stop as a whole tree: each descendant is interrupted, and any live local child's parked inbox is cleared so DSH settles and releases its activation; any completion turns their ends wake are dropped. This stops nested descendants without closing the worker tree's admission, so the worker Session stays loaded and can start subagents again in a later turn or Assignment. (DSH's `drainDescendants` is not used because it closes admission for the root Agent until that Agent leaves the registry.) The replacement Assignment and its waiting Inputs start after that shutdown finishes.
 
 Stopping or restarting the plugin inside the DeepSeek Harness process uses the same shutdown path. Inputs not yet taken into Session history are retained. Shutdown waits up to 10 seconds for each worker's background work; a process restart ends that work outright. An Assignment interrupted while busy restarts with a recovery note.
