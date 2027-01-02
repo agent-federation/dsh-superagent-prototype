@@ -121,7 +121,7 @@ export function ghRouterBody(command: string, root: string, store: string, witho
     `  let canonical`,
     `  try { canonical = realpathSync(directory) } catch { continue }`,
     `  if (!within(canonical)) continue`,
-    `  const reached = Object.values(ticket.capabilities?.connectors ?? {}).flatMap(scope => scope.grants.map(grant => grant.repository))`,
+    `  const reached = Object.values(ticket.capabilities?.connectors ?? {}).flatMap(scope => (scope?.grants ?? []).map(grant => grant.repository))`,
     `  if (!ticket.capabilities) { process.stdout.write("absent"); process.exit(0) }`,
     `  process.stdout.write("set:" + (reached.map(r => r.toLowerCase()).sort().join("-").replaceAll("/", "_") || "none"))`,
     `  process.exit(0)`,

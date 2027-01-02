@@ -168,8 +168,9 @@ describe('what the review caught, kept caught', () => {
   it('reads a malformed statement as no repository instead of throwing inside a Worker call', () => {
     // A stored statement can be corrupt — written by an older version, hand-edited, half migrated. This function decides a shim's
     // allow-list and runs inside a Worker's `gh`, so it answers rather than raising.
-    expect(carriedRepositories({ capabilities: { stated: statement().stated, connectors: {} } } as Ticket)).toEqual([])
-    const noRepository = { stated: statement().stated, connectors: { github: { grants: [{ operations: ['read'] }] } } }
+    const stated = statement()!.stated
+    expect(carriedRepositories({ capabilities: { stated, connectors: {} } } as Ticket)).toEqual([])
+    const noRepository = { stated, connectors: { github: { grants: [{ operations: ['read'] }] } } }
     expect(carriedRepositories({ capabilities: noRepository as unknown as Ticket['capabilities'] })).toEqual([])
     expect(carriedRepositories({ capabilities: statement() } as Ticket)).toEqual([])
   })
