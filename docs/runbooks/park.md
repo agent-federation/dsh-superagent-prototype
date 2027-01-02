@@ -241,8 +241,11 @@ fix is one fast-forward — which is what the timer below automates.
 `.git/config`; a separate check does. A prepared worktree inherits the base clone's *common* config, so a
 `credential.helper` or `http.<url>.extraheader` left in the clone's local config would reach every Worker that runs
 `git` there. After the prepare command, `verifyDirectory` (`src/infra/environment.ts`) reads the new worktree's
-`credential.*` and `http.*extraheader` keys with `git config --show-scope` and **fails the Ticket** if a `local`
-(or `worktree`) scope sets any of them, naming the keys. The two safeguards behind it:
+`credential.*` and `http.*extraheader` keys with `git config --show-scope --show-origin` and **fails the Ticket** if a
+`local` (or `worktree`) scope sets any of them, naming each key with the file that sets it
+(`.../src/<repo>/.git/config: credential.helper`) and never its value. In a linked worktree that is the base clone's
+config, which is the file to edit: `git -C /home/agent/src/<repo> config --local --unset <key>`. The two safeguards
+behind it:
 
 - the deployment's own GitHub token never lives inside a clone: it is in `runtime.env` and in
   `~/.config/git/refresh-base-clones.gitconfig`, and neither is read by a Worker, whose git runs with
