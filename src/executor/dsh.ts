@@ -171,6 +171,20 @@ export interface ExecutorSandbox {
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
   host.store.triggers.get(ticket.origin.triggerId)
+/** The Source whose repository a Ticket's capability statement is about (`src/sources/github.ts`). */
+export const GITHUB_SOURCE = 'github'
+/**
+ * The repository a Ticket's origin names, canonical `owner/name`, or undefined when it names none: the repository half of the
+ * origin Trigger's first Thread (`<owner>/<name>#<number>`, `src/sources/github-trigger.ts`). Read from the stored Trigger, never
+ * from the message text, and only for a GitHub Trigger; nothing else a Trigger carries names a repository the host may act on.
+ */
+export function originRepository(ticket: Pick<Ticket, 'origin'>, trigger: (id: string) => Trigger | undefined): string | undefined {
+  const origin = trigger(ticket.origin.triggerId)
+  if (!origin || origin.source !== GITHUB_SOURCE) return undefined
+  const id = origin.threads[0]?.source === GITHUB_SOURCE ? origin.threads[0].id : ''
+  const match = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#[1-9]\d*$/.exec(id)
+  return match ? match[1]!.toLowerCase() : undefined
+}
 
 /**
  * Returns additional system-prompt mandate instructions for a worker beyond the request: for work accepted proactively under
@@ -354,9 +368,17 @@ export class DshExecutor implements Executor {
     // Failed input deliveries are recorded on the ticket itself rather than reported through the `delivery` effect health entry (`quiet: true`).
     host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
   }
-  /** Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, and assignment text). */
+  /**
+   * Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, and assignment text), and the
+   * capability statement its Worker is bounded by (`docs/design/per-ticket-capabilities.md` §1.3): the repository its origin
+   * names, from the Trigger the host stored, or none — an empty statement — when the origin names none, as a Ticket that started on
+   * another Source does. Tickets created before the statement existed keep the deployment's authority; this one is never widened.
+   */
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
-    return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir) }
+    const execution = ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir)
+    const repository = originRepository(ticket, trigger => this.host.store.triggers.get(trigger))
+    const stated = { decisionId: ticket.decisionId, policyVersion: ticket.mandate.policyVersion, basis: 'origin' as const }
+    return { ...ticket, execution, capabilities: { stated, connectors: { [GITHUB_SOURCE]: { grants: repository ? [{ repository, operations: ['read', 'write'] }] : [] } } } }
   }
   /**
    * The deployment's scratch root (#371), the directory every disposable file of a Worker lands in rather than the host's
@@ -862,6 +884,13 @@ export class DshExecutor implements Executor {
     }
     const source = sourceTrigger(this.host, ticket)
     const workspace = ticket.execution?.directory ?? ''
+    // A Ticket accepted before the capability statement existed runs on the deployment's authority: say so once per launch, so that a
+    // silent fallback cannot hide (`docs/design/per-ticket-capabilities.md` §3.1, the transition state).
+    if (!ticket.capabilities) {
+      this.host.context.logger.info('dsh-superagent runs Ticket %s on the GitHub authority of the deployment: it carries no capability '
+        + 'statement, so its gh reaches every repository the agent account reaches (%s)', ticket.id,
+        this.host.store.settings().sources.github?.config?.cli ?? 'the agent account')
+    }
     if (!current()) return
     // Fail loudly here, before any work, rather than leaving a Worker a Session whose first command cannot run (#303).
     const launchable = this.launchable(ticket)

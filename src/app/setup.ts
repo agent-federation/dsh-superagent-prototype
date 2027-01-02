@@ -14,6 +14,11 @@ export interface SetupHost {
   readonly machine: Machine
   readonly lifetime: AbortSignal
   restart(): void
+  /**
+   * The capability sets of the open Tickets, which the Worker shims are written for (`docs/design/per-ticket-capabilities.md`): a
+   * Ticket without a statement contributes none, and keeps the deployment's own authority.
+   */
+  capabilitySets?(): readonly (readonly string[])[]
 }
 
 const setupFields = (settings: Settings) =>
@@ -68,8 +73,10 @@ export class Setup {
       : resolveDeployment(machine, settings.sources.github?.config, this.probe())
     await check.catch((error: unknown) => { if (!(error instanceof SetupError) || error.place === block.slice(7)) throw error })
   }
+  /** The capability sets the shims are written for, read from the store as it stands; a host without Tickets writes none. */
+  private sets(): readonly (readonly string[])[] { return this.host.capabilitySets?.() ?? [] }
   async blockCommands(blocked: readonly string[]): Promise<void> {
-    if (this.resolved) await writeEnvironment(this.resolved, blocked)
+    if (this.resolved) await writeEnvironment(this.resolved, blocked, this.sets())
   }
   restore(): void { this.restoreEnvironment?.(); this.restoreEnvironment = undefined }
   /** Probes CLIs the way worker shells run them, using `stateDir` as `cwd` since it exists even before the repository clone is valid. */
@@ -106,7 +113,7 @@ export class Setup {
       if (error instanceof SetupError) throw error
       throw new SetupError('environmentFailed', { output: error instanceof Error ? error.message : String(error) })
     }
-    await writeEnvironment(resolved, settings.executor.blockedCommands).catch(machineProblem)
+    await writeEnvironment(resolved, settings.executor.blockedCommands, this.sets()).catch(machineProblem)
     this.restoreEnvironment = applyEnvironment(this.variables, machine.stateDir, this.path)
     await verifyEnvironment(resolved, context.subprocess, lifetime).catch((error: unknown) => {
       this.restore()
