@@ -129,6 +129,19 @@ describe('the cleanliness decision', () => {
     rmSync(join(clone, 'base.txt'))
     expect(refresh()).toEqual(['widgets: tracked changes, skipped (base.txt) (skipped on 2 consecutive runs)'])
   })
+  it('keeps a file whose name holds a newline as one path: Git\'s NUL-separated entries are read to the NUL (#408)', () => {
+    const { clone } = behind()
+    // A newline is a legal byte of a Unix file name, and the reading must not mistake it for the end of one entry.
+    writeFileSync(join(clone, 'two\nlines.txt'), 'draft\n')
+    // A tracked change beside it, so the line has one readable path and one that needed the NUL.
+    writeFileSync(join(clone, 'base.txt'), 'edited by hand\n')
+    git(clone, 'add', 'two\nlines.txt')
+    // Whole, without `-z`: a line-separated `git status` quotes this name instead of cutting it in two.
+    expect(git(clone, 'status', '--porcelain', '--untracked-files=no')).toContain('"two\\nlines.txt"')
+    // The helper splits the journal on lines, so the clone's one line arrives as two: joined, it is one line naming one path
+    // with a newline in it, not three entries of which two are fragments of a name.
+    expect(refresh().join('\n')).toBe('widgets: tracked changes, skipped (base.txt, two\nlines.txt)')
+  })
   it('restricts a run to the one clone named, so one clone can be exercised without fetching the rest', () => {
     const { clone } = behind()
     // Two clones: only the named one is looked at, and the other keeps no note in the state file either.

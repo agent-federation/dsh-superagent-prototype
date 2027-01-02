@@ -333,8 +333,9 @@ export function changedPaths(entries: readonly string[]): string {
  */
 async function changedPathsOf(subprocess: Runner, base: BaseClone, signal: AbortSignal,
   env: Record<string, string | undefined>): Promise<string[] | undefined> {
-  // `-z` and `--no-renames` keep the entries as Git wrote them: a path is never quoted, and a rename is its two unrelated
-  // entries rather than one line built for a reader. A rename in this clone is a change to both paths all the same.
+  // `-z` separates entries with NUL and `--no-renames` leaves no two-path entry behind, so an entry is its `XY`, a space and
+  // its whole path — a name with a newline in it included, which a line-separated reading would cut in two (#408). A rename in
+  // this clone is a change to both its paths all the same.
   const status = await runAsWorker(subprocess, ['git', '--no-pager', 'status', '--porcelain=v1', '--untracked-files=no',
     '--no-renames', '-z'], base.directory, signal, env)
     .then(output => output.split('\0').filter(entry => entry !== ''))

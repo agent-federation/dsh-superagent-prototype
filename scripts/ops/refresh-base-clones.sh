@@ -35,10 +35,12 @@ const SHOWN = 3
 const read = (text) => {
   const paths = []
   let untracked = false
-  for (const line of String(text).split('\n').filter(Boolean)) {
+  // `-z` ends every entry with a NUL, which is the only byte a path cannot hold, so an entry is read to its NUL and a name
+  // with a newline in it stays one entry (#408). Nothing here splits on a line break.
+  for (const entry of String(text).split('\0').filter(Boolean)) {
     // `XY path`: `-z` keeps every path as Git wrote it, unquoted, and `--no-renames` leaves no two-path entry behind.
-    const status = line.slice(0, 2)
-    const rest = line.slice(2)
+    const status = entry.slice(0, 2)
+    const rest = entry.slice(2)
     const path = rest.startsWith(' ') ? rest.slice(1) : rest
     if (status === '??') { untracked = true; continue }
     if (status === '!!') continue
@@ -85,12 +87,13 @@ for dir in "$ROOT"/*; do
   [ "$branch" = "main" ] || { echo "$name: on $branch, fetched only (not on main)"; continue; }
   # Only *tracked* changes make a clone too dirty to fast-forward. An untracked file or directory — a .worktrees/ left behind by a
   # removed worktree (#399), a scratch file — cannot be lost by a fast-forward, so it must not freeze the clone for every Ticket.
-  changes=$(git -C "$dir" status --porcelain --untracked-files=no -z --no-renames 2>/dev/null | tr '\000' '\n')
+  # `status -z` separates entries with NUL, and a shell variable cannot hold a NUL: it is read once for "is there a change at all",
+  # and the names are read from Git a second time, straight into the reader, so no byte of a path is dropped on the way (#408).
+  changes=$(git -C "$dir" status --porcelain --untracked-files=no -z --no-renames 2>/dev/null | tr -d '\000')
   # The paths are the point of the line (#406): a skip that names no file sends the operator to `git status` in that clone, and the
   # clone stays behind until someone goes.
   [ -z "$changes" ] || {
-    # The leading newline asks for the clone's own order (Git sorts status by path) rather than the working-tree one.
-    named=$(printf '\n%s' "$changes" | node -e "$CHANGED_PATHS" 2>/dev/null)
+    named=$(git -C "$dir" status --porcelain --untracked-files=no -z --no-renames 2>/dev/null | node -e "$CHANGED_PATHS" 2>/dev/null)
     # No space before the parenthesis when Node could not say: a line ending in "skipped" is what the older journal greps for.
     left "$name" tracked "$name: tracked changes, skipped${named:+ $named}"
     continue
