@@ -1378,6 +1378,21 @@ describe('continuing a paused worker (#394)', () => {
     expect(continued.undelivered).toEqual([input.id])
     expect(h.events.at(-1)).toMatchObject({ type: 'ticket.continued', data: { ticketId, state: 'waiting', spent: 1, bound: 2 } })
   })
+  it('continues a ticket the stall or timeout bound ended, because those states have no other verb either', () => {
+    // `#394`'s own Ticket sat in exactly this state on 2027-01-02: `/retry` answered "only when its worker last reported failed or
+    // blocked", no comment created an assignment, and the only way forward was to stop a healthy Ticket and start another one.
+    const h = harness()
+    const stalled = accepted(h, '1').ticketId!
+    h.engine.report(stalled, { state: 'stalled', summary: 'the turn ran 30 minutes with nothing shown in its Session' })
+    const continued = h.engine.continueTicket(stalled)
+    expect(continued.assignments[0]).toMatchObject({ state: 'ended', endedReason: 'continued' })
+    expect(continued.assignments.at(-1)).toMatchObject({ state: 'pending' })
+    expect(h.events.at(-1)).toMatchObject({ type: 'ticket.continued', data: { state: 'stalled' } })
+
+    const timedOut = accepted(h, '2', 't2').ticketId!
+    h.engine.report(timedOut, { state: 'timed_out', summary: 'the turn passed the 180-minute bound' })
+    expect(h.engine.continueTicket(timedOut).assignments.at(-1)).toMatchObject({ state: 'pending' })
+  })
   it('refuses a failed, ended or still-working ticket, where retry takes a failed one and takes neither an ended nor a waiting one', () => {
     const h = harness()
     const failed = accepted(h, '1').ticketId!, ended = accepted(h, '2', 't2').ticketId!, waiting = accepted(h, '3', 't3').ticketId!
