@@ -170,7 +170,10 @@ export function ghRouterBody(command: string, root: string, store: string, witho
     '             case $rest in */*) rest=${rest%%/*} ;; esac',
     '             directory=$walk/$rest ;;',
     'esac',
-    'if [ -z "$directory" ]; then echo "gh: $here is not in a Ticket directory, so this call acts for no Ticket" >&2; exit 1; fi',
+    // Outside every Ticket directory this shim is not a capability boundary at all: the runtime's own `gh` calls come from
+    // its checkout, and a Worker that `cd`s out of its Ticket is the same case. Both act with the deployment's authority, as
+    // they did before the slice — refusing here takes the poller down with the guardrail, which is what happened on 2027-01-02.
+    'if [ -z "$directory" ]; then exec "$command" "$@"; fi',
     ...withoutShims.split('\n'),
     // `node -e` evaluates as CommonJS, so the reader imports what it needs.
     // The reader travels as a shell-quoted argument; it holds no single quotes of its own (the template below is written with double quotes).
