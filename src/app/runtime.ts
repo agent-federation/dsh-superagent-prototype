@@ -24,6 +24,7 @@ import { webhookSaveRule } from '../sources/github-webhook-ingress.ts'
 import { Commands } from '../infra/commands.ts'
 import { managedSecret, reviewCheckoutOf, type Deployment, type Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
+import { carriedRepositories } from '../core/model.ts'
 import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
@@ -236,7 +237,10 @@ export class Runtime extends Service implements SourceHost {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       this.versions = runtimeVersions(ctx, store.get(KV.store.schema) ?? SCHEMA_VERSION)
-      const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
+      const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart,
+        // The Worker shims are written for the open Tickets' capability sets; a Ticket without a statement contributes none and keeps
+        // the deployment's authority (`docs/design/per-ticket-capabilities.md` §3.1).
+        capabilitySets: () => store.tickets.open().flatMap(ticket => { const set = carriedRepositories(ticket); return set === undefined ? [] : [set] }) })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
       const feishu = () => setup.configured() && !!setup.deployment.feishu
