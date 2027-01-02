@@ -4,7 +4,7 @@
  * Provides default-path guardrails rather than an OS-level security boundary, as workers run under the operator's OS user.
  */
 import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
-import { lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { lstatSync, realpathSync } from 'node:fs'
 import { delimiter, join, resolve } from 'node:path'
 import type { SubprocessOutputReader, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type { Deployment } from '../deployment.ts'
@@ -152,19 +152,11 @@ export interface GitConfigOrigin {
 /** The origin `git config --show-origin` reports, as the place an operator edits: a file, or a `command line:` and the like. */
 const originOf = (origin: string): string => origin.startsWith('file:') ? origin.slice('file:'.length) : origin
 
-/** Where a worktree key is read from: the base clone's `config.worktree`, beside its common config, which is what to edit. */
-const worktreeConfigFile = (directory: string): string | undefined => {
-  try { return join(resolve(directory, join(directory, '.git'), readFileSync(join(directory, '.git', 'commondir'), 'utf8').trim()), 'config.worktree') }
-  catch { return undefined }
-}
-
 /** One offending key as the refusal names it: the file that sets it and the key, never the value, which can carry a secret. */
-const offending = (directory: string, { scope, origin, key }: GitConfigOrigin): string => {
+const offending = (directory: string, { origin, key }: GitConfigOrigin): string => {
   const file = originOf(origin)
   // `git config --show-origin` names a repository's local file relative to the directory it ran in: name the file itself.
-  const path = scope === 'worktree' && origin === 'file:.git/config' ? worktreeConfigFile(directory) ?? resolve(directory, '.git', 'config')
-    : file === '.git/config' ? resolve(directory, file) : file
-  return `${path}: ${key}`
+  return `${file === '.git/config' ? resolve(directory, file) : file}: ${key}`
 }
 
 /**
