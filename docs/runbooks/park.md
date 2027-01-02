@@ -35,7 +35,7 @@ Where each column comes from:
 
 - **Unit and `DSH_HOME`** — `~/.config/systemd/user/<unit>.service`; the `Environment=` line.
 - **Port and `stateDir`** — `webserver.port` and `dsh-superagent.config.stateDir` in
-  `<DSH_HOME>/profiles/<profile>/cordis.patch.yml`. The two `~/.dsh-superagent` profiles price their state outside
+  `<DSH_HOME>/profiles/<profile>/cordis.patch.yml`. The two `~/.dsh-superagent` profiles put their state outside
   the home: `superagent-codegraph-brain` writes `/home/agent/.dsh-superagent-codegraph-brain/state` and
   `superagent-ownima` `/home/agent/.dsh-superagent-owner-api/state`, each its own commit of the 2026-11 provisioning.
   That is allowed (`stateDir` is a path, not `<home>/state`) but it is the setting to read, not the home.
@@ -107,12 +107,17 @@ How a unit reaches it:
 2. A drop-in per unit, `10-dsh-0.4.conf`, empties `ExecStart=` and replaces it with
    `/home/agent/.local/dsh-0.4.0-rc.2/node_modules/.bin/dsh --profile <profile> --no-open`, and repeats
    `WorkingDirectory` for the two units whose home is shared. **The drop-in wins**: its `ExecStart=` with no value
-   resets the unit's own line before its replacement is set. A drop-in can change the environment only by stating it again: in
-   `dsh-superagent-federation.service.d/10-dsh-0.4.conf` setting `Environment=` variables would drop the unit's
-   `Environment=DSH_HOME=…`, because a drop-in's `Environment=` replaces the base value. The three drop-ins therefore
-   set no environment for this instance (only for the two units they repeat) and the federation unit's
-   `DSH_HOME=/home/agent/.dsh-superagent-federation` is what its process runs with:
-   `tr '\0' '\n' < /proc/$(systemctl --user show -p MainPID --value dsh-superagent-federation.service)/environ | grep DSH_HOME`.
+   resets the unit's own line before its replacement is set. A drop-in's `Environment=` is **additive**: it adds
+   variables and overrides the ones it names, and the unit's other entries stay. That is why
+   `dsh-superagent-codegraph-brain.service.d/10-dsh-0.4.conf` can repeat `DSH_HOME` while the unit keeps its `PATH`
+   and `TMPDIR`, and why `dsh-superagent-federation.service.d/10-dsh-0.4.conf` states no environment at all and
+   inherits the unit's `DSH_HOME=/home/agent/.dsh-superagent-federation`. Read the merged value from systemd:
+
+   ```sh
+   systemctl --user show dsh-superagent-federation.service -p Environment --value
+   # DSH_HOME=/home/agent/.dsh-superagent-federation PATH=/home/agent/.local/node/v26.15.1/bin:/usr/local/bin:/usr/bin:/bin
+   tr '\0' '\n' < /proc/$(systemctl --user show -p MainPID --value dsh-superagent-federation.service)/environ | grep DSH_HOME
+   ```
 
 ```sh
 systemctl --user cat dsh-superagent-federation.service      # the unit and both drop-ins, in the order systemd applies them
