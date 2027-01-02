@@ -218,7 +218,7 @@ const operatorOf = (requestedAs: string | undefined): string | undefined => {
  */
 const stateView = (requestedAs?: string): StateView => ({
   setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
-  masterId: 'master', paused: server.settings.paused, versions: server.versions,
+  masterId: 'master', paused: server.settings.paused, mode: { mode: server.settings.eval.mode, revision: 1 }, versions: server.versions,
   principal: operatorOf(requestedAs) !== undefined && server.mutations === 'accepted'
     ? { kind: 'operator' as const, operatorId: operatorOf(requestedAs), scopes: server.operator }
     : { kind: 'service' as const, scopes: ['inspection:read', 'diagnostics:read'] },

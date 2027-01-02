@@ -1,8 +1,8 @@
 /** Overview view: active system problems, tickets awaiting human action, executor load, and 24-hour trigger flow. */
 import { reasonText, ticketStage, type Decision, type Thread } from '../../core/index.ts'
-import type { Health } from '../../sources/host.ts'
+import { health, type Health } from '../../sources/host.ts'
 import type { SetupProblem } from '../../setup.ts'
-import { anyoneAllowed } from '../../policy.ts'
+import { anyoneAllowed, type Settings } from '../../policy.ts'
 import type { Store } from '../store.ts'
 import { awaitingEval, dayAgo, newestFirst, ownersOf, snapshot, threadSummary, type ViewHost } from './records.ts'
 import { sourceHealth, type HealthMap } from './sources.ts'
@@ -30,6 +30,29 @@ export function evalsHealth(store: Store, now = Date.now()): Health {
   const latest = open[0]!.decision
   return { state: 'error', at: latest.at, detail: `${open.length} Eval(s) unavailable in the last hour without a later judgement; `
     + `the latest on ${latest.threadKey}: ${reasonText(latest.reason)}` }
+}
+/**
+ * The accept mode the instance runs on, as a fact about itself rather than a judgement: the mode, whether the `eval` block
+ * has ever been saved in this state (`revision` 0 means it is the schema default nobody chose), and which of the two holds the
+ * instance back from creating Tickets — `unsaved` for the default nobody chose, `observe` for a save that chose it. Only an
+ * inferred candidate is held back; an explicit request is accepted in every mode, so nothing is reported for the others.
+ */
+export function modeState(settings: Settings, revision: number): ModeState {
+  return { mode: settings.eval.mode, revision, ...settings.eval.mode === 'observe'
+    ? { blocked: revision === 0 ? 'unsaved' as const : 'observe' as const } : {} }
+}
+export type ModeState = { mode: Settings['eval']['mode']; revision: number; blocked?: 'observe' | 'unsaved' }
+/**
+ * The `eval` health entry (#398): the mode the instance reads, in the shape `scratch` uses. `observe` reports `paused` — a
+ * deliberate dry run stays possible, and it reads as observing rather than as ready or as an error — and names the block's
+ * revision, so an instance running on the schema default says that nobody chose it. `off` and `auto` report `ready`, `off`
+ * because it still accepts explicit requests.
+ */
+export function evalHealth(settings: Settings, revision: number): Health {
+  const values = { mode: settings.eval.mode, revision: String(revision) }
+  if (settings.eval.mode !== 'observe') return { ...health('ready', settings.eval.mode === 'off' ? 'evalModeOff' : 'evalModeAuto', values),
+    at: new Date().toISOString() }
+  return { ...health('paused', revision === 0 ? 'evalModeObservingUnsaved' : 'evalModeObserving', values), at: new Date().toISOString() }
 }
 /**
  * Builds the operator overview: active system problems, tickets awaiting human action, executor load, and 24-hour trigger flow.

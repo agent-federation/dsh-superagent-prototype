@@ -31,6 +31,12 @@ export const HEALTH_TEXT = {
     + 'be re-adopted: {error}',
   operatorCredentialAbsent: 'No operator credential: the deployment provisions no bootstrap.credentialFile, so only the instance '
     + 'token reads',
+  evalModeAuto: 'The eval mode is {mode}: an inferred candidate that matches a rule is accepted',
+  evalModeOff: 'The eval mode is {mode}: no inferred candidate is accepted, so only explicit requests become Tickets',
+  evalModeObserving: 'The eval mode is {mode}: inferred candidates are assessed and recorded as would accept, and no Ticket is '
+    + 'created from one, so this instance observes rather than acts',
+  evalModeObservingUnsaved: 'The eval mode is {mode}, the schema default: the eval block was never saved here (revision {revision}), '
+    + 'so inferred candidates are assessed and recorded as would accept, and no Ticket is created',
 } as const
 export type HealthCode = keyof typeof HEALTH_TEXT
 /**

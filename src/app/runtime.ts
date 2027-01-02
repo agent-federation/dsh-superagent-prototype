@@ -37,7 +37,7 @@ import { RequestLedger } from './requests.ts'
 import { KV } from '../kv.ts'
 import { SCHEMA_VERSION, Store } from './store.ts'
 import { runtimeVersions, type RuntimeVersions } from '../preflight.ts'
-import { evalsHealth } from './views/overview.ts'
+import { evalHealth, evalsHealth, modeState, type ModeState } from './views/overview.ts'
 import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
@@ -158,6 +158,13 @@ export class Runtime extends Service implements SourceHost {
    * after it: an instance whose admin door has closed reads `error` with the moment it expired, in the overview and `/status`.
    */
   private readonly operatorHealth = this.board.claim('operator', { state: 'starting', detail: 'Waiting for the deployment check' })
+  /**
+   * The accept mode's health, in the shape `scratch` uses (#398): an instance in `observe` creates no Ticket from an inferred
+   * candidate, and said `ready` about everything while it did, so the mode reads as `paused` and names itself — and the schema
+   * default nobody saved is said to be exactly that. Written when the start finishes serving and by every pass and save after
+   * it, so a save reaches the panel without a restart.
+   */
+  private readonly evalHealth = this.board.claim('eval', { state: 'starting', detail: 'Waiting for the deployment check' })
   /** The bounded re-adoption of an expired bootstrap credential; cleared when the runtime stops with the rest of its loop. */
   private operatorTimer?: ReturnType<typeof setInterval>
   readonly masterId!: string
@@ -278,7 +285,11 @@ export class Runtime extends Service implements SourceHost {
           const rule = webhookSaveRule(store)
           return rule ? rule(current as never, value, Date.now(), topLevel) : value
         },
-        saved: () => { for (const listener of this.webhookSettingsListeners) listener() } })
+        saved: () => {
+          for (const listener of this.webhookSettingsListeners) listener()
+          // The accept mode is written by every pass, but a save must reach the panel before the next one starts (#398).
+          try { this.checkEvalMode() } catch { /* the next pass reports it */ }
+        } })
 
       this.sandboxes = new WorkerSandboxes(ctx, { machine, store, environment: ticket => this.ticketEnvironment(ticket),
         deployment: () => setup.deployment })
@@ -424,6 +435,7 @@ export class Runtime extends Service implements SourceHost {
         void this.refreshModelDefault().catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent could not read the default model: %s', String(error)) })
         engine.evaluateDue()
         evals.set(evalsHealth(store))
+        this.checkEvalMode()
       }
       // A pass counts as running until what it started to do is done, so an accept inside `commandDue`'s async work still
       // leaves its line to the pass's own send rather than sending it twice.
@@ -446,6 +458,8 @@ export class Runtime extends Service implements SourceHost {
       throw error
     }
   }
+  /** What `/api/state` reports about the mode without anyone opening Settings (#398): the mode, its block revision, and whether it holds the instance back. */
+  get mode(): ModeState { return modeState(this.store.settings(), this.store.blockRevision('eval')) }
   /**
    * Record why this start cannot mount, for `ready` to report. The refusal stays out of the constructor body so that the
    * fields a refused start leaves unset — the store and everything built on it — stay definite on the served path. Apart
@@ -714,7 +728,20 @@ export class Runtime extends Service implements SourceHost {
     this.checkOperatorCredential()
     this.operatorTimer = setInterval(() => { this.checkOperatorCredential() }, OPERATOR_CREDENTIAL_CHECK_MS)
     this.operatorTimer.unref?.()
+    this.checkEvalMode()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
+  }
+  /**
+   * Report the accept mode in the `eval` health entry, and read the mode the Policy gates with from the same saved settings:
+   * the entry and the gate cannot disagree about it. Called when the start finishes serving, by every pass and after every
+   * settings save (`Settings` calls it), so a save reaches the panel without a restart.
+   */
+  checkEvalMode(): Health {
+    const { store } = this
+    const saved = store.settings(), revision = store.blockRevision('eval')
+    const reported = evalHealth(saved, revision)
+    this.evalHealth.set(reported)
+    return reported
   }
   /**
    * One bounded look at the operator credential: adopt the deployment's bootstrap credential again if the held one has
@@ -743,9 +770,12 @@ export class Runtime extends Service implements SourceHost {
       // The per-instance capacity route reports who this runtime is, the port it answers on and its own health, each read
       // per request; an instance whose deployment names no id reports `null` rather than a name invented from its state path.
       capacity: { port: this.ctx.webServer.port ?? 0, id: processInstanceId(), runtime: this.runtimeHealth },
-      get deployment() { return setup.deployment },
-      get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
-      configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
+        get deployment() { return setup.deployment },
+        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
+        // Exposed so `/api/state` reads the mode this runtime already knows; without it `runtime.mode` was always undefined and
+        // the route recomputed `modeState` on every request, which is what the review caught (#398).
+        get mode() { return runtime.mode },
+        configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
       checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: (): ReturnType<ModelController['catalog']> => this.ctx.modelController.catalog() }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
