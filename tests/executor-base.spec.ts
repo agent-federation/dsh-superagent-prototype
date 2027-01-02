@@ -660,8 +660,10 @@ describe('the base clone\'s own Git configuration, repaired before preparing (#3
     // The workspace in the clone was added, and inherits the repaired config rather than the poisoned one.
     expect((await git(clone, ['worktree', 'list'])).stdout).toContain(first.execution.directory)
     expect(existsSync(join(first.execution.directory, '.git'))).toBe(true)
-    // The workspace's git resolves the deployment's own helper in place of the removed one, never the turn's.
-    expect((await git(first.execution.directory, ['config', '--get-all', 'credential.helper'])).stdout).not.toContain('!echo nope')
+    // The workspace's git reads the removed key as unset, so it falls through to whatever the deployment's own configuration
+    // gives it — never the turn's value. It may give none at all (`--get-all` then exits 1), which is not a failure here.
+    const helper = await git(first.execution.directory, ['config', '--get-all', 'credential.helper']).catch((error: { stdout?: string }) => error)
+    expect('stdout' in helper ? helper.stdout : '').not.toContain('!echo nope')
     // One line per key removed, naming the clone's config file and the key, never the value.
     expect(lines.filter(line => line.includes('Removed credential.helper from'))).toHaveLength(1)
     expect(lines.find(line => line.includes('Removed credential.helper from'))).toContain(join(clone, '.git', 'config'))

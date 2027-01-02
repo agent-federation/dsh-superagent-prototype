@@ -373,7 +373,7 @@ export async function repairDirectory(directory: string, subprocess: SubprocessR
     await runAsWorker(subprocess, args, directory, bounded(), SAFE_GIT_ENV).catch((error: unknown) => {
       throw new Error(`The git configuration of the repository in ${directory} cannot be repaired: ${file} sets ${key}, which could not be removed: ${errorDetail(error)}`)
     })
-    lines.push(`Removed ${key} from ${resolve(directory, originOf(origin))}, which no base clone or workspace should carry.`)
+    lines.push(`Removed ${key} from ${file}, which no base clone or workspace should carry.`)
   }
   return lines.length ? lines : null
 }
