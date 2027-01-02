@@ -313,8 +313,13 @@ systemctl --user start dsh-base-clones-refresh.service
 journalctl --user -u dsh-base-clones-refresh.service --since '2 min ago' --no-pager | grep refresh-base-clones
 ```
 
-A line per clone: `current (<sha>)`, `<old> -> <new>`, `on <branch>, fetched only`, `working tree not clean, skipped`,
+A line per clone: `current (<sha>)`, `<old> -> <new>`, `on <branch>, fetched only`, `tracked changes, skipped (<paths>)`,
 `not a fast-forward, left as <sha>`, `fetch failed`, or `dsh-superagent: deploy-managed, skipped`.
+
+A **`tracked changes, skipped`** line names the changed paths — the first three, then `… and N more` — so the clone that
+is stuck says which file to clean without a `git status` in it (`#406`): commit, stash or `git checkout -- <path>` them,
+and the next run fast-forwards. A Ticket prepared from that clone meanwhile fails with `workspace_base_stale`, whose
+message names the same paths in the same words.
 
 A **`not a fast-forward`** line matters to the federation instance: the clone has commits of its own on `main`, so it
 is not the reference, and the guard refuses the next Ticket prepared from it with `base_not_reference` rather than

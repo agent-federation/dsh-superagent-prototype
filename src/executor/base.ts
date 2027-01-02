@@ -25,6 +25,11 @@
  * `baseCloneTemplate` writes `{repo}` for the repository's name, and `baseCloneRoots` bounds the directories it may expand
  * into. {@link baseCloneFor} decides which clone, if any, a Ticket's repository is compared against, and it decides it
  * from that Ticket's repository alone: a Ticket in one repository is never compared against another repository's clone.
+ *
+ * The clone is also read for the tracked paths its working tree changed (#406): a base clone that is current but dirty is
+ * prepared from all the same, so the refusal goes on to name those paths rather than leaving the operator with a Ticket that
+ * failed over work a Worker left in the clone. {@link changedPaths} draws the one summary both this guard and
+ * `scripts/ops/refresh-base-clones.sh` print, so the launch and the journal name the same files.
  */
 import { existsSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative as relative_, resolve } from 'node:path'
@@ -76,11 +81,12 @@ export interface HeadPosition {
  * whose `HEAD` is ahead of the commit of `refs/remotes/origin/<branch>` or on a history that does not reach it, or a clone
  * at that commit checked out on another branch (#339); none of them is what a workspace may be prepared from. `onBranch`
  * and `detached` say where its `HEAD` is, and `level` that it is at the remote's commit while checked out on another
- * branch.
+ * branch. `changed` on a stale base is the tracked paths its working tree carries a change in, so that a refusal says what
+ * to clean (#406): empty when the tree is clean, and absent when Git could not be asked.
  */
 export type BaseCheck =
   | { state: 'current' }
-  | { state: 'stale'; branch: string; head: string; remote: string; behind?: number }
+  | { state: 'stale'; branch: string; head: string; remote: string; behind?: number; changed?: readonly string[] }
   | { state: 'notReference'; branch: string; head: string; remote: string; ahead?: number; level?: true } & HeadPosition
   | { state: 'unusable'; directory: string; reason: string }
   | { state: 'skipped'; reason: string }
@@ -277,11 +283,72 @@ async function baseCommits(subprocess: Runner, base: BaseClone, signal: AbortSig
   return { read: true, head, remote, position }
 }
 
+/** How many tracked paths a line names before it counts the rest, as the journal and a refusal read them (#406). */
+export const CHANGED_PATHS_SHOWN = 3
+
+/**
+ * One `git status --porcelain=v1` entry: the two status letters, then the path — with `??` and `!!` separated from it by a
+ * space, and a rename or copy's two paths by none (`R  old.txt -> new.txt`).
+ */
+const STATUS_ENTRY = /^([ MADRCU?!]{2})(.*)$/
+
+/**
+ * The summary of the tracked paths a base clone's working tree changed, in the words both the journal and a refusal use
+ * (#406): `(src/a.ts, src/b.ts, … and 2 more)`, and two fixed sentences for the trees that name no path — `(no tracked
+ * changes)`, and `(untracked files only)` when every entry is an untracked one. A clone that differs from `main` only
+ * through an untracked path does not hold the clone back (`refresh-base-clones.sh`, #399), so saying "no tracked changes"
+ * for it would be true and unhelpful; it says what it does hold.
+ *
+ * A `R` entry names the path after its arrow, which is the path to look at — `git status` with `-z` never produces one, and a
+ * list from elsewhere may — and a path Git left in quotes, because it holds `"`, a backslash or a control character, is shown
+ * as Git wrote it rather than quoted a second time; a bare path holding either is quoted here, so neither a shell nor a
+ * reader follows it into something it is not.
+ */
+export function changedPaths(entries: readonly string[]): string {
+  const paths: string[] = []
+  let untracked = false
+  for (const entry of entries) {
+    // An entry cut to its status letters is still a change: an empty list would read as a clean tree, which it is not.
+    const parsed = STATUS_ENTRY.exec(entry)
+    if (parsed === null) { paths.push(entry.trim()); continue }
+    const status = parsed[1] as string
+    const after = parsed[2] as string
+    // The separator is a space on every entry but a rename or a copy, whose paths follow the letters at once.
+    const path = after.startsWith(' ') ? after.slice(1) : after
+    if (status === '??') { untracked = true; continue }
+    if (status === '!!') continue
+    const target = path.includes(' -> ') ? path.slice(path.lastIndexOf(' -> ') + 4) : path
+    // A path Git left in quotes is already quoted and escaped, and is shown as Git wrote it; only a bare one is quoted here.
+    paths.push(!target.startsWith('"') && /["\\]/.test(target) ? `"${target}"` : target)
+  }
+  if (paths.length === 0) return untracked ? '(untracked files only)' : '(no tracked changes)'
+  const shown = paths.slice(0, CHANGED_PATHS_SHOWN).join(', ')
+  const rest = paths.length - CHANGED_PATHS_SHOWN
+  return `(${shown}${rest > 0 ? `, … and ${rest} more` : ''})`
+}
+
+/**
+ * The `git status --porcelain=v1` entries of a clone's tracked changes, normalised to `XY path` for {@link changedPaths}, or
+ * `undefined` when Git could not be asked: a clone the guard cannot read is then described by what it can say, never as clean.
+ */
+async function changedPathsOf(subprocess: Runner, base: BaseClone, signal: AbortSignal,
+  env: Record<string, string | undefined>): Promise<string[] | undefined> {
+  // `-z` separates entries with NUL and `--no-renames` leaves no two-path entry behind, so an entry is its `XY`, a space and
+  // its whole path — a name with a newline in it included, which a line-separated reading would cut in two (#408). A rename in
+  // this clone is a change to both its paths all the same.
+  const status = await runAsWorker(subprocess, ['git', '--no-pager', 'status', '--porcelain=v1', '--untracked-files=no',
+    '--no-renames', '-z'], base.directory, signal, env)
+    .then(output => output.split('\0').filter(entry => entry !== ''))
+    .catch(() => undefined)
+  return status?.map(entry => `${entry.slice(0, 2)} ${entry.slice(3)}`)
+}
+
 /**
  * Checks whether `base` is `refs/remotes/origin/<branch>`: `current` when its commit is that ref, `stale` when it is an
  * ancestor of it, `notReference` when it is neither, `unusable` when the configured clone is not a Git repository, and
  * `skipped` when there is nothing to compare. Only a base that is not the reference, or an unusable configuration,
- * refuses an assignment.
+ * refuses an assignment. A stale base also carries the tracked paths its working tree changed (#406), because a dirty clone
+ * is why it is stale and is what the operator has to clean.
  */
 export async function checkBaseClone(subprocess: Runner, base: BaseClone, signal: AbortSignal,
   env: Record<string, string | undefined> = {}): Promise<BaseCheck> {
@@ -307,7 +374,11 @@ export async function checkBaseClone(subprocess: Runner, base: BaseClone, signal
     // How far behind, for the operator: the commits the remote has and the clone does not.
     const count = await git(subprocess, base.directory, ['rev-list', '--count', `${commits.head}..${commits.remote}`], signal, env)
     const behind = count === undefined ? undefined : Number(count)
-    return { state: 'stale', branch: base.branch, head: commits.head, remote: commits.remote!, ...behind !== undefined && Number.isFinite(behind) ? { behind } : {} }
+    // Read only here: a base that is not behind is refused for its commits, whichever paths are dirty. The status is a
+    // read of the working tree, so it is taken beside the counting and never stops the guard from reporting the distance.
+    const changed = await changedPathsOf(subprocess, base, signal, env)
+    return { state: 'stale', branch: base.branch, head: commits.head, remote: commits.remote!, ...behind !== undefined && Number.isFinite(behind) ? { behind } : {},
+      ...changed !== undefined ? { changed } : {} }
   }
   if (verdict === 'notReference') {
     // How far ahead, for the operator: the commits the clone has that the remote does not.
@@ -370,16 +441,24 @@ export function unresolvableBaseMessage(detail: string, branch: string): string 
 }
 
 /**
- * The description of a stale base, naming the two commits, the reason `workspace_base_stale`, and the refresh that makes
- * the Ticket preparable again.
+ * The description of a stale base, naming the two commits, the tracked paths its working tree changed (#406) when the guard
+ * read them, the reason `workspace_base_stale`, and the refresh that makes the Ticket preparable again.
  * @param note - what else that state means for this Ticket, such as a workspace it already prepared.
  */
 export function staleBaseMessage(stale: Extract<BaseCheck, { state: 'stale' }>, directory: string, note = ''): string {
   const distance = stale.behind === undefined ? 'behind' : `${commits(stale.behind)} behind`
+  // The changed paths come first in what to do (#406): a fast-forward cannot carry a dirty tree, so the file to clean is the
+  // one thing the operator has to act on, and `git status` in the clone is one step further than they need to go.
+  const changed = stale.changed === undefined ? ''
+    : stale.changed.length > 0
+      ? ` Its working tree carries tracked changes ${changedPaths(stale.changed)}, which "git -C ${directory} status" lists; commit, stash or `
+        + `restore them first ("git -C ${directory} checkout -- <path>" discards a change), because a fast-forward cannot carry them.`
+        // `changedPaths` says `(no tracked changes)` for this list, and the sentence already says it: the parenthetical would repeat it.
+        : ' Its working tree carries no tracked changes.'
   return `The base clone ${directory} (executor.baseClone, branch ${stale.branch}) is ${distance} its remote: its HEAD ${stale.head} is an `
-    + `ancestor of refs/remotes/origin/${stale.branch} ${stale.remote}. No workspace is prepared from a base that predates the change its `
-    + `Ticket was dispatched for (${WORKSPACE_BASE_STALE}). Refresh the clone, for example with "git -C ${directory} fetch --prune origin `
-    + `${stale.branch}" followed by "git -C ${directory} merge --ff-only origin/${stale.branch}", and retry the Ticket.${note ? ` ${note}` : ''}`
+    + `ancestor of refs/remotes/origin/${stale.branch} ${stale.remote}.${changed} No workspace is prepared from a base that predates the `
+    + `change its Ticket was dispatched for (${WORKSPACE_BASE_STALE}). Refresh the clone, for example with "git -C ${directory} fetch --prune `
+    + `origin ${stale.branch}" followed by "git -C ${directory} merge --ff-only origin/${stale.branch}", and retry the Ticket.${note ? ` ${note}` : ''}`
 }
 
 /**
