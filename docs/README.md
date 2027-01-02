@@ -96,6 +96,7 @@ These files do not need a number, but they are part of the record and are linked
 | [Visual capture](runbooks/visual-capture.md) | Runbook | Capturing the Source settings page Before/After in CI, and the one local command that reproduces it. |
 | [Workflow action pins](runbooks/workflow-action-pins.md) | Runbook | Verifying that every `uses:` pin in `.github/workflows/*.yml` names a commit of its repository, in CI and locally. |
 | [Agent-federation org runtime](runbooks/org-runtime.md) | Runbook | The single `agent-federation` runtime on this host: identity, state, GitHub source and webhook, provider, restart safety, sandbox status and fleet row. |
+| [The park](runbooks/park.md) | Runbook | The three dsh-superagent instances on this host as deployed: units, profiles, homes, state directories, ports and base clones; the one checkout and what a deploy means; the base-clone refresh timer; operator credentials and their lifetimes; the park's GitHub identity. |
 | [Review invocation contract](../ops/019-review-invocation-contract.md) | Contract | The CI-independent inputs, output artifact and verification receipt of one review, and the GitHub Actions adapter that invokes it; the operational contract of [016](016-reviewer-workflow.md), design-only. |
 
 ## Adding or changing a document
